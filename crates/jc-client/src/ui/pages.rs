@@ -449,6 +449,7 @@ impl Workspace {
                 )
                 .child(
                     div()
+                        .w_full()
                         .min_w(px(0.))
                         .truncate()
                         .text_size(px(FS_BODY))

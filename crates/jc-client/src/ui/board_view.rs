@@ -339,7 +339,7 @@ impl Workspace {
         );
         let key: SharedString = format!("tile-{}", c.path).into();
         parts::rise_in(
-            div().child(
+            div().flex().flex_col().w_full().child(
                 tile(ElementId::Name(key), selected)
                     .on_drag(drag, |d, _offset, _w, cx| {
                         let t = d.title.clone();
@@ -377,7 +377,13 @@ impl Workspace {
     ) -> AnyElement {
         let mut body = col_body(true);
         if incoming {
-            body = body.child(div().flex_none().w_full().child(self.memo_input.clone()));
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w_full()
+                    .child(self.memo_input.clone()),
+            );
         }
         if items.is_empty() {
             body = body.child(
@@ -499,7 +505,7 @@ impl Workspace {
                 t = t.child(div().flex().flex_row().child(pill("회신 대기", Tone::Wait)));
             }
             body = body.child(parts::rise_in(
-                div().w_full().child(t),
+                div().flex().flex_col().w_full().child(t),
                 ElementId::Name(format!("ik-in-{}", it.id).into()),
             ));
         }
