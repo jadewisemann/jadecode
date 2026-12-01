@@ -1,15 +1,22 @@
 //! GPUI 화면.
 //!
-//! 구성(왼쪽부터):
-//! 화면은 셋이다: 보드, 카드, 설정.
-//! 1. 사이드바: 프로젝트 목록, 설정
-//! 2. 보드: 칸반 한 장에 바깥 루프(들어온 일 · 오케스트레이터)와 안쪽 루프(단계 열), 돌려줄 일
-//! 3. 오른쪽 칸: 카드 대화방(목표 · 대화 · 변경사항), 들어온 일 하나, 또는 오케스트레이터
+//! 화면은 넷이다(사이드바에서 고른다):
+//! 1. 오케스트레이터: 프로젝트의 오케스트레이터와 나누는 대화. 일을 맡기는 곳.
+//! 2. 확인 요청: 봇이 사람을 기다리는 승인·질문을 한곳에서 처리한다.
+//! 3. 보드: 칸반 한 장에 들어온 일 · 단계 열 · 회신 대기. 카드를 누르면 오른쪽에 카드 패널이 열린다.
+//! 4. 설정: 시작 화면·알림(일반), 연결, 에이전트와 봇.
+//!
+//! 어느 화면에서든 ⌘J(빠른 입력)로 오케스트레이터에게 말하고, ⌘K(명령 팔레트)로 옮겨 다닌다.
 //!
 //! 데이터는 `board::Board`가 갖는다. 쓰기 동작은 **별도 연결**로 백그라운드 스레드에서
 //! 실행한다(GPUI 실행기와 tokio를 섞지 않는다). 결과는 `Outcome`과 이벤트 구독으로 돌아온다.
 
+mod board_view;
+mod chat;
 pub mod input;
+mod overlay;
+mod pages;
+mod parts;
 mod prefs;
 pub mod theme;
 
@@ -27,6 +34,7 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 use input::{InputEvent, TextInput};
+use parts::Btn;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -40,8 +48,15 @@ actions!(
         NewCard,
         NewProject,
         GoOrchestrator,
+        GoInbox,
         GoBoard,
         GoSettings,
+        QuickAsk,
+        Palette,
+        InboxNext,
+        InboxPrev,
+        InboxAllow,
+        InboxDeny,
         OpenLogs,
         ReportIssue,
         CheckUpdate,
@@ -55,24 +70,46 @@ actions!(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nav {
+    Orchestrator,
+    Inbox,
     Board,
     Settings,
+}
+
+impl Nav {
+    fn key(self) -> &'static str {
+        match self {
+            Nav::Orchestrator => "orchestrator",
+            Nav::Inbox => "inbox",
+            Nav::Board => "board",
+            Nav::Settings => "settings",
+        }
+    }
+
+    fn from_key(s: &str) -> Option<Self> {
+        Some(match s {
+            "orchestrator" => Nav::Orchestrator,
+            "inbox" => Nav::Inbox,
+            "board" => Nav::Board,
+            "settings" => Nav::Settings,
+            _ => return None,
+        })
+    }
 }
 
 /// 보드 오른쪽 칸에 무엇을 여는가.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Side {
     None,
-    /// 카드 대화방(`selected_card`).
+    /// 카드 패널(`selected_card`).
     Card,
-    /// 들어온 일 하나(수집함 항목 id).
+    /// 들어온 일 하나(수집함 항목 id). 회신 대기면 회신 패널.
     Intake(String),
-    /// 바깥 루프를 맡는 오케스트레이터.
-    Orchestrator,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    General,
     Connectors,
     Agents,
 }
@@ -81,12 +118,17 @@ pub enum SettingsTab {
 pub enum CardTab {
     Thread,
     Changes,
+    Goal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Modal {
     NewProject,
     NewCard,
+    /// ⌘J: 어디서든 오케스트레이터에게 한마디.
+    QuickAsk,
+    /// ⌘K: 찾기와 명령.
+    Palette,
 }
 
 /// 백그라운드에서 실행할 쓰기·읽기 동작.
@@ -224,16 +266,15 @@ pub struct Workspace {
     focus: FocusHandle,
     nav: Nav,
     side: Side,
+    /// 패널이 새로 열릴 때마다 오른다(밀려 들어오는 움직임의 id).
+    side_epoch: u64,
     settings_tab: SettingsTab,
     /// 보드에서 사람을 기다리는 카드만 보기.
     only_waiting: bool,
-    /// 카드 대화 맨 위 목표(task.md)를 펼쳤는가.
-    task_open: bool,
-    /// 카드 머리의 "…" 메뉴를 열었는가.
-    more_menu: bool,
     /// 리뷰어·리서처 같은 추가 봇을 쓰는가(설정).
     extra_bots: bool,
     card_tab: CardTab,
+    /// 보드·오케스트레이터가 보는 프로젝트. 보드에서 None이면 모든 프로젝트.
     project: Option<String>,
     selected_card: Option<String>,
     details: HashMap<String, CardDetail>,
@@ -243,7 +284,6 @@ pub struct Workspace {
     bots: Vec<BotInfo>,
     intake: Vec<IntakeItem>,
     connectors: Vec<ConnectorInfo>,
-    reply_target: Option<String>,
     last_intake_seq: u64,
     conn_project: Option<String>,
     /// 새 판이 있으면 그 태그.
@@ -256,6 +296,8 @@ pub struct Workspace {
     conn_channel: Entity<TextInput>,
     agent_choice: Option<String>,
     modal: Option<Modal>,
+    /// 모달이 열릴 때마다 오른다(나타나는 움직임의 id).
+    modal_epoch: u64,
     new_card_start: bool,
     toast: Option<(String, bool, Instant)>,
     backend_label: String,
@@ -265,12 +307,17 @@ pub struct Workspace {
     // 입력칸
     composer: Entity<TextInput>,
     orch_input: Entity<TextInput>,
+    quick_input: Entity<TextInput>,
+    palette_input: Entity<TextInput>,
+    answer_input: Entity<TextInput>,
     project_name: Entity<TextInput>,
     project_repo: Entity<TextInput>,
     card_title: Entity<TextInput>,
     card_body: Entity<TextInput>,
     thread_scroll: ScrollHandle,
+    orch_scroll: ScrollHandle,
     last_thread_len: usize,
+    last_orch_len: usize,
     /// 펼친 도구 호출 묶음(첫 seq).
     open_tools: std::collections::HashSet<u64>,
     /// 카드 대화에서 말을 받을 인스턴스(없으면 첫 봇).
@@ -278,8 +325,22 @@ pub struct Workspace {
     /// "봇 부르기" 메뉴를 열었는가.
     bot_menu: bool,
     last_title: String,
-    /// 이미 알린 받은편지함 항목(seq). 처음 그릴 때 있던 것은 알리지 않는다.
+    /// 이미 알린 확인 요청(seq). 처음 그릴 때 있던 것은 알리지 않는다.
     notified: Option<std::collections::HashSet<u64>>,
+    /// 확인 요청 목록의 키보드 포커스와 고른 줄.
+    inbox_focus: FocusHandle,
+    inbox_sel: usize,
+    /// 명령 팔레트에서 고른 줄.
+    palette_sel: usize,
+    start_screen: prefs::StartScreen,
+    /// 기다리는 일이 있으면 시작 화면보다 확인 요청을 먼저 연다.
+    inbox_first: bool,
+    /// 확인 요청을 데스크톱 알림으로 알린다.
+    notify_inbox: bool,
+    /// 카드가 끝나면 알린다.
+    notify_done: bool,
+    /// 이미 알린 완료 이벤트 중 가장 큰 seq.
+    last_done_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -321,13 +382,22 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             KeyBinding::new("secondary-q", Quit, None),
             KeyBinding::new("secondary-n", NewCard, None),
             KeyBinding::new("secondary-shift-n", NewProject, None),
-            KeyBinding::new("secondary-1", GoBoard, None),
-            KeyBinding::new("secondary-2", GoOrchestrator, None),
+            KeyBinding::new("secondary-1", GoOrchestrator, None),
+            KeyBinding::new("secondary-2", GoInbox, None),
+            KeyBinding::new("secondary-3", GoBoard, None),
             KeyBinding::new("secondary-,", GoSettings, None),
+            KeyBinding::new("secondary-j", QuickAsk, None),
+            KeyBinding::new("secondary-k", Palette, None),
             KeyBinding::new("secondary-shift-w", ToggleWaiting, None),
             KeyBinding::new("secondary-r", Refresh, None),
-            KeyBinding::new("secondary-k", FocusComposer, None),
+            KeyBinding::new("secondary-l", FocusComposer, None),
             KeyBinding::new("escape", CloseModal, Some("Workspace")),
+            KeyBinding::new("j", InboxNext, Some("Inbox")),
+            KeyBinding::new("down", InboxNext, Some("Inbox")),
+            KeyBinding::new("k", InboxPrev, Some("Inbox")),
+            KeyBinding::new("up", InboxPrev, Some("Inbox")),
+            KeyBinding::new("a", InboxAllow, Some("Inbox")),
+            KeyBinding::new("d", InboxDeny, Some("Inbox")),
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
         cx.on_action(|_: &OpenLogs, _cx: &mut App| {
@@ -353,7 +423,8 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             Menu {
                 name: "파일".into(),
                 items: vec![
-                    MenuItem::action("새 카드", NewCard),
+                    MenuItem::action("새 일 맡기기", NewCard),
+                    MenuItem::action("오케스트레이터에게 말하기", QuickAsk),
                     MenuItem::action("새 프로젝트", NewProject),
                 ],
             },
@@ -369,8 +440,10 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             Menu {
                 name: "보기".into(),
                 items: vec![
-                    MenuItem::action("보드", GoBoard),
                     MenuItem::action("오케스트레이터", GoOrchestrator),
+                    MenuItem::action("확인 요청", GoInbox),
+                    MenuItem::action("보드", GoBoard),
+                    MenuItem::action("찾기와 명령", Palette),
                     MenuItem::action("나를 기다리는 일만 보기", ToggleWaiting),
                     MenuItem::separator(),
                     MenuItem::action("설정", GoSettings),
@@ -387,20 +460,22 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         ]);
 
         // 화면이 작으면(노트북·CI 1024x768) 창이 화면 밖으로 나가지 않게 줄인다.
-        let (mut w, mut h) = (px(1360.), px(860.));
+        let (mut w, mut h) = (px(1280.), px(820.));
         if let Some(d) = cx.primary_display() {
             let ds = d.bounds().size;
             w = w.min(ds.width * 0.94).max(px(960.));
-            h = h.min(ds.height * 0.80).max(px(600.));
+            h = h.min(ds.height * 0.86).max(px(600.));
         }
         let bounds = Bounds::centered(None, size(w, h), cx);
         let window = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // 제목 막대를 투명하게 하고 앱이 그 자리까지 그린다(사이드바 위에 신호등 단추).
                     titlebar: Some(TitlebarOptions {
                         title: Some("jadecode".into()),
-                        ..Default::default()
+                        appears_transparent: true,
+                        traffic_light_position: Some(gpui::point(px(14.), px(14.))),
                     }),
                     window_min_size: Some(size(px(960.), px(600.))),
                     app_id: Some("dev.jadewisemann.jadecode".into()),
@@ -904,7 +979,6 @@ fn spawn_subscription_thread(board: Board, conn: crate::board::Connection, live:
         })
         .ok();
 }
-
 // ---------- 끌어 놓기 ----------
 
 /// 칸반에서 끄는 카드.
@@ -929,55 +1003,23 @@ struct DragPreview(String);
 impl Render for DragPreview {
     fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px_3()
-            .py_2()
-            .w(px(240.))
-            .rounded_md()
+            .px(px(12.))
+            .py(px(10.))
+            .w(px(236.))
+            .rounded(px(11.))
             .bg(rgb(RAISED))
             .border_1()
             .border_color(rgb(ACCENT))
-            .shadow_lg()
-            .text_sm()
+            .shadow(parts::float_shadow())
+            .text_size(px(FS_UI))
+            .font_weight(parts::W_MEDIUM)
             .text_color(rgb(TEXT))
             .truncate()
             .child(self.0.clone())
     }
 }
 
-// ---------- 작은 부품 ----------
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Btn {
-    Primary,
-    Ghost,
-    Danger,
-    Ok,
-    Subtle,
-}
-
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Btn) -> Stateful<Div> {
-    let (bg, fg, hover) = match kind {
-        Btn::Primary => (ACCENT, WHITE, 0x74a0ff),
-        Btn::Ghost => (RAISED, TEXT, HOVER),
-        Btn::Danger => (0x3a1f22, RED, 0x4a2528),
-        Btn::Ok => (0x1c3a2c, GREEN, 0x234a37),
-        Btn::Subtle => (PANEL, MUTED, HOVER),
-    };
-    div()
-        .id(id.into())
-        .flex()
-        .flex_none()
-        .items_center()
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .text_sm()
-        .bg(rgb(bg))
-        .text_color(rgb(fg))
-        .cursor_pointer()
-        .hover(move |s| s.bg(rgb(hover)))
-        .child(label.into())
-}
+// ---------- 공용 부품(봇 얼굴) ----------
 
 /// 봇 아바타 그림(표정별 SVG를 만들어 캐시한다).
 fn bot_image(look: &vm::BotLook, mood: vm::Mood) -> Arc<gpui::Image> {
@@ -1002,90 +1044,16 @@ fn avatar(look: &vm::BotLook, size: f32) -> Div {
     avatar_mood(look, vm::Mood::Talk, size)
 }
 
-/// 상태를 눈으로 보여 주는 봇 얼굴. 따로 점이나 배지를 달지 않는다.
+/// 상태를 눈으로 보여 주는 봇 얼굴. 일하는 중이면 강조색 고리를 두른다.
 fn avatar_mood(look: &vm::BotLook, mood: vm::Mood, size: f32) -> Div {
     div()
         .flex_none()
         .size(px(size))
-        .child(gpui::img(bot_image(look, mood)).size(px(size)))
-}
-
-/// `w-01kq…` → `w-01kq` (머리글에 보일 짧은 id).
-fn short_id(id: &str) -> String {
-    id.chars().take(6).collect()
-}
-
-/// 탭 줄에 두는 작은 텍스트 버튼.
-fn link_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .text_xs()
-        .text_color(rgb(MUTED))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-        .child(label.into())
-}
-
-fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .px_2()
-        .py(px(2.))
-        .rounded_md()
-        .text_xs()
-        .border_1()
-        .border_color(rgb(if on { ACCENT } else { LINE }))
-        .bg(rgb(if on { 0x1d2a47 } else { PANEL }))
-        .text_color(rgb(if on { TEXT } else { MUTED }))
-        .cursor_pointer()
-        .child(label.into())
-}
-
-fn dot(color: u32) -> Div {
-    div().flex_none().size(px(8.)).rounded_full().bg(rgb(color))
-}
-
-fn badge(n: usize, color: u32) -> Div {
-    div()
-        .flex_none()
-        .px(px(6.))
         .rounded_full()
-        .text_xs()
-        .bg(rgb(color))
-        .text_color(rgb(0x0b0d10))
-        .child(n.to_string())
-}
-
-fn section_label(t: impl Into<SharedString>) -> Div {
-    div()
-        .px_3()
-        .pt_3()
-        .pb_1()
-        .text_xs()
-        .text_color(rgb(FAINT))
-        .child(t.into())
-}
-
-fn empty_state(title: &str, body: &str) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .p_8()
-        .size_full()
-        .child(div().text_color(rgb(TEXT)).child(title.to_string()))
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(MUTED))
-                .max_w(px(460.))
-                .child(body.to_string()),
-        )
+        .when(mood == vm::Mood::Work, |d| {
+            d.shadow(parts::ring(look.color, 0.32, 3.))
+        })
+        .child(gpui::img(bot_image(look, mood)).size(px(size)))
 }
 
 fn now_ms() -> u64 {
@@ -1095,11 +1063,44 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 프로젝트 이름(없으면 slug).
+fn project_label(snap: &BoardSnapshot, slug: &str) -> String {
+    snap.projects
+        .iter()
+        .find(|p| p.slug == slug)
+        .map(|p| {
+            if p.name.is_empty() {
+                p.slug.clone()
+            } else {
+                p.name.clone()
+            }
+        })
+        .unwrap_or_else(|| slug.to_string())
+}
+
+/// 카드 상태 → 알약.
+fn status_pill(status: &str, needs: bool) -> Div {
+    use parts::pill;
+    if needs {
+        return pill("확인 필요", Tone::Wait);
+    }
+    match status {
+        "working" => pill("일하는 중", Tone::Work),
+        "done" => pill("끝남", Tone::Done),
+        "blocked" | "failed" => pill(format::status_label(status), Tone::Err),
+        "waiting_human" => pill("확인 필요", Tone::Wait),
+        _ => pill("대기", Tone::Idle),
+    }
+}
+
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
+
+/// 입력칸 이벤트를 받는 쪽.
+type OnInput = fn(&mut Workspace, &InputEvent, &mut Window, &mut Context<Workspace>);
 
 impl Workspace {
     fn new(
@@ -1111,120 +1112,177 @@ impl Workspace {
         backend_label: String,
         backend_embedded: bool,
     ) -> Self {
-        let composer = cx.new(|cx| {
-            TextInput::new(cx, "워커에게 말하기 · Enter 보내기 · Shift-Enter 줄바꿈").multiline(8)
-        });
+        let composer = cx.new(|cx| TextInput::new(cx, "워커에게 말하기").multiline(8).bare());
         let orch_input = cx.new(|cx| {
+            TextInput::new(cx, "오케스트레이터에게 할 일을 말하세요")
+                .multiline(8)
+                .bare()
+        });
+        let quick_input = cx.new(|cx| {
             TextInput::new(
                 cx,
-                "오케스트레이터에게 할 일을 말하세요 · Shift-Enter 줄바꿈",
+                "무엇을 맡길까요? 예: 결제 쿠폰 중복 버그, 카드 만들고 워커 붙여줘",
             )
-            .multiline(8)
+            .multiline(6)
+            .bare()
+        });
+        let palette_input = cx.new(|cx| {
+            TextInput::new(cx, "화면, 카드, 명령 찾기")
+                .keep_on_submit()
+                .bare()
+        });
+        let answer_input = cx.new(|cx| {
+            TextInput::new(cx, "직접 답하기 · Enter로 보내기")
+                .multiline(5)
+                .bare()
         });
         let project_name = cx.new(|cx| TextInput::new(cx, "프로젝트 이름 (영문·숫자)"));
-        let project_repo =
-            cx.new(|cx| TextInput::new(cx, "코드 레포 폴더 (선택) · 예: ~/code/myapp"));
-        let card_title = cx.new(|cx| TextInput::new(cx, "무엇을 할까요? (카드 제목)"));
+        let project_repo = cx.new(|cx| TextInput::new(cx, "코드 레포 폴더 · 예: ~/code/myapp"));
+        let card_title = cx.new(|cx| TextInput::new(cx, "무엇을 할까요?"));
         let card_body =
             cx.new(|cx| TextInput::new(cx, "자세한 설명 (선택) · Shift-Enter 줄바꿈").multiline(6));
         let memo_input = cx.new(|cx| TextInput::new(cx, "메모로 일 추가 · Enter"));
         let reply_input = cx.new(|cx| {
-            TextInput::new(cx, "답장 내용 · Enter 보내기 · Shift-Enter 줄바꿈").multiline(6)
+            TextInput::new(cx, "회신 내용 · Enter 보내기 · Shift-Enter 줄바꿈")
+                .multiline(8)
+                .bare()
         });
         let conn_token = cx.new(|cx| TextInput::new(cx, "봇 토큰 (xoxb-…)").secret());
         let conn_team = cx.new(|cx| TextInput::new(cx, "워크스페이스 ID (T…)"));
         let conn_channel = cx.new(|cx| TextInput::new(cx, "채널 ID (C…)"));
 
         let mut subs = vec![];
-        subs.push(cx.subscribe_in(
-            &composer,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Submitted(text) if !text.trim().is_empty() => {
-                    this.send_from_composer(text.clone(), cx)
-                }
-                InputEvent::Submitted(_) => {}
-                InputEvent::Cancelled => window.focus(&this.focus),
-                InputEvent::Changed => {}
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &orch_input,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Submitted(text) if !text.trim().is_empty() => {
-                    this.send_to_orchestrator(text.clone(), cx)
-                }
-                InputEvent::Submitted(_) => {}
-                InputEvent::Cancelled => window.focus(&this.focus),
-                InputEvent::Changed => {}
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &project_name,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Submitted(_) => window.focus(&this.project_repo.focus_handle(cx)),
-                InputEvent::Cancelled => this.close_modal(window, cx),
-                InputEvent::Changed => {}
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &project_repo,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Submitted(_) => this.submit_project(window, cx),
-                InputEvent::Cancelled => this.close_modal(window, cx),
-                InputEvent::Changed => {}
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &card_title,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Submitted(_) => window.focus(&this.card_body.focus_handle(cx)),
-                InputEvent::Cancelled => this.close_modal(window, cx),
-                InputEvent::Changed => {}
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &card_body,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Submitted(_) => this.submit_card(window, cx),
-                InputEvent::Cancelled => this.close_modal(window, cx),
-                InputEvent::Changed => {}
-            },
-        ));
-
-        subs.push(cx.subscribe_in(
-            &memo_input,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Submitted(text) if !text.trim().is_empty() => {
-                    this.add_memo(text.clone(), cx)
-                }
-                InputEvent::Submitted(_) => {}
-                InputEvent::Cancelled => window.focus(&this.focus),
-                InputEvent::Changed => {}
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &reply_input,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Submitted(text) if !text.trim().is_empty() => {
-                    this.send_reply(text.clone(), cx)
-                }
-                InputEvent::Submitted(_) => {}
-                InputEvent::Cancelled => {
-                    this.reply_target = None;
-                    window.focus(&this.focus);
-                    cx.notify();
-                }
-                InputEvent::Changed => {}
-            },
-        ));
+        {
+            let mut watch = |input: &Entity<TextInput>, f: OnInput, cx: &mut Context<Self>| {
+                subs.push(cx.subscribe_in(
+                    input,
+                    window,
+                    move |this, _, ev: &InputEvent, window, cx| f(this, ev, window, cx),
+                ));
+            };
+            watch(
+                &composer,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(t) if !t.trim().is_empty() => {
+                        this.send_from_composer(t.clone(), cx)
+                    }
+                    InputEvent::Cancelled => window.focus(&this.focus),
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
+                &orch_input,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(t) if !t.trim().is_empty() => {
+                        this.send_to_orchestrator(t.clone(), cx)
+                    }
+                    InputEvent::Cancelled => window.focus(&this.focus),
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
+                &quick_input,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(t) if !t.trim().is_empty() => {
+                        this.send_to_orchestrator(t.clone(), cx);
+                        this.toast("오케스트레이터에게 맡겼습니다", false);
+                        this.close_modal(window, cx);
+                    }
+                    InputEvent::Cancelled => this.close_modal(window, cx),
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
+                &palette_input,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(_) => this.palette_run(window, cx),
+                    InputEvent::Cancelled => this.close_modal(window, cx),
+                    InputEvent::Changed => {
+                        this.palette_sel = 0;
+                        cx.notify();
+                    }
+                    InputEvent::Nav(d) => {
+                        let n = this.palette_items(cx).len().max(1);
+                        this.palette_sel =
+                            (this.palette_sel as i64 + *d as i64).rem_euclid(n as i64) as usize;
+                        cx.notify();
+                    }
+                },
+                cx,
+            );
+            watch(
+                &answer_input,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(t) if !t.trim().is_empty() => {
+                        this.answer_selected(t.clone(), cx)
+                    }
+                    InputEvent::Cancelled => window.focus(&this.inbox_focus),
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
+                &project_name,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(_) => window.focus(&this.project_repo.focus_handle(cx)),
+                    InputEvent::Cancelled => this.close_modal(window, cx),
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
+                &project_repo,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(_) => this.submit_project(window, cx),
+                    InputEvent::Cancelled => this.close_modal(window, cx),
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
+                &card_title,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(_) => window.focus(&this.card_body.focus_handle(cx)),
+                    InputEvent::Cancelled => this.close_modal(window, cx),
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
+                &card_body,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(_) => this.submit_card(window, cx),
+                    InputEvent::Cancelled => this.close_modal(window, cx),
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
+                &memo_input,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(t) if !t.trim().is_empty() => {
+                        this.add_memo(t.clone(), cx)
+                    }
+                    InputEvent::Cancelled => window.focus(&this.focus),
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
+                &reply_input,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(t) if !t.trim().is_empty() => {
+                        this.send_reply(t.clone(), cx)
+                    }
+                    InputEvent::Cancelled => window.focus(&this.focus),
+                    _ => {}
+                },
+                cx,
+            );
+        }
         for (from, to) in [
             (conn_token.clone(), Some(conn_team.clone())),
             (conn_team.clone(), Some(conn_channel.clone())),
@@ -1261,19 +1319,46 @@ impl Workspace {
         if !jc_core::version::is_dev_build() {
             let _ = tx.send(Action::CheckUpdate(false));
         }
+
+        // 시작 화면: 설정값 → (기다리는 일이 있으면) 확인 요청.
+        let start_screen = prefs::load_start_screen();
+        let inbox_first = prefs::get_bool("inbox_first", true);
+        let snap0 = live.snap.lock().map(|s| s.clone()).unwrap_or_default();
+        let mut nav = match start_screen {
+            prefs::StartScreen::Orchestrator => Nav::Orchestrator,
+            prefs::StartScreen::Inbox => Nav::Inbox,
+            prefs::StartScreen::Board => Nav::Board,
+            prefs::StartScreen::Last => prefs::get_str("last_screen")
+                .and_then(|s| Nav::from_key(&s))
+                .unwrap_or(Nav::Orchestrator),
+        };
+        if inbox_first && !vm::inbox(&snap0).is_empty() {
+            nav = Nav::Inbox;
+        }
+        let project = prefs::get_str("last_project")
+            .filter(|p| snap0.projects.iter().any(|x| &x.slug == p))
+            .or_else(|| snap0.projects.first().map(|p| p.slug.clone()));
+        if let Some(p) = &project {
+            let _ = tx.send(Action::LoadHistory {
+                key: format!("orch/{p}"),
+                topics: vm::orchestrator_topics(p),
+                limit: 1000,
+            });
+        }
+        let last_done_seq = snap0.head_seq;
+
         Self {
             live,
             seen_version: 0,
             focus: cx.focus_handle(),
-            nav: Nav::Board,
+            nav,
             side: Side::None,
-            settings_tab: SettingsTab::Connectors,
+            side_epoch: 0,
+            settings_tab: SettingsTab::General,
             only_waiting: false,
-            task_open: false,
-            more_menu: false,
             extra_bots: prefs::load_extra_bots(),
             card_tab: CardTab::Thread,
-            project: None,
+            project,
             selected_card: None,
             details: HashMap::new(),
             histories: HashMap::new(),
@@ -1282,6 +1367,7 @@ impl Workspace {
             bots: vec![],
             agent_choice: None,
             modal: None,
+            modal_epoch: 0,
             new_card_start: true,
             toast: None,
             backend_label,
@@ -1290,13 +1376,15 @@ impl Workspace {
             results,
             composer,
             orch_input,
+            quick_input,
+            palette_input,
+            answer_input,
             project_name,
             project_repo,
             card_title,
             card_body,
             intake: vec![],
             connectors: vec![],
-            reply_target: None,
             last_intake_seq: 0,
             conn_project: None,
             update_available: None,
@@ -1307,12 +1395,22 @@ impl Workspace {
             conn_team,
             conn_channel,
             thread_scroll: ScrollHandle::new(),
+            orch_scroll: ScrollHandle::new(),
             last_thread_len: 0,
+            last_orch_len: 0,
             open_tools: Default::default(),
             talk_to: None,
             bot_menu: false,
             last_title: String::new(),
             notified: None,
+            inbox_focus: cx.focus_handle(),
+            inbox_sel: 0,
+            palette_sel: 0,
+            start_screen,
+            inbox_first,
+            notify_inbox: prefs::get_bool("notify_inbox", true),
+            notify_done: prefs::get_bool("notify_done", false),
+            last_done_seq,
             _subs: subs,
         }
     }
@@ -1331,6 +1429,46 @@ impl Workspace {
 
     fn toast(&mut self, msg: impl Into<String>, error: bool) {
         self.toast = Some((msg.into(), error, Instant::now()));
+    }
+
+    /// 화면을 옮긴다. 마지막 화면을 기억한다(시작 화면이 "마지막 화면"일 때 쓴다).
+    fn go(&mut self, nav: Nav, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nav != nav {
+            prefs::set_str("last_screen", nav.key());
+        }
+        self.nav = nav;
+        self.modal = None;
+        match nav {
+            Nav::Orchestrator => {
+                if self.project.is_none() {
+                    self.project = self.snap().projects.first().map(|p| p.slug.clone());
+                }
+                if let Some(p) = self.project.clone() {
+                    self.load_orchestrator(&p);
+                }
+                self.orch_scroll.scroll_to_bottom();
+                window.focus(&self.orch_input.focus_handle(cx));
+            }
+            Nav::Inbox => {
+                self.inbox_sel = 0;
+                window.focus(&self.inbox_focus);
+            }
+            Nav::Board => window.focus(&self.focus),
+            Nav::Settings => {
+                self.send(Action::LoadConnectors);
+                self.send(Action::LoadAgents);
+                window.focus(&self.focus);
+            }
+        }
+        cx.notify();
+    }
+
+    fn load_orchestrator(&self, project: &str) {
+        self.send(Action::LoadHistory {
+            key: format!("orch/{project}"),
+            topics: vm::orchestrator_topics(project),
+            limit: 1000,
+        });
     }
 
     /// 백그라운드 결과를 반영하고, 바뀐 것이 있으면 다시 그린다.
@@ -1363,8 +1501,8 @@ impl Workspace {
                 }
                 Outcome::ProjectAdded(slug) => {
                     self.toast(format!("프로젝트 {slug}를 만들었습니다"), false);
+                    self.load_orchestrator(&slug);
                     self.project = Some(slug);
-                    self.nav = Nav::Board;
                 }
                 Outcome::CardAdded(path) => {
                     self.toast("카드를 만들었습니다", false);
@@ -1396,6 +1534,7 @@ impl Workspace {
             self.seen_version = v;
             dirty = true;
             self.notify_new_inbox();
+            self.notify_finished();
             // 수집함·카드 상태가 바뀌었으면 수집함을 다시 읽는다.
             let snap = self.snap();
             let newest = snap
@@ -1406,7 +1545,7 @@ impl Workspace {
                 .max()
                 .unwrap_or(0);
             if newest > self.last_intake_seq {
-                if self.last_intake_seq > 0 {
+                if self.last_intake_seq > 0 && self.notify_inbox {
                     let fresh = snap
                         .recent
                         .iter()
@@ -1422,9 +1561,13 @@ impl Workspace {
                 self.last_intake_seq = newest;
                 self.send(Action::LoadIntake);
             }
+            let n = vm::inbox(&snap).len();
+            if self.inbox_sel >= n && n > 0 {
+                self.inbox_sel = n - 1;
+            }
         }
         if let Some((_, _, at)) = &self.toast {
-            if at.elapsed() > Duration::from_secs(6) {
+            if at.elapsed() > Duration::from_secs(5) {
                 self.toast = None;
                 dirty = true;
             }
@@ -1434,161 +1577,48 @@ impl Workspace {
         }
     }
 
-    /// `JADECODE_SHOTS=<폴더>`: 화면을 하나씩 띄우고 `screencapture`로 찍은 뒤 끝낸다.
-    /// GPU가 있는 macOS CI에서 실제 픽셀을 확인하려고 쓴다.
-    fn start_shot_tour(
-        &mut self,
-        dir: std::path::PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let _ = std::fs::create_dir_all(&dir);
-        cx.spawn_in(window, async move |this, cx| {
-            let exec = cx.background_executor().clone();
-            let wait = |ms: u64| exec.timer(Duration::from_millis(ms));
-            wait(2500).await;
-            const STEPS: [&str; 13] = [
-                "01-board",
-                "02-card-thread",
-                "03-card-goal",
-                "04-card-changes",
-                "05-intake-item",
-                "06-orchestrator",
-                "07-waiting",
-                "08-settings-connectors",
-                "09-settings-agents",
-                "10-new-card",
-                "11-new-project",
-                "12-composer-multiline",
-                "13-narrow",
-            ];
-            // 수집함에 데모 항목을 넣는다.
-            let _ = this.update(cx, |this, cx| {
-                if let Some(project) = this.current_or_first_project() {
-                    for t in [
-                        "로그인 페이지가 사파리에서 깨져요 - 고객 문의: iOS 17 사파리에서 로그인 버튼이 눌리지 않는다고 합니다.",
-                        "다음 주 배포 전에 의존성 업데이트 - 보안 공지가 두 건 올라왔습니다.",
-                        "결제 영수증 메일 문구 수정",
-                    ] {
-                        this.send(Action::AddMemo {
-                            project: project.clone(),
-                            text: t.into(),
-                        });
-                    }
-                }
-                this.send(Action::LoadIntake);
-                cx.notify();
-            });
-            wait(1500).await;
-            for (i, name) in STEPS.iter().enumerate() {
-                let ok = this
-                    .update_in(cx, |this, window, cx| {
-                        this.modal = None;
-                        let snap = this.snap();
-                        let first = snap
-                            .cards
-                            .iter()
-                            .find(|c| c.path.contains("safari"))
-                            .or(snap.cards.first())
-                            .map(|c| c.path.clone());
-                        let first_intake = this
-                            .intake
-                            .iter()
-                            .find(|i| i.state == "new")
-                            .map(|i| i.id.clone());
-                        match i {
-                            0 => {
-                                this.nav = Nav::Board;
-                                this.side = Side::None;
-                                this.selected_card = None;
-                            }
-                            1 => {
-                                if let Some(p) = first.clone() {
-                                    this.card_tab = CardTab::Thread;
-                                    this.open_card(p, cx);
-                                }
-                            }
-                            2 => this.task_open = true,
-                            3 => {
-                                this.task_open = false;
-                                this.card_tab = CardTab::Changes;
-                                if let Some(p) = first {
-                                    this.send(Action::LoadDiff(p));
-                                }
-                            }
-                            4 => {
-                                this.card_tab = CardTab::Thread;
-                                if let Some(id) = first_intake {
-                                    this.open_intake(id);
-                                }
-                            }
-                            5 => this.open_orchestrator(window, cx),
-                            6 => {
-                                this.close_side();
-                                this.only_waiting = true;
-                            }
-                            7 => {
-                                this.only_waiting = false;
-                                this.nav = Nav::Settings;
-                                this.settings_tab = SettingsTab::Connectors;
-                            }
-                            8 => this.settings_tab = SettingsTab::Agents,
-                            9 => {
-                                this.nav = Nav::Board;
-                                this.open_modal(Modal::NewCard, window, cx);
-                            }
-                            10 => this.open_modal(Modal::NewProject, window, cx),
-                            11 => {
-                                if let Some(p) = first {
-                                    this.card_tab = CardTab::Thread;
-                                    this.open_card(p, cx);
-                                }
-                                this.more_menu = true;
-                                this.composer.update(cx, |c, cx| {
-                                    c.set_text(
-                                        "첫 줄입니다.\n두 번째 줄은 조금 더 길게 써서 칸 너비를 넘기면 자동으로 줄이 바뀌는지 확인합니다. 한글과 English가 섞여도 괜찮은지 봅니다.\n세 번째 줄",
-                                        cx,
-                                    )
-                                });
-                                window.focus(&this.composer.focus_handle(cx));
-                            }
-                            _ => {
-                                this.more_menu = false;
-                                window.resize(size(px(980.), px(640.)));
-                            }
-                        }
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !ok {
-                    break;
-                }
-                wait(1800).await;
-                let path = dir.join(format!("{name}.png"));
-                // 창 영역만 찍는다(화면 좌표, 포인트).
-                let rect = this
-                    .update_in(cx, |_, window, _| {
-                        let b = window.bounds();
-                        format!(
-                            "{},{},{},{}",
-                            f32::from(b.origin.x) as i32,
-                            f32::from(b.origin.y) as i32,
-                            f32::from(b.size.width) as i32,
-                            f32::from(b.size.height) as i32
-                        )
-                    })
-                    .unwrap_or_default();
-                let mut cmd = std::process::Command::new("screencapture");
-                cmd.args(["-x", "-o"]);
-                if !rect.is_empty() {
-                    cmd.arg(format!("-R{rect}"));
-                }
-                let _ = cmd.arg(&path).status();
-                eprintln!("shot {}", path.display());
+    /// 확인 요청에 새로 들어온 것을 데스크톱 알림으로 알린다.
+    fn notify_new_inbox(&mut self) {
+        let snap = self.snap();
+        let items = vm::inbox(&snap);
+        let Some(seen) = self.notified.as_mut() else {
+            self.notified = Some(items.iter().map(|i| i.event().seq).collect());
+            return;
+        };
+        for it in &items {
+            let e = it.event();
+            if !seen.insert(e.seq) || !self.notify_inbox {
+                continue;
             }
-            let _ = this.update(cx, |_, cx| cx.quit());
-        })
-        .detach();
+            let card = vm::card_of_topic(&e.topic)
+                .and_then(|p| snap.card_by_path(&p).map(|c| c.title.clone()))
+                .unwrap_or_else(|| e.topic.clone());
+            let (title, body) = match it {
+                InboxItem::Permission(_) => ("승인이 필요합니다", format::permission_line(e)),
+                InboxItem::Question(_) => ("봇이 답을 기다립니다", vm::thread_item(e).text),
+            };
+            notify_desktop(&format!("jadecode · {title}"), &format!("{card}: {body}"));
+        }
+    }
+
+    /// 카드가 끝나면 알린다(설정에서 켰을 때).
+    fn notify_finished(&mut self) {
+        let snap = self.snap();
+        let mut top = self.last_done_seq;
+        for e in snap.recent.iter().filter(|e| {
+            e.seq > self.last_done_seq
+                && e.kind == "card.status_changed"
+                && e.body["to"].as_str() == Some("done")
+        }) {
+            top = top.max(e.seq);
+            if self.notify_done {
+                let title = vm::card_of_topic(&e.topic)
+                    .and_then(|p| snap.card_by_path(&p).map(|c| c.title.clone()))
+                    .unwrap_or_default();
+                notify_desktop("jadecode · 카드가 끝났습니다", &title);
+            }
+        }
+        self.last_done_seq = top;
     }
 
     fn current_or_first_project(&self) -> Option<String> {
@@ -1608,12 +1638,12 @@ impl Workspace {
     }
 
     fn send_reply(&mut self, text: String, cx: &mut Context<Self>) {
-        let Some(id) = self.reply_target.clone() else {
+        let Side::Intake(id) = self.side.clone() else {
             return;
         };
         self.send(Action::Reply { id, text });
-        self.reply_target = None;
         self.reply_input.update(cx, |i, cx| i.clear(cx));
+        self.close_side();
         cx.notify();
     }
 
@@ -1645,34 +1675,10 @@ impl Workspace {
         self.send(Action::LoadConnectors);
         self.conn_token.update(cx, |i, cx| i.clear(cx));
         self.toast(
-            "연결을 저장하고 처음 동기화하는 중… (npx가 처음 받는 데 시간이 걸릴 수 있습니다)",
+            "연결을 저장하고 처음 동기화하는 중입니다 (npx가 처음 받는 데 시간이 걸릴 수 있습니다)",
             false,
         );
         cx.notify();
-    }
-
-    /// 받은편지함에 새로 들어온 것을 데스크톱 알림으로 알린다.
-    fn notify_new_inbox(&mut self) {
-        let snap = self.snap();
-        let items = vm::inbox(&snap);
-        let Some(seen) = self.notified.as_mut() else {
-            self.notified = Some(items.iter().map(|i| i.event().seq).collect());
-            return;
-        };
-        for it in &items {
-            let e = it.event();
-            if !seen.insert(e.seq) {
-                continue;
-            }
-            let card = vm::card_of_topic(&e.topic)
-                .and_then(|p| snap.card_by_path(&p).map(|c| c.title.clone()))
-                .unwrap_or_else(|| e.topic.clone());
-            let (title, body) = match it {
-                InboxItem::Permission(_) => ("권한 승인이 필요합니다", format::permission_line(e)),
-                InboxItem::Question(_) => ("에이전트가 기다립니다", vm::thread_item(e).text),
-            };
-            notify_desktop(&format!("jadecode · {title}"), &format!("{card}: {body}"));
-        }
     }
 
     fn open_card(&mut self, path: String, cx: &mut Context<Self>) {
@@ -1686,10 +1692,13 @@ impl Workspace {
         if self.card_tab == CardTab::Changes {
             self.send(Action::LoadDiff(path.clone()));
         }
+        if self.side != Side::Card || self.selected_card.as_deref() != Some(&path) {
+            self.side_epoch += 1;
+        }
         self.selected_card = Some(path);
         self.side = Side::Card;
         self.nav = Nav::Board;
-        self.more_menu = false;
+        self.modal = None;
         self.last_thread_len = 0;
         self.thread_scroll.scroll_to_bottom();
         cx.notify();
@@ -1697,22 +1706,12 @@ impl Workspace {
 
     /// 들어온 일 하나를 오른쪽 칸에 연다.
     fn open_intake(&mut self, id: String) {
+        if self.side != Side::Intake(id.clone()) {
+            self.side_epoch += 1;
+        }
         self.nav = Nav::Board;
         self.selected_card = None;
         self.side = Side::Intake(id);
-    }
-
-    /// 오케스트레이터(바깥 루프 담당)와의 대화를 오른쪽 칸에 연다.
-    fn open_orchestrator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.nav = Nav::Board;
-        self.selected_card = None;
-        self.side = Side::Orchestrator;
-        let p = self
-            .project
-            .clone()
-            .or_else(|| self.snap().projects.first().map(|p| p.slug.clone()));
-        self.set_project(p, cx);
-        window.focus(&self.orch_input.focus_handle(cx));
     }
 
     fn close_side(&mut self) {
@@ -1720,16 +1719,14 @@ impl Workspace {
         self.side = Side::None;
     }
 
+    /// 보드가 보는 프로젝트를 바꾼다(None이면 모든 프로젝트).
     fn set_project(&mut self, p: Option<String>, cx: &mut Context<Self>) {
-        self.project = p.clone();
-        if let Some(p) = p {
-            let topic = format!("project/{p}");
-            self.send(Action::LoadHistory {
-                key: topic.clone(),
-                topics: vec![topic],
-                limit: 1000,
-            });
+        if let Some(p) = &p {
+            prefs::set_str("last_project", p);
+            self.load_orchestrator(p);
         }
+        self.project = p;
+        self.last_orch_len = 0;
         cx.notify();
     }
 
@@ -1742,6 +1739,16 @@ impl Workspace {
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
         vm::thread(hist, &self.snap().recent, &topic, false)
+    }
+
+    /// 오케스트레이터 대화 이벤트.
+    fn orch_events(&self, project: &str) -> Vec<EventRow> {
+        let hist = self
+            .histories
+            .get(&format!("orch/{project}"))
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        vm::thread_topics(hist, &self.snap().recent, &vm::orchestrator_topics(project))
     }
 
     /// 카드 대화에서 말을 받을 봇과, 떠 있으면 그 인스턴스.
@@ -1762,43 +1769,53 @@ impl Workspace {
         (bot, inst)
     }
 
-    fn send_from_composer(&mut self, text: String, cx: &mut Context<Self>) {
-        let Some(card) = self.selected_card.clone() else {
-            return;
-        };
+    /// 카드의 봇에게 말한다. 쉬고 있으면 깨워서 그 말을 첫 지시로 보낸다.
+    fn say_to_card(&mut self, card: &str, bot: Option<String>, text: String) {
         let snap = self.snap();
-        let Some(c) = snap.card_by_path(&card) else {
+        let Some(c) = snap.card_by_path(card) else {
             return;
         };
-        let (bot, inst) = self.talk_target(&card);
+        let (target, inst) = match bot {
+            Some(b) => {
+                let inst = snap
+                    .instances_of(card)
+                    .into_iter()
+                    .find(|i| i.bot == b)
+                    .map(|i| i.id.clone());
+                (b, inst)
+            }
+            None => self.talk_target(card),
+        };
         match inst {
             Some(inst) => self.send(Action::SendInstance {
                 instance: inst,
                 text,
             }),
             None => {
-                // 받을 봇이 쉬고 있으면 깨워서 그 말을 첫 지시로 보낸다.
-                let name = vm::bot_look(&bot).name;
+                let name = vm::bot_look(&target).name;
                 self.send(Action::StartWorker {
                     project: c.project.clone(),
-                    card: card.clone(),
-                    bot,
+                    card: card.to_string(),
+                    bot: target,
                     agent: self.agent_choice.clone(),
                     then_send: Some(text),
                 });
                 self.toast(format!("{name}를 깨워 말을 전합니다"), false);
             }
         }
+    }
+
+    fn send_from_composer(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(card) = self.selected_card.clone() else {
+            return;
+        };
+        self.say_to_card(&card, None, text);
         self.thread_scroll.scroll_to_bottom();
         cx.notify();
     }
 
     fn send_to_orchestrator(&mut self, text: String, cx: &mut Context<Self>) {
-        let project = self
-            .project
-            .clone()
-            .or_else(|| self.snap().projects.first().map(|p| p.slug.clone()));
-        let Some(project) = project else {
+        let Some(project) = self.current_or_first_project() else {
             self.toast("먼저 프로젝트를 만드세요", true);
             cx.notify();
             return;
@@ -1807,18 +1824,105 @@ impl Workspace {
             self.set_project(Some(project.clone()), cx);
         }
         self.send(Action::SendOrchestrator { project, text });
-        self.thread_scroll.scroll_to_bottom();
+        self.orch_scroll.scroll_to_bottom();
         cx.notify();
     }
 
+    /// 확인 요청(질문)에 답한다: 물은 봇에게 돌려준다.
+    fn answer(&mut self, e: &EventRow, text: String, cx: &mut Context<Self>) {
+        let snap = self.snap();
+        match vm::answer_target(e, &snap.instances) {
+            Some(vm::AnswerTo::Card {
+                card,
+                instance: Some(inst),
+            }) => {
+                let _ = card;
+                self.send(Action::SendInstance {
+                    instance: inst,
+                    text,
+                });
+            }
+            Some(vm::AnswerTo::Card {
+                card,
+                instance: None,
+            }) => {
+                let bot = vm::bot_of(e, &vm::bot_map(&[], &snap.instances));
+                let bot = if bot.is_empty() || bot == "orchestrator" {
+                    None
+                } else {
+                    Some(bot)
+                };
+                self.say_to_card(&card, bot, text);
+            }
+            Some(vm::AnswerTo::Orchestrator { project }) => {
+                self.send(Action::SendOrchestrator { project, text })
+            }
+            None => self.toast("답을 보낼 곳을 찾지 못했습니다", true),
+        }
+        self.toast("답을 보냈습니다", false);
+        cx.notify();
+    }
+
+    /// 확인 요청 목록(오래 기다린 순).
+    fn inbox_items(&self) -> Vec<InboxItem> {
+        let mut v = vm::inbox(&self.snap());
+        v.sort_by_key(|i| i.event().seq);
+        v
+    }
+
+    fn answer_selected(&mut self, text: String, cx: &mut Context<Self>) {
+        let items = self.inbox_items();
+        let Some(it) = items.get(self.inbox_sel).cloned() else {
+            return;
+        };
+        match it {
+            InboxItem::Permission(e) => {
+                // 권한 요청에 쓴 말은 거절 사유로 보낸다.
+                self.send(Action::ResolvePermission {
+                    seq: e.seq,
+                    allow: false,
+                });
+                if let Some(card) = vm::card_of_topic(&e.topic) {
+                    self.say_to_card(&card, None, text);
+                }
+            }
+            InboxItem::Question(e) => self.answer(&e, text, cx),
+        }
+        self.answer_input.update(cx, |i, cx| i.clear(cx));
+        cx.notify();
+    }
+
+    fn resolve_selected(&mut self, allow: bool, cx: &mut Context<Self>) {
+        let items = self.inbox_items();
+        if let Some(InboxItem::Permission(e)) = items.get(self.inbox_sel) {
+            self.send(Action::ResolvePermission { seq: e.seq, allow });
+            self.toast(
+                if allow {
+                    "승인했습니다"
+                } else {
+                    "거절했습니다"
+                },
+                false,
+            );
+            cx.notify();
+        }
+    }
+
     fn open_modal(&mut self, m: Modal, window: &mut Window, cx: &mut Context<Self>) {
-        if m == Modal::NewCard && self.snap().projects.is_empty() {
+        if matches!(m, Modal::NewCard | Modal::QuickAsk) && self.snap().projects.is_empty() {
             self.modal = Some(Modal::NewProject);
         } else {
             self.modal = Some(m);
         }
+        self.modal_epoch += 1;
         let target = match self.modal {
             Some(Modal::NewProject) => self.project_name.focus_handle(cx),
+            Some(Modal::QuickAsk) => self.quick_input.focus_handle(cx),
+            Some(Modal::Palette) => {
+                self.palette_sel = 0;
+                self.palette_input.update(cx, |i, cx| i.clear(cx));
+                self.palette_input.focus_handle(cx)
+            }
             _ => self.card_title.focus_handle(cx),
         };
         window.focus(&target);
@@ -1827,7 +1931,10 @@ impl Workspace {
 
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
-        window.focus(&self.focus);
+        match self.nav {
+            Nav::Inbox => window.focus(&self.inbox_focus),
+            _ => window.focus(&self.focus),
+        }
         cx.notify();
     }
 
@@ -1840,7 +1947,7 @@ impl Workspace {
             .gap_2()
             .child(self.project_repo.clone())
             .child(
-                button(id, "폴더 고르기…", Btn::Ghost).on_click(
+                parts::btn(id, "폴더 고르기…", Btn::Secondary).on_click(
                     cx.listener(|this, _: &ClickEvent, _w, cx| this.pick_repo_folder(cx)),
                 ),
             )
@@ -1908,11 +2015,7 @@ impl Workspace {
             window.focus(&self.card_title.focus_handle(cx));
             return;
         }
-        let project = self
-            .project
-            .clone()
-            .or_else(|| self.snap().projects.first().map(|p| p.slug.clone()));
-        let Some(project) = project else {
+        let Some(project) = self.current_or_first_project() else {
             self.open_modal(Modal::NewProject, window, cx);
             return;
         };
@@ -1927,92 +2030,189 @@ impl Workspace {
         self.card_body.update(cx, |i, cx| i.clear(cx));
         self.close_modal(window, cx);
     }
+}
 
-    // ---------- 사이드바 ----------
+// ---------- 사이드바 ----------
 
-    fn nav_item(
-        &self,
-        id: &'static str,
-        label: &str,
-        active: bool,
-        count: Option<(usize, u32)>,
-        cx: &mut Context<Self>,
-        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
+impl Workspace {
+    /// 사이드바 한 줄. 켜져 있으면 왼쪽에 강조색 막대를 둔다.
+    fn nav_row(&self, id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         div()
-            .id(id)
+            .id(id.into())
+            .relative()
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
-            .mx_2()
-            .px_2()
-            .py(px(5.))
-            .rounded_md()
-            .text_sm()
-            .bg(rgb(if active { SELECTED } else { SIDEBAR }))
-            .text_color(rgb(if active { TEXT } else { MUTED }))
-            .hover(|s| s.bg(rgb(HOVER)))
+            .gap(px(10.))
+            .h(px(34.))
+            .px(px(10.))
+            .rounded(px(9.))
+            .text_size(px(FS_UI))
             .cursor_pointer()
-            .child(div().flex_1().truncate().child(label.to_string()))
-            .children(count.filter(|(n, _)| *n > 0).map(|(n, c)| badge(n, c)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                on(this, window, cx);
-                cx.notify();
-            }))
+            .when(on, |d| {
+                d.bg(rgb(RAISED)).text_color(rgb(TEXT)).child(
+                    div()
+                        .absolute()
+                        .left(px(-12.))
+                        .top(px(8.))
+                        .bottom(px(8.))
+                        .w(px(3.))
+                        .rounded_r(px(3.))
+                        .bg(rgb(ACCENT)),
+                )
+            })
+            .when(!on, |d| {
+                d.text_color(rgb(MUTED))
+                    .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+            })
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.snap();
         let att = vm::attention_map(&snap);
-        let att_of = |c: &CardData| att.get(&c.path).copied().unwrap_or(Attention::Idle);
+        let needs_of = |p: Option<&str>| {
+            snap.cards
+                .iter()
+                .filter(|c| p.is_none_or(|p| c.project == p))
+                .filter(|c| att.get(&c.path) == Some(&Attention::NeedsYou))
+                .count()
+        };
         let connected = self.live.connected.load(Ordering::Relaxed);
+        let waiting = vm::inbox(&snap).len();
+        let orch_busy = snap.instances.iter().any(|i| {
+            i.role == "orchestrator"
+                && (i.state == "busy" || i.state == "starting")
+                && self.project.as_deref().is_none_or(|p| i.project == p)
+        });
+
         let mut col = div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(236.))
+            .w(px(232.))
             .h_full()
             .bg(rgb(SIDEBAR))
             .border_r_1()
             .border_color(rgb(LINE))
+            .px(px(12.))
+            .pb(px(10.))
+            .gap(px(3.))
+            // 신호등 단추 자리(제목 막대를 투명하게 했다).
+            .child(div().flex_none().h(px(34.)))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .px_4()
-                    .pt_4()
-                    .pb_2()
+                    .gap(px(10.))
+                    .px(px(8.))
+                    .pt(px(2.))
+                    .pb(px(12.))
                     .child(
                         div()
-                            .text_color(rgb(TEXT))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("jadecode"),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded(px(7.))
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(BG))
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("j"),
                     )
-                    .child(div().flex_1())
-                    .child(button("new-card-top", "+ 새 카드", Btn::Primary).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_modal(Modal::NewCard, window, cx)
-                        }),
-                    )),
+                    .child(
+                        parts::txt(15., TEXT)
+                            .font_weight(parts::W_BOLD)
+                            .child("jadecode"),
+                    ),
+            )
+            .child(
+                parts::btn("new-card-top", "+ 새 일 맡기기", Btn::Primary)
+                    .w_full()
+                    .rounded(px(10.))
+                    .mb(px(8.))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_modal(Modal::QuickAsk, window, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .id("search")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .mb(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .text_size(px(FS_SM))
+                    .text_color(rgb(FAINT))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(rgb(LINE2)).text_color(rgb(MUTED)))
+                    .child(div().flex_1().child("찾기 또는 명령"))
+                    .child(parts::kbd("⌘K"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_modal(Modal::Palette, window, cx)
+                    })),
             );
+
+        // 화면 셋
+        col = col
+            .child(
+                self.nav_row("nav-orch", self.nav == Nav::Orchestrator)
+                    .child(div().flex_1().child("오케스트레이터"))
+                    .children(orch_busy.then(|| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(FS_XS))
+                            .text_color(rgb(ACCENT_SOFT))
+                            .child(parts::breathing_dot("orch-busy", ACCENT, 6.))
+                            .child("일하는 중")
+                    }))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.go(Nav::Orchestrator, window, cx)
+                    })),
+            )
+            .child(
+                self.nav_row("nav-inbox", self.nav == Nav::Inbox)
+                    .child(div().flex_1().child("확인 요청"))
+                    .children((waiting > 0).then(|| parts::count(waiting, true)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.go(Nav::Inbox, window, cx)
+                    })),
+            )
+            .child(
+                self.nav_row("nav-board", self.nav == Nav::Board)
+                    .child(div().flex_1().child("보드"))
+                    .child(parts::count(snap.cards.len(), false))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.go(Nav::Board, window, cx)
+                    })),
+            );
+
+        // 프로젝트
         col = col.child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .pr_3()
-                .child(section_label("프로젝트"))
+                .child(parts::section("프로젝트"))
                 .child(div().flex_1())
                 .child(
                     div()
                         .id("new-project")
-                        .px_2()
-                        .rounded_md()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
+                        .mt(px(10.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .text_size(px(15.))
+                        .text_color(rgb(FAINT))
                         .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                         .cursor_pointer()
                         .child("+")
@@ -2025,72 +2225,67 @@ impl Workspace {
             .id("projects")
             .flex()
             .flex_col()
-            .gap(px(1.))
+            .gap(px(2.))
             .overflow_y_scroll()
-            .flex_1();
-        let all_active = self.project.is_none();
-        plist = plist.child(
-            self.nav_item(
-                "proj-all",
-                "모든 프로젝트",
-                all_active && self.nav == Nav::Board,
-                Some((snap.cards.len(), RAISED)),
-                cx,
-                |t, _, cx| {
-                    t.set_project(None, cx);
-                    t.nav = Nav::Board;
-                },
-            )
-            .text_color(rgb(if all_active { TEXT } else { MUTED })),
-        );
+            .flex_1()
+            .min_h(px(0.));
+        let on_board = matches!(self.nav, Nav::Board);
+        if snap.projects.len() > 1 {
+            let n = needs_of(None);
+            plist = plist.child(
+                self.nav_row("proj-all", on_board && self.project.is_none())
+                    .child(div().size(px(8.)).rounded(px(3.)).bg(rgb(FAINT)))
+                    .child(div().flex_1().truncate().child("모든 프로젝트"))
+                    .child(if n > 0 {
+                        parts::count(n, true)
+                    } else {
+                        parts::count(snap.cards.len(), false)
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.set_project(None, cx);
+                        this.go(Nav::Board, window, cx);
+                    })),
+            );
+        }
         for (i, p) in snap.projects.iter().enumerate() {
             let slug = p.slug.clone();
-            let active = self.project.as_deref() == Some(&p.slug);
-            let n = snap.cards.iter().filter(|c| c.project == p.slug).count();
-            let needs = snap
-                .cards
-                .iter()
-                .filter(|c| c.project == p.slug && att_of(c) == Attention::NeedsYou)
-                .count();
-            let label = if p.name.is_empty() {
-                p.slug.clone()
-            } else {
-                p.name.clone()
-            };
+            let active = self.project.as_deref() == Some(&p.slug)
+                && matches!(self.nav, Nav::Board | Nav::Orchestrator);
+            let total = snap.cards.iter().filter(|c| c.project == p.slug).count();
+            let needs = needs_of(Some(&p.slug));
             plist = plist.child(
-                div()
-                    .id(("proj", i))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .mx_2()
-                    .px_2()
-                    .py(px(5.))
-                    .rounded_md()
-                    .text_sm()
-                    .bg(rgb(if active { SELECTED } else { SIDEBAR }))
-                    .text_color(rgb(if active { TEXT } else { MUTED }))
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .cursor_pointer()
-                    .child(div().flex_none().text_color(rgb(FAINT)).child("#"))
-                    .child(div().flex_1().truncate().child(label))
-                    .children((needs > 0).then(|| badge(needs, AMBER)))
-                    .child(div().text_xs().text_color(rgb(FAINT)).child(n.to_string()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                self.nav_row(("proj", i), active)
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(8.))
+                            .rounded(px(3.))
+                            .bg(rgb(project_color(&p.slug))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .child(project_label(&snap, &p.slug)),
+                    )
+                    .child(if needs > 0 {
+                        parts::count(needs, true)
+                    } else {
+                        parts::count(total, false)
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.set_project(Some(slug.clone()), cx);
-                        this.nav = Nav::Board;
-                        cx.notify();
+                        if this.nav != Nav::Orchestrator {
+                            this.go(Nav::Board, window, cx);
+                        }
                     })),
             );
         }
         if snap.projects.is_empty() {
             plist = plist.child(
-                div()
-                    .px_4()
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgb(FAINT))
+                parts::txt(FS_XS, FAINT)
+                    .px(px(10.))
+                    .py(px(4.))
                     .child("아직 프로젝트가 없습니다"),
             );
         }
@@ -2102,22 +2297,20 @@ impl Workspace {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .mx_3()
-                    .mb_2()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(0x1d2a47))
+                    .gap(px(8.))
+                    .mb(px(8.))
+                    .p(px(12.))
+                    .rounded(px(12.))
+                    .bg(rgba(alpha(ACCENT, 0.1)))
                     .border_1()
-                    .border_color(rgb(ACCENT))
+                    .border_color(rgba(alpha(ACCENT, 0.4)))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT))
+                        parts::txt(FS_SM, TEXT)
+                            .font_weight(parts::W_MEDIUM)
                             .child(format!("새 판 {tag}")),
                     )
                     .child(
-                        button(
+                        parts::btn_sm(
                             "do-update",
                             if self.updating {
                                 "설치하는 중…"
@@ -2138,67 +2331,61 @@ impl Workspace {
                     ),
             );
         }
-        col = col.child(
-            self.nav_item(
-                "nav-settings",
-                "설정",
-                self.nav == Nav::Settings,
-                None,
-                cx,
-                |t, _, _| {
-                    t.nav = Nav::Settings;
-                    let _ = t.tx.send(Action::LoadConnectors);
-                    let _ = t.tx.send(Action::LoadAgents);
-                },
-            )
-            .mb_2(),
-        );
-        // 아래: 연결 상태
+        // 아래: 설정과 연결 상태
         col.child(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .px_4()
-                .py_3()
+                .gap(px(2.))
+                .pt(px(10.))
                 .border_t_1()
                 .border_color(rgb(LINE))
                 .child(
+                    self.nav_row("nav-settings", self.nav == Nav::Settings)
+                        .child(div().flex_1().child("설정"))
+                        .child(parts::kbd("⌘,"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.go(Nav::Settings, window, cx)
+                        })),
+                )
+                .child(
                     div()
+                        .id("conn")
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(dot(if !connected {
-                            RED
-                        } else if self.backend_embedded {
-                            VIOLET
-                        } else {
-                            GREEN
-                        }))
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(9.))
+                        .text_size(px(12.))
+                        .text_color(rgb(FAINT))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)))
                         .child(if connected {
-                            "연결됨".to_string()
+                            div()
+                                .flex_none()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(rgb(GREEN))
+                                .shadow(parts::ring(GREEN, 0.2, 3.))
+                                .into_any_element()
+                        } else {
+                            parts::breathing_dot("reconnect", RED, 7.).into_any_element()
+                        })
+                        .child(div().flex_1().truncate().child(if connected {
+                            if self.backend_embedded {
+                                "연결됨 · 로컬 백엔드".to_string()
+                            } else {
+                                "연결됨 · 서버".to_string()
+                            }
                         } else {
                             "다시 연결하는 중…".to_string()
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .truncate()
-                        .child(self.backend_label.clone()),
-                )
-                .child(
-                    div()
-                        .id("open-ws")
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .hover(|s| s.text_color(rgb(TEXT)))
-                        .cursor_pointer()
-                        .child("워크스페이스 폴더 열기")
+                        }))
+                        .tooltip({
+                            let label = self.backend_label.clone();
+                            move |_w, cx| cx.new(|_| Tip(label.clone())).into()
+                        })
                         .on_click(cx.listener(|this, _: &ClickEvent, _w, _cx| {
                             this.send(Action::OpenFolder {
                                 card: None,
@@ -2208,2421 +2395,196 @@ impl Workspace {
                 ),
         )
     }
+}
 
-    // ---------- 보드 ----------
+/// 작은 풀이 말풍선.
+struct Tip(String);
 
-    fn board_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.snap();
-        let title = match &self.project {
-            Some(p) => snap
-                .projects
-                .iter()
-                .find(|x| &x.slug == p)
-                .map(|x| {
-                    if x.name.is_empty() {
-                        x.slug.clone()
-                    } else {
-                        x.name.clone()
-                    }
-                })
-                .unwrap_or_else(|| p.clone()),
-            None => "모든 프로젝트".to_string(),
-        };
-        let waiting = vm::inbox(&snap).len();
-        let on = self.only_waiting;
+impl Render for Tip {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .h(px(48.))
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                div()
-                    .text_color(rgb(TEXT))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(div().flex_1())
-            .child(
-                chip(
-                    "only-waiting",
-                    if waiting > 0 {
-                        format!("나를 기다리는 일 {waiting}")
-                    } else {
-                        "나를 기다리는 일".to_string()
-                    },
-                    on,
-                )
-                .when(waiting > 0 && !on, |d| d.text_color(rgb(AMBER)))
-                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                    this.only_waiting = !this.only_waiting;
-                    cx.notify();
-                })),
-            )
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .bg(rgb(0x22252c))
+            .border_1()
+            .border_color(rgb(LINE2))
+            .shadow(parts::float_shadow())
+            .text_size(px(12.))
+            .text_color(rgb(TEXT))
+            .child(self.0.clone())
     }
+}
 
-    /// 카드 하나의 얼굴들: 붙어 있는 봇(없으면 마지막에 말한 봇)과 그 표정.
-    fn card_faces(
-        &self,
-        snap: &BoardSnapshot,
-        c: &CardData,
-        needs: bool,
-    ) -> Vec<(vm::BotLook, vm::Mood)> {
-        let mut v: Vec<(vm::BotLook, vm::Mood)> = snap
-            .instances_of(&c.path)
-            .into_iter()
-            .filter(|i| i.role != "orchestrator")
-            .map(|i| {
-                (
-                    vm::bot_look(&i.bot),
-                    vm::mood_of(&c.status, needs, Some(&i.state)),
-                )
-            })
-            .collect();
-        if v.is_empty() {
-            if let Some(b) = c
-                .last
-                .as_ref()
-                .and_then(|l| l.body["bot"].as_str())
-                .filter(|b| !b.is_empty())
-            {
-                v.push((vm::bot_look(b), vm::mood_of(&c.status, needs, None)));
-            }
-        }
-        v
-    }
+// ---------- 화면 확인용 순회 ----------
 
-    fn kanban_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let snap = self.snap();
-        let att = vm::attention_map(&snap);
-        let stages = vm::ordered_stages(&snap, self.project.as_deref());
-        let mut cols = div().flex().flex_row().gap_3().flex_1().min_h(px(0.));
-        for (si, stage) in stages.iter().enumerate() {
-            let cards: Vec<CardData> = snap
-                .stage_cards(self.project.as_deref(), stage)
-                .into_iter()
-                .filter(|c| !self.only_waiting || att.get(&c.path) == Some(&Attention::NeedsYou))
-                .cloned()
-                .collect();
-            let target = stage.clone();
-            let mut col = div()
-                .id(("col", si))
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap_2()
-                .w(px(264.))
-                .h_full()
-                .p_2()
-                .rounded_lg()
-                .bg(rgb(PANEL))
-                .border_1()
-                .border_color(rgb(PANEL))
-                .overflow_y_scroll()
-                .drag_over::<DragCard>(|st, _, _, _| st.border_color(rgb(ACCENT)))
-                .drag_over::<DragIntake>(|st, _, _, _| st.border_color(rgb(VIOLET)))
-                .on_drop(cx.listener(move |this, d: &DragCard, _w, cx| {
-                    if d.stage != target {
-                        this.send(Action::MoveStage {
-                            card: d.path.clone(),
-                            stage: target.clone(),
+impl Workspace {
+    /// `JADECODE_SHOTS=<폴더>`: 화면을 하나씩 띄우고 `screencapture`로 찍은 뒤 끝낸다.
+    /// GPU가 있는 macOS CI에서 실제 픽셀을 확인하려고 쓴다.
+    fn start_shot_tour(
+        &mut self,
+        dir: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = std::fs::create_dir_all(&dir);
+        cx.spawn_in(window, async move |this, cx| {
+            let exec = cx.background_executor().clone();
+            let wait = |ms: u64| exec.timer(Duration::from_millis(ms));
+            wait(2500).await;
+            const STEPS: [&str; 15] = [
+                "01-orchestrator",
+                "02-quick-ask",
+                "03-inbox",
+                "04-board",
+                "05-card-thread",
+                "06-card-changes",
+                "07-card-goal",
+                "08-intake-item",
+                "09-palette",
+                "10-settings-general",
+                "11-settings-connectors",
+                "12-settings-agents",
+                "13-new-card",
+                "14-new-project",
+                "15-narrow",
+            ];
+            // 수집함에 데모 항목을 넣는다.
+            let _ = this.update(cx, |this, cx| {
+                if let Some(project) = this.current_or_first_project() {
+                    for t in [
+                        "로그인 페이지가 사파리에서 깨져요 - 고객 문의: iOS 17 사파리에서 로그인 버튼이 눌리지 않는다고 합니다.",
+                        "다음 주 배포 전에 의존성 업데이트 - 보안 공지가 두 건 올라왔습니다.",
+                        "결제 영수증 메일 문구 수정",
+                    ] {
+                        this.send(Action::AddMemo {
+                            project: project.clone(),
+                            text: t.into(),
                         });
                     }
-                    cx.notify();
-                }))
-                .on_drop(cx.listener(|this, d: &DragIntake, _w, cx| {
-                    // 들어온 일을 안쪽 루프로: 짧은 요약만 담은 카드를 만들고 워커를 붙인다.
-                    this.send(Action::TriageToCard {
-                        id: d.id.clone(),
-                        title: d.title.clone(),
-                        brief: d.brief.clone(),
-                        start: true,
-                        project: d.project.clone(),
-                        agent: this.agent_choice.clone(),
-                    });
-                    this.toast("카드로 만들고 워커를 붙였습니다", false);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .px_1()
-                        .pb_1()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(format::stage_label(stage))
-                        .child(cards.len().to_string()),
-                );
-            for c in cards {
-                let selected = self.selected_card.as_deref() == Some(&c.path);
-                let needs = att.get(&c.path) == Some(&Attention::NeedsYou);
-                let faces = self.card_faces(&snap, &c, needs);
-                let path = c.path.clone();
-                let key: SharedString = format!("tile-{}", c.path).into();
-                let drag = DragCard {
-                    path: c.path.clone(),
-                    title: c.title.clone(),
-                    stage: c.stage.clone(),
-                };
-                let mood = faces.first().map(|f| f.1);
-                let mut foot = div().flex().flex_row().items_center().gap_1().text_xs();
-                for (look, m) in &faces {
-                    foot = foot.child(avatar_mood(look, *m, 20.));
                 }
-                if let Some(m) = mood.filter(|m| matches!(m, vm::Mood::Wait | vm::Mood::Stuck)) {
-                    foot = foot.child(
-                        div()
-                            .pl_1()
-                            .text_color(rgb(if m == vm::Mood::Wait { AMBER } else { RED }))
-                            .child(m.label()),
-                    );
-                }
-                foot = foot
-                    .child(div().flex_1())
-                    .children(c.last.as_ref().map(|l| {
-                        div()
-                            .text_color(rgb(FAINT))
-                            .child(format::ago(now_ms(), l.ts))
-                    }));
-                col = col.child(
-                    div()
-                        .id(ElementId::Name(key))
-                        .on_drag(drag, |d, _offset, _w, cx| {
-                            let t = d.title.clone();
-                            cx.new(|_| DragPreview(t))
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .p(px(10.))
-                        .rounded_md()
-                        .bg(rgb(if selected { SELECTED } else { RAISED }))
-                        .border_1()
-                        .border_color(rgb(if selected {
-                            ACCENT
-                        } else if needs {
-                            AMBER
-                        } else {
-                            LINE
-                        }))
-                        .hover(|s| s.bg(rgb(HOVER)))
-                        .cursor_pointer()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(TEXT))
-                                .when(needs, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                                .child(c.title.clone()),
-                        )
-                        .children(c.last.as_ref().map(|l| {
-                            let (w, t) = vm::chat_preview(l);
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .line_clamp(2)
-                                .child(format!("{w}: {t}"))
-                        }))
-                        .child(foot)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                            this.open_card(path.clone(), cx)
-                        })),
-                );
-            }
-            cols = cols.child(col);
-        }
-        let project = self.project.as_deref();
-        let pick = |state: &str| -> Vec<IntakeItem> {
-            self.intake
-                .iter()
-                .filter(|i| i.state == state && project.is_none_or(|p| i.project == p))
-                .cloned()
-                .collect()
-        };
-        let zone = |id: &'static str, label: &'static str, color: u32, body: AnyElement| {
-            div()
-                .id(id)
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap_2()
-                .h_full()
-                .child(div().px_1().text_xs().text_color(rgb(color)).child(label))
-                .child(body)
-        };
-        div()
-            .id("kanban")
-            .flex()
-            .flex_row()
-            .gap_4()
-            .p_4()
-            .size_full()
-            .overflow_x_scroll()
-            .child(zone(
-                "zone-in",
-                "바깥 루프 · 들어온 일",
-                VIOLET,
-                self.intake_column("kc-new", true, pick("new"), cx),
-            ))
-            .child(zone(
-                "zone-code",
-                "안쪽 루프 · 코드",
-                ACCENT,
-                cols.into_any_element(),
-            ))
-            .child(zone(
-                "zone-out",
-                "바깥 루프 · 돌려줄 일",
-                AMBER,
-                self.intake_column("kc-reply", false, pick("reply_pending"), cx),
-            ))
-            .into_any_element()
-    }
-
-    /// 칸반 바깥 루프 열. 들어온 일 열은 위에 오케스트레이터와 메모 칸을 둔다.
-    /// 타일을 누르면 오른쪽에 열리고, 안쪽 루프 열로 끌어 놓으면 카드가 된다.
-    fn intake_column(
-        &self,
-        id: &'static str,
-        incoming: bool,
-        items: Vec<IntakeItem>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let color = if incoming { VIOLET } else { AMBER };
-        let snap = self.snap();
-        let mut col = div()
-            .id(id)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .gap_2()
-            .w(px(240.))
-            .p_2()
-            .rounded_lg()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(LINE))
-            .overflow_y_scroll();
-        if incoming {
-            let orch = snap
-                .instances
-                .iter()
-                .find(|i| {
-                    i.role == "orchestrator"
-                        && self.project.as_deref().is_none_or(|p| i.project == p)
-                })
-                .map(|i| i.state.clone());
-            let mood = vm::mood_of("", false, orch.as_deref());
-            let open = self.side == Side::Orchestrator;
-            col = col
-                .child(
-                    div()
-                        .id("orch-open")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .p(px(6.))
-                        .rounded_md()
-                        .bg(rgb(if open { SELECTED } else { RAISED }))
-                        .hover(|s| s.bg(rgb(HOVER)))
-                        .cursor_pointer()
-                        .child(avatar_mood(&vm::bot_look("orchestrator"), mood, 26.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(TEXT))
-                                        .child("오케스트레이터"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(FAINT))
-                                        .truncate()
-                                        .child("들어온 일을 나눠 카드로 만듭니다"),
-                                ),
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_orchestrator(window, cx);
-                            cx.notify();
-                        })),
-                )
-                .child(div().flex_none().child(self.memo_input.clone()));
-        }
-        col = col.child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_between()
-                .px_1()
-                .pt_1()
-                .text_xs()
-                .text_color(rgb(MUTED))
-                .child(if incoming {
-                    "새로 들어옴"
-                } else {
-                    "회신 대기"
-                })
-                .child(items.len().to_string()),
-        );
-        if items.is_empty() {
-            col = col.child(
-                div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgb(FAINT))
-                    .child(if !incoming {
-                        "끝난 카드의 회신이 여기에 옵니다."
-                    } else if self.connectors.is_empty() {
-                        "위 칸에 메모를 적거나, 설정에서 Slack을 연결하세요."
-                    } else {
-                        "새로 들어온 일이 없습니다."
-                    }),
-            );
-        }
-        for (i, it) in items.iter().enumerate() {
-            let src = if it.connector.is_empty() {
-                it.source.clone()
-            } else {
-                it.connector.clone()
-            };
-            let iid = it.id.clone();
-            let open = self.side == Side::Intake(it.id.clone());
-            let drag = DragIntake {
-                id: it.id.clone(),
-                title: it.title.clone(),
-                brief: vm::default_brief(&it.body, &it.title),
-                project: it.project.clone(),
-            };
-            col = col.child(
-                div()
-                    .id((id, i))
-                    .when(incoming, |d| {
-                        d.on_drag(drag, |d, _offset, _w, cx| {
-                            let t = d.title.clone();
-                            cx.new(|_| DragPreview(t))
-                        })
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p(px(10.))
-                    .rounded_md()
-                    .bg(rgb(if open { SELECTED } else { RAISED }))
-                    .border_1()
-                    .border_color(rgb(if open { color } else { LINE }))
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .cursor_pointer()
-                    .child(div().text_xs().text_color(rgb(FAINT)).truncate().child(
-                        if it.from.is_empty() {
-                            src
-                        } else {
-                            format!("{src} · {}", it.from)
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(TEXT))
-                            .line_clamp(2)
-                            .child(it.title.clone()),
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                        this.open_intake(iid.clone());
-                        cx.notify();
-                    })),
-            );
-        }
-        if incoming {
-            col = col.child(
-                div()
-                    .id("ik-sync")
-                    .px_1()
-                    .pt_1()
-                    .text_xs()
-                    .text_color(rgb(FAINT))
-                    .hover(|s| s.text_color(rgb(TEXT)))
-                    .cursor_pointer()
-                    .child("지금 동기화")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                        this.send(Action::SyncConnectors(None));
-                        this.send(Action::LoadIntake);
-                        this.toast("연결된 출처를 동기화하는 중…", false);
-                        cx.notify();
-                    })),
-            );
-        }
-        col.into_any_element()
-    }
-
-    /// 오른쪽 칸: 들어온 일 하나.
-    fn intake_pane(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
-        let Some(it) = self.intake.iter().find(|i| i.id == id).cloned() else {
-            return empty_state("항목이 없습니다", "이미 처리했거나 보관한 일입니다.")
-                .into_any_element();
-        };
-        let reply = it.state == "reply_pending";
-        div()
-            .id("intake-pane")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .size_full()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(if reply { AMBER } else { VIOLET }))
-                            .child(if reply { "돌려줄 일" } else { "들어온 일" }),
-                    )
-                    .child(div().flex_1())
-                    .child(self.close_btn(cx)),
-            )
-            .child(self.intake_row(0, &it, cx))
-            .children((it.state == "new").then(|| {
-                div().text_xs().text_color(rgb(FAINT)).child(
-                    "카드로 만들면 원문 대신 짧은 요약만 워커에게 넘어갑니다. 타일을 안쪽 루프 열로 끌어 놓아도 됩니다.",
-                )
-            }))
-            .into_any_element()
-    }
-
-    fn close_btn(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        div()
-            .id("side-close")
-            .px_2()
-            .rounded_md()
-            .text_color(rgb(FAINT))
-            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-            .cursor_pointer()
-            .child("✕")
-            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                this.close_side();
+                this.send(Action::LoadIntake);
                 cx.notify();
-            }))
-    }
-
-    fn welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        let claude = self.agents.iter().find(|a| a.name == "claude");
-        let any_agent = self.agents.iter().any(|a| a.installed);
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .size_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .w(px(520.))
-                    .p_6()
-                    .rounded_lg()
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .child(div().text_lg().text_color(rgb(TEXT)).child("jadecode에 오신 것을 환영합니다"))
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(
-                        "메신저와 메모로 들어온 일(바깥 루프)을 카드로 만들면, 워커가 그 카드 전용 작업 공간에서 코드를 고칩니다(안쪽 루프). 두 루프는 보드 한 장에서 이어집니다.",
-                    ))
-                    .child(div().text_sm().text_color(rgb(TEXT)).pt_2().child("1. 프로젝트 이름"))
-                    .child(self.project_name.clone())
-                    .child(div().text_sm().text_color(rgb(TEXT)).child("2. 코드 레포 폴더 (선택)"))
-                    .child(self.repo_row("welcome-pick", cx))
-                    .child(div().text_xs().text_color(rgb(FAINT)).child(
-                        "카드마다 이 레포의 git 워크트리를 따로 열어 워커가 그 안에서 일합니다. 원본 작업 폴더는 건드리지 않습니다.",
-                    ))
-                    .child(
-                        div().flex().flex_row().gap_2().pt_1().child(
-                            button("welcome-create", "프로젝트 만들기", Btn::Primary).on_click(cx.listener(
-                                |this, _: &ClickEvent, window, cx| this.submit_project(window, cx),
-                            )),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .pt_3()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(dot(if any_agent { GREEN } else { AMBER }))
-                            .child(match (claude, any_agent) {
-                                (Some(c), _) if c.installed => format!("Claude Code 확인됨 {}", c.version),
-                                (_, true) => "에이전트 확인됨".to_string(),
-                                _ if self.agents.is_empty() => "에이전트를 확인하는 중…".to_string(),
-                                _ => "설치된 에이전트가 없습니다. Claude Code를 설치하고 로그인하세요 (npm i -g @anthropic-ai/claude-code).".to_string(),
-                            }),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn board_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let snap = self.snap();
-        if snap.projects.is_empty() && snap.cards.is_empty() {
-            return self.welcome(cx);
-        }
-        let has_cards = snap.cards.iter().any(|c| {
-            self.project
-                .as_deref()
-                .map(|p| c.project == p)
-                .unwrap_or(true)
-        });
-        let has_intake = self
-            .intake
-            .iter()
-            .any(|i| self.project.as_deref().is_none_or(|p| i.project == p));
-        let body: AnyElement = if !has_cards && !has_intake {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .size_full()
-                .child(div().text_color(rgb(TEXT)).child("아직 일이 없습니다"))
-                .child(div().text_sm().text_color(rgb(MUTED)).child(
-                    "메모나 Slack으로 들어온 일은 왼쪽 열에 쌓이고, 카드가 되면 안쪽 루프로 넘어갑니다.",
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(button("empty-new-card", "새 카드", Btn::Primary).on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_modal(Modal::NewCard, window, cx)
-                            }),
-                        ))
-                        .child(
-                            button("empty-orch", "오케스트레이터에게 말하기", Btn::Ghost).on_click(
-                                cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.open_orchestrator(window, cx);
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                )
-                .into_any_element()
-        } else {
-            self.kanban_view(cx)
-        };
-        let side: Option<AnyElement> = match &self.side {
-            Side::Card
-                if self
-                    .selected_card
-                    .as_ref()
-                    .is_some_and(|p| snap.card_by_path(p).is_some()) =>
-            {
-                Some(self.card_pane(cx))
-            }
-            Side::Intake(id) => Some(self.intake_pane(id, cx)),
-            Side::Orchestrator => Some(self.orchestrator_page(cx)),
-            _ => None,
-        };
-        div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h(px(0.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .overflow_hidden()
-                    .child(self.board_toolbar(cx))
-                    .child(div().flex_1().min_h(px(0.)).child(body)),
-            )
-            .children(side.map(|p| {
-                div()
-                    .flex_none()
-                    .w(relative(0.58))
-                    .max_w(px(600.))
-                    .h_full()
-                    .bg(rgb(BG))
-                    .overflow_hidden()
-                    .border_l_1()
-                    .border_color(rgb(LINE))
-                    .child(p)
-            }))
-            .into_any_element()
-    }
-
-    // ---------- 카드 스레드 ----------
-
-    fn card_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        let snap = self.snap();
-        let Some(path) = self.selected_card.clone() else {
-            return div().into_any_element();
-        };
-        let Some(card) = snap.card_by_path(&path).cloned() else {
-            return empty_state("카드를 찾을 수 없습니다", &path).into_any_element();
-        };
-        let detail = self.details.get(&path);
-        let needs = vm::attention_map(&snap).get(&path) == Some(&Attention::NeedsYou);
-
-        // 머리: 제목, 프로젝트·단계, "…" 메뉴
-        let c2 = path.clone();
-        let mut head = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_5()
-            .pt_4()
-            .pb_3()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_lg()
-                            .text_color(rgb(TEXT))
-                            .child(card.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("card-more")
-                            .px_2()
-                            .rounded_md()
-                            .text_color(rgb(if self.more_menu { TEXT } else { FAINT }))
-                            .bg(rgb(if self.more_menu { HOVER } else { BG }))
-                            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                            .cursor_pointer()
-                            .child("…")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                this.more_menu = !this.more_menu;
-                                cx.notify();
-                            })),
-                    )
-                    .child(self.close_btn(cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(card.project.clone())
-                    .child("·")
-                    .child(format::stage_label(&card.stage))
-                    .children((card.status != "done").then(|| {
-                        div()
-                            .id("advance")
-                            .text_color(rgb(FAINT))
-                            .hover(|s| s.text_color(rgb(TEXT)))
-                            .cursor_pointer()
-                            .child("다음 단계 ›")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                this.send(Action::Advance(c2.clone()));
-                                cx.notify();
-                            }))
-                    })),
-            );
-
-        if self.more_menu {
-            let (c3, c4, c5) = (path.clone(), path.clone(), path.clone());
-            head = head.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .p_1()
-                    .rounded_md()
-                    .bg(rgb(PANEL))
-                    .child(link_btn("open-folder", "폴더 열기").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _w, cx| {
-                            this.more_menu = false;
-                            this.send(Action::OpenFolder {
-                                card: Some(c4.clone()),
-                                terminal: false,
-                            });
-                            cx.notify();
-                        },
-                    )))
-                    .child(link_btn("open-term", "터미널").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _w, cx| {
-                            this.more_menu = false;
-                            this.send(Action::OpenFolder {
-                                card: Some(c5.clone()),
-                                terminal: true,
-                            });
-                            cx.notify();
-                        },
-                    )))
-                    .child(link_btn("make-pr", "PR 만들기").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _w, cx| {
-                            this.more_menu = false;
-                            this.card_tab = CardTab::Thread;
-                            this.send_from_composer(PR_PROMPT.to_string(), cx);
-                        },
-                    )))
-                    .children((card.status != "done").then(|| {
-                        link_btn("mark-done", "끝내기").on_click(cx.listener(
-                            move |this, _: &ClickEvent, _w, cx| {
-                                this.more_menu = false;
-                                this.send(Action::SetStatus {
-                                    card: c3.clone(),
-                                    status: "done".into(),
+            });
+            wait(1500).await;
+            for (i, name) in STEPS.iter().enumerate() {
+                let ok = this
+                    .update_in(cx, |this, window, cx| {
+                        this.modal = None;
+                        let snap = this.snap();
+                        let first = snap
+                            .cards
+                            .iter()
+                            .find(|c| c.path.contains("safari"))
+                            .or(snap.cards.first())
+                            .map(|c| c.path.clone());
+                        let first_intake = this
+                            .intake
+                            .iter()
+                            .find(|i| i.state == "new")
+                            .map(|i| i.id.clone());
+                        match i {
+                            0 => {
+                                this.close_side();
+                                // 데모에서 오케스트레이터와 대화가 있는 프로젝트를 보여 준다.
+                                if this.snap().projects.iter().any(|p| p.slug == "webapp") {
+                                    this.set_project(Some("webapp".into()), cx);
+                                }
+                                this.go(Nav::Orchestrator, window, cx);
+                            }
+                            1 => {
+                                this.open_modal(Modal::QuickAsk, window, cx);
+                                this.quick_input.update(cx, |c, cx| {
+                                    c.set_text(
+                                        "결제 페이지에서 쿠폰이 두 번 적용되는 버그, 카드 만들어서 워커 붙여줘",
+                                        cx,
+                                    )
                                 });
-                                cx.notify();
-                            },
-                        ))
-                    })),
-            );
-        }
-
-        // 대화에 참여한 봇: 얼굴과 이름만. 상태는 얼굴의 눈이 보여 준다.
-        let project = card.project.clone();
-        let members = vm::card_members(&self.card_events(&path), &snap.instances, &path);
-        let (target_bot, _) = self.talk_target(&path);
-        let mut actions_row = div().flex().flex_row().flex_wrap().items_center().gap_2();
-        for (ii, (bot, live)) in members.iter().enumerate() {
-            let look = vm::bot_look(bot);
-            let on = &target_bot == bot;
-            let pick = bot.clone();
-            let mood = vm::mood_of(&card.status, needs, live.as_ref().map(|i| i.state.as_str()));
-            let stop = live.as_ref().map(|i| i.id.clone());
-            actions_row = actions_row.child(
-                div()
-                    .id(("member", ii))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .pl_1()
-                    .pr_2()
-                    .py(px(3.))
-                    .rounded_full()
-                    .bg(rgb(if on { SELECTED } else { BG }))
-                    .border_1()
-                    .border_color(rgb(if on { look.color } else { LINE }))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .child(avatar_mood(&look, mood, 24.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT))
-                            .child(look.name.clone()),
-                    )
-                    .children(matches!(mood, vm::Mood::Wait | vm::Mood::Stuck).then(|| {
-                        div()
-                            .text_xs()
-                            .text_color(rgb(if mood == vm::Mood::Wait { AMBER } else { RED }))
-                            .child(mood.label())
-                    }))
-                    .children(stop.map(|stop| {
-                        div()
-                            .id(("member-stop", ii))
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgb(FAINT))
-                            .hover(|s| s.text_color(rgb(RED)))
-                            .child("✕")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                cx.stop_propagation();
-                                this.send(Action::StopInstance(stop.clone()));
-                                cx.notify();
-                            }))
-                    }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                        this.talk_to = Some(pick.clone());
+                            }
+                            2 => {
+                                this.quick_input.update(cx, |c, cx| c.clear(cx));
+                                this.go(Nav::Inbox, window, cx);
+                            }
+                            3 => this.go(Nav::Board, window, cx),
+                            4 => {
+                                if let Some(p) = first.clone() {
+                                    this.card_tab = CardTab::Thread;
+                                    this.open_card(p, cx);
+                                }
+                            }
+                            5 => {
+                                this.card_tab = CardTab::Changes;
+                                if let Some(p) = first {
+                                    this.send(Action::LoadDiff(p));
+                                }
+                            }
+                            6 => this.card_tab = CardTab::Goal,
+                            7 => {
+                                this.card_tab = CardTab::Thread;
+                                if let Some(id) = first_intake {
+                                    this.open_intake(id);
+                                }
+                            }
+                            8 => {
+                                this.close_side();
+                                this.open_modal(Modal::Palette, window, cx);
+                            }
+                            9 => {
+                                this.settings_tab = SettingsTab::General;
+                                this.go(Nav::Settings, window, cx);
+                            }
+                            10 => this.settings_tab = SettingsTab::Connectors,
+                            11 => this.settings_tab = SettingsTab::Agents,
+                            12 => {
+                                this.go(Nav::Board, window, cx);
+                                this.open_modal(Modal::NewCard, window, cx);
+                            }
+                            13 => this.open_modal(Modal::NewProject, window, cx),
+                            _ => {
+                                this.go(Nav::Orchestrator, window, cx);
+                                window.resize(size(px(860.), px(640.)));
+                            }
+                        }
                         cx.notify();
-                    })),
-            );
-        }
-        if self.extra_bots {
-            actions_row = actions_row.child(
-                div()
-                    .id("invite-bot")
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                    .child(if self.bot_menu {
-                        "닫기"
-                    } else {
-                        "+ 봇 부르기"
                     })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                        this.bot_menu = !this.bot_menu;
-                        cx.notify();
-                    })),
-            );
-        }
-        let mut invite_row: Option<Div> = None;
-        if self.extra_bots && self.bot_menu {
-            let mut r = div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .bg(rgb(PANEL));
-            let mut names: Vec<String> = self
-                .bots
-                .iter()
-                .map(|b| b.name.clone())
-                .filter(|n| n != "orchestrator")
-                .collect();
-            if names.is_empty() {
-                names = vec!["worker".into(), "reviewer".into(), "researcher".into()];
-            }
-            for (bi, name) in names.into_iter().enumerate() {
-                let look = vm::bot_look(&name);
-                let (p1, c1) = (project.clone(), path.clone());
-                r = r.child(
-                    div()
-                        .id(("invite", bi))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .pl_1()
-                        .pr_3()
-                        .py_1()
-                        .rounded_full()
-                        .bg(rgb(RAISED))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(HOVER)))
-                        .child(avatar(&look, 20.))
-                        .child(div().text_xs().text_color(rgb(TEXT)).child(look.name))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                            this.bot_menu = false;
-                            this.send(Action::StartWorker {
-                                project: p1.clone(),
-                                card: c1.clone(),
-                                bot: name.clone(),
-                                agent: this.agent_choice.clone(),
-                                then_send: None,
-                            });
-                            cx.notify();
-                        })),
-                );
-            }
-            invite_row = Some(r);
-        }
-        if !members.is_empty() || self.extra_bots {
-            head = head.child(actions_row).children(invite_row);
-        }
-        head = head.child(self.goal_block(detail.map(|d| d.markdown.as_str()), cx));
-
-        // 탭: 대화 · 변경사항
-        let tab = self.card_tab;
-        let mut tabs = div()
-            .flex()
-            .flex_row()
-            .items_end()
-            .gap_1()
-            .px_5()
-            .pt_1()
-            .border_b_1()
-            .border_color(rgb(LINE));
-        for (t, label, key) in [
-            (CardTab::Thread, "대화", "tab-thread"),
-            (CardTab::Changes, "변경사항", "tab-changes"),
-        ] {
-            let active = tab == t;
-            let p = path.clone();
-            tabs = tabs.child(
-                div()
-                    .id(key)
-                    .px_2()
-                    .py_2()
-                    .text_sm()
-                    .text_color(rgb(if active { TEXT } else { MUTED }))
-                    .border_b_2()
-                    .border_color(rgb(if active { ACCENT } else { BG }))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(TEXT)))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                        this.card_tab = t;
-                        match t {
-                            CardTab::Changes => this.send(Action::LoadDiff(p.clone())),
-                            CardTab::Thread => this.thread_scroll.scroll_to_bottom(),
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let body: AnyElement = match tab {
-            CardTab::Thread => {
-                let topic = vm::card_topic(&path);
-                let hist = self.histories.get(&topic).cloned().unwrap_or_default();
-                let events = vm::thread(&hist, &snap.recent, &topic, false);
-                self.thread_body(&snap, events, "thread", cx)
-            }
-            CardTab::Changes => self.diff_body(&path, cx),
-        };
-
-        let composer: Option<AnyElement> = (tab == CardTab::Thread).then(|| {
-            let (tb, _) = self.talk_target(&path);
-            let to = (!members.is_empty() || self.talk_to.is_some()).then(|| vm::bot_look(&tb));
-            let placeholder = match &to {
-                Some(l) => format!("{}에게 말하기 · Enter로 보내기, Shift-Enter 줄바꿈", l.name),
-                None => "말을 보내면 워커가 들어와 이 카드에서 일합니다 · Enter".to_string(),
-            };
-            self.composer
-                .update(cx, |i, cx| i.set_placeholder(placeholder, cx));
-            let row = self.composer_row(self.composer.clone(), "send-card", cx, |this, cx| {
-                let text = this.composer.read(cx).text();
-                if !text.trim().is_empty() {
-                    this.composer.update(cx, |i, cx| i.clear(cx));
-                    this.send_from_composer(text, cx);
+                    .is_ok();
+                if !ok {
+                    break;
                 }
-            });
-            match to {
-                Some(l) => div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .px_4()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(rgb(LINE))
-                            .text_xs()
-                            .text_color(rgb(FAINT))
-                            .child("받는 봇")
-                            .child(avatar(&l, 16.))
-                            .child(div().text_color(rgb(l.color)).child(l.name)),
-                    )
-                    .child(row)
-                    .into_any_element(),
-                None => row,
-            }
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .bg(rgb(BG))
-            .child(head)
-            .child(tabs)
-            .child(div().flex_1().min_h(px(0.)).child(body))
-            .children(composer)
-            .into_any_element()
-    }
-
-    fn composer_row(
-        &self,
-        input: Entity<TextInput>,
-        id: &'static str,
-        cx: &mut Context<Self>,
-        on_send: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> AnyElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_end()
-            .gap_2()
-            .px_4()
-            .py_3()
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .child(input)
-            .child(button(id, "보내기", Btn::Primary).on_click(cx.listener(
-                move |this, _: &ClickEvent, _w, cx| {
-                    on_send(this, cx);
-                    cx.notify();
-                },
-            )))
-            .into_any_element()
-    }
-
-    fn thread_body(
-        &self,
-        snap: &BoardSnapshot,
-        events: Vec<EventRow>,
-        id: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pending: std::collections::HashSet<u64> =
-            snap.pending_permissions.iter().map(|p| p.seq).collect();
-        let now = now_ms();
-        let mut col = div()
-            .id(id)
-            .flex()
-            .flex_col()
-            .gap_4()
-            .px_5()
-            .py_4()
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.thread_scroll);
-        if events.is_empty() {
-            col = col.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(FAINT))
-                    .child(if id == "thread" {
-                        "아직 대화가 없습니다. 아래 칸에 할 일을 적어 보내면 워커가 이 카드의 작업 공간에서 일을 시작합니다."
-                    } else {
-                        "아직 대화가 없습니다. 예: \"로그인 버그 카드 만들고 워커 붙여줘\", \"지금 막힌 카드 정리해줘\"처럼 말해 보세요."
-                    }),
-            );
-        }
-        let map = vm::bot_map(&events, &snap.instances);
-        let ts_of: HashMap<u64, u64> = events.iter().map(|e| (e.seq, e.ts)).collect();
-        for row in vm::chat_rows(&events, &map) {
-            col = match row {
-                vm::ChatRow::Human { text, ts, .. } => col.child(
-                    div().flex().flex_row().justify_end().child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap_1()
-                            .max_w(relative(0.78))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(FAINT))
-                                    .child(format!("나 · {}", format::ago(now, ts))),
-                            )
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .bg(rgb(HUMAN_BUBBLE))
-                                    .text_sm()
-                                    .text_color(rgb(WHITE))
-                                    .child(text),
-                            ),
-                    ),
-                ),
-                vm::ChatRow::System { text, tone, .. } => col.child(
-                    div().flex().flex_row().justify_center().child(
-                        div()
-                            .px_3()
-                            .py(px(2.))
-                            .rounded_full()
-                            .bg(rgb(PANEL))
-                            .text_xs()
-                            .text_color(rgb(if tone == "muted" {
-                                FAINT
-                            } else {
-                                tone_color(tone)
-                            }))
-                            .child(text),
-                    ),
-                ),
-                vm::ChatRow::Bot {
-                    instance,
-                    bot,
-                    ts,
-                    entries,
-                } => {
-                    let look = vm::bot_look(&bot);
-                    let mut body = div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(look.color))
-                                        .child(look.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(MONO)
-                                        .text_color(rgb(FAINT))
-                                        .child(short_id(&instance)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(FAINT))
-                                        .child(format::ago(now, ts)),
-                                ),
-                        );
-                    for en in entries {
-                        body = body.child(match en {
-                            vm::ChatEntry::Text { text, .. } => div()
-                                .max_w(relative(0.95))
-                                .px_3()
-                                .py_2()
-                                .rounded_lg()
-                                .bg(rgb(RAISED))
-                                .text_sm()
-                                .text_color(rgb(TEXT))
-                                .child(text)
-                                .into_any_element(),
-                            vm::ChatEntry::Tools { first_seq, lines } => {
-                                let open = self.open_tools.contains(&first_seq);
-                                let n = lines.len();
-                                let mut b = div()
-                                    .id(("tools", first_seq as usize))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(HOVER)))
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap_2()
-                                            .child(if open { "▾" } else { "▸" })
-                                            .child(format!("도구 {n}개 사용"))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .font_family(MONO)
-                                                    .text_color(rgb(FAINT))
-                                                    .truncate()
-                                                    .child(if open {
-                                                        String::new()
-                                                    } else {
-                                                        lines.last().cloned().unwrap_or_default()
-                                                    }),
-                                            ),
-                                    )
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                        if !this.open_tools.remove(&first_seq) {
-                                            this.open_tools.insert(first_seq);
-                                        }
-                                        cx.notify();
-                                    }));
-                                if open {
-                                    for l in lines {
-                                        b = b.child(
-                                            div()
-                                                .pl_4()
-                                                .font_family(MONO)
-                                                .text_color(rgb(MUTED))
-                                                .truncate()
-                                                .child(format!("› {l}")),
-                                        );
-                                    }
-                                }
-                                b.into_any_element()
-                            }
-                            vm::ChatEntry::TurnEnd { text, tone } => div()
-                                .pl_2()
-                                .text_xs()
-                                .text_color(rgb(if tone == "err" { RED } else { FAINT }))
-                                .child(text)
-                                .into_any_element(),
-                            vm::ChatEntry::Notice {
-                                seq,
-                                kind,
-                                head,
-                                text,
-                                tone,
-                            } => {
-                                let is_pending =
-                                    kind == "permission.requested" && pending.contains(&seq);
-                                let when = ts_of.get(&seq).map(|t| format::ago(now, *t));
-                                let mut card = div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .max_w(relative(0.95))
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .bg(rgb(RAISED))
-                                    .border_1()
-                                    .border_color(rgb(tone_color(tone)))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap_2()
-                                            .text_xs()
-                                            .text_color(rgb(tone_color(tone)))
-                                            .child(head)
-                                            .children(
-                                                when.map(|w| div().text_color(rgb(FAINT)).child(w)),
-                                            ),
-                                    )
-                                    .child(div().text_sm().text_color(rgb(TEXT)).child(text));
-                                if is_pending {
-                                    card = card.child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap_2()
-                                            .pt_1()
-                                            .child(
-                                                button(("allow", seq as usize), "승인", Btn::Ok)
-                                                    .on_click(cx.listener(
-                                                        move |this, _: &ClickEvent, _w, cx| {
-                                                            this.send(Action::ResolvePermission {
-                                                                seq,
-                                                                allow: true,
-                                                            });
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                button(("deny", seq as usize), "거절", Btn::Danger)
-                                                    .on_click(cx.listener(
-                                                        move |this, _: &ClickEvent, _w, cx| {
-                                                            this.send(Action::ResolvePermission {
-                                                                seq,
-                                                                allow: false,
-                                                            });
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            ),
-                                    );
-                                }
-                                card.into_any_element()
-                            }
-                        });
-                    }
-                    col.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap_3()
-                            .child(avatar(&look, 32.))
-                            .child(body),
-                    )
-                }
-            };
-        }
-        // 일하는 봇은 따로 점을 찍지 않고, 일하는 얼굴로 보인다.
-        let card = self.selected_card.as_deref().filter(|_| id == "thread");
-        let busy: Vec<&crate::board::Instance> = snap
-            .instances
-            .iter()
-            .filter(|i| i.state == "busy" || i.state == "starting")
-            .filter(|i| match card {
-                Some(c) => i.card.as_deref() == Some(c),
-                None => i.role == "orchestrator",
-            })
-            .collect();
-        for i in busy {
-            let look = vm::bot_look(&i.bot);
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(avatar_mood(&look, vm::Mood::Work, 32.))
-                    .child(div().text_xs().text_color(rgb(FAINT)).child(format!(
-                        "{}가 {}",
-                        look.name,
-                        if i.state == "starting" {
-                            "들어오는 중입니다"
-                        } else {
-                            "일하는 중입니다"
-                        }
-                    ))),
-            );
-        }
-        col.into_any_element()
-    }
-
-    /// 카드 목표(task.md)를 대화 맨 위에 접어 둔다. 누르면 펼친다.
-    fn goal_block(&self, md: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
-        let summary = md
-            .map(vm::goal_summary)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "목표를 불러오는 중…".to_string());
-        let open = self.task_open;
-        let mut d = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .rounded_md()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(LINE))
-            .child(
-                div()
-                    .id("goal-toggle")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .child(div().text_xs().text_color(rgb(FAINT)).child(if open {
-                        "▾"
-                    } else {
-                        "▸"
-                    }))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("목표"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_sm()
-                            .text_color(rgb(TEXT))
-                            .truncate()
-                            .child(summary),
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                        this.task_open = !this.task_open;
-                        cx.notify();
-                    })),
-            );
-        if open {
-            d = d.child(
-                div()
-                    .h(px(220.))
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(self.markdown_body(md)),
-            );
-        }
-        d.into_any_element()
-    }
-
-    fn markdown_body(&self, md: Option<&str>) -> AnyElement {
-        let Some(md) = md else {
-            return div()
-                .p_5()
-                .text_sm()
-                .text_color(rgb(FAINT))
-                .child("불러오는 중…")
-                .into_any_element();
-        };
-        let mut col = div()
-            .id("md")
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_6()
-            .py_4()
-            .size_full()
-            .overflow_y_scroll();
-        for b in vm::markdown_blocks(md) {
-            col = col.child(match b {
-                MdBlock::Heading(l, t) => {
-                    let d = div()
-                        .text_color(rgb(TEXT))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .pt_2();
-                    match l {
-                        1 => d.text_xl(),
-                        2 => d.text_lg(),
-                        _ => d.text_base(),
-                    }
-                    .child(vm::strip_inline(&t))
-                }
-                MdBlock::Para(t) => div()
-                    .text_sm()
-                    .text_color(rgb(TEXT))
-                    .child(vm::strip_inline(&t)),
-                MdBlock::Bullet(ind, t) => div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .pl(px(12. * ind as f32))
-                    .text_sm()
-                    .text_color(rgb(TEXT))
-                    .child(div().text_color(rgb(FAINT)).child("•"))
-                    .child(div().flex_1().child(vm::strip_inline(&t))),
-                MdBlock::Check(done, t) => div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(rgb(if done { MUTED } else { TEXT }))
-                    .child(
-                        div()
-                            .text_color(rgb(if done { GREEN } else { FAINT }))
-                            .child(if done { "☑" } else { "☐" }),
-                    )
-                    .child(div().flex_1().child(vm::strip_inline(&t))),
-                MdBlock::Code(lines) => {
-                    let mut c = div()
-                        .flex()
-                        .flex_col()
-                        .p_3()
-                        .rounded_md()
-                        .bg(rgb(PANEL))
-                        .font_family(MONO)
-                        .text_xs()
-                        .text_color(rgb(TEXT));
-                    for l in lines {
-                        c = c.child(div().whitespace_nowrap().child(if l.is_empty() {
-                            " ".to_string()
-                        } else {
-                            l
-                        }));
-                    }
-                    c
-                }
-                MdBlock::Quote(t) => div()
-                    .pl_3()
-                    .border_l_2()
-                    .border_color(rgb(LINE))
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(t),
-                MdBlock::Rule => div().h(px(1.)).bg(rgb(LINE)),
-            });
-        }
-        col.into_any_element()
-    }
-
-    fn diff_body(&self, card: &str, cx: &mut Context<Self>) -> AnyElement {
-        let Some(text) = self.diffs.get(card) else {
-            return div()
-                .p_5()
-                .text_sm()
-                .text_color(rgb(FAINT))
-                .child("변경사항을 읽는 중…")
-                .into_any_element();
-        };
-        let lines = vm::diff_lines(text);
-        let (files, add, del) = vm::diff_stat(&lines);
-        let c = card.to_string();
-        let c2 = card.to_string();
-        let mut col = div().flex().flex_col().size_full().child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .px_5()
-                .py_2()
-                .border_b_1()
-                .border_color(rgb(LINE))
-                .text_xs()
-                .text_color(rgb(MUTED))
-                .child(format!("파일 {files}개"))
-                .child(div().text_color(rgb(GREEN)).child(format!("+{add}")))
-                .child(div().text_color(rgb(RED)).child(format!("−{del}")))
-                .child(div().flex_1())
-                .child(
-                    button("diff-term", "터미널", Btn::Subtle).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _w, _cx| {
-                            this.send(Action::OpenFolder {
-                                card: Some(c2.clone()),
-                                terminal: true,
-                            })
-                        },
-                    )),
-                )
-                .child(
-                    button("diff-refresh", "새로고침", Btn::Subtle).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _w, _cx| this.send(Action::LoadDiff(c.clone())),
-                    )),
-                ),
-        );
-        if lines.is_empty() {
-            return col
-                .child(empty_state(
-                    "바뀐 것이 없습니다",
-                    "카드 폴더 안의 git 워크트리에서 바뀐 파일이 여기에 보입니다.",
-                ))
-                .into_any_element();
-        }
-        let mut body = div()
-            .id("diff")
-            .flex()
-            .flex_col()
-            .px_2()
-            .py_2()
-            .flex_1()
-            .overflow_y_scroll()
-            .font_family(MONO)
-            .text_xs();
-        for (k, l) in lines {
-            let (fg, bg) = match k {
-                DiffKind::File => (TEXT, RAISED),
-                DiffKind::Hunk => (VIOLET, BG),
-                DiffKind::Add => (GREEN, 0x13251c),
-                DiffKind::Del => (RED, 0x2a1517),
-                DiffKind::Meta => (FAINT, BG),
-                DiffKind::Context => (MUTED, BG),
-            };
-            body = body.child(
-                div()
-                    .px_2()
-                    .bg(rgb(bg))
-                    .text_color(rgb(fg))
-                    .whitespace_nowrap()
-                    .when(k == DiffKind::File, |d| d.mt_2().py_1())
-                    .child(if l.is_empty() { " ".to_string() } else { l }),
-            );
-        }
-        col = col.child(body);
-        col.into_any_element()
-    }
-
-    // ---------- 받은편지함 ----------
-
-    fn orchestrator_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let snap = self.snap();
-        let Some(project) = self
-            .project
-            .clone()
-            .or_else(|| snap.projects.first().map(|p| p.slug.clone()))
-        else {
-            return empty_state(
-                "프로젝트가 먼저 필요합니다",
-                "왼쪽의 + 를 눌러 프로젝트를 만들면 그 프로젝트의 오케스트레이터와 대화할 수 있습니다.",
-            )
-            .into_any_element();
-        };
-        let orch = snap
-            .instances
-            .iter()
-            .find(|i| i.role == "orchestrator" && i.project == project)
-            .cloned();
-        let topic = format!("project/{project}");
-        let hist = self.histories.get(&topic).cloned().unwrap_or_default();
-        let events = vm::thread(&hist, &snap.recent, &topic, true);
-        let head = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_5()
-            .h(px(56.))
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(avatar_mood(
-                &vm::bot_look("orchestrator"),
-                vm::mood_of("", false, orch.as_ref().map(|o| o.state.as_str())),
-                30.,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_color(rgb(TEXT))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("오케스트레이터"),
-                    )
-                    .child(div().text_xs().text_color(rgb(FAINT)).child(match &orch {
-                        Some(_) => format!("{project} · 들어온 일을 나눠 카드로 만듭니다"),
-                        None => format!("{project} · 쉬는 중, 말을 보내면 깨어납니다"),
-                    })),
-            )
-            .child(div().flex_1())
-            .children(orch.map(|o| {
-                let id = o.id.clone();
-                link_btn("orch-stop", "멈추기").on_click(cx.listener(
-                    move |this, _: &ClickEvent, _w, _cx| {
-                        this.send(Action::StopInstance(id.clone()))
-                    },
-                ))
-            }))
-            .child(self.close_btn(cx));
-        let composer = self.composer_row(self.orch_input.clone(), "send-orch", cx, |this, cx| {
-            let text = this.orch_input.read(cx).text();
-            if !text.trim().is_empty() {
-                this.orch_input.update(cx, |i, cx| i.clear(cx));
-                this.send_to_orchestrator(text, cx);
-            }
-        });
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(head)
-            .child(div().flex_1().min_h(px(0.)).child(self.thread_body(
-                &snap,
-                events,
-                "orch-thread",
-                cx,
-            )))
-            .child(composer)
-            .into_any_element()
-    }
-
-    // ---------- 에이전트 ----------
-
-    /// 설정: 연결(바깥 출처)과 에이전트·봇을 한 화면에서 고른다.
-    fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tab = self.settings_tab;
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .px_5()
-                    .h(px(48.))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .text_color(rgb(TEXT))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("설정"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .p(px(2.))
-                            .gap(px(2.))
-                            .rounded_md()
-                            .bg(rgb(PANEL))
-                            .child(
-                                chip("set-conn", "연결", tab == SettingsTab::Connectors).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_tab = SettingsTab::Connectors;
-                                        this.send(Action::LoadConnectors);
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                chip("set-agents", "에이전트와 봇", tab == SettingsTab::Agents)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_tab = SettingsTab::Agents;
-                                        this.send(Action::LoadAgents);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(div().flex_1().min_h(px(0.)).child(match tab {
-                SettingsTab::Connectors => self.connectors_page(cx),
-                SettingsTab::Agents => self.agents_page(cx),
-            }))
-            .into_any_element()
-    }
-
-    fn agents_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let snap = self.snap();
-        let mut col = div()
-            .id("agents")
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_5()
-            .size_full()
-            .overflow_y_scroll()
-            .child(section_label("추가 봇").px_0())
-            .child(
-                div()
-                    .id("extra-bots")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(PANEL))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .child(avatar(&vm::bot_look("reviewer"), 24.))
-                    .child(avatar(&vm::bot_look("researcher"), 24.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .child(div().text_sm().text_color(rgb(TEXT)).child("리뷰어와 리서처 쓰기"))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                                "기본은 오케스트레이터와 워커뿐입니다. 켜면 카드에서 \"+ 봇 부르기\"로 다른 봇을 대화에 부를 수 있습니다.",
-                            )),
-                    )
-                    .child(chip("extra-bots-chip", if self.extra_bots { "켜짐" } else { "꺼짐" }, self.extra_bots))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                        this.extra_bots = !this.extra_bots;
-                        prefs::save_extra_bots(this.extra_bots);
-                        cx.notify();
-                    })),
-            )
-            .child(section_label("백엔드").px_0());
-        if self.agents.is_empty() {
-            col = col.child(div().text_sm().text_color(rgb(FAINT)).child("확인하는 중…"));
-        }
-        for a in &self.agents {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(PANEL))
-                    .child(dot(if a.installed { GREEN } else { FAINT }))
-                    .child(
-                        div()
-                            .w(px(120.))
-                            .text_sm()
-                            .text_color(rgb(TEXT))
-                            .child(format::agent_label(&a.name)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .truncate()
-                            .child(if a.installed {
-                                format!("{} {}", a.version, a.detail)
-                            } else {
-                                match a.name.as_str() {
-                                    "claude" => {
-                                        "설치되지 않음 · npm i -g @anthropic-ai/claude-code"
-                                            .to_string()
-                                    }
-                                    "opencode" => {
-                                        "설치되지 않음 · npm i -g opencode-ai".to_string()
-                                    }
-                                    _ => "설치되지 않음".to_string(),
-                                }
-                            }),
-                    ),
-            );
-        }
-        col = col.child(section_label("봇").px_0());
-        for b in &self.bots {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(PANEL))
-                    .text_sm()
-                    .items_center()
-                    .child(avatar(&vm::bot_look(&b.name), 22.))
-                    .child(
-                        div()
-                            .w(px(120.))
-                            .text_color(rgb(TEXT))
-                            .child(vm::bot_look(&b.name).name),
-                    )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "{}{}",
-                        format::agent_label(&b.agent),
-                        if b.model.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · {}", b.model)
-                        }
-                    ))),
-            );
-        }
-        col =
-            col.child(section_label(format!("실행 중인 인스턴스 {}", snap.instances.len())).px_0());
-        if snap.instances.is_empty() {
-            col = col.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(FAINT))
-                    .child("지금 실행 중인 인스턴스가 없습니다."),
-            );
-        }
-        for (n, i) in snap.instances.iter().enumerate() {
-            let id = i.id.clone();
-            let card = i.card.clone();
-            let title = card
-                .as_ref()
-                .and_then(|c| snap.card_by_path(c))
-                .map(|c| c.title.clone())
-                .unwrap_or_else(|| format!("{} 오케스트레이터", i.project));
-            col =
-                col.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(rgb(PANEL))
-                        .child(dot(instance_color(&i.state)))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(TEXT))
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(div().text_xs().text_color(rgb(FAINT)).child(format!(
-                                    "{} · {} · {} · {}턴",
-                                    i.bot,
-                                    format::agent_label(&i.agent),
-                                    format::status_label(&i.state),
-                                    i.turns
-                                ))),
+                wait(1800).await;
+                let path = dir.join(format!("{name}.png"));
+                // 창 영역만 찍는다(화면 좌표, 포인트).
+                let rect = this
+                    .update_in(cx, |_, window, _| {
+                        let b = window.bounds();
+                        format!(
+                            "{},{},{},{}",
+                            f32::from(b.origin.x) as i32,
+                            f32::from(b.origin.y) as i32,
+                            f32::from(b.size.width) as i32,
+                            f32::from(b.size.height) as i32
                         )
-                        .children(card.map(|c| {
-                            button(("inst-open", n), "열기", Btn::Ghost).on_click(cx.listener(
-                                move |this, _: &ClickEvent, _w, cx| {
-                                    this.nav = Nav::Board;
-                                    this.open_card(c.clone(), cx);
-                                },
-                            ))
-                        }))
-                        .child(button(("inst-stop", n), "멈추기", Btn::Danger).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _w, _cx| {
-                                this.send(Action::StopInstance(id.clone()))
-                            }),
-                        )),
-                );
-        }
-        col.into_any_element()
-    }
-
-    // ---------- 모달 ----------
-
-    fn modal_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let m = self.modal?;
-        let snap = self.snap();
-        let mut dialog = div()
-            .id("dialog")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(px(540.))
-            .p_5()
-            .rounded_lg()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(LINE))
-            .shadow_lg()
-            // 대화상자 안을 눌러도 닫히지 않게 한다.
-            .on_click(|_, _, cx| cx.stop_propagation());
-        match m {
-            Modal::NewProject => {
-                dialog = dialog
-                    .child(div().text_lg().text_color(rgb(TEXT)).child("새 프로젝트"))
-                    .child(self.project_name.clone())
-                    .child(self.repo_row("np-pick", cx))
-                    .child(div().text_xs().text_color(rgb(FAINT)).child(
-                        "레포를 고르면 카드마다 그 레포의 git 워크트리(브랜치 jc/<카드>)를 열어 워커가 거기서 일합니다. Enter로 다음 칸 · Esc로 닫기",
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(div().flex_1())
-                            .child(button("np-cancel", "취소", Btn::Ghost).on_click(
-                                cx.listener(|this, _: &ClickEvent, w, cx| this.close_modal(w, cx)),
-                            ))
-                            .child(
-                                button("np-ok", "만들기", Btn::Primary).on_click(cx.listener(
-                                    |this, _: &ClickEvent, w, cx| this.submit_project(w, cx),
-                                )),
-                            ),
-                    );
-            }
-            Modal::NewCard => {
-                let target = self
-                    .project
-                    .clone()
-                    .or_else(|| snap.projects.first().map(|p| p.slug.clone()))
+                    })
                     .unwrap_or_default();
-                let mut projects = div().flex().flex_row().flex_wrap().gap_1();
-                for (i, p) in snap.projects.iter().enumerate() {
-                    let slug = p.slug.clone();
-                    projects = projects.child(
-                        chip(("nc-proj", i), p.slug.clone(), p.slug == target).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                this.project = Some(slug.clone());
-                                cx.notify();
-                            }),
-                        ),
-                    );
-                }
-                let mut agents = div().flex().flex_row().flex_wrap().gap_1().items_center();
-                agents = agents.child(
-                    chip(
-                        "nc-start",
-                        if self.new_card_start {
-                            "✓ 바로 워커 시작"
-                        } else {
-                            "워커 시작 안 함"
-                        },
-                        self.new_card_start,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                        this.new_card_start = !this.new_card_start;
-                        cx.notify();
-                    })),
-                );
-                if self.new_card_start {
-                    for (i, a) in self.agents.iter().filter(|a| a.installed).enumerate() {
-                        let name = a.name.clone();
-                        let on = self.agent_choice.as_deref() == Some(&a.name);
-                        agents = agents.child(
-                            chip(("nc-agent", i), format::agent_label(&a.name), on).on_click(
-                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                    this.agent_choice =
-                                        if this.agent_choice.as_deref() == Some(&name) {
-                                            None
-                                        } else {
-                                            Some(name.clone())
-                                        };
-                                    cx.notify();
-                                }),
-                            ),
-                        );
+                if cfg!(target_os = "macos") {
+                    let mut cmd = std::process::Command::new("screencapture");
+                    cmd.args(["-x", "-o"]);
+                    if !rect.is_empty() {
+                        cmd.arg(format!("-R{rect}"));
                     }
+                    let _ = cmd.arg(&path).status();
+                } else {
+                    // 리눅스(Xvfb): 화면 전체를 찍는다(ImageMagick).
+                    let _ = std::process::Command::new("import")
+                        .args(["-window", "root"])
+                        .arg(&path)
+                        .status();
                 }
-                dialog = dialog
-                    .child(div().text_lg().text_color(rgb(TEXT)).child("새 카드"))
-                    .child(projects)
-                    .child(self.card_title.clone())
-                    .child(self.card_body.clone())
-                    .child(agents)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(FAINT))
-                            .child("Enter로 다음 칸 · 마지막 칸에서 Enter로 만들기 · Esc로 닫기"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(div().flex_1())
-                            .child(button("nc-cancel", "취소", Btn::Ghost).on_click(
-                                cx.listener(|this, _: &ClickEvent, w, cx| this.close_modal(w, cx)),
-                            ))
-                            .child(button("nc-ok", "만들기", Btn::Primary).on_click(
-                                cx.listener(|this, _: &ClickEvent, w, cx| this.submit_card(w, cx)),
-                            )),
-                    );
+                eprintln!("shot {}", path.display());
             }
-        }
-        Some(
-            div()
-                .id("overlay")
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_start()
-                .justify_center()
-                .pt(px(120.))
-                .bg(rgba(0x0000008c))
-                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_modal(w, cx)))
-                .child(dialog)
-                .into_any_element(),
-        )
-    }
-
-    // ---------- 수집함(바깥 사이클) ----------
-
-    fn intake_row(&self, n: usize, it: &IntakeItem, cx: &mut Context<Self>) -> Div {
-        let color = match it.state.as_str() {
-            "new" => VIOLET,
-            "reply_pending" => AMBER,
-            "carded" => ACCENT,
-            _ => LINE,
-        };
-        let preview: String = it.body.chars().take(320).collect();
-        let source = if it.connector.is_empty() {
-            it.source.clone()
-        } else {
-            it.connector.clone()
-        };
-        let mut row = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_3()
-            .rounded_md()
-            .bg(rgb(PANEL))
-            .border_l_2()
-            .border_color(rgb(color))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .text_xs()
-                    .child(div().text_color(rgb(color)).child(source))
-                    .children(
-                        (!it.from.is_empty())
-                            .then(|| div().text_color(rgb(MUTED)).child(it.from.clone())),
-                    )
-                    .child(div().text_color(rgb(FAINT)).child(it.project.clone()))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_color(rgb(FAINT))
-                            .child(format::ago(now_ms(), it.ts)),
-                    ),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(TEXT))
-                    .child(it.title.clone()),
-            )
-            .children(
-                (!preview.is_empty() && preview != it.title)
-                    .then(|| div().text_xs().text_color(rgb(MUTED)).child(preview)),
-            )
-            .children((!it.url.is_empty()).then(|| {
-                div()
-                    .text_xs()
-                    .text_color(rgb(FAINT))
-                    .truncate()
-                    .child(it.url.clone())
-            }));
-        let id = it.id.clone();
-        let project = it.project.clone();
-        let mut btns = div().flex().flex_row().flex_wrap().gap_2().pt_1();
-        match it.state.as_str() {
-            "new" => {
-                let (i1, p1, t1) = (id.clone(), project.clone(), it.title.clone());
-                let brief = vm::default_brief(&it.body, &it.title);
-                let (i2, p2) = (id.clone(), project.clone());
-                let i3 = id.clone();
-                btns = btns
-                    .child(
-                        button(("ik-card", n), "카드로 만들고 시작", Btn::Primary).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                this.send(Action::TriageToCard {
-                                    id: i1.clone(),
-                                    title: t1.clone(),
-                                    brief: brief.clone(),
-                                    start: true,
-                                    project: p1.clone(),
-                                    agent: this.agent_choice.clone(),
-                                });
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        button(("ik-orch", n), "오케스트레이터에게 맡기기", Btn::Ghost).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                this.send(Action::AskOrchestratorTriage {
-                                    project: p2.clone(),
-                                    id: i2.clone(),
-                                });
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        button(("ik-arch", n), "보관", Btn::Subtle).on_click(cx.listener(
-                            move |this, _: &ClickEvent, _w, cx| {
-                                this.send(Action::Archive(i3.clone()));
-                                cx.notify();
-                            },
-                        )),
-                    );
-            }
-            "reply_pending" => {
-                let can_reply = self
-                    .connectors
-                    .iter()
-                    .any(|c| c.name == it.connector && c.can_reply);
-                let editing = self.reply_target.as_deref() == Some(&it.id);
-                if editing {
-                    row = row.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .pt_1()
-                            .child(self.reply_input.clone())
-                            .child(button(("ik-send", n), "보내기", Btn::Primary).on_click(
-                                cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    let text = this.reply_input.read(cx).text();
-                                    if !text.trim().is_empty() {
-                                        this.send_reply(text, cx);
-                                    }
-                                }),
-                            )),
-                    );
-                } else if can_reply {
-                    let i1 = id.clone();
-                    btns = btns.child(button(("ik-reply", n), "답장 쓰기", Btn::Primary).on_click(
-                        cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.reply_target = Some(i1.clone());
-                            window.focus(&this.reply_input.focus_handle(cx));
-                            cx.notify();
-                        }),
-                    ));
-                }
-                let i2 = id.clone();
-                btns = btns.child(
-                    button(("ik-close", n), "답장 없이 닫기", Btn::Subtle).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _w, cx| {
-                            if this.reply_target.as_deref() == Some(&i2) {
-                                this.reply_target = None;
-                            }
-                            this.send(Action::CloseIntake(i2.clone()));
-                            cx.notify();
-                        },
-                    )),
-                );
-            }
-            _ => {}
-        }
-        if let Some(card) = it.card.clone() {
-            btns = btns.child(button(("ik-open", n), "카드 열기", Btn::Ghost).on_click(
-                cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                    this.nav = Nav::Board;
-                    this.card_tab = CardTab::Thread;
-                    this.open_card(card.clone(), cx);
-                }),
-            ));
-        }
-        row.child(btns)
-    }
-
-    // ---------- 연결(커넥터) ----------
-
-    fn connectors_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let snap = self.snap();
-        let mut col = div()
-            .id("connectors")
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_5()
-            .size_full()
-            .overflow_y_scroll()
-            .child(div().text_sm().text_color(rgb(MUTED)).child(
-                "MCP 서버로 바깥 출처를 연결합니다. 연결마다 주기적으로 새 메시지를 읽어 \
-                 보드의 들어온 일 열에 넣고, 사람이 승인한 답장만 다시 보냅니다. 토큰은 이 컴퓨터의 \
-                 .jadecode/connectors.toml(권한 0600)에만 저장됩니다.",
-            ));
-
-        col = col.child(section_label("연결된 출처"));
-        if self.connectors.is_empty() {
-            col = col.child(
-                div()
-                    .px_3()
-                    .text_sm()
-                    .text_color(rgb(FAINT))
-                    .child("아직 연결이 없습니다."),
-            );
-        }
-        for (n, c) in self.connectors.iter().enumerate() {
-            let (scol, stext) = match &c.status {
-                Some((true, s)) => (GREEN, s.clone()),
-                Some((false, s)) => (RED, s.clone()),
-                None => (FAINT, "아직 동기화하지 않음".to_string()),
-            };
-            let (n1, n2, n3) = (c.name.clone(), c.name.clone(), c.name.clone());
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(PANEL))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(dot(if c.enabled { scol } else { FAINT }))
-                            .child(div().text_sm().text_color(rgb(TEXT)).child(c.name.clone()))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                "{} · {}{}{}",
-                                c.preset,
-                                c.project,
-                                if c.can_reply { " · 답장 가능" } else { "" },
-                                if c.enabled { "" } else { " · 꺼짐" }
-                            )))
-                            .child(div().flex_1())
-                            .child(button(("cn-sync", n), "동기화", Btn::Ghost).on_click(
-                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                    this.send(Action::SyncConnectors(Some(n1.clone())));
-                                    this.send(Action::LoadConnectors);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(button(("cn-test", n), "시험", Btn::Subtle).on_click(
-                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                    this.send(Action::TestConnector(n2.clone()));
-                                    this.send(Action::LoadConnectors);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(button(("cn-del", n), "삭제", Btn::Danger).on_click(
-                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                    this.send(Action::RemoveConnector(n3.clone()));
-                                    this.send(Action::LoadConnectors);
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(div().text_xs().text_color(rgb(scol)).child(stext)),
-            );
-        }
-
-        // Slack 추가 양식
-        let target = self
-            .conn_project
-            .clone()
-            .or_else(|| self.current_or_first_project())
-            .unwrap_or_default();
-        let mut projects = div().flex().flex_row().flex_wrap().gap_1().items_center();
-        projects = projects.child(div().text_xs().text_color(rgb(MUTED)).child("프로젝트"));
-        for (i, p) in snap.projects.iter().enumerate() {
-            let slug = p.slug.clone();
-            projects = projects.child(
-                chip(("cn-proj", i), p.slug.clone(), p.slug == target).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _w, cx| {
-                        this.conn_project = Some(slug.clone());
-                        cx.notify();
-                    },
-                )),
-            );
-        }
-        col = col.child(section_label("Slack 채널 연결")).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded_md()
-                .bg(rgb(PANEL))
-                .child(div().text_xs().text_color(rgb(MUTED)).child(
-                    "Slack 앱을 만들고 봇 권한 channels:history, chat:write, users:read를 준 뒤 \
-                     채널에 봇을 초대하세요. Node.js(npx)가 설치되어 있어야 합니다.",
-                ))
-                .child(projects)
-                .child(self.conn_token.clone())
-                .child(self.conn_team.clone())
-                .child(self.conn_channel.clone())
-                .child(
-                    div().flex().flex_row().child(
-                        button("cn-save", "저장하고 연결", Btn::Primary).on_click(
-                            cx.listener(|this, _: &ClickEvent, _w, cx| this.save_slack(cx)),
-                        ),
-                    ),
-                ),
-        );
-        col = col.child(section_label("다른 MCP 서버")).child(
-            div().px_3().text_xs().text_color(rgb(MUTED)).child(
-                "이메일·Linear·Notion 같은 다른 출처는 .jadecode/connectors.toml에 \
-                     preset = \"custom\"으로 command·args·fetch(도구 이름과 필드 경로)를 적으면 \
-                     같은 방식으로 수집됩니다. 형식은 docs/implementation.md에 있습니다.",
-            ),
-        );
-        col.into_any_element()
-    }
-
-    fn toast_view(&self) -> Option<AnyElement> {
-        let (msg, err, _) = self.toast.clone()?;
-        Some(
-            div()
-                .absolute()
-                .bottom(px(16.))
-                .right(px(16.))
-                .max_w(px(520.))
-                .px_4()
-                .py_2()
-                .rounded_md()
-                .bg(rgb(if err { 0x3a1f22 } else { RAISED }))
-                .border_1()
-                .border_color(rgb(if err { RED } else { LINE }))
-                .text_sm()
-                .text_color(rgb(if err { 0xffd6d3 } else { TEXT }))
-                .shadow_lg()
-                .child(msg)
-                .into_any_element(),
-        )
+            let _ = this.update(cx, |_, cx| cx.quit());
+        })
+        .detach();
     }
 }
 
@@ -4639,27 +2601,37 @@ impl Render for Workspace {
             window.set_window_title(&title);
             self.last_title = title;
         }
-        // 스레드가 길어지면 맨 아래로.
+        // 대화가 길어지면 맨 아래로.
         if let Some(card) = &self.selected_card {
-            let topic = vm::card_topic(card);
-            let len = self.histories.get(&topic).map(|h| h.len()).unwrap_or(0)
-                + self
-                    .snap()
-                    .recent
-                    .iter()
-                    .filter(|e| e.topic == topic)
-                    .count();
+            let len = self.card_events(card).len();
             if len != self.last_thread_len {
                 self.last_thread_len = len;
                 self.thread_scroll.scroll_to_bottom();
             }
         }
+        if self.nav == Nav::Orchestrator {
+            if let Some(p) = self.project.clone() {
+                let len = self.orch_events(&p).len();
+                if len != self.last_orch_len {
+                    self.last_orch_len = len;
+                    self.orch_scroll.scroll_to_bottom();
+                }
+            }
+        }
 
-        let page = match self.nav {
-            Nav::Board => self.board_page(cx),
-            Nav::Settings => self.settings_page(cx),
+        let snap = self.snap();
+        let page = if snap.projects.is_empty() && snap.cards.is_empty() && self.nav != Nav::Settings
+        {
+            self.welcome(window, cx)
+        } else {
+            match self.nav {
+                Nav::Orchestrator => self.orchestrator_page(window, cx),
+                Nav::Inbox => self.inbox_page(cx),
+                Nav::Board => self.board_page(cx),
+                Nav::Settings => self.settings_page(cx),
+            }
         };
-        let modal = self.modal_view(cx);
+        let modal = self.modal_view(window, cx);
         let toast = self.toast_view();
         div()
             .key_context("Workspace")
@@ -4672,6 +2644,20 @@ impl Render for Workspace {
                     this.open_modal(Modal::NewProject, w, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &QuickAsk, w, cx| {
+                if this.modal == Some(Modal::QuickAsk) {
+                    this.close_modal(w, cx)
+                } else {
+                    this.open_modal(Modal::QuickAsk, w, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Palette, w, cx| {
+                if this.modal == Some(Modal::Palette) {
+                    this.close_modal(w, cx)
+                } else {
+                    this.open_modal(Modal::Palette, w, cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &CloseModal, w, cx| {
                 if this.modal.is_some() {
                     this.close_modal(w, cx)
@@ -4680,12 +2666,12 @@ impl Render for Workspace {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &GoSettings, _w, cx| {
-                this.nav = Nav::Settings;
-                this.send(Action::LoadConnectors);
-                this.send(Action::LoadAgents);
-                cx.notify();
-            }))
+            .on_action(cx.listener(|this, _: &GoSettings, w, cx| this.go(Nav::Settings, w, cx)))
+            .on_action(
+                cx.listener(|this, _: &GoOrchestrator, w, cx| this.go(Nav::Orchestrator, w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &GoInbox, w, cx| this.go(Nav::Inbox, w, cx)))
+            .on_action(cx.listener(|this, _: &GoBoard, w, cx| this.go(Nav::Board, w, cx)))
             .on_action(cx.listener(|this, _: &CheckUpdate, _w, cx| {
                 this.send(Action::CheckUpdate(true));
                 this.toast("업데이트를 확인하는 중…", false);
@@ -4702,31 +2688,24 @@ impl Render for Workspace {
                 );
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &GoOrchestrator, w, cx| {
-                this.open_orchestrator(w, cx);
-            }))
-            .on_action(cx.listener(|this, _: &GoBoard, _w, cx| {
-                this.nav = Nav::Board;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleWaiting, _w, cx| {
+            .on_action(cx.listener(|this, _: &ToggleWaiting, w, cx| {
                 this.only_waiting = !this.only_waiting;
-                this.nav = Nav::Board;
-                cx.notify();
+                this.go(Nav::Board, w, cx);
             }))
             .on_action(cx.listener(|this, _: &Refresh, _w, cx| {
                 this.send(Action::LoadAgents);
+                this.send(Action::LoadIntake);
                 if let Some(c) = this.selected_card.clone() {
                     this.open_card(c, cx);
                 }
                 if let Some(p) = this.project.clone() {
-                    this.set_project(Some(p), cx);
+                    this.load_orchestrator(&p);
                 }
                 this.toast("새로 고쳤습니다", false);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusComposer, w, cx| {
-                if this.side == Side::Orchestrator {
+                if this.nav == Nav::Orchestrator {
                     w.focus(&this.orch_input.focus_handle(cx));
                 } else if this.selected_card.is_some() {
                     this.card_tab = CardTab::Thread;
@@ -4740,6 +2719,7 @@ impl Render for Workspace {
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
+            .text_size(px(FS_BODY))
             .font_family(".SystemUIFont")
             .child(self.sidebar(cx))
             .child(
@@ -4753,19 +2733,5 @@ impl Render for Workspace {
             )
             .children(modal)
             .children(toast)
-    }
-}
-
-/// 테스트: 화면 없이도 색 규칙이 지켜지는지 확인한다.
-#[cfg(test)]
-mod tests {
-    use super::theme::*;
-
-    #[test]
-    fn status_colors() {
-        assert_eq!(status_color("working"), ACCENT);
-        assert_eq!(status_color("blocked"), RED);
-        assert_eq!(status_color("done"), GREEN);
-        assert_eq!(tone_color("warn"), AMBER);
     }
 }
