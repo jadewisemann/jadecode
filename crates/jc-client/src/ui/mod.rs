@@ -2486,6 +2486,10 @@ impl Workspace {
                         match i {
                             0 => {
                                 this.close_side();
+                                // 데모에서 오케스트레이터와 대화가 있는 프로젝트를 보여 준다.
+                                if this.snap().projects.iter().any(|p| p.slug == "webapp") {
+                                    this.set_project(Some("webapp".into()), cx);
+                                }
                                 this.go(Nav::Orchestrator, window, cx);
                             }
                             1 => {
@@ -2538,7 +2542,7 @@ impl Workspace {
                             13 => this.open_modal(Modal::NewProject, window, cx),
                             _ => {
                                 this.go(Nav::Orchestrator, window, cx);
-                                window.resize(size(px(980.), px(640.)));
+                                window.resize(size(px(860.), px(640.)));
                             }
                         }
                         cx.notify();
@@ -2618,7 +2622,7 @@ impl Render for Workspace {
         let snap = self.snap();
         let page = if snap.projects.is_empty() && snap.cards.is_empty() && self.nav != Nav::Settings
         {
-            self.welcome(cx)
+            self.welcome(window, cx)
         } else {
             match self.nav {
                 Nav::Orchestrator => self.orchestrator_page(window, cx),

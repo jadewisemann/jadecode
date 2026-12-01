@@ -377,7 +377,7 @@ impl Workspace {
     ) -> AnyElement {
         let mut body = col_body(true);
         if incoming {
-            body = body.child(div().flex_none().child(self.memo_input.clone()));
+            body = body.child(div().flex_none().w_full().child(self.memo_input.clone()));
         }
         if items.is_empty() {
             body = body.child(
@@ -499,7 +499,7 @@ impl Workspace {
                 t = t.child(div().flex().flex_row().child(pill("회신 대기", Tone::Wait)));
             }
             body = body.child(parts::rise_in(
-                div().child(t),
+                div().w_full().child(t),
                 ElementId::Name(format!("ik-in-{}", it.id).into()),
             ));
         }
@@ -535,7 +535,7 @@ impl Workspace {
                     "회신 대기"
                 },
                 items.len(),
-                Some("바깥"),
+                None,
             ))
             .child(body)
             .into_any_element()
@@ -1382,7 +1382,9 @@ impl Workspace {
 
     // ---------- 첫 실행 ----------
 
-    pub(super) fn welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn welcome(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // 사이드바를 뺀 폭이 두 칸을 나란히 두기에 좁으면 위아래로 쌓는다.
+        let narrow = window.viewport_size().width < px(1260.);
         let claude = self.agents.iter().find(|a| a.name == "claude");
         let any_agent = self.agents.iter().any(|a| a.installed);
         let step = |n: &str, color: u32, title: &str, sub: &str| {
@@ -1441,7 +1443,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(400.))
+            .w(px(if narrow { 520. } else { 400. }))
             .gap(px(22.))
             .child(
                 div()
@@ -1532,6 +1534,24 @@ impl Workspace {
                         this.submit_project(window, cx)
                     })),
             );
+        if narrow {
+            return div()
+                .id("welcome-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(36.))
+                        .py(px(56.))
+                        .px(px(32.))
+                        .child(parts::rise_in(left, "welcome-left"))
+                        .child(parts::rise_in(right, "welcome-right")),
+                )
+                .into_any_element();
+        }
         div()
             .flex()
             .flex_row()

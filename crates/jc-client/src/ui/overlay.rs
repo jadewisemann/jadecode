@@ -497,7 +497,7 @@ impl Workspace {
         Some(
             div()
                 .absolute()
-                .bottom(px(26.))
+                .top(px(64.))
                 .left_0()
                 .right_0()
                 .flex()

@@ -468,12 +468,11 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
                 Bubble::System,
                 String::new(),
                 format!(
-                    "{}{}에서 새 일이 들어왔습니다 · {}",
-                    src,
-                    if from.is_empty() {
-                        String::new()
+                    "새 일이 들어왔습니다 · {} · {}",
+                    if from.is_empty() || from == "나" {
+                        src
                     } else {
-                        format!(" · {from}")
+                        format!("{src} {from}")
                     },
                     txt("title")
                 ),

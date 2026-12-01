@@ -440,17 +440,21 @@ impl Workspace {
                         .child(pill(kind_label, Tone::Wait))
                         .child(
                             div()
+                                .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_color(rgb(TEXT))
-                                .font_weight(W_MEDIUM)
-                                .child(card_title),
+                                .child(format!("{who} · {project}")),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .child(format!("· {who} · {project} · {waited}")),
-                        ),
+                        .child(div().flex_none().child(waited)),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(FS_BODY))
+                        .text_color(rgb(TEXT))
+                        .font_weight(W_SEMI)
+                        .child(card_title),
                 );
             match it {
                 InboxItem::Permission(_) => {
