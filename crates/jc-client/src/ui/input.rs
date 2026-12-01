@@ -94,6 +94,8 @@ pub enum InputEvent {
     Submitted(String),
     Cancelled,
     Changed,
+    /// 한 줄 칸에서 위(-1)·아래(+1) 화살표(목록 고르기에 쓴다).
+    Nav(i32),
 }
 
 pub struct TextInput {
@@ -114,6 +116,8 @@ pub struct TextInput {
     is_selecting: bool,
     /// Enter를 눌러도 비우지 않는다(검색칸 등).
     keep_on_submit: bool,
+    /// 테두리·배경 없이 글만 그린다(감싸는 쪽이 칸을 그린다).
+    bare: bool,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -134,7 +138,18 @@ impl TextInput {
             secret: false,
             is_selecting: false,
             keep_on_submit: false,
+            bare: false,
         }
+    }
+
+    /// 테두리·배경 없이 글만 그린다. 글자 크기는 감싸는 요소를 따른다.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty()
     }
 
     /// 여러 줄 칸으로 만든다. 높이는 `max_lines`줄까지 자란다.
@@ -299,12 +314,20 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.multiline.is_none() {
+            cx.emit(InputEvent::Nav(-1));
+            return;
+        }
         if let Some(ix) = self.vertical_target(-1) {
             self.move_to(ix, cx);
         }
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.multiline.is_none() {
+            cx.emit(InputEvent::Nav(1));
+            return;
+        }
         if let Some(ix) = self.vertical_target(1) {
             self.move_to(ix, cx);
         }
@@ -1079,13 +1102,27 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(rgb(theme::INPUT))
-            .border_1()
-            .border_color(rgb(if focused { theme::ACCENT } else { theme::LINE }))
-            .text_sm()
+            .when(!self.bare, |d| {
+                d.px_3()
+                    .py_2()
+                    .rounded(px(10.))
+                    .bg(rgb(theme::INPUT))
+                    .border_1()
+                    .border_color(if focused {
+                        rgba(theme::alpha(theme::ACCENT, 0.6))
+                    } else {
+                        rgba(theme::alpha(theme::LINE2, 1.0))
+                    })
+                    .when(focused, |d| {
+                        d.shadow(vec![gpui::BoxShadow {
+                            color: gpui::Hsla::from(rgba(theme::alpha(theme::ACCENT, 0.14))),
+                            offset: point(px(0.), px(0.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(3.),
+                        }])
+                    })
+                    .text_sm()
+            })
             .text_color(rgb(theme::TEXT))
             .overflow_hidden()
             .child(TextElement { input: cx.entity() })

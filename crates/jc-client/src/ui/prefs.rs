@@ -24,19 +24,98 @@ fn load() -> serde_json::Value {
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-/// 리뷰어·리서처 같은 추가 봇을 쓰는가(기본 꺼짐).
-pub fn load_extra_bots() -> bool {
-    load()["extra_bots"].as_bool().unwrap_or(false)
-}
-
-pub fn save_extra_bots(on: bool) {
+fn save_key(key: &str, value: serde_json::Value) {
     let mut v = load();
-    v["extra_bots"] = serde_json::Value::Bool(on);
+    v[key] = value;
     let p = path();
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Err(e) = std::fs::write(&p, v.to_string()) {
         eprintln!("prefs 저장 실패: {e}");
+    }
+}
+
+pub fn get_bool(key: &str, default: bool) -> bool {
+    load()[key].as_bool().unwrap_or(default)
+}
+
+pub fn set_bool(key: &str, on: bool) {
+    save_key(key, serde_json::Value::Bool(on));
+}
+
+pub fn get_str(key: &str) -> Option<String> {
+    load()[key].as_str().map(String::from)
+}
+
+pub fn set_str(key: &str, value: &str) {
+    save_key(key, serde_json::Value::String(value.to_string()));
+}
+
+/// 리뷰어·리서처 같은 추가 봇을 쓰는가(기본 꺼짐).
+pub fn load_extra_bots() -> bool {
+    get_bool("extra_bots", false)
+}
+
+pub fn save_extra_bots(on: bool) {
+    set_bool("extra_bots", on);
+}
+
+/// 앱을 열면 먼저 볼 화면.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartScreen {
+    Orchestrator,
+    Inbox,
+    Board,
+    /// 닫기 전에 보던 화면.
+    Last,
+}
+
+impl StartScreen {
+    pub fn key(self) -> &'static str {
+        match self {
+            StartScreen::Orchestrator => "orchestrator",
+            StartScreen::Inbox => "inbox",
+            StartScreen::Board => "board",
+            StartScreen::Last => "last",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Some(match s {
+            "orchestrator" => StartScreen::Orchestrator,
+            "inbox" => StartScreen::Inbox,
+            "board" => StartScreen::Board,
+            "last" => StartScreen::Last,
+            _ => return None,
+        })
+    }
+}
+
+pub fn load_start_screen() -> StartScreen {
+    get_str("start_screen")
+        .and_then(|s| StartScreen::from_key(&s))
+        .unwrap_or(StartScreen::Orchestrator)
+}
+
+pub fn save_start_screen(s: StartScreen) {
+    set_str("start_screen", s.key());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StartScreen;
+
+    #[test]
+    fn start_screen_keys_round_trip() {
+        for s in [
+            StartScreen::Orchestrator,
+            StartScreen::Inbox,
+            StartScreen::Board,
+            StartScreen::Last,
+        ] {
+            assert_eq!(StartScreen::from_key(s.key()), Some(s));
+        }
+        assert_eq!(StartScreen::from_key("nope"), None);
     }
 }

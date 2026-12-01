@@ -47,6 +47,19 @@ git(src, "commit", "-qm", "init")
 rpc("project.add", {"name": "webapp", "repo_path": src})
 rpc("project.add", {"name": "docs-site"})
 
+# 오케스트레이터 대화: 들어온 일 → 사람의 부탁 → 오케스트레이터의 답과 행동.
+orch = {"actor": {"instance": "o-01kp3", "role": "orchestrator"}, "bot": "orchestrator"}
+rpc("intake.add", {"project": "webapp", "title": "결제 페이지에서 쿠폰이 두 번 적용돼요",
+                   "body": "모바일 결제 페이지에서 쿠폰을 한 번 눌렀는데 할인이 두 번 들어갔다는 문의입니다.",
+                   "source": "slack", "from": "김하늘"})
+for kind, body in [
+    ("instance.started", {"agent": "claude", "role": "orchestrator", **orch}),
+    ("msg.human", {"text": "사파리 로그인 문의랑 결제 영수증 문구 건, 카드로 만들어서 진행해 줘."}),
+    ("instance.output", {"text": "확인했습니다. Safari 로그인 문제는 재현 경로가 분명해서 바로 카드로 만들고 워커를 붙이겠습니다. 결제 영수증 문구는 구체화 단계에 두겠습니다.", **orch}),
+    ("instance.tool_use", {"tool": "mcp__jadecode__card_add", "input": {"title": "Safari 로그인 버튼이 눌리지 않음"}, **orch}),
+]:
+    rpc("events.append", {"topic": "project/webapp", "kind": kind, "body": body})
+
 cards = [
     ("webapp", "Safari 로그인 버튼이 눌리지 않음", "working", 1),
     ("webapp", "결제 영수증 메일 문구 다듬기", "idle", 0),
@@ -105,6 +118,16 @@ if first:
         ("msg.ask", {"text": "Safari 15도 지원 대상인가요? 지원한다면 폴리필을 넣어야 합니다.", **me}),
     ]:
         rpc("events.append", {"topic": topic, "kind": kind, "body": body})
+
+if first:
+    for kind, body in [
+        ("instance.tool_use", {"tool": "mcp__jadecode__instance_start", "input": {"card": first, "bot": "worker"}, **orch}),
+        ("instance.output", {"text": "Safari 로그인 카드에 워커를 붙였습니다. 결제 영수증 문구와 다크 모드 대비는 구체화 단계에 두었고, 지금 일하는 카드가 끝나면 이어서 붙이겠습니다.\n\n- 진행 중: Safari 로그인 버튼\n- 막힘: API rate limit 429 (스테이징 키 만료)", **orch}),
+        ("instance.turn_end", {"turn": 1, "usage": {"input": 9120, "output": 612, "cost_usd": 0.031}, **orch}),
+        ("msg.human", {"text": "다크 모드 대비도 이번 주 안에 챙겨줘. 급하진 않아."}),
+        ("instance.output", {"text": "알겠습니다. 기준은 WCAG AA(본문 4.5:1)로 잡고, 이번 주 목요일까지 끝내도록 순서를 잡겠습니다.", **orch}),
+    ]:
+        rpc("events.append", {"topic": "project/webapp", "kind": kind, "body": body})
 
 # 다른 카드에도 짧은 대화를 남겨 목록 미리보기가 보이게 한다.
 def card_topic(rel):

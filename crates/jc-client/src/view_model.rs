@@ -182,6 +182,54 @@ pub fn inbox(s: &BoardSnapshot) -> Vec<InboxItem> {
     v
 }
 
+/// 질문에 딸린 고를 답(없으면 빈 목록).
+pub fn ask_options(e: &EventRow) -> Vec<String> {
+    e.body["options"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .or_else(|| v["label"].as_str().map(String::from))
+                })
+                .filter(|s| !s.trim().is_empty())
+                .take(4)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 확인 요청에 답을 보낼 곳.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerTo {
+    /// 카드의 봇(인스턴스가 떠 있으면 그 id).
+    Card {
+        card: String,
+        instance: Option<String>,
+    },
+    /// 프로젝트 오케스트레이터.
+    Orchestrator { project: String },
+}
+
+/// 질문 이벤트의 답을 받을 곳.
+pub fn answer_target(e: &EventRow, live: &[crate::board::Instance]) -> Option<AnswerTo> {
+    let inst = speaker_of(e).filter(|i| live.iter().any(|x| &x.id == i));
+    if let Some(card) = card_of_topic(&e.topic) {
+        return Some(AnswerTo::Card {
+            card,
+            instance: inst,
+        });
+    }
+    let seg: Vec<&str> = e.topic.split('/').collect();
+    match seg.as_slice() {
+        ["project", p, ..] => Some(AnswerTo::Orchestrator {
+            project: p.to_string(),
+        }),
+        _ => None,
+    }
+}
+
 /// 주제의 카드 경로(`project/p/card/c/...` → `work/p/c`). 카드 주제가 아니면 `None`.
 pub fn card_of_topic(topic: &str) -> Option<String> {
     let seg: Vec<&str> = topic.split('/').collect();
@@ -211,7 +259,43 @@ pub fn is_thread_event(kind: &str) -> bool {
                 | "permission.resolved"
                 | "instance.file_written"
                 | "card.from_intake"
+                | "card.added"
+                | "intake.received"
+                | "intake.triaged"
         )
+}
+
+/// 여러 주제를 정확히 맞춰 모은 스레드(오케스트레이터 대화: 프로젝트 주제 + 들어온 일 주제).
+pub fn thread_topics(
+    history: &[EventRow],
+    recent: &[EventRow],
+    topics: &[String],
+) -> Vec<EventRow> {
+    let hit = |e: &EventRow| topics.iter().any(|t| t == &e.topic) && is_thread_event(&e.kind);
+    let auto = |e: &EventRow| e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true);
+    let last = history.iter().map(|e| e.seq).max().unwrap_or(0);
+    let mut out: Vec<EventRow> = history
+        .iter()
+        .filter(|e| hit(e) && !auto(e))
+        .cloned()
+        .collect();
+    out.extend(
+        recent
+            .iter()
+            .filter(|e| e.seq > last && hit(e) && !auto(e))
+            .cloned(),
+    );
+    out.sort_by_key(|e| e.seq);
+    out.dedup_by_key(|e| e.seq);
+    out
+}
+
+/// 오케스트레이터 대화가 읽는 주제들.
+pub fn orchestrator_topics(project: &str) -> Vec<String> {
+    vec![
+        format!("project/{project}"),
+        format!("project/{project}/intake"),
+    ]
 }
 
 /// 이력(서버에서 받은 것) + 그 뒤 실시간 이벤트를 합친 스레드.
@@ -361,11 +445,50 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             Bubble::System,
             String::new(),
             format!(
-                "{} 시작 · {}",
-                b["bot"].as_str().unwrap_or("봇"),
+                "{}가 들어왔습니다 · {}",
+                bot_look(b["bot"].as_str().unwrap_or("")).name,
                 crate::format::agent_label(b["agent"].as_str().unwrap_or("claude"))
             ),
             "info",
+        ),
+        "card.added" => (
+            Bubble::System,
+            String::new(),
+            format!("카드를 만들었습니다 · {}", txt("title")),
+            "info",
+        ),
+        "intake.received" => {
+            let src = if txt("connector").is_empty() {
+                txt("source")
+            } else {
+                txt("connector")
+            };
+            let from = txt("from");
+            (
+                Bubble::System,
+                String::new(),
+                format!(
+                    "{}{}에서 새 일이 들어왔습니다 · {}",
+                    src,
+                    if from.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {from}")
+                    },
+                    txt("title")
+                ),
+                "info",
+            )
+        }
+        "intake.triaged" => (
+            Bubble::System,
+            String::new(),
+            match b["decision"].as_str() {
+                Some("card") => "들어온 일을 카드로 만들었습니다".to_string(),
+                Some("archive") => "들어온 일을 보관했습니다".to_string(),
+                _ => "들어온 일을 분류했습니다".to_string(),
+            },
+            "muted",
         ),
         "instance.exited" => (
             Bubble::System,
@@ -897,6 +1020,80 @@ pub enum ChatEntry {
     },
     /// 턴 끝(토큰·비용).
     TurnEnd { text: String, tone: &'static str },
+    /// 봇이 한 일(카드 만들기·봇 붙이기·단계 넘기기). 누르면 그 카드를 연다.
+    Action(ChatAction),
+}
+
+/// 대화 속 행동 카드.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatAction {
+    pub seq: u64,
+    /// "카드를 만들었습니다"처럼 한 일.
+    pub verb: String,
+    /// 카드 제목(모르면 빈칸: 화면이 카드 경로로 찾는다).
+    pub title: String,
+    /// 카드 경로(`work/p/c`).
+    pub card: Option<String>,
+    /// 아이콘 종류: card · bot · stage · intake.
+    pub icon: &'static str,
+}
+
+/// 이벤트가 행동 카드로 보일 것이면 그 모양.
+pub fn action_of(e: &EventRow) -> Option<ChatAction> {
+    let b = &e.body;
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    match e.kind.as_str() {
+        "card.added" => Some(ChatAction {
+            seq: e.seq,
+            verb: "카드를 만들었습니다".into(),
+            title: s(&b["title"]),
+            card: b["card"].as_str().map(String::from),
+            icon: "card",
+        }),
+        "instance.tool_use" => {
+            let tool = b["tool"].as_str().unwrap_or("");
+            let name = tool
+                .strip_prefix("mcp__jadecode__")
+                .or_else(|| tool.strip_prefix("jadecode_"))
+                .unwrap_or(tool);
+            let input = &b["input"];
+            let card = input["card"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map(String::from);
+            match name {
+                "instance_start" => Some(ChatAction {
+                    seq: e.seq,
+                    verb: format!(
+                        "{}를 붙였습니다",
+                        bot_look(input["bot"].as_str().unwrap_or("worker")).name
+                    ),
+                    title: String::new(),
+                    card,
+                    icon: "bot",
+                }),
+                "card_advance" => Some(ChatAction {
+                    seq: e.seq,
+                    verb: "다음 단계로 넘겼습니다".into(),
+                    title: String::new(),
+                    card,
+                    icon: "stage",
+                }),
+                "intake_triage" => Some(ChatAction {
+                    seq: e.seq,
+                    verb: match input["decision"].as_str() {
+                        Some("archive") => "들어온 일을 보관했습니다".into(),
+                        _ => "들어온 일을 카드로 옮겼습니다".into(),
+                    },
+                    title: s(&input["title"]),
+                    card: None,
+                    icon: "intake",
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// 채팅 한 칸.
@@ -918,6 +1115,8 @@ pub enum ChatRow {
         text: String,
         tone: &'static str,
     },
+    /// 말한 봇 없이 일어난 행동(사람이 만든 카드 등).
+    Action(ChatAction),
 }
 
 /// 스레드 이벤트를 채팅 칸으로 묶는다. 같은 봇이 이어 말하면 한 묶음이 된다.
@@ -927,6 +1126,34 @@ pub fn chat_rows(
 ) -> Vec<ChatRow> {
     let mut out: Vec<ChatRow> = vec![];
     for e in events {
+        // 행동 카드: 말한 봇의 묶음에 붙이고, 말한 봇이 없으면 바로 앞 봇 묶음에 붙인다.
+        if let Some(act) = action_of(e) {
+            let who = speaker_of(e);
+            if let Some(ChatRow::Bot {
+                instance,
+                entries,
+                ts,
+                ..
+            }) = out.last_mut()
+            {
+                // 말한 봇이 없는 행동은 바로 앞(5분 안) 봇 말에만 붙인다.
+                let near = e.ts.saturating_sub(*ts) < 5 * 60 * 1000;
+                if who.as_ref().map_or(near, |w| w == instance) {
+                    entries.push(ChatEntry::Action(act));
+                    continue;
+                }
+            }
+            match who {
+                Some(inst) => out.push(ChatRow::Bot {
+                    bot: bot_of(e, map),
+                    instance: inst,
+                    ts: e.ts,
+                    entries: vec![ChatEntry::Action(act)],
+                }),
+                None => out.push(ChatRow::Action(act)),
+            }
+            continue;
+        }
         let it = thread_item(e);
         if it.bubble == Bubble::Human {
             out.push(ChatRow::Human {
@@ -1548,6 +1775,99 @@ mod tests {
         assert!(matches!(entries[3], ChatEntry::TurnEnd { .. }));
         assert!(matches!(entries[4], ChatEntry::Notice { .. }));
         assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn orchestrator_actions_become_cards() {
+        use serde_json::json;
+        let mut evs = vec![
+            row(
+                1,
+                "intake.received",
+                json!({"id":"i1","source":"slack","connector":"slack-c1","from":"하늘","title":"쿠폰이 두 번 적용돼요"}),
+            ),
+            row(
+                2,
+                "instance.output",
+                json!({"instance":"o-01","text":"카드로 만들겠습니다"}),
+            ),
+            row(
+                3,
+                "card.added",
+                json!({"card":"work/p/coupon","title":"쿠폰 중복 적용"}),
+            ),
+            row(
+                4,
+                "instance.tool_use",
+                json!({"instance":"o-01","tool":"mcp__jadecode__instance_start","input":{"card":"work/p/coupon"}}),
+            ),
+        ];
+        for e in &mut evs {
+            e.topic = "project/p".into();
+        }
+        evs[0].topic = "project/p/intake".into();
+        let topics = orchestrator_topics("p");
+        let feed = thread_topics(&evs, &[], &topics);
+        assert_eq!(feed.len(), 4);
+        let rows = chat_rows(&feed, &bot_map(&feed, &[]));
+        let ChatRow::System { text, .. } = &rows[0] else {
+            panic!("{rows:?}")
+        };
+        assert!(text.contains("slack-c1") && text.contains("쿠폰"), "{text}");
+        let ChatRow::Bot { bot, entries, .. } = &rows[1] else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(bot, "orchestrator");
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        let ChatEntry::Action(a) = &entries[1] else {
+            panic!("{entries:?}")
+        };
+        assert_eq!(a.title, "쿠폰 중복 적용");
+        assert_eq!(a.card.as_deref(), Some("work/p/coupon"));
+        let ChatEntry::Action(b) = &entries[2] else {
+            panic!("{entries:?}")
+        };
+        assert_eq!(b.verb, "워커를 붙였습니다");
+        // 다른 프로젝트의 주제는 섞이지 않는다.
+        let other = thread_topics(&evs, &[], &orchestrator_topics("q"));
+        assert!(other.is_empty());
+    }
+
+    #[test]
+    fn answers_go_to_the_asker() {
+        use serde_json::json;
+        let mut e = row(
+            1,
+            "msg.ask",
+            json!({"question":"Safari 15도?","options":["지원함","지원 안 함"],"actor":{"instance":"w-9"}}),
+        );
+        assert_eq!(ask_options(&e), vec!["지원함", "지원 안 함"]);
+        assert_eq!(
+            answer_target(&e, &[]),
+            Some(AnswerTo::Card {
+                card: "work/p/c".into(),
+                instance: None
+            })
+        );
+        e.topic = "project/p".into();
+        assert_eq!(
+            answer_target(&e, &[]),
+            Some(AnswerTo::Orchestrator {
+                project: "p".into()
+            })
+        );
+    }
+
+    #[test]
+    fn lone_card_added_stands_alone() {
+        use serde_json::json;
+        let evs = vec![row(
+            1,
+            "card.added",
+            json!({"card":"work/p/x","title":"직접 만든 카드"}),
+        )];
+        let rows = chat_rows(&evs, &Default::default());
+        assert!(matches!(&rows[0], ChatRow::Action(a) if a.title == "직접 만든 카드"));
     }
 
     #[test]
