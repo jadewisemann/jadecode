@@ -449,9 +449,8 @@ impl Workspace {
                 )
                 .child(
                     div()
-                        .w_full()
-                        .min_w(px(0.))
-                        .truncate()
+                        .line_clamp(2)
+                        .line_height(px(20.))
                         .text_size(px(FS_BODY))
                         .text_color(rgb(TEXT))
                         .font_weight(W_SEMI)
