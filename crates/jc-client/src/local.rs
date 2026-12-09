@@ -251,5 +251,40 @@ fn login_shell_path() -> Option<String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
+    let _ = child.wait();
     None
+}
+
+/// 자식을 띄우고 끝나면 거둔다(`open`·`xdg-open`이 좀비로 남지 않게). 돌려주는 값은 pid.
+pub fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<u32> {
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    std::thread::Builder::new()
+        .name("jadecode-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })?;
+    Ok(pid)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_child_is_reaped() {
+        let pid = spawn_detached(std::process::Command::new("true")).unwrap();
+        let stat = format!("/proc/{pid}/stat");
+        // 거두면 /proc 항목이 사라진다(좀비면 상태가 Z로 남는다).
+        for _ in 0..200 {
+            if !Path::new(&stat).exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "자식이 거둬지지 않았다: {}",
+            std::fs::read_to_string(&stat).unwrap_or_default()
+        );
+    }
 }

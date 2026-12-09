@@ -548,7 +548,9 @@ fn open_path(target: &str) {
     } else {
         "xdg-open"
     };
-    let _ = std::process::Command::new(cmd).arg(target).spawn();
+    let mut c = std::process::Command::new(cmd);
+    c.arg(target);
+    let _ = crate::local::spawn_detached(c);
 }
 
 /// 문제 보고 주소. 판·운영체제를 미리 채운다(개인 정보는 넣지 않는다).
@@ -899,9 +901,12 @@ fn run_action(
                 if terminal {
                     c.args(["-a", "Terminal"]);
                 }
-                c.arg(&dir).spawn()
+                c.arg(&dir);
+                crate::local::spawn_detached(c)
             } else {
-                std::process::Command::new("xdg-open").arg(&dir).spawn()
+                let mut c = std::process::Command::new("xdg-open");
+                c.arg(&dir);
+                crate::local::spawn_detached(c)
             };
             match r {
                 Ok(_) => {
