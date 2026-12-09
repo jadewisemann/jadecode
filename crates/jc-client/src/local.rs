@@ -335,6 +335,15 @@ fn login_shell_path() -> Option<String> {
     None
 }
 
+/// 함께 깔린 `jadecode` CLI. 드라이버와 같은 차례로 찾는다:
+/// `JADECODE_BIN` → 이 실행 파일 옆 → PATH(못 찾으면 이름 그대로).
+pub fn jadecode_cli() -> String {
+    jc_driver::sys::sibling_bin(JADECODE_BIN_ENV, "jadecode")
+}
+
+/// `jadecode` CLI 경로를 바로 정하는 환경 변수(드라이버도 이것을 본다).
+pub const JADECODE_BIN_ENV: &str = "JADECODE_BIN";
+
 /// 자식을 띄우고 끝나면 거둔다(`open`·`xdg-open`이 좀비로 남지 않게). 돌려주는 값은 pid.
 pub fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<u32> {
     let mut child = cmd.spawn()?;
@@ -345,6 +354,21 @@ pub fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<u32> {
             let _ = child.wait();
         })?;
     Ok(pid)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    /// 업데이트는 드라이버처럼 `JADECODE_BIN`을 따른다(예전엔 실행 파일 옆만 봤다).
+    #[test]
+    fn jadecode_cli_honours_env() {
+        let want = "/opt/jc-test/bin/jadecode";
+        std::env::set_var(JADECODE_BIN_ENV, want);
+        let got = jadecode_cli();
+        std::env::remove_var(JADECODE_BIN_ENV);
+        assert_eq!(got, want);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

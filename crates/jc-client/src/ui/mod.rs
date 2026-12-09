@@ -1013,13 +1013,7 @@ fn run_local(ws: Option<&std::path::Path>, a: Action) -> Outcome {
         },
         Action::RunUpdate => {
             let exe = std::env::current_exe().ok();
-            let cli = exe
-                .as_ref()
-                .and_then(|e| e.parent())
-                .map(|d| d.join("jadecode"))
-                .filter(|p| p.exists())
-                .unwrap_or_else(|| std::path::PathBuf::from("jadecode"));
-            let mut cmd = std::process::Command::new(&cli);
+            let mut cmd = std::process::Command::new(crate::local::jadecode_cli());
             cmd.arg("update");
             // 지금 실행 중인 앱 번들을 갈아 끼우게 한다(/Applications 밖에 둔 경우 포함).
             if let Some(app) = exe.as_ref().and_then(|e| {
