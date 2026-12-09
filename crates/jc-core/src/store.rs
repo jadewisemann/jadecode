@@ -6,7 +6,7 @@
 //!   찢긴 마지막 줄은 자르고, seq 빈틈 뒤 줄은 미승인으로 보고 `.jadecode/recovery/`로 옮긴다.
 //!   색인이 깨졌으면 묻지 않고 다시 만든다.
 
-use crate::event::{now_ms, parse_line_head, NewEvent};
+use crate::event::{now_ms, parse_line_head, parse_line_meta, NewEvent};
 use crate::index::{self, sha, CardRow};
 use crate::taskmd::{card_state, with_front, CardState};
 use crate::topic::{card_topic, journal_for_topic};
@@ -53,6 +53,10 @@ pub struct RecoveryStats {
     pub torn_lines_truncated: usize,
     pub torn_bytes: u64,
     pub gap_discarded: usize,
+    /// 새로 색인할 때 본 seq 빈칸 수(지워진 일지일 수 있어 자르지 않는다).
+    pub seq_holes: u64,
+    /// 읽을 수 없는 완결 줄(깨진 UTF-8·JSON). `recovery/corrupt.log`에 남긴다.
+    pub corrupt_lines: usize,
     pub journal_shrunk_reindexed: usize,
     pub stale_dup_skipped: usize,
     pub cards_reconciled: usize,
@@ -64,11 +68,24 @@ pub struct RecoveryStats {
 /// 일지 한 줄을 파싱한 것.
 struct ParsedLine {
     seq: u64,
+    ts: u64,
     topic: String,
     kind: String,
     line: String,
     journal: String,
     offset: u64,
+}
+
+/// 색인에 넣을 한 줄(쓰기 경로).
+struct Row {
+    seq: u64,
+    ts: u64,
+    topic: String,
+    kind: String,
+    journal: String,
+    line: String,
+    /// 이 줄을 쓴 뒤 일지 길이.
+    end: u64,
 }
 
 pub struct Store {
@@ -87,14 +104,16 @@ pub struct Store {
     pub cas_retries: u64,
     /// BatchGroup에서 fsync를 기다리는 파일(경로).
     dirty: Vec<String>,
-    /// BatchGroup의 마지막 fsync 시각.
-    batch_started: Option<Instant>,
     /// BatchGroup에서 모인 append 횟수.
     pending_group: usize,
-    /// BatchGroup: fsync를 미룰 최대 시간.
+    /// BatchGroup: fsync 뒤에 색인에 커밋할 줄(쓰기 순서: 일지 → fsync → 색인).
+    pending_rows: Vec<Row>,
+    /// 예전 설정 칸. 지금은 쓰지 않는다(묶음 fsync는 호출자의 `flush_sync`가 정한다).
     pub batch_window: std::time::Duration,
-    /// BatchGroup: fsync 전에 모을 최대 append 횟수.
+    /// BatchGroup: `flush_sync` 없이 모을 최대 append 횟수(넘으면 스스로 fsync).
     pub batch_max: usize,
+    /// 되돌리기마저 실패했다. 일지 상태를 믿을 수 없으니 더 쓰지 않는다(재시작해야 한다).
+    poisoned: bool,
 }
 
 impl Store {
@@ -120,6 +139,9 @@ impl Store {
         let layout = index::scan_layout(root)?;
         st.journals = layout.journals.len();
         st.cards = layout.cards.len();
+
+        // 색인이 비었으면(지웠거나 버림) 일지 전체를 처음부터 읽는다. 이때는 빈틈을 미승인으로 볼 수 없다.
+        let fresh = index_last == 0 && known_off.is_empty();
 
         // 1) 일지 꼬리 읽기 + 찢긴 줄 자르기
         let mut tails: Vec<ParsedLine> = vec![];
@@ -155,27 +177,53 @@ impl Store {
                 f.set_len(off + complete as u64)?;
                 f.sync_data()?;
             }
-            let text = std::str::from_utf8(&buf[..complete])?;
+            // 색인이 믿을 만하고 처음부터 다시 읽는 일지가 아니면, 꼬리 줄은 전부 미승인이다.
+            let trusted_tail = !fresh && !reindex.contains(j);
             let mut pos = off;
-            for line in text.split_terminator('\n') {
-                let (seq, topic, kind) = parse_line_head(line)?;
+            let mut end = off + complete as u64;
+            for chunk in buf[..complete].split_inclusive(|&b| b == b'\n') {
+                let raw = &chunk[..chunk.len() - 1];
+                if raw.is_empty() {
+                    pos += 1;
+                    continue;
+                }
+                let meta = std::str::from_utf8(raw)
+                    .ok()
+                    .and_then(|s| parse_line_meta(s).ok().map(|m| (s, m)));
+                let Some((line, m)) = meta else {
+                    // 읽을 수 없는 완결 줄(NUL로 늘어난 꼬리·손 편집 등). 서버는 그래도 뜬다.
+                    st.corrupt_lines += 1;
+                    if trusted_tail {
+                        // 미승인 꼬리 안이다: 빈틈처럼 여기서부터 따로 남기고 자른다.
+                        let rest = &buf[(pos - off) as usize..complete];
+                        save_recovery(root, j, rest, "corrupt")?;
+                        f.set_len(pos)?;
+                        f.sync_data()?;
+                        end = pos;
+                        break;
+                    }
+                    // 승인된 기록 가운데일 수 있다: 자르지 않고 건너뛴다(사본만 남긴다).
+                    save_recovery(root, j, raw, "corrupt")?;
+                    pos += chunk.len() as u64;
+                    continue;
+                };
                 tails.push(ParsedLine {
-                    seq,
-                    topic,
-                    kind,
+                    seq: m.seq,
+                    ts: m.ts,
+                    topic: m.topic,
+                    kind: m.kind,
                     line: line.to_string(),
                     journal: j.clone(),
                     offset: pos,
                 });
-                pos += line.len() as u64 + 1;
+                pos += chunk.len() as u64;
             }
-            jlen.insert(j.clone(), off + complete as u64);
+            jlen.insert(j.clone(), end);
         }
         st.tail_lines = tails.len();
-        tails.sort_unstable_by_key(|t| t.seq);
+        tails.sort_by_key(|t| t.seq);
 
         // 2) seq 이어 붙이기. 색인이 이미 가진 seq(재색인)와 빈틈 뒤(미승인)를 가른다.
-        let fresh = index_last == 0 && known_off.is_empty();
         if fresh {
             // 빈 색인을 채울 때는 WAL에 거대한 트랜잭션을 쌓지 않는다. 죽으면 지우고 다시 만들면 된다.
             conn.pragma_update(None, "journal_mode", "OFF")?;
@@ -190,6 +238,17 @@ impl Store {
         let mut discard_from: BTreeMap<String, u64> = BTreeMap::new();
         let mut gap = false;
         for t in &tails {
+            if fresh {
+                // 새 색인: 빈틈은 지워지거나 옮겨진 일지일 수 있다. 정본은 자르지 않고 다 받는다.
+                if t.seq <= have_upto {
+                    st.stale_dup_skipped += 1;
+                    continue;
+                }
+                st.seq_holes += t.seq - have_upto - 1;
+                have_upto = t.seq;
+                accepted.push(t);
+                continue;
+            }
             if gap {
                 st.gap_discarded += 1;
                 discard_from.entry(t.journal.clone()).or_insert(t.offset);
@@ -229,13 +288,9 @@ impl Store {
                 "INSERT OR REPLACE INTO events(seq,ts,topic,kind,journal,line) VALUES(?1,?2,?3,?4,?5,?6)",
             )?;
             for t in &accepted {
-                let ts: u64 = serde_json::from_str::<serde_json::Value>(&t.line)
-                    .ok()
-                    .and_then(|v| v.get("ts").and_then(|x| x.as_u64()))
-                    .unwrap_or(0);
                 ins.execute(params![
                     t.seq as i64,
-                    ts as i64,
+                    t.ts as i64,
                     t.topic,
                     t.kind,
                     t.journal,
@@ -261,6 +316,8 @@ impl Store {
                 "INSERT OR REPLACE INTO meta(k,v) VALUES('last_seq',?1)",
                 [have_upto as i64],
             )?;
+            // 열려 있는 동안은 '깨끗하지 않음'. 정상 종료(Drop)에서 1로 돌린다.
+            tx.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('clean',0)", [])?;
         }
         tx.commit()?;
         if fresh {
@@ -353,10 +410,11 @@ impl Store {
                 stats_self_suppressed: 0,
                 cas_retries: 0,
                 dirty: vec![],
-                batch_started: None,
                 pending_group: 0,
+                pending_rows: vec![],
                 batch_window: std::time::Duration::from_millis(20),
                 batch_max: 256,
+                poisoned: false,
             },
             st,
             reconcile_events,
@@ -371,23 +429,40 @@ impl Store {
         self.known.get(rel)
     }
 
-    /// 모아 둔 fsync를 지금 한다(종료·검사 전).
+    /// BatchGroup에서 모아 둔 줄을 확정한다: 일지 fsync → 색인 커밋.
+    /// 쓰기 스레드는 묶음마다 이걸 부른 뒤에만 seq를 승인·알린다. 다른 모드에서는 할 일이 없다.
+    /// 실패하면 일지 상태를 믿을 수 없으니 저장소를 멈춘다(이후 쓰기는 모두 실패, 재시작이 복구한다).
     pub fn flush_sync(&mut self) -> Result<()> {
-        self.sync_touched()
+        self.check_poisoned()?;
+        let r = self.sync_and_commit();
+        if r.is_err() {
+            self.poisoned = true;
+        }
+        r
     }
 
-    fn sync_touched(&mut self) -> Result<()> {
-        if self.dirty.is_empty() {
-            self.batch_started = None;
-            self.pending_group = 0;
-            return Ok(());
-        }
+    /// 확정 안 된(fsync·색인 커밋 전) 줄이 있는지.
+    pub fn has_pending(&self) -> bool {
+        !self.dirty.is_empty() || !self.pending_rows.is_empty()
+    }
+
+    fn sync_and_commit(&mut self) -> Result<()> {
         let paths: Vec<String> = std::mem::take(&mut self.dirty);
         for j in &paths {
             self.file(j)?.sync_data()?;
         }
-        self.batch_started = None;
+        let rows = std::mem::take(&mut self.pending_rows);
         self.pending_group = 0;
+        if !rows.is_empty() {
+            self.commit_rows(&rows)?;
+        }
+        Ok(())
+    }
+
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            bail!("store stopped after a failed journal write; restart the server to recover");
+        }
         Ok(())
     }
 
@@ -398,78 +473,31 @@ impl Store {
             }
             let p = self.root.join(j);
             if let Some(d) = p.parent() {
-                fs::create_dir_all(d)?;
+                if !d.exists() {
+                    fs::create_dir_all(d)?;
+                    if let Some(dd) = d.parent() {
+                        fsync_dir(dd)?;
+                    }
+                }
             }
+            let existed = p.exists();
             let f = OpenOptions::new().create(true).append(true).open(&p)?;
+            if !existed {
+                // 새 일지: 디렉터리 항목까지 내려야 fsync한 줄이 살아남는다.
+                if let Some(d) = p.parent() {
+                    fsync_dir(d)?;
+                }
+            }
             self.files.insert(j.to_string(), f);
         }
         Ok(self.files.get_mut(j).unwrap())
     }
 
-    /// 묶음 쓰기. 돌려준 seq는 일지에 fsync되고 색인에 커밋된 것이다 = 승인 가능.
-    pub fn append(&mut self, evs: Vec<NewEvent>) -> Result<Vec<u64>> {
-        if evs.is_empty() {
-            return Ok(vec![]);
-        }
-        let mut out = Vec::with_capacity(evs.len());
-        // (seq, ts, topic, kind, journal, line, end_offset)
-        let mut rows: Vec<(u64, u64, String, String, String, String, u64)> =
-            Vec::with_capacity(evs.len());
-        let mut touched: Vec<String> = vec![];
-        let ts = now_ms();
-        for e in &evs {
-            let seq = self.next_seq;
-            let j = journal_for_topic(&e.topic)?;
-            let mut line = serde_json::to_string(&serde_json::json!({
-                "seq": seq, "ts": ts, "topic": e.topic, "kind": e.kind, "body": e.body
-            }))?;
-            line.push('\n');
-            let fsync = self.fsync;
-            let f = self.file(&j)?;
-            f.write_all(line.as_bytes())?;
-            if fsync == Fsync::Always {
-                f.sync_data()?;
-            }
-            let len = self.jlen.entry(j.clone()).or_insert(0);
-            *len += line.len() as u64;
-            let end = *len;
-            line.pop();
-            if !touched.iter().any(|x| x == &j) {
-                touched.push(j.clone());
-            }
-            rows.push((seq, ts, e.topic.clone(), e.kind.clone(), j, line, end));
-            out.push(seq);
-            self.next_seq += 1;
-        }
-        if self.fsync == Fsync::Batch {
-            // 묶음 안에서 건드린 일지만 fsync한다. 카드 1,000개 워크스페이스에서는 묶음마다
-            // 서로 다른 일지가 나오므로, 이건 사실상 "이벤트 1건 = fsync 1회"다.
-            // 처리량이 필요하면 BatchGroup을 쓴다(묶음을 여러 개 모아 한 번에 fsync).
-            for j in &touched {
-                self.file(j)?.sync_data()?;
-            }
-        }
-        if self.fsync == Fsync::BatchGroup {
-            // 묶음 쓰기를 여러 번 모아 fsync 한 번으로 끝낸다. 승인(seq 응답)은 fsync 뒤에만
-            // 나가므로, 모인 사이의 append는 여기서 한꺼번에 확정된다.
-            for j in &touched {
-                if !self.dirty.contains(j) {
-                    self.dirty.push(j.clone());
-                }
-            }
-            self.pending_group += 1;
-            if self.batch_started.is_none() {
-                self.batch_started = Some(Instant::now());
-            }
-            let due = self
-                .batch_started
-                .map(|t| t.elapsed() >= self.batch_window)
-                .unwrap_or(true);
-            if due || self.pending_group >= self.batch_max {
-                self.sync_touched()?;
-            }
-        }
-        // 색인 커밋
+    /// 색인 커밋(쓰기 순서의 마지막 단계).
+    fn commit_rows(&mut self, rows: &[Row]) -> Result<()> {
+        let Some(last) = rows.last() else {
+            return Ok(());
+        };
         let tx = self.conn.transaction()?;
         {
             let mut ins = tx.prepare_cached(
@@ -479,17 +507,155 @@ impl Store {
                 "INSERT INTO journals(path,off,last_seq) VALUES(?1,?2,?3)
                  ON CONFLICT(path) DO UPDATE SET off=excluded.off, last_seq=excluded.last_seq",
             )?;
-            for (seq, ts, topic, kind, j, line, end) in &rows {
-                ins.execute(params![*seq as i64, *ts as i64, topic, kind, j, line])?;
-                up.execute(params![j, *end as i64, *seq as i64])?;
+            for r in rows {
+                ins.execute(params![
+                    r.seq as i64,
+                    r.ts as i64,
+                    r.topic,
+                    r.kind,
+                    r.journal,
+                    r.line
+                ])?;
+                up.execute(params![r.journal, r.end as i64, r.seq as i64])?;
             }
             tx.execute(
                 "INSERT OR REPLACE INTO meta(k,v) VALUES('last_seq',?1)",
-                [*out.last().unwrap() as i64],
+                [last.seq as i64],
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// 실패한 묶음을 지운다: 건드린 일지를 쓰기 전 길이로 자른다.
+    /// 자르기마저 실패하면 저장소를 멈춘다(다음 줄이 조각 뒤에 붙어 일지가 깨지지 않게).
+    fn rollback(&mut self, pre: &[(String, u64)]) {
+        for (j, len) in pre {
+            self.files.remove(j);
+            let r = (|| -> Result<()> {
+                let f = OpenOptions::new().write(true).open(self.root.join(j))?;
+                f.set_len(*len)?;
+                f.sync_data()?;
+                Ok(())
+            })();
+            match r {
+                Ok(()) => {
+                    self.jlen.insert(j.clone(), *len);
+                }
+                Err(e) => {
+                    eprintln!("rollback {j}: {e}");
+                    self.poisoned = true;
+                }
+            }
+        }
+    }
+
+    /// 묶음 쓰기. 돌려준 seq는 일지에 fsync되고 색인에 커밋된 것이다 = 승인 가능.
+    /// 예외: `Fsync::BatchGroup`에서는 `flush_sync`가 성공한 뒤에야 승인 가능하다.
+    /// 실패하면 묶음 전체가 없던 일이 된다(일지를 쓰기 전 길이로 되돌린다).
+    pub fn append(&mut self, evs: Vec<NewEvent>) -> Result<Vec<u64>> {
+        self.append_slice(&evs)
+    }
+
+    /// `append`와 같다. 실패한 묶음을 요청별로 다시 넣을 수 있게 빌려 받는다.
+    pub fn append_slice(&mut self, evs: &[NewEvent]) -> Result<Vec<u64>> {
+        self.check_poisoned()?;
+        if evs.is_empty() {
+            return Ok(vec![]);
+        }
+        // 1) 파일을 건드리기 전에 주제 검사와 직렬화를 끝낸다(나쁜 주제 하나가 반쯤 쓴 묶음을 남기지 않게).
+        let ts = now_ms();
+        let mut rows: Vec<Row> = Vec::with_capacity(evs.len());
+        for (i, e) in evs.iter().enumerate() {
+            let seq = self.next_seq + i as u64;
+            let journal = journal_for_topic(&e.topic)?;
+            let line = serde_json::to_string(&serde_json::json!({
+                "seq": seq, "ts": ts, "topic": e.topic, "kind": e.kind, "body": e.body
+            }))?;
+            rows.push(Row {
+                seq,
+                ts,
+                topic: e.topic.clone(),
+                kind: e.kind.clone(),
+                journal,
+                line,
+                end: 0,
+            });
+        }
+        // 2) 쓰기 전 일지 길이를 기억한다(되돌리기용).
+        let mut pre: Vec<(String, u64)> = vec![];
+        for r in &rows {
+            if pre.iter().any(|(j, _)| j == &r.journal) {
+                continue;
+            }
+            let len = match self.jlen.get(&r.journal) {
+                Some(l) => *l,
+                None => {
+                    let f = self.file(&r.journal)?;
+                    let l = f.metadata()?.len();
+                    self.jlen.insert(r.journal.clone(), l);
+                    l
+                }
+            };
+            pre.push((r.journal.clone(), len));
+        }
+        // 3) 일지 덧붙이기 → fsync → (BatchGroup이 아니면) 색인 커밋. 어디서든 실패하면 되돌린다.
+        if let Err(e) = self.write_rows(&mut rows, &pre) {
+            self.rollback(&pre);
+            return Err(e);
+        }
+        let out: Vec<u64> = rows.iter().map(|r| r.seq).collect();
+        self.next_seq += rows.len() as u64;
+        if self.fsync == Fsync::BatchGroup {
+            // fsync와 색인 커밋은 호출자의 flush_sync에서 한꺼번에 한다(그 뒤에 승인한다).
+            for (j, _) in &pre {
+                if !self.dirty.contains(j) {
+                    self.dirty.push(j.clone());
+                }
+            }
+            self.pending_rows.extend(rows);
+            self.pending_group += 1;
+            if self.pending_group >= self.batch_max {
+                self.flush_sync()?;
+            }
+        }
         Ok(out)
+    }
+
+    /// `append`의 I/O 부분. 실패하면 호출자가 되돌린다.
+    fn write_rows(&mut self, rows: &mut [Row], touched: &[(String, u64)]) -> Result<()> {
+        let fsync = self.fsync;
+        for r in rows.iter_mut() {
+            let mut line = std::mem::take(&mut r.line);
+            line.push('\n');
+            let f = self.file(&r.journal)?;
+            let w = f.write_all(line.as_bytes());
+            let w = w.and_then(|_| {
+                if fsync == Fsync::Always {
+                    f.sync_data()
+                } else {
+                    Ok(())
+                }
+            });
+            line.pop();
+            r.line = line;
+            w?;
+            let len = self.jlen.entry(r.journal.clone()).or_insert(0);
+            *len += r.line.len() as u64 + 1;
+            r.end = *len;
+        }
+        if fsync == Fsync::Batch {
+            // 묶음 안에서 건드린 일지만 fsync한다. 카드 1,000개 워크스페이스에서는 묶음마다
+            // 서로 다른 일지가 나오므로, 이건 사실상 "이벤트 1건 = fsync 1회"다.
+            // 처리량이 필요하면 BatchGroup을 쓴다(묶음을 여러 개 모아 한 번에 fsync).
+            for (j, _) in touched {
+                self.file(j)?.sync_data()?;
+            }
+        }
+        if fsync != Fsync::BatchGroup {
+            self.commit_rows(rows)?;
+        }
+        Ok(())
     }
 
     /// 서버 소유 칸(앞머리 `jadecode:`) 쓰기. 먼저 바깥 편집이 있었는지 보고 그 사건을 남긴다.
@@ -500,13 +666,31 @@ impl Store {
         kind: &str,
         body: serde_json::Value,
     ) -> Result<Vec<u64>> {
+        self.edit_front(card, |_| {
+            Ok(Some((f.clone(), kind.to_string(), body.clone())))
+        })
+    }
+
+    /// 앞머리 읽기-고치기-쓰기를 쓰기 스레드 안에서 한 번에 한다.
+    /// `edit`는 지금 파일의 앞머리(읽을 수 없으면 None)를 받아 (새 앞머리, 사건 종류, 사건 본문)을 돌려준다.
+    /// None을 돌려주면 쓰지 않는다. 밖에서 미리 읽은 앞머리를 쓰면 동시 변경이 서로를 덮는다.
+    pub fn edit_front<F>(&mut self, card: &str, mut edit: F) -> Result<Vec<u64>>
+    where
+        F: FnMut(
+            Option<&crate::taskmd::Front>,
+        ) -> Result<Option<(crate::taskmd::Front, String, serde_json::Value)>>,
+    {
         let path = self.root.join(card).join("task.md");
         let mut seqs = vec![];
         for _attempt in 0..20 {
             seqs.extend(self.check_card(card, "pre-write")?);
             let content = fs::read_to_string(&path)?;
             let based = sha(content.as_bytes());
-            let new = with_front(&content, f)?;
+            let cur = card_state(&content).ok().map(|c| c.front);
+            let Some((f, kind, body)) = edit(cur.as_ref())? else {
+                return Ok(seqs);
+            };
+            let new = with_front(&content, &f)?;
             let cs = card_state(&new)?;
             if !write_cas(&path, &based, new.as_bytes())? {
                 self.cas_retries += 1;
@@ -633,6 +817,30 @@ impl Store {
     }
 }
 
+impl Drop for Store {
+    /// 정상 종료: 모아 둔 줄을 확정하고 '깨끗함'을 남긴다(다음 시작은 quick_check를 건너뛴다).
+    fn drop(&mut self) {
+        if self.poisoned {
+            return;
+        }
+        if self.has_pending() {
+            if let Err(e) = self.flush_sync() {
+                eprintln!("store close: {e}");
+                return;
+            }
+        }
+        let _ = self
+            .conn
+            .execute("INSERT OR REPLACE INTO meta(k,v) VALUES('clean',1)", []);
+    }
+}
+
+/// 디렉터리 fsync: 새로 만든 파일·폴더의 항목을 내린다.
+fn fsync_dir(d: &Path) -> Result<()> {
+    File::open(d)?.sync_all()?;
+    Ok(())
+}
+
 /// 워크스페이스 쓰기 잠금. 서버가 살아 있는 동안 CLI가 직접 쓰면 seq가 어긋난다
 /// (두 프로세스가 각자 `next_seq`를 들고 색인에 쓰면 `UNIQUE constraint failed: events.seq`).
 pub fn acquire_writer_lock(root: &Path) -> Result<File> {
@@ -743,23 +951,42 @@ fn exchange(a: &Path, b: &Path) -> Result<bool> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_vendor = "apple")]
+fn exchange(a: &Path, b: &Path) -> Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let ca = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let cb = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    let r = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) };
+    if r == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => Ok(false),
+        _ => Err(anyhow!("renamex_np: {e}")),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn exchange(_a: &Path, _b: &Path) -> Result<bool> {
-    // macOS: renamex_np(a, b, RENAME_SWAP)를 쓸 자리. Linux에서만 확인했다(구현 중 확인).
     Ok(false)
 }
 
 fn save_recovery(root: &Path, j: &str, bytes: &[u8], why: &str) -> Result<()> {
     let d = root.join(".jadecode/recovery");
     fs::create_dir_all(&d)?;
+    let p = d.join(format!("{why}.log"));
+    let existed = p.exists();
     // 복구 기록은 덧붙이기만 한다(open_options: create + append).
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(d.join(format!("{why}.log")))?;
+    let mut f = OpenOptions::new().create(true).append(true).open(&p)?;
     writeln!(f, "# {} {} {} bytes", now_ms(), j, bytes.len())?;
     f.write_all(bytes)?;
     writeln!(f)?;
+    // 호출자가 곧 일지를 자른다. 사본이 먼저 디스크에 있어야 한다.
+    f.sync_data()?;
+    if !existed {
+        fsync_dir(&d)?;
+    }
     Ok(())
 }
 
@@ -787,12 +1014,19 @@ pub fn full_check(root: &Path) -> Result<CheckReport> {
     let layout = index::scan_layout(root)?;
     let mut jmap: HashMap<u64, (String, String)> = HashMap::new();
     for j in &layout.journals {
-        let text = fs::read_to_string(root.join(j))?;
-        if !text.is_empty() && !text.ends_with('\n') {
+        let text = fs::read(root.join(j))?;
+        if !text.is_empty() && !text.ends_with(b"\n") {
             r.line_mismatch += 1; // 찢긴 줄이 남음
         }
-        for line in text.split_terminator('\n') {
-            let (seq, _, _) = parse_line_head(line)?;
+        for raw in text.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            // 읽을 수 없는 줄은 멈추지 않고 어긋남으로 센다.
+            let Some((line, seq)) = std::str::from_utf8(raw)
+                .ok()
+                .and_then(|l| parse_line_head(l).ok().map(|h| (l, h.0)))
+            else {
+                r.line_mismatch += 1;
+                continue;
+            };
             if jmap.insert(seq, (j.clone(), line.to_string())).is_some() {
                 r.seq_dups += 1;
             }

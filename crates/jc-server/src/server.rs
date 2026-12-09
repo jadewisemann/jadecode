@@ -24,13 +24,29 @@ pub enum Cmd {
         events: Vec<NewEvent>,
         reply: oneshot::Sender<Result<Vec<u64>, String>>,
     },
-    /// 서버 소유 앞머리 칸 쓰기(`card.set_status`, `card.advance`).
+    /// 앞머리 전체를 통째로 쓴다. 밖에서 읽은 앞머리를 쓰므로 동시 변경을 덮을 수 있다.
+    /// 상태·단계 변경은 `SetStatus`·`Advance`를 쓴다(쓰기 스레드 안에서 읽고 고친다).
     SetFront {
         card: String,
         front: Box<Front>,
         kind: String,
         body: Value,
         reply: oneshot::Sender<Result<Vec<u64>, String>>,
+    },
+    /// `card.set_status`: 지금 파일의 상태를 읽어 바꾸고 `card.status_changed`를 남긴다.
+    SetStatus {
+        card: String,
+        status: String,
+        source: String,
+        reply: oneshot::Sender<Result<Vec<u64>, String>>,
+    },
+    /// `card.advance`: 다음 단계(또는 `to`)로. 판단도 쓰기 스레드에서 한다.
+    Advance {
+        card: String,
+        to: Option<String>,
+        /// 있으면 지금 단계가 이것일 때만 옮긴다(아니면 `stale`로 거절).
+        expect_stage: Option<String>,
+        reply: oneshot::Sender<Result<Advanced, String>>,
     },
     CheckCard {
         card: String,
@@ -125,7 +141,102 @@ fn default_mcp_bin() -> PathBuf {
     PathBuf::from("jadecode-mcp")
 }
 
+/// 쓰기 스레드가 미뤄 두었다가 보내는 응답.
+enum Reply {
+    Seqs(
+        oneshot::Sender<Result<Vec<u64>, String>>,
+        Result<Vec<u64>, String>,
+    ),
+    Unit(oneshot::Sender<Result<(), String>>, Result<(), String>),
+    Advance(
+        oneshot::Sender<Result<Advanced, String>>,
+        Result<Advanced, String>,
+    ),
+    Stats(oneshot::Sender<Value>, Value),
+}
+
+impl Reply {
+    /// 묶음 fsync가 실패하면 승인하려던 것을 모두 실패로 바꾼다.
+    fn fail(self, e: &str) -> Reply {
+        match self {
+            Reply::Seqs(r, Ok(_)) => Reply::Seqs(r, Err(e.to_string())),
+            Reply::Advance(r, Ok(_)) => Reply::Advance(r, Err(e.to_string())),
+            other => other,
+        }
+    }
+
+    fn send(self) {
+        match self {
+            Reply::Seqs(r, v) => {
+                let _ = r.send(v);
+            }
+            Reply::Unit(r, v) => {
+                let _ = r.send(v);
+            }
+            Reply::Advance(r, v) => {
+                let _ = r.send(v);
+            }
+            Reply::Stats(r, v) => {
+                let _ = r.send(v);
+            }
+        }
+    }
+}
+
+/// 모인 `Append` 요청을 한 번에 넣는다. 요청마다 자기 seq만 돌려준다.
+/// 합친 묶음이 실패하면(나쁜 요청 하나) 요청별로 다시 넣어 그 요청만 실패시킨다.
+/// `Store::append`는 실패한 묶음을 일지에서 되돌리므로 다시 넣어도 중복이 생기지 않는다.
+fn flush_appends(
+    st: &mut Store,
+    pend: &mut Vec<(Vec<NewEvent>, oneshot::Sender<Result<Vec<u64>, String>>)>,
+    replies: &mut Vec<Reply>,
+    batches: &mut u64,
+    appended: &mut u64,
+) {
+    if pend.is_empty() {
+        return;
+    }
+    let reqs = std::mem::take(pend);
+    let mut all: Vec<NewEvent> = vec![];
+    let mut parts: Vec<(usize, oneshot::Sender<Result<Vec<u64>, String>>)> = vec![];
+    for (ev, r) in reqs {
+        parts.push((ev.len(), r));
+        all.extend(ev);
+    }
+    match st.append_slice(&all) {
+        Ok(seqs) => {
+            let mut off = 0;
+            for (n, r) in parts {
+                replies.push(Reply::Seqs(r, Ok(seqs[off..off + n].to_vec())));
+                off += n;
+            }
+            *batches += 1;
+            *appended += all.len() as u64;
+        }
+        Err(e) if parts.len() == 1 => {
+            let (_, r) = parts.pop().unwrap();
+            replies.push(Reply::Seqs(r, Err(e.to_string())));
+        }
+        Err(_) => {
+            let mut off = 0;
+            for (n, r) in parts {
+                let res = st
+                    .append_slice(&all[off..off + n])
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    *batches += 1;
+                    *appended += n as u64;
+                }
+                replies.push(Reply::Seqs(r, res));
+                off += n;
+            }
+        }
+    }
+}
+
 /// 쓰기 스레드: `Store`를 혼자 소유한다. 여러 명령을 묶어 한 번에 커밋한다(묶음 쓰기).
+/// 응답은 묶음 끝에서 보낸다: (BatchGroup이면) fsync·색인 커밋 → head 갱신 → 응답.
+/// 그래서 승인받은 seq는 언제나 디스크에 있고 `events.head` 이하다.
 fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender<u64>) {
     let mut batches = 0u64;
     let mut appended = 0u64;
@@ -138,42 +249,23 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                 Err(_) => break,
             }
         }
-        let mut pend: Vec<NewEvent> = vec![];
-        let mut pend_reply: Vec<oneshot::Sender<Result<Vec<u64>, String>>> = vec![];
-        fn flush(
-            st: &mut Store,
-            ev: &mut Vec<NewEvent>,
-            rp: &mut Vec<oneshot::Sender<Result<Vec<u64>, String>>>,
-            batches: &mut u64,
-            appended: &mut u64,
-        ) {
-            if ev.is_empty() {
-                rp.clear();
-                return;
-            }
-            let n = ev.len();
-            match st.append(std::mem::take(ev)) {
-                Ok(seqs) => {
-                    for r in rp.drain(..) {
-                        // 묶음 안에서 한 요청이 여러 이벤트를 넣을 수 있다. 마지막 seq를 알려 준다.
-                        let _ = r.send(Ok(seqs.clone()));
-                    }
-                }
-                Err(e) => {
-                    for r in rp.drain(..) {
-                        let _ = r.send(Err(e.to_string()));
-                    }
-                }
-            }
-            *batches += 1;
-            *appended += n as u64;
-        }
+        let mut pend: Vec<(Vec<NewEvent>, oneshot::Sender<Result<Vec<u64>, String>>)> = vec![];
+        let mut replies: Vec<Reply> = vec![];
         for c in cmds {
+            if let Cmd::Append { events, reply } = c {
+                pend.push((events, reply));
+                continue;
+            }
+            // 순서를 지킨다: 앞서 모인 append를 먼저 넣는다.
+            flush_appends(
+                &mut st,
+                &mut pend,
+                &mut replies,
+                &mut batches,
+                &mut appended,
+            );
             match c {
-                Cmd::Append { events, reply } => {
-                    pend.extend(events);
-                    pend_reply.push(reply);
-                }
+                Cmd::Append { .. } => unreachable!(),
                 Cmd::SetFront {
                     card,
                     front,
@@ -181,27 +273,33 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                     body,
                     reply,
                 } => {
-                    flush(
-                        &mut st,
-                        &mut pend,
-                        &mut pend_reply,
-                        &mut batches,
-                        &mut appended,
-                    );
                     let r = st
                         .set_front(&card, &front, &kind, body)
                         .map_err(|e| e.to_string());
-                    let _ = reply.send(r);
+                    replies.push(Reply::Seqs(reply, r));
+                }
+                Cmd::SetStatus {
+                    card,
+                    status,
+                    source,
+                    reply,
+                } => {
+                    let r = set_status(&mut st, &card, &status, &source).map_err(|e| e.to_string());
+                    replies.push(Reply::Seqs(reply, r));
+                }
+                Cmd::Advance {
+                    card,
+                    to,
+                    expect_stage,
+                    reply,
+                } => {
+                    let r = advance(&mut st, &card, to.as_deref(), expect_stage.as_deref())
+                        .map_err(|e| e.to_string());
+                    replies.push(Reply::Advance(reply, r));
                 }
                 Cmd::RegisterCard { card, reply } => {
-                    flush(
-                        &mut st,
-                        &mut pend,
-                        &mut pend_reply,
-                        &mut batches,
-                        &mut appended,
-                    );
-                    let _ = reply.send(st.register_card(&card).map_err(|e| e.to_string()));
+                    let r = st.register_card(&card).map_err(|e| e.to_string());
+                    replies.push(Reply::Unit(reply, r));
                 }
                 Cmd::SetFrontRaw {
                     card,
@@ -211,13 +309,6 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                     body,
                     reply,
                 } => {
-                    flush(
-                        &mut st,
-                        &mut pend,
-                        &mut pend_reply,
-                        &mut batches,
-                        &mut appended,
-                    );
                     let r = set_front_raw(
                         &mut st,
                         &card,
@@ -227,48 +318,153 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                         body,
                     )
                     .map_err(|e| e.to_string());
-                    let _ = reply.send(r);
+                    replies.push(Reply::Seqs(reply, r));
                 }
                 Cmd::CheckCard { card } => {
-                    flush(
-                        &mut st,
-                        &mut pend,
-                        &mut pend_reply,
-                        &mut batches,
-                        &mut appended,
-                    );
                     watch_checks += 1;
                     if let Err(e) = st.check_card(&card, "watch") {
                         eprintln!("check_card {card}: {e}");
                     }
                 }
                 Cmd::Stats { reply } => {
-                    flush(
-                        &mut st,
-                        &mut pend,
-                        &mut pend_reply,
-                        &mut batches,
-                        &mut appended,
-                    );
-                    let _ = reply.send(json!({
+                    let v = json!({
                         "batches": batches,
                         "appended": appended,
                         "last_seq": st.last_seq(),
                         "watch_checks": watch_checks,
                         "self_write_suppressed": st.stats_self_suppressed,
                         "cas_retries": st.cas_retries,
-                    }));
+                    });
+                    replies.push(Reply::Stats(reply, v));
                 }
             }
         }
-        flush(
+        flush_appends(
             &mut st,
             &mut pend,
-            &mut pend_reply,
+            &mut replies,
             &mut batches,
             &mut appended,
         );
-        let _ = head.send(st.last_seq());
+        // BatchGroup: 묶음 전체를 fsync 한 번으로 확정한 뒤에만 승인한다(다른 모드는 이미 확정됨).
+        let synced = if st.has_pending() {
+            st.flush_sync().map_err(|e| e.to_string())
+        } else {
+            Ok(())
+        };
+        match synced {
+            Ok(()) => {
+                // 구독자 알림(head)을 응답보다 먼저: 받은 seq로 바로 구독해도 head 안에 있다.
+                let _ = head.send(st.last_seq());
+                for r in replies {
+                    r.send();
+                }
+            }
+            Err(e) => {
+                eprintln!("journal fsync failed; store stopped: {e}");
+                for r in replies {
+                    r.fail(&e).send();
+                }
+            }
+        }
+    }
+    // 채널이 닫혔다(서버 종료). 남은 것을 확정한다.
+    if st.has_pending() {
+        if let Err(e) = st.flush_sync() {
+            eprintln!("final fsync: {e}");
+        }
+    }
+}
+
+/// `card.advance` 결과.
+pub enum Advanced {
+    /// 옮겼다(같은 단계면 seq 없음).
+    Moved { stage: String, seqs: Vec<u64> },
+    /// 거절(경로 끝·경로 밖·예상 단계와 다름).
+    Refused {
+        message: String,
+        reason: &'static str,
+    },
+}
+
+/// 상태 칸 바꾸기. 지금 파일을 쓰기 스레드 안에서 읽으므로 `from`이 정확하다.
+fn set_status(st: &mut Store, card: &str, status: &str, source: &str) -> Result<Vec<u64>> {
+    st.edit_front(card, |cur| {
+        let cur = cur.context("task.md front is unreadable")?;
+        let mut f = cur.clone();
+        let from = std::mem::replace(&mut f.status, status.to_string());
+        Ok(Some((
+            f,
+            "card.status_changed".into(),
+            json!({"from": from, "to": status, "source": source}),
+        )))
+    })
+}
+
+/// 단계 옮기기. 다음 단계(또는 `to`)를 지금 파일 기준으로 정한다(동시 advance가 서로를 덮지 않게).
+fn advance(
+    st: &mut Store,
+    card: &str,
+    to: Option<&str>,
+    expect_stage: Option<&str>,
+) -> Result<Advanced> {
+    let mut out: Option<Advanced> = None;
+    let seqs = st.edit_front(card, |cur| {
+        let cur = cur.context("task.md front is unreadable")?;
+        if let Some(e) = expect_stage {
+            if cur.stage != e {
+                out = Some(Advanced::Refused {
+                    message: format!("card is at {} (expected {e})", cur.stage),
+                    reason: "stale",
+                });
+                return Ok(None);
+            }
+        }
+        // `to`가 있으면 경로 안의 그 단계로 바로 옮긴다(칸반 끌어 놓기). 없으면 다음 단계.
+        let (index, next) = match to {
+            Some(to) => match cur.path.iter().position(|s| s == to) {
+                Some(i) => (i, to.to_string()),
+                None => {
+                    out = Some(Advanced::Refused {
+                        message: format!("stage {to} is not on this card's path"),
+                        reason: "not_on_path",
+                    });
+                    return Ok(None);
+                }
+            },
+            None => match cur.next_stage() {
+                Some(n) => (cur.path_index + 1, n.to_string()),
+                None => {
+                    out = Some(Advanced::Refused {
+                        message: format!("card at end of path ({})", cur.stage),
+                        reason: "path_end",
+                    });
+                    return Ok(None);
+                }
+            },
+        };
+        let from = cur.stage.clone();
+        out = Some(Advanced::Moved {
+            stage: next.clone(),
+            seqs: vec![],
+        });
+        if from == next {
+            return Ok(None);
+        }
+        let mut f = cur.clone();
+        f.path_index = index;
+        f.stage = next.clone();
+        f.status = "idle".into();
+        Ok(Some((
+            f,
+            "card.stage_changed".into(),
+            json!({"from": from, "to": next, "source": "rpc"}),
+        )))
+    })?;
+    match out {
+        Some(Advanced::Moved { stage, .. }) => Ok(Advanced::Moved { stage, seqs }),
+        Some(r) => Ok(r),
+        None => bail!("advance: no outcome"),
     }
 }
 
@@ -885,20 +1081,20 @@ fn set_front_raw(
     kind: &str,
     body: Value,
 ) -> Result<Vec<u64>> {
-    let p = st.root.join(card).join("task.md");
-    let content = std::fs::read_to_string(&p)?;
-    let cs = card_state(&content)?;
-    let mut front = cs.front.clone();
-    if let Some(s) = status {
-        front.status = s.to_string();
-    }
-    if let Some(s) = stage {
-        front.stage = s.to_string();
-        if let Some(i) = front.path.iter().position(|x| x == s) {
-            front.path_index = i;
+    // 읽기-고치기-쓰기를 한 번에(바깥 편집 확인 뒤의 파일을 기준으로 고친다).
+    st.edit_front(card, |cur| {
+        let mut front = cur.context("task.md front is unreadable")?.clone();
+        if let Some(s) = status {
+            front.status = s.to_string();
         }
-    }
-    st.set_front(card, &front, kind, body)
+        if let Some(s) = stage {
+            front.stage = s.to_string();
+            if let Some(i) = front.path.iter().position(|x| x == s) {
+                front.path_index = i;
+            }
+        }
+        Ok(Some((front, kind.to_string(), body.clone())))
+    })
 }
 
 /// 쓰기 스레드에 이벤트를 넣고 커밋을 기다린다(승인 시점 = 돌려준 seq).
@@ -1075,23 +1271,14 @@ async fn card_append(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     Ok(json!({"path": rel, "kind": kind, "seqs": seqs}))
 }
 
-/// `task.md` 앞머리의 서버 소유 칸을 새로 쓴다.
-async fn set_front_cmd(
+/// 쓰기 스레드에 명령을 보내고 응답을 기다린다.
+async fn writer_call<T>(
     sh: &Shared,
-    rel: &str,
-    front: Front,
-    kind: &str,
-    body: Value,
-) -> Result<Vec<u64>, Error> {
+    make: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Cmd,
+) -> Result<T, Error> {
     let (tx, rx) = oneshot::channel();
     sh.cmd
-        .send(Cmd::SetFront {
-            card: rel.to_string(),
-            front: Box::new(front),
-            kind: kind.to_string(),
-            body,
-            reply: tx,
-        })
+        .send(make(tx))
         .await
         .map_err(|_| Error::internal("writer gone"))?;
     rx.await
@@ -1116,68 +1303,38 @@ async fn card_set_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
         )));
     }
     let rel = resolve_card(sh, &needle)?;
-    let content = std::fs::read_to_string(sh.root.join(&rel).join("task.md"))
-        .map_err(|e| Error::internal(e.to_string()))?;
-    let cs = card_state(&content).map_err(|e| Error::internal(e.to_string()))?;
-    let from = cs.front.status.clone();
-    let mut front = cs.front.clone();
-    front.status = status.clone();
-    let seqs = set_front_cmd(
-        sh,
-        &rel,
-        front,
-        "card.status_changed",
-        json!({"from": from, "to": status, "source": "rpc"}),
-    )
+    // 읽기-고치기-쓰기는 쓰기 스레드 안에서 한다(동시 advance·set_status가 서로를 덮지 않게).
+    let seqs = writer_call(sh, |reply| Cmd::SetStatus {
+        card: rel.clone(),
+        status: status.clone(),
+        source: "rpc".into(),
+        reply,
+    })
     .await?;
     Ok(json!({"path": rel, "status": status, "seqs": seqs}))
 }
 
 /// 다음 단계로 옮긴다. 경로 끝이면 거절한다(완료는 별도 사람 절차).
+/// `to`가 있으면 경로 안의 그 단계로, `expect_stage`가 있으면 지금 단계가 그것일 때만 옮긴다.
 async fn card_advance(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let needle = require_str(params, "card")?;
     let rel = resolve_card(sh, &needle)?;
-    let content = std::fs::read_to_string(sh.root.join(&rel).join("task.md"))
-        .map_err(|e| Error::internal(e.to_string()))?;
-    let cs = card_state(&content).map_err(|e| Error::internal(e.to_string()))?;
-    // `to`가 있으면 경로 안의 그 단계로 바로 옮긴다(칸반 끌어 놓기). 없으면 다음 단계.
-    let (index, next) = match params.get("to").and_then(|v| v.as_str()) {
-        Some(to) => match cs.front.path.iter().position(|s| s == to) {
-            Some(i) => (i, to.to_string()),
-            None => {
-                return Err(Error::refused(
-                    format!("stage {to} is not on this card's path"),
-                    "not_on_path",
-                ))
-            }
-        },
-        None => match cs.front.next_stage() {
-            Some(n) => (cs.front.path_index + 1, n.to_string()),
-            None => {
-                return Err(Error::refused(
-                    format!("card at end of path ({})", cs.front.stage),
-                    "path_end",
-                ))
-            }
-        },
-    };
-    let from = cs.front.stage.clone();
-    if from == next {
-        return Ok(json!({"path": rel, "stage": next, "seqs": []}));
-    }
-    let mut front = cs.front.clone();
-    front.path_index = index;
-    front.stage = next.clone();
-    front.status = "idle".into();
-    let seqs = set_front_cmd(
-        sh,
-        &rel,
-        front,
-        "card.stage_changed",
-        json!({"from": from, "to": next, "source": "rpc"}),
-    )
+    let to = params.get("to").and_then(|v| v.as_str()).map(String::from);
+    let expect_stage = params
+        .get("expect_stage")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let r = writer_call(sh, |reply| Cmd::Advance {
+        card: rel.clone(),
+        to,
+        expect_stage,
+        reply,
+    })
     .await?;
-    Ok(json!({"path": rel, "stage": next, "seqs": seqs}))
+    match r {
+        Advanced::Moved { stage, seqs } => Ok(json!({"path": rel, "stage": stage, "seqs": seqs})),
+        Advanced::Refused { message, reason } => Err(Error::refused(message, reason)),
+    }
 }
 
 fn projects_list(sh: &Shared) -> Result<Value, Error> {

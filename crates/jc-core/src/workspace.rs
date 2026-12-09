@@ -308,9 +308,11 @@ pub fn short_temp_root(prefix: &str) -> PathBuf {
 /// 워크스페이스의 기본 서버 소켓 경로.
 ///
 /// `<워크스페이스>/.jadecode/jadecode.sock`이 소켓 길이 한도(100자)를 넘으면
-/// 워크스페이스 이름으로 `/tmp/jc-<이름>.sock`을 쓴다. CLI 서버와 앱에 내장된
-/// 로컬 백엔드가 같은 규칙을 써야 서로를 찾는다.
+/// 사용자 전용 폴더에 `jc-<이름>-<경로 해시>.sock`을 쓴다. CLI 서버와 앱에 내장된
+/// 로컬 백엔드가 같은 규칙을 써야 서로를 찾는다. 이름만 쓰면 같은 이름의 다른
+/// 워크스페이스와 겹쳐 쓰기가 엉뚱한 서버로 갔다.
 pub fn default_socket(root: &std::path::Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
     let inside = root.join(".jadecode/jadecode.sock");
     if inside.as_os_str().len() <= 100 {
         return inside;
@@ -323,7 +325,36 @@ pub fn default_socket(root: &std::path::Path) -> PathBuf {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .take(12)
         .collect();
-    PathBuf::from(format!("/tmp/jc-{tag}.sock"))
+    let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let h = crate::index::sha(canon.as_os_str().as_bytes());
+    private_socket_dir().join(format!("jc-{tag}-{}.sock", &h[..12]))
+}
+
+/// 사용자 전용 소켓 폴더 `/tmp/jc-<uid>`(0700). 다른 사용자가 먼저 만들어 두었으면
+/// 사용자 임시 폴더 아래로 물러난다(공유 /tmp에서 남의 소켓에 붙지 않게).
+fn private_socket_dir() -> PathBuf {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let uid = unsafe { libc::getuid() };
+    let cands = [
+        PathBuf::from(format!("/tmp/jc-{uid}")),
+        std::env::temp_dir().join(format!("jc-{uid}")),
+    ];
+    for d in &cands {
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(d);
+        let Ok(m) = std::fs::symlink_metadata(d) else {
+            continue;
+        };
+        if !m.is_dir() || m.uid() != uid {
+            continue;
+        }
+        if m.mode() & 0o077 != 0
+            && std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).is_err()
+        {
+            continue;
+        }
+        return d.clone();
+    }
+    cands[1].clone()
 }
 
 /// 유닉스 소켓 경로가 플랫폼 한도 안에 드는지(진단용).
@@ -352,6 +383,28 @@ mod sock_tests {
         assert!(socket_path_len_ok(std::path::Path::new("/tmp/a.sock")));
         let long = format!("/var/folders/xx/{}/s.sock", "a".repeat(120));
         assert!(!socket_path_len_ok(std::path::Path::new(&long)));
+    }
+
+    #[test]
+    fn long_roots_with_same_name_get_different_sockets() {
+        // 이름이 같은 긴 경로 두 워크스페이스가 같은 소켓을 쓰면 안 된다.
+        let base = short_temp_root("jcl");
+        let long = "x".repeat(90);
+        let a = base.join(&long).join("A").join("work");
+        let b = base.join(&long).join("B").join("work");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let sa = default_socket(&a);
+        let sb = default_socket(&b);
+        assert_ne!(sa, sb);
+        assert_eq!(sa, default_socket(&a), "같은 워크스페이스는 같은 경로");
+        assert!(socket_path_len_ok(&sa), "{}", sa.display());
+        assert!(!sa.starts_with(&a));
+        // 소켓 폴더는 나만 쓴다.
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(sa.parent().unwrap()).unwrap();
+        assert_eq!(m.mode() & 0o077, 0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
