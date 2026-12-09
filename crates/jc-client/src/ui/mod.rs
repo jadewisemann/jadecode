@@ -241,6 +241,12 @@ enum Action {
     CheckUpdate(bool),
     /// 함께 설치된 `jadecode update`로 갈아 끼운다.
     RunUpdate,
+    /// 백엔드와 상주 서비스 상태를 읽는다(설정 → 일반).
+    LoadService,
+    /// 이 워크스페이스 서버를 서비스로 설치한다(`jadecode service install`과 같은 코드).
+    InstallService,
+    /// 서비스를 내린다.
+    UninstallService,
 }
 
 /// 설정 화면이 바로 입력 칸을 그리는 커넥터 프리셋.
@@ -280,6 +286,10 @@ enum Outcome {
         latest: Option<String>,
         manual: bool,
     },
+    /// 백엔드·서비스 상태. 읽지 못했으면 그 이유.
+    Service(Result<Box<crate::local::ServiceView>, String>),
+    /// 설치·제거가 끝났다(알릴 말, 오류인가).
+    ServiceDone(String, bool),
 }
 
 /// 화면이 한 프레임에 여러 번, 그리고 프레임마다 쓰는 파생 값.
@@ -407,7 +417,14 @@ pub struct Workspace {
     new_card_start: bool,
     toast: Option<(String, bool, Instant)>,
     backend_label: String,
-    backend_embedded: bool,
+    /// 지금 붙어 있는 백엔드(서비스 상태를 읽을 때마다 고친다).
+    backend_kind: crate::local::BackendKind,
+    /// 설정 → 일반의 백엔드·서비스 상태. 읽지 못했으면 그 이유.
+    service: Option<Result<crate::local::ServiceView, String>>,
+    /// 서비스 설치·제거를 보내고 답을 기다린다.
+    service_busy: bool,
+    /// 마지막으로 본 연결 상태(다시 붙으면 서비스 상태를 다시 읽는다).
+    was_connected: bool,
     tx: mpsc::Sender<Action>,
     results: mpsc::Receiver<Outcome>,
     // 입력칸
@@ -479,7 +496,7 @@ fn history_request(key: &str) -> Action {
 pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     // 떠 있는 서버가 있으면 붙고, 없으면 이 프로세스 안에서 로컬 백엔드를 띄운다.
     let backend = crate::local::ensure_backend(workspace.as_deref())?;
-    let backend_embedded = matches!(backend.kind, crate::local::BackendKind::Embedded);
+    let backend_kind = backend.kind;
     let backend_label = format!(
         "{} · {}",
         backend.label(),
@@ -499,7 +516,7 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
 
     let (tx, rx) = mpsc::channel::<Action>();
     let (res_tx, res_rx) = mpsc::channel::<Outcome>();
-    spawn_action_thread(conn.clone(), rx, res_tx);
+    spawn_action_thread(conn.clone(), backend.clone(), rx, res_tx);
 
     let live = Arc::new(Live {
         snap: Mutex::new(Arc::new(board.snapshot().clone())),
@@ -511,13 +528,13 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     Application::new().run(move |cx: &mut App| {
         // 로컬 백엔드는 앱과 함께 사라진다. 어떤 길로 닫든 정상 종료한다:
         // 서버가 에이전트를 프로세스 그룹째 멈추고, 남은 줄을 확정하고, 색인을 clean으로 닫는다.
-        if backend.kind == crate::local::BackendKind::Embedded {
-            cx.on_app_quit(move |_| {
-                crate::local::stop_embedded(Duration::from_secs(15));
-                async {}
-            })
-            .detach();
-        }
+        // 붙어 있는 서비스·바깥 서버는 건드리지 않는다(로컬 백엔드가 없으면 아무것도 안 한다).
+        // 처음엔 서버에 붙었어도 서비스를 내린 뒤 로컬 백엔드를 띄웠을 수 있어 늘 건다.
+        cx.on_app_quit(move |_| {
+            crate::local::stop_embedded(Duration::from_secs(15));
+            async {}
+        })
+        .detach();
         input::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("secondary-q", Quit, None),
@@ -642,7 +659,7 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
                                 tx,
                                 res_rx,
                                 backend_label,
-                                backend_embedded,
+                                backend_kind,
                             )
                         })
                     }
@@ -732,6 +749,7 @@ fn tilde(p: &str) -> String {
 
 fn spawn_action_thread(
     conn: crate::board::Connection,
+    backend: crate::local::Backend,
     rx: mpsc::Receiver<Action>,
     out: mpsc::Sender<Outcome>,
 ) {
@@ -757,6 +775,14 @@ fn spawn_action_thread(
                 // 바깥 명령(curl·git·업데이트)은 따로 돌려 승인·보내기가 뒤에 막히지 않게 한다.
                 if matches!(a, Action::CheckUpdate(_) | Action::RunUpdate) {
                     spawn_local_action(None, a, out.clone());
+                    continue;
+                }
+                // 서비스 설치·제거는 서버 연결 없이 한다(하는 동안 서버가 바뀐다).
+                if matches!(
+                    a,
+                    Action::LoadService | Action::InstallService | Action::UninstallService
+                ) {
+                    spawn_service_action(backend.clone(), a, out.clone());
                     continue;
                 }
                 // 연결이 끊겼으면 다시 연다.
@@ -1060,7 +1086,50 @@ fn run_action(
         | Action::RunUpdate
         | Action::LoadDiff(_)
         | Action::OpenFolder { .. }) => run_local(ws, a),
+        Action::LoadService | Action::InstallService | Action::UninstallService => {
+            Outcome::Error("서비스 동작은 따로 돈다".into())
+        }
     }
+}
+
+/// 서비스 상태 읽기·설치·제거를 따로 스레드에서 돌린다. 끝나면 상태를 다시 읽어 보낸다.
+fn spawn_service_action(backend: crate::local::Backend, a: Action, out: mpsc::Sender<Outcome>) {
+    let _ = std::thread::Builder::new()
+        .name("jadecode-client-service".into())
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut runner = jc_server::service::runner_from_env();
+                let done = match a {
+                    Action::InstallService => Some(
+                        match crate::local::install_service(&backend, runner.as_mut()) {
+                            Ok(r) => (vm::service_installed_text(&r), false),
+                            Err(e) => (format!("서비스를 설치하지 못했습니다: {e:#}"), true),
+                        },
+                    ),
+                    Action::UninstallService => Some(
+                        match crate::local::uninstall_service(&backend, runner.as_mut()) {
+                            Ok(true) => ("서비스를 내리고 지웠습니다".to_string(), false),
+                            Ok(false) => ("설치된 서비스가 없습니다".to_string(), false),
+                            Err(e) => (format!("서비스를 지우지 못했습니다: {e:#}"), true),
+                        },
+                    ),
+                    _ => None,
+                };
+                if let Some((msg, err)) = done {
+                    let _ = out.send(Outcome::ServiceDone(msg, err));
+                }
+                let view = crate::local::service_view(&backend, runner.as_mut())
+                    .map(Box::new)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = out.send(Outcome::Service(view));
+            }));
+            if r.is_err() {
+                let _ = out.send(Outcome::ServiceDone(
+                    "내부 오류로 서비스 동작을 끝내지 못했습니다".into(),
+                    true,
+                ));
+            }
+        });
 }
 
 /// 서버 연결 없이 하는 동작을 따로 스레드에서 돌린다.
@@ -1353,7 +1422,7 @@ impl Workspace {
         tx: mpsc::Sender<Action>,
         results: mpsc::Receiver<Outcome>,
         backend_label: String,
-        backend_embedded: bool,
+        backend_kind: crate::local::BackendKind,
     ) -> Self {
         let composer = cx.new(|cx| TextInput::new(cx, "워커에게 말하기").multiline(8).bare());
         let orch_input = cx.new(|cx| {
@@ -1619,7 +1688,10 @@ impl Workspace {
             new_card_start: true,
             toast: None,
             backend_label,
-            backend_embedded,
+            backend_kind,
+            service: None,
+            service_busy: false,
+            was_connected: true,
             tx,
             results,
             composer,
@@ -1709,6 +1781,7 @@ impl Workspace {
             Nav::Settings => {
                 self.send(Action::LoadConnectors);
                 self.send(Action::LoadAgents);
+                self.send(Action::LoadService);
                 window.focus(&self.focus);
             }
         }
@@ -1817,8 +1890,24 @@ impl Workspace {
                     }
                     self.update_available = latest;
                 }
+                Outcome::Service(v) => {
+                    if let Ok(v) = &v {
+                        self.backend_kind = v.current;
+                    }
+                    self.service = Some(v.map(|b| *b));
+                }
+                Outcome::ServiceDone(msg, err) => {
+                    self.service_busy = false;
+                    self.toast(msg, err);
+                }
             }
         }
+        // 다시 붙으면(서비스로 넘긴 뒤 등) 무엇에 붙었는지 다시 읽는다.
+        let connected = self.live.connected.load(Ordering::Relaxed);
+        if connected && !self.was_connected {
+            self.send(Action::LoadService);
+        }
+        self.was_connected = connected;
         let v = self.live.version.load(Ordering::Relaxed);
         if v != self.seen_version {
             self.seen_version = v;
@@ -2885,11 +2974,7 @@ impl Workspace {
                             parts::breathing_dot("reconnect", RED, 7.).into_any_element()
                         })
                         .child(div().flex_1().truncate().child(if connected {
-                            if self.backend_embedded {
-                                "연결됨 · 로컬 백엔드".to_string()
-                            } else {
-                                "연결됨 · 서버".to_string()
-                            }
+                            format!("연결됨 · {}", self.backend_kind.short())
                         } else {
                             "다시 연결하는 중…".to_string()
                         }))

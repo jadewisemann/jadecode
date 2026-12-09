@@ -876,18 +876,20 @@ impl Workspace {
                     })),
             );
         }
-        left = left.child(self.switch_tile(
-            "inbox-first",
-            "기다리는 일이 있으면 확인 요청부터",
-            "위 선택보다 먼저 적용합니다",
-            self.inbox_first,
-            None,
-            cx,
-            |this| {
-                this.inbox_first = !this.inbox_first;
-                prefs::set_bool("inbox_first", this.inbox_first);
-            },
-        ));
+        left = left
+            .child(self.switch_tile(
+                "inbox-first",
+                "기다리는 일이 있으면 확인 요청부터",
+                "위 선택보다 먼저 적용합니다",
+                self.inbox_first,
+                None,
+                cx,
+                |this| {
+                    this.inbox_first = !this.inbox_first;
+                    prefs::set_bool("inbox_first", this.inbox_first);
+                },
+            ))
+            .child(self.backend_section(cx));
 
         let right = div()
             .flex()
@@ -967,6 +969,130 @@ impl Workspace {
                     .child(right),
             )
             .into_any_element()
+    }
+
+    /// 백엔드: 지금 무엇에 붙었는지(서비스·따로 띄운 서버·로컬 백엔드)와 서비스 설치·제거.
+    fn backend_section(&self, cx: &mut Context<Self>) -> Div {
+        use crate::local::BackendKind as K;
+        let (title, sub) = vm::backend_text(self.backend_kind);
+        let dot = match self.backend_kind {
+            K::Service => GREEN,
+            K::External => BLUE,
+            K::Embedded => AMBER,
+        };
+        let mut tile = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(14.))
+            .rounded(px(12.))
+            .bg(rgb(SURF))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(rgb(dot))
+                            .shadow(parts::ring(dot, 0.2, 3.)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(txt(FS_BODY, TEXT).font_weight(W_MEDIUM).child(title))
+                            .child(txt(FS_SUB, FAINT).child(sub)),
+                    ),
+            );
+        tile = match &self.service {
+            None => tile.child(txt(FS_SUB, FAINT).child("서비스 상태를 읽는 중…")),
+            Some(Err(e)) => tile.child(txt(FS_SUB, MUTED).child(format!("서비스: {e}"))),
+            Some(Ok(v)) => {
+                let installed = v.status.installed;
+                let button = if self.service_busy {
+                    btn_sm(
+                        "svc-btn",
+                        if installed {
+                            "제거하는 중…"
+                        } else {
+                            "설치하는 중…"
+                        },
+                        Btn::Secondary,
+                    )
+                    .opacity(0.6)
+                } else if installed {
+                    btn_sm("svc-btn", "서비스 제거", Btn::Ghost).on_click(cx.listener(
+                        |this, _: &ClickEvent, _w, cx| {
+                            this.service_busy = true;
+                            this.send(Action::UninstallService);
+                            cx.notify();
+                        },
+                    ))
+                } else {
+                    btn_sm("svc-btn", "서비스로 설치", Btn::Primary).on_click(cx.listener(
+                        |this, _: &ClickEvent, _w, cx| {
+                            this.service_busy = true;
+                            this.send(Action::InstallService);
+                            cx.notify();
+                        },
+                    ))
+                };
+                tile.child(div().h(px(1.)).bg(rgb(LINE)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(2.))
+                                    .child(
+                                        txt(FS_SM, BODY)
+                                            .font_weight(W_MEDIUM)
+                                            .child(vm::service_line(v)),
+                                    )
+                                    .child(
+                                        txt(FS_XS, FAINT)
+                                            .truncate()
+                                            .child(tilde(&v.unit.display().to_string())),
+                                    ),
+                            )
+                            .child(button),
+                    )
+                    .children(vm::service_hint(v).map(|h| txt(FS_SUB, MUTED).child(h)))
+                    .child(
+                        txt(FS_XS, FAINT)
+                            .truncate()
+                            .child(format!("로그 {}", tilde(&v.log.display().to_string()))),
+                    )
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .mt(px(18.))
+            .child(txt(FS_BODY, TEXT).font_weight(W_SEMI).child("백엔드"))
+            .child(txt(FS_SUB, FAINT).child(
+                "앱을 닫아도 워커가 계속 돌게 하려면 서비스로 설치하세요. 로그인하면 함께 뜹니다.",
+            ))
+            .child(tile)
     }
 
     #[allow(clippy::too_many_arguments)]
