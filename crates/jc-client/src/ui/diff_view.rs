@@ -124,7 +124,7 @@ fn status_letter(f: &diff::FileDiff) -> Div {
         .text_color(rgb(c))
         .text_size(px(10.))
         .font_weight(W_SEMI)
-        .child(if f.binary { "B" } else { f.status.letter() })
+        .child(f.status.letter())
 }
 
 /// 파일 머리의 상태 알약.
@@ -501,7 +501,18 @@ impl Workspace {
                         },
                         false,
                     )))
+                    // 바이너리는 글자 대신 작은 표로 알린다.
+                    .when(f.binary, |d| {
+                        d.child(txt(10., AMBER).flex_none().child("바이너리"))
+                    })
                     .child(counts(f.adds, f.dels, 11.))
+                    .tooltip({
+                        let tip = match (f.status.label(), f.binary) {
+                            (l, true) => format!("{l} · 바이너리 파일"),
+                            (l, false) => l.to_string(),
+                        };
+                        move |_w, cx| cx.new(|_| Tip(tip.clone())).into()
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                         let st = this.review_mut(&card);
                         st.focus = Some(i);
