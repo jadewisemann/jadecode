@@ -104,6 +104,18 @@ fn now_tag() -> String {
     format!("{}{:09}", t.as_secs(), t.subsec_nanos())
 }
 
+/// `expect_error` 비교. 서버 거절의 이유(`data.reason`)가 같으면 맞다.
+/// 아니면 오류 글자에 `want`가 들어 있는지 본다.
+pub fn error_matches(e: &anyhow::Error, want: &str) -> bool {
+    let reason = e
+        .downcast_ref::<jc_rpc::ClientError>()
+        .and_then(|c| c.reason());
+    if reason.is_some_and(|r| r.as_str() == want) {
+        return true;
+    }
+    e.to_string().contains(want)
+}
+
 /// `want`의 모든 칸이 `have`에 같은 값으로 있는가(부분 일치). 문자열 `*`은 아무 값이나.
 pub fn json_subset(want: &Value, have: &Value) -> bool {
     match (want, have) {
@@ -518,10 +530,9 @@ impl World {
             let r = self.rpc(m, params);
             match (&r, s.get("expect_error")) {
                 (Err(e), Some(want)) => {
-                    let msg = e.to_string();
                     let want = want.as_str().unwrap_or("");
-                    if !msg.contains(want) {
-                        bail!("{m}: 오류 '{msg}'에 '{want}'가 없다");
+                    if !error_matches(e, want) {
+                        bail!("{m}: 오류 '{e}'에 '{want}'가 없다");
                     }
                     ("rpc".into(), format!("{m} → expected error"))
                 }
@@ -824,5 +835,25 @@ mod tests {
         assert!(matches!(err, jc_rpc::ClientError::Timeout { .. }), "{err}");
         assert!(t0.elapsed() < Duration::from_secs(5));
         drop(hold);
+    }
+
+    #[test]
+    fn expect_error_matches_structured_reason() {
+        let refused = || {
+            jc_rpc::ClientError::Rpc(jc_rpc::RpcError::refused(
+                "stage exit not met",
+                "exit_unmet",
+            ))
+        };
+        // 앞에 문맥이 붙으면 글자에는 이유가 없다. 그래도 이유로 맞춘다.
+        let e = anyhow::Error::from(refused()).context("card.advance");
+        assert!(!e.to_string().contains("exit_unmet"));
+        assert!(error_matches(&e, "exit_unmet"));
+        assert!(!error_matches(&e, "reserved"));
+        // 이유가 아니면 글자로 맞춘다.
+        let e = anyhow::Error::from(refused());
+        assert!(error_matches(&e, "stage exit"));
+        assert!(error_matches(&anyhow!("already triaged"), "already"));
+        assert!(!error_matches(&anyhow!("already triaged"), "exit_unmet"));
     }
 }
