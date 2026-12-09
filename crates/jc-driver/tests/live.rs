@@ -3,10 +3,10 @@
 //! 기본은 건너뛴다. `JADECODE_LIVE=1 cargo test -p jc-driver --test live -- --nocapture`로 돌린다.
 //! 스파이크 S1·S2가 확인한 것을 코드가 계속 지키는지 보는 계약 테스트다.
 
-use jc_driver::proc::dud_cmd;
 use jc_driver::proc::{Driver, DriverConfig};
 use jc_driver::spec::{BotSpec, PermissionPolicy};
 use jc_driver::stream::{AssistantBlock, DriverEvent};
+use jc_driver::sys::dud_cmd;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;

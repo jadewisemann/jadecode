@@ -8,8 +8,9 @@
 //!
 //! 쓰기는 쓰기 태스크 하나가 소유하고, 요청은 채널로 보낸다.
 
-use crate::proc::{kill_group_now, spawn_stderr_drain, terminate_group, DriverState, PgGuard};
+use crate::proc::{spawn_stderr_drain, DriverState};
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
+use crate::sys::{self, kill_group_now, terminate_group, PgGuard};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -81,23 +82,14 @@ impl AcpDriver {
         mcp_servers: Value,
         stderr_path: PathBuf,
     ) -> Result<Self> {
-        let mut cmd = tokio::process::Command::new(bin);
-        cmd.args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        let mut cmd = tokio::process::Command::from(sys::isolated_command(
+            bin,
+            args,
+            Some(cwd),
+            env,
+            Stdio::piped(),
+        ));
+        cmd.kill_on_drop(false);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn {bin} {args:?}"))?;
@@ -812,19 +804,6 @@ read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
         (err, ids)
     }
 
-    /// 살아 있는가(좀비는 죽은 것으로 본다).
-    fn alive(pid: i32) -> bool {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(s) => !s
-                .rsplit(')')
-                .next()
-                .unwrap_or("")
-                .trim_start()
-                .starts_with('Z'),
-            Err(_) => unsafe { libc::kill(pid, 0) == 0 },
-        }
-    }
-
     async fn assert_cleaned(ids: &[i32]) {
         // 리더는 우리 자식이다: 죽었을 뿐 아니라 거둬져야 한다.
         assert!(
@@ -835,7 +814,7 @@ read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
         for &pid in &ids[1..] {
             let mut gone = false;
             for _ in 0..100 {
-                if !alive(pid) {
+                if !sys::pid_alive(pid) {
                     gone = true;
                     break;
                 }

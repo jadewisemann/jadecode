@@ -3,6 +3,7 @@
 use crate::agent::AgentKind;
 use crate::spec::{BotSpec, PermissionPolicy};
 use crate::stream::{self, DriverEvent};
+use crate::sys;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,58 +12,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 
-/// 테스트용 "아무것도 안 하는" 명령. macOS에는 `/bin/false`가 없다.
-pub fn dud_cmd() -> String {
-    if cfg!(target_os = "macos") {
-        "/usr/bin/true".to_string()
-    } else {
-        "/bin/true".to_string()
-    }
-}
-
-/// 부모 세션의 환경을 물려주지 않는다(S1·S4). 이 목록만 넘긴다.
-pub const ENV_WHITELIST: &[&str] = &["HOME", "PATH", "LANG", "USER", "SHELL", "TERM", "TMPDIR"];
-
-/// 백엔드가 인증에 쓰는 환경변수. 이 목록에 있는 것만 자식에게 넘긴다
-/// (부모의 Claude Code 세션 변수는 계속 끊는다 — 그건 `CLAUDECODE*`라 여기 없다).
-pub const AUTH_ENV: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "GOOGLE_API_KEY",
-    "GEMINI_API_KEY",
-    "OPENROUTER_API_KEY",
-    "XAI_API_KEY",
-    "GROQ_API_KEY",
-    "CEREBRAS_API_KEY",
-    "MOONSHOT_API_KEY",
-    "ZAI_API_KEY",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_PROFILE",
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_VERTEX_PROJECT_ID",
-    "CLOUD_ML_REGION",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    // 인증·백엔드 선택 변수만 고른다(세션 변수 `CLAUDE_CODE_SESSION_ID` 등은 계속 끊는다).
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    // 사내 프록시·CA 뒤에서도 API에 닿게 한다.
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-];
+// pi.rs가 아직 이 경로로 쓴다.
+pub(crate) use crate::sys::{kill_group_now, terminate_group, PgGuard};
 
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
@@ -204,19 +155,9 @@ impl DriverConfig {
         a
     }
 
-    /// 자식 환경: 화이트리스트 + jadecode 변수.
+    /// 자식 환경: 화이트리스트 + 인증 변수 + jadecode 변수.
     pub fn env(&self) -> BTreeMap<String, String> {
-        let mut env = BTreeMap::new();
-        for k in ENV_WHITELIST.iter().chain(AUTH_ENV.iter()) {
-            if let Ok(v) = std::env::var(k) {
-                env.insert(k.to_string(), v);
-            }
-        }
-        env.entry("LANG".into()).or_insert_with(|| "C.UTF-8".into());
-        env.entry("TERM".into()).or_insert_with(|| "dumb".into());
-        let mut all = env.clone();
-        all.extend(self.mcp_env.clone());
-        all
+        sys::child_env(sys::parent_env(), &self.mcp_env)
     }
 }
 
@@ -278,25 +219,14 @@ impl Driver {
         if !config.cwd.is_dir() {
             bail!("cwd 없음: {}", config.cwd.display());
         }
-        let mut cmd = Command::new(config.bin());
-        cmd.args(&args)
-            .current_dir(&config.cwd)
-            .env_clear()
-            .envs(&env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
-        // 프로세스 그룹을 따로 둬 자손(도구 자식)까지 치울 수 있게 한다(S1 7).
-        unsafe {
-            cmd.pre_exec(|| {
-                // setpgid(0,0)
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        let mut cmd = Command::from(sys::isolated_command(
+            config.bin(),
+            &args,
+            Some(&config.cwd),
+            &env,
+            Stdio::piped(),
+        ));
+        cmd.kill_on_drop(false);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn {} {:?}", config.bin(), args))?;
@@ -449,36 +379,6 @@ impl Driver {
     }
 }
 
-/// 프로세스 그룹 지킴이. 드라이버가 terminate 없이 버려져도 그룹 전체를 죽인다.
-pub(crate) struct PgGuard {
-    pgid: i32,
-    armed: bool,
-}
-
-impl PgGuard {
-    pub(crate) fn new(pid: u32) -> Self {
-        Self {
-            pgid: pid as i32,
-            armed: pid > 0,
-        }
-    }
-
-    fn kill(&self, sig: i32) {
-        if self.armed && self.pgid > 0 {
-            // ESRCH(이미 없음)는 무시한다.
-            unsafe {
-                libc::kill(-self.pgid, sig);
-            }
-        }
-    }
-}
-
-impl Drop for PgGuard {
-    fn drop(&mut self) {
-        self.kill(libc::SIGKILL);
-    }
-}
-
 /// stderr 로그 상한(띄울 때마다). 넘으면 쓰기만 멈추고 읽기는 계속한다(파이프를 닫지 않는다).
 const STDERR_CAP: usize = 10 * 1024 * 1024;
 
@@ -521,22 +421,6 @@ where
     })
 }
 
-/// SIGTERM → 리더를 5초 기다림 → 그룹에 SIGKILL. 리더가 먼저 끝났어도 자손까지 치운다.
-pub(crate) async fn terminate_group(child: &mut Child, guard: &mut PgGuard) {
-    guard.kill(libc::SIGTERM);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
-    guard.kill(libc::SIGKILL);
-    let _ = child.wait().await;
-    guard.armed = false;
-}
-
-/// 띄운 직후 초기화가 실패했을 때: 그룹을 바로 죽이고 리더를 거둔다(좀비·고아를 남기지 않는다).
-pub(crate) async fn kill_group_now(child: &mut Child, guard: &mut PgGuard) {
-    guard.kill(libc::SIGKILL);
-    let _ = child.wait().await;
-    guard.armed = false;
-}
-
 /// 세션 폴더(`.jadecode/instances/<id>/`)를 만든다.
 pub fn instance_dir(root: &Path, instance_id: &str) -> PathBuf {
     root.join(".jadecode/instances").join(instance_id)
@@ -565,7 +449,7 @@ mod tests {
             bot_dir,
             bot,
             policy: PermissionPolicy::default_policy(),
-            mcp_command: dud_cmd(),
+            mcp_command: sys::dud_cmd(),
             mcp_args: vec![],
             mcp_env: BTreeMap::new(),
             add_dirs: vec![],
@@ -645,97 +529,6 @@ mod tests {
         assert!(e.contains_key("HTTPS_PROXY"));
         assert!(e.contains_key("HOME"));
         assert!(e.contains_key("PATH"));
-    }
-
-    /// 그룹 리더로 `sh`를 띄워 백그라운드 자손 pid를 받는다.
-    async fn spawn_group(script: &str) -> (Child, i32) {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(script)
-            .stdout(Stdio::piped())
-            .kill_on_drop(false);
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().unwrap();
-        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
-        let pid: i32 = out
-            .next_line()
-            .await
-            .unwrap()
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        (child, pid)
-    }
-
-    /// 살아 있는가(좀비는 죽은 것으로 본다).
-    fn alive(pid: i32) -> bool {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(s) => !s
-                .rsplit(')')
-                .next()
-                .unwrap_or("")
-                .trim_start()
-                .starts_with('Z'),
-            Err(_) => unsafe { libc::kill(pid, 0) == 0 },
-        }
-    }
-
-    async fn wait_dead(pid: i32) -> bool {
-        for _ in 0..100 {
-            if !alive(pid) {
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        false
-    }
-
-    #[tokio::test]
-    async fn terminate_kills_descendants_after_leader_exit() {
-        // 리더(sh)는 바로 끝나고 자손 sleep만 그룹에 남는다.
-        let (mut child, bg) = spawn_group("sleep 30 & echo $!").await;
-        let mut guard = PgGuard::new(child.id().unwrap());
-        let _ = child.wait().await;
-        assert!(alive(bg));
-        terminate_group(&mut child, &mut guard).await;
-        assert!(wait_dead(bg).await, "자손 {bg}이 남았다");
-    }
-
-    #[tokio::test]
-    async fn kill_group_now_reaps_leader_and_descendants() {
-        let (mut child, bg) = spawn_group("sleep 30 & echo $!; exec sleep 30").await;
-        let pid = child.id().unwrap();
-        let mut guard = PgGuard::new(pid);
-        let t = std::time::Instant::now();
-        kill_group_now(&mut child, &mut guard).await;
-        // SIGTERM 유예 없이 바로 끝난다.
-        assert!(t.elapsed() < std::time::Duration::from_secs(3));
-        assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "리더가 거둬지지 않았다"
-        );
-        assert!(wait_dead(bg).await, "자손 {bg}이 남았다");
-        assert!(!guard.armed);
-    }
-
-    #[tokio::test]
-    async fn dropping_guard_kills_group() {
-        let (child, bg) = spawn_group("sleep 30 & echo $!; exec sleep 30").await;
-        let pid = child.id().unwrap();
-        {
-            let _g = PgGuard::new(pid);
-        }
-        assert!(wait_dead(bg).await, "자손 {bg}이 남았다");
-        assert!(wait_dead(pid as i32).await || !alive(pid as i32));
-        drop(child);
     }
 
     #[tokio::test]

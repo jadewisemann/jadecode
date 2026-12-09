@@ -16,6 +16,7 @@ pub mod pi;
 pub mod proc;
 pub mod spec;
 pub mod stream;
+pub mod sys;
 
 pub use acp::{AcpDriver, AcpHost, AcpPermission};
 pub use agent::{AgentKind, Protocol};
