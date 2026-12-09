@@ -144,6 +144,11 @@ function rpcResult(limitS: number, timedOut: boolean, failed: string, stdout: st
   return out || "error: " + (err || "no output from " + JADECODE_BIN);
 }
 
+// 빈 질문·요약은 받지 않는다(jc-mcp와 같다). 문자열이 아니면 빈 것으로 본다.
+function isBlank(v: unknown): boolean {
+  return typeof v !== "string" || v === "";
+}
+
 // 도구 결과. CLI 호출이 실패했으면("error: ") isError로 알린다.
 function toolResult(label: string, out: string) {
   const failed = out.startsWith("error: ");
@@ -418,7 +423,8 @@ export default function (pi: ExtensionAPI) {{
       summary: Type.String({{ description: "한두 문장 요약" }}),
     }}),
     async execute(_id, params) {{
-      const rs = REPORT_STATUS[params.status] || REPORT_STATUS["progress"];
+      const rs = REPORT_STATUS[params.status];
+      if (!rs) return toolResult("", "error: status must be " + Object.keys(REPORT_STATUS).join("|"));
       if (CARD) {{
         rpc(METHOD.CARD_SET_STATUS, {{ card: CARD, status: rs.card }});
       }}
@@ -438,6 +444,7 @@ export default function (pi: ExtensionAPI) {{
     promptGuidelines: ["Use jadecode_ask when you need a decision you cannot make yourself."],
     parameters: Type.Object({{ question: Type.String() }}),
     async execute(_id, params) {{
+      if (isBlank(params.question)) return toolResult("", "error: question required");
       const out = rpc(METHOD.EVENTS_APPEND, {{
         topic: TOPIC,
         kind: KIND.MSG_ASK,
@@ -454,6 +461,7 @@ export default function (pi: ExtensionAPI) {{
     promptGuidelines: ["Use jadecode_propose instead of merging to a protected branch, deploying, or sending anything outside."],
     parameters: Type.Object({{ summary: Type.String(), detail: Type.Optional(Type.String()) }}),
     async execute(_id, params) {{
+      if (isBlank(params.summary)) return toolResult("", "error: summary required");
       const out = rpc(METHOD.EVENTS_APPEND, {{
         topic: TOPIC,
         kind: KIND.MSG_PROPOSE,
@@ -1186,7 +1194,13 @@ const cardR = await tools.jadecode_read_card.execute();
 const card = text(cardR);
 const proposeR = await tools.jadecode_propose.execute("t", { summary: "merge" });
 const failed = { ask: askR.isError === true, card: cardR.isError === true, propose: proposeR.isError === true };
-console.log(JSON.stringify({ local, gated, asked, askMs, card, failed, proposed: text(proposeR) }));
+// 빈 질문·요약, 모르는 보고 상태는 서버에 묻기 전에 도구 오류다.
+const invalid = [
+  await tools.jadecode_ask.execute("t", { question: "" }),
+  await tools.jadecode_propose.execute("t", { summary: "" }),
+  await tools.jadecode_report.execute("t", { status: "nope", summary: "s" }),
+].map((r: any) => [r.isError === true, text(r)]);
+console.log(JSON.stringify({ local, gated, asked, askMs, card, failed, proposed: text(proposeR), invalid }));
 "#;
         let src = src.replace(
             "export default function",
@@ -1248,6 +1262,14 @@ console.log(JSON.stringify({ local, gated, asked, askMs, card, failed, proposed:
             json!({"ask": true, "card": true, "propose": false})
         );
         assert!(v["proposed"].as_str().unwrap().contains("\"seq\":7"));
+        assert_eq!(
+            v["invalid"],
+            json!([
+                [true, "error: question required"],
+                [true, "error: summary required"],
+                [true, "error: status must be done|progress|blocked"]
+            ])
+        );
         // 서버 거절의 이유(data.reason)가 거절 사유에 남는다(error_text와 같은 모양).
         for (i, reason) in [
             (6, "4000: no way (human_only)"),
