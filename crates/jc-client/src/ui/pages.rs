@@ -1299,7 +1299,7 @@ impl Workspace {
                                     "{} · {} · {} · {}턴",
                                     look.name,
                                     format::agent_label(&i.agent),
-                                    format::status_label(&i.state),
+                                    format::instance_state_label(&i.state),
                                     i.turns
                                 ))),
                         )

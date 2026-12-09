@@ -28,7 +28,20 @@ pub fn status_badge(s: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// 인스턴스(봇 프로세스) 상태 이름. 모르는 값은 그대로 쓴다.
+pub fn instance_state_label(s: &str) -> String {
+    use jc_core::proto::InstanceState as S;
+    match S::parse(s) {
+        Some(S::Starting) => "띄우는 중".into(),
+        Some(S::Idle) => "쉬는 중".into(),
+        Some(S::Busy) => "일하는 중".into(),
+        Some(S::Exited) => "끝남".into(),
+        None => s.to_string(),
+    }
+}
+
 /// 상태 이름. 카드 상태가 아니면(인스턴스 상태 `busy` 등) 그대로 쓴다.
+/// 인스턴스 상태는 [`instance_state_label`]을 쓴다.
 /// 목록 알약(`ui::status_pill`)은 사람 대기를 "확인 필요"로 쓴다. 두 문구는 일부러 그대로 둔다.
 pub fn status_label(s: &str) -> String {
     match CardStatus::parse(s) {
@@ -92,7 +105,7 @@ pub fn instance_line(i: &Instance) -> String {
     format!(
         "{} {} · {}턴",
         agent_label(&i.agent),
-        status_label(&i.state),
+        instance_state_label(&i.state),
         i.turns
     )
 }
@@ -164,6 +177,12 @@ mod tests {
         // 카드 상태가 아닌 값(인스턴스 상태)은 그대로.
         assert_eq!(status_label("busy"), "busy");
         assert_eq!(status_label("idle"), "대기");
+        // 인스턴스 상태는 따로.
+        assert_eq!(instance_state_label("starting"), "띄우는 중");
+        assert_eq!(instance_state_label("idle"), "쉬는 중");
+        assert_eq!(instance_state_label("busy"), "일하는 중");
+        assert_eq!(instance_state_label("exited"), "끝남");
+        assert_eq!(instance_state_label("zombie"), "zombie");
     }
 
     #[test]
@@ -208,13 +227,13 @@ mod tests {
             id: "i1".into(),
             role: "worker".into(),
             agent: "omp".into(),
-            state: "working".into(),
+            state: "busy".into(),
             bot: "worker".into(),
             card: Some("work/p/c".into()),
             project: "p".into(),
             turns: 2,
         };
-        assert_eq!(instance_line(&i), "omp 작업 중 · 2턴");
+        assert_eq!(instance_line(&i), "omp 일하는 중 · 2턴");
     }
 
     #[test]
