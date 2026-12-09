@@ -610,6 +610,19 @@ pub struct Installed {
 
 /// 설치할 수 있는지 본다: 워크스페이스여야 하고, 실행 파일은 절대 경로로 있어야 한다.
 pub fn check(spec: &Spec) -> Result<()> {
+    // 줄바꿈 같은 제어 문자는 유닛 글에 다른 줄(지시어)을 끼워 넣을 수 있다.
+    let ctl = |s: &str| s.chars().any(char::is_control);
+    for (what, v) in [
+        ("워크스페이스 경로", spec.root.display().to_string()),
+        ("실행 파일 경로", spec.exe.display().to_string()),
+    ] {
+        if ctl(&v) {
+            bail!("{what}에 제어 문자가 있어 서비스로 설치할 수 없다: {v:?}");
+        }
+    }
+    if let Some((k, _)) = spec.env.iter().find(|(k, v)| ctl(k) || ctl(v)) {
+        bail!("환경 변수 {k:?}에 제어 문자가 있어 서비스로 설치할 수 없다");
+    }
     if !spec.root.join("jadecode.toml").is_file() {
         bail!(
             "jadecode 워크스페이스가 아니다(jadecode.toml 없음): {}",
@@ -1231,6 +1244,36 @@ mod tests {
             Some(PathBuf::from("/w/my ws 100%"))
         );
         assert_eq!(unit_root(Platform::Systemd, "[Unit]\n"), None);
+    }
+
+    /// 줄바꿈이 든 경로는 유닛에 지시어를 끼워 넣을 수 있어 거절한다.
+    #[test]
+    fn install_refuses_control_characters() {
+        let (mut s, tmp) = temp_spec(Platform::Systemd);
+        s.exe = PathBuf::from("/bin/sh\nExecStartPre=/bin/true");
+        let e = check(&s).unwrap_err().to_string();
+        assert!(e.contains("제어 문자"), "{e}");
+
+        let odd = tmp.path().join("a\nExecStartPre=x");
+        std::fs::create_dir_all(&odd).unwrap();
+        jc_core::Workspace::init(&odd, "odd").unwrap();
+        let s = Spec::new(
+            Platform::Systemd,
+            &odd,
+            Path::new("/bin/sh"),
+            &tmp.path().join("u"),
+            1,
+            None,
+            None,
+        );
+        let mut r = DryRun::new(false);
+        let e = install(&s, &mut r).unwrap_err().to_string();
+        assert!(e.contains("제어 문자"), "{e}");
+        assert!(r.calls.is_empty() && !s.unit_path().exists());
+
+        let (mut s, _tmp) = temp_spec(Platform::Launchd);
+        s.env.push(("X".into(), "a\u{7}b".into()));
+        assert!(check(&s).is_err());
     }
 
     #[test]
