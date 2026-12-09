@@ -1,5 +1,6 @@
 //! 서버 본체: 쓰기 스레드, WebSocket JSON-RPC 연결, 일지 구독, `task.md` 감시.
 
+use crate::caller::{self, Caller, Peer};
 use crate::rpc::{self, error_codes, Error, Method, Request};
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -730,7 +731,8 @@ async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
                     .await
                 {
                     Ok(ws) => {
-                        if let Err(e) = handle_ws(sh, ws).await {
+                        let peer = Arc::new(Peer::tcp());
+                        if let Err(e) = handle_ws(sh, ws, peer).await {
                             eprintln!("conn end: {e}");
                         }
                     }
@@ -747,11 +749,13 @@ async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
                     continue;
                 }
             };
+            // 상대 pid는 연결할 때 정해진다. 분류는 사람만 하는 메서드를 부를 때 한다(caller.rs).
+            let peer = Arc::new(Peer::unix(sock.peer_cred().ok().and_then(|c| c.pid())));
             let sh = shared.clone();
             tokio::spawn(async move {
                 match tokio_tungstenite::accept_async_with_config(sock, Some(ws_config())).await {
                     Ok(ws) => {
-                        if let Err(e) = handle_ws(sh, ws).await {
+                        if let Err(e) = handle_ws(sh, ws, peer).await {
                             eprintln!("conn end: {e}");
                         }
                     }
@@ -985,6 +989,17 @@ fn check_body(body: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// 서버만 쓰는 종류(`card.approved` 등)는 RPC로 넣을 수 없다. 사람 승인을 흉내 내지 못하게 한다.
+fn check_kind(kind: &str) -> Result<(), Error> {
+    if crate::stages::RESERVED_KINDS.contains(&kind) {
+        return Err(Error::refused(
+            format!("event kind {kind} is written only by the server"),
+            "reserved",
+        ));
+    }
+    Ok(())
+}
+
 /// 살아 있는 구독 수를 센다(작업이 끝나거나 중단되면 줄어든다).
 struct LiveSub(Arc<Shared>);
 
@@ -1001,7 +1016,11 @@ impl Drop for LiveSub {
     }
 }
 
-async fn handle_ws<S>(sh: Arc<Shared>, ws: tokio_tungstenite::WebSocketStream<S>) -> Result<()>
+async fn handle_ws<S>(
+    sh: Arc<Shared>,
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    peer: Arc<Peer>,
+) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -1060,6 +1079,32 @@ where
                 .await;
             continue;
         };
+        // 사람만 하는 일은 에이전트 연결에서 거절하고 기록을 남긴다(C2).
+        if caller::is_human_only(&req.method) && peer.kind().await == Caller::Agent {
+            let _ = sh
+                .append(vec![NewEvent::new(
+                    "global",
+                    "security.refused",
+                    json!({"method": req.method, "pid": peer.pid, "reason": "human_only"}),
+                )])
+                .await;
+            let _ = out_tx
+                .send(rpc::err(
+                    &req.id,
+                    Error::refused(
+                        format!(
+                            "{} is a human-only action and this connection comes from an agent \
+                             (pid {}, a process started by the jadecode server). \
+                             Ask a human to do it from the jadecode app or their own terminal.",
+                            req.method,
+                            peer.pid.unwrap_or(0)
+                        ),
+                        "human_only",
+                    ),
+                ))
+                .await;
+            continue;
+        }
         let id = req.id.clone();
         let params = req.params.clone();
         let sh2 = sh.clone();
@@ -1123,7 +1168,7 @@ where
                 let kind = params["kind"].as_str().unwrap_or("msg").to_string();
                 let body = params.get("body").cloned().unwrap_or(Value::Null);
                 spawn_req(permit, async move {
-                    let resp = match check_body(&body) {
+                    let resp = match check_body(&body).and_then(|_| check_kind(&kind)) {
                         Err(e) => rpc::err(&id, e),
                         Ok(()) => match append(sh2, vec![NewEvent::new(topic, kind, body)]).await {
                             Ok(seqs) => rpc::ok(&id, json!({"seqs": seqs, "seq": seqs.last()})),
@@ -1355,6 +1400,26 @@ where
                 let sh2 = sh.clone();
                 spawn_req(permit, async move {
                     let resp = match card_advance(&sh2, &params).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
+            }
+            Method::CardApprove => {
+                let sh2 = sh.clone();
+                spawn_req(permit, async move {
+                    let resp = match card_approve(&sh2, &params).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
+            }
+            Method::CardExitStatus => {
+                let sh2 = sh.clone();
+                spawn_req(permit, async move {
+                    let resp = match blocking(move || card_exit_status(&sh2, &params)).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -1624,6 +1689,7 @@ async fn card_append(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             "kind must start with card./msg./instance.",
         ));
     }
+    check_kind(&kind)?;
     let body = params.get("body").cloned().unwrap_or(Value::Null);
     check_body(&body)?;
     let seqs = append(
@@ -1679,14 +1745,23 @@ async fn card_set_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
 
 /// 다음 단계로 옮긴다. 경로 끝이면 거절한다(완료는 별도 사람 절차).
 /// `to`가 있으면 경로 안의 그 단계로, `expect_stage`가 있으면 지금 단계가 그것일 때만 옮긴다.
+///
+/// 앞으로 옮길 때는 지금 단계의 종료 조건(`policy/stages.toml`)을 먼저 본다(C1).
+/// 하나라도 못 채우면 옮기지 않고 `card.exit_checked(ok=false)`를 남긴 뒤 `exit_unmet`으로 거절한다.
+/// 조건이 있는 단계를 건너뛰는 이동(`to`로 두 칸 이상)도 거절한다. 뒤로 옮기는 것은 막지 않는다.
+/// 조건이 없으면 예전과 똑같이 움직인다.
 async fn card_advance(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let needle = require_str(params, "card")?;
     let rel = resolve_card(sh, &needle)?;
     let to = params.get("to").and_then(|v| v.as_str()).map(String::from);
-    let expect_stage = params
+    let mut expect_stage = params
         .get("expect_stage")
         .and_then(|v| v.as_str())
         .map(String::from);
+    if let Some(gate) = exit_gate(sh, &rel, to.as_deref(), expect_stage.as_deref()).await? {
+        // 확인한 단계에서만 옮긴다(그새 다른 이동이 있었으면 `stale`로 거절된다).
+        expect_stage = Some(gate);
+    }
     let r = writer_call(sh, |reply| Cmd::Advance {
         card: rel.clone(),
         to,
@@ -1698,6 +1773,141 @@ async fn card_advance(sh: &Shared, params: &Value) -> Result<Value, Error> {
         Advanced::Moved { stage, seqs } => Ok(json!({"path": rel, "stage": stage, "seqs": seqs})),
         Advanced::Refused { message, reason } => Err(Error::refused(message, reason)),
     }
+}
+
+/// 카드 앞머리를 읽는다.
+fn read_front(sh: &Shared, rel: &str) -> Result<Front, Error> {
+    let content = std::fs::read_to_string(sh.root.join(rel).join("task.md"))
+        .map_err(|e| Error::internal(e.to_string()))?;
+    card_state(&content)
+        .map(|cs| cs.front)
+        .map_err(|e| Error::internal(e.to_string()))
+}
+
+/// `work/<p>/<c>` → `<p>`
+fn project_of(rel: &str) -> String {
+    rel.split('/').nth(1).unwrap_or("").to_string()
+}
+
+/// 종료 조건 확인. 확인한(조건이 있던) 단계 이름을 돌려준다. 조건이 없거나 앞으로 가는 이동이 아니면 `None`.
+async fn exit_gate(
+    sh: &Shared,
+    rel: &str,
+    to: Option<&str>,
+    expect_stage: Option<&str>,
+) -> Result<Option<String>, Error> {
+    let front = read_front(sh, rel)?;
+    // 예상 단계가 다르면 쓰기 스레드가 `stale`로 거절한다. 여기서는 손대지 않는다.
+    if expect_stage.is_some_and(|e| e != front.stage) {
+        return Ok(None);
+    }
+    let cur = front.path_index;
+    let target = match to {
+        Some(t) => front.path.iter().position(|s| s == t),
+        None => Some(cur + 1).filter(|i| *i < front.path.len()),
+    };
+    // 경로 밖·경로 끝·제자리·뒤로: 조건과 상관없다(거절은 쓰기 스레드가 한다).
+    let Some(target) = target.filter(|t| *t > cur) else {
+        return Ok(None);
+    };
+    let project = project_of(rel);
+    let config = |e: String| Error::refused(e, "exit_config");
+    let conds = crate::stages::load(&sh.root, &project, &front.stage).map_err(config)?;
+    let mut results: Vec<Value> = vec![];
+    for skipped in &front.path[cur + 1..target] {
+        if !crate::stages::load(&sh.root, &project, skipped)
+            .map_err(config)?
+            .is_empty()
+        {
+            results.push(json!({"kind": "skip", "stage": skipped, "ok": false,
+                "detail": format!("stage {skipped} has exit conditions; advance one stage at a time")}));
+        }
+    }
+    if conds.is_empty() && results.is_empty() {
+        return Ok(None);
+    }
+    results.extend(
+        crate::stages::evaluate(&sh.root, rel, &front.stage, &conds)
+            .await
+            .map_err(Error::internal)?,
+    );
+    let ok = results.iter().all(|r| r["ok"] == true);
+    sh.append(vec![NewEvent::new(
+        card_topic(rel),
+        "card.exit_checked",
+        json!({"stage": front.stage, "to": front.path[target], "ok": ok, "results": results}),
+    )])
+    .await?;
+    if ok {
+        return Ok(Some(front.stage));
+    }
+    let unmet: Vec<String> = results
+        .iter()
+        .filter(|r| r["ok"] != true)
+        .map(|r| {
+            let what = match r["kind"].as_str().unwrap_or("") {
+                "command" => format!("command `{}`", r["command"].as_str().unwrap_or("")),
+                "report" => format!("report {}", r["report"].as_str().unwrap_or("")),
+                "review" => format!("review by {}", r["review"].as_str().unwrap_or("")),
+                "human" => "human approval".to_string(),
+                k => k.to_string(),
+            };
+            format!("{what}: {}", r["detail"].as_str().unwrap_or(""))
+        })
+        .collect();
+    Err(Error {
+        code: error_codes::REFUSED,
+        message: format!(
+            "exit conditions of stage {} are not met: {}",
+            front.stage,
+            unmet.join("; ")
+        ),
+        data: Some(json!({"reason": "exit_unmet", "stage": front.stage, "results": results})),
+    })
+}
+
+/// `card.approve {card, note?}` — 사람이 지금 단계를 승인한다. `human = true` 조건을 채운다.
+/// 사람만 부를 수 있다(에이전트 연결은 handle_ws에서 거절된다).
+async fn card_approve(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let needle = require_str(params, "card")?;
+    let rel = resolve_card(sh, &needle)?;
+    let front = read_front(sh, &rel)?;
+    let note = params
+        .get("note")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let seqs = sh
+        .append(vec![NewEvent::new(
+            card_topic(&rel),
+            "card.approved",
+            json!({"stage": front.stage, "note": note, "source": "human"}),
+        )])
+        .await?;
+    Ok(json!({"path": rel, "stage": front.stage, "seqs": seqs}))
+}
+
+/// `card.exit_status {card}` — 지금 단계의 종료 조건과 상태. 명령은 돌리지 않는다
+/// (마지막 `card.exit_checked`의 결과를 보여 주고, 없으면 "not run").
+fn card_exit_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let needle = require_str(params, "card")?;
+    let rel = resolve_card(sh, &needle)?;
+    let front = read_front(sh, &rel)?;
+    let conds = match crate::stages::load(&sh.root, &project_of(&rel), &front.stage) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(json!({"path": rel, "stage": front.stage, "conditions": [],
+                             "ok": false, "error": e}))
+        }
+    };
+    let conn = index::open_index_ro(&sh.root).map_err(|e| Error::internal(e.to_string()))?;
+    let rows = crate::stages::status(&conn, &rel, &front.stage, &conds)
+        .map_err(|e| Error::internal(e.to_string()))?;
+    let ok = rows.iter().all(|r| r["ok"] == true);
+    Ok(
+        json!({"path": rel, "stage": front.stage, "conditions": rows, "ok": ok,
+              "config": crate::stages::STAGES_FILE}),
+    )
 }
 
 fn projects_list(sh: &Shared) -> Result<Value, Error> {

@@ -80,6 +80,10 @@ pub enum Method {
     CardGet,
     CardSetStatus,
     CardAdvance,
+    /// 사람이 지금 단계를 승인한다(`card.approved`). 사람만 부를 수 있다.
+    CardApprove,
+    /// 단계 종료 조건과 지금 상태(명령은 돌리지 않는다).
+    CardExitStatus,
     CardAppendEvent,
     CardAdd,
     ProjectAdd,
@@ -127,6 +131,8 @@ impl Method {
             "card.get" => Method::CardGet,
             "card.set_status" => Method::CardSetStatus,
             "card.advance" => Method::CardAdvance,
+            "card.approve" => Method::CardApprove,
+            "card.exit_status" => Method::CardExitStatus,
             "card.append_event" => Method::CardAppendEvent,
             "card.add" => Method::CardAdd,
             "project.add" => Method::ProjectAdd,
@@ -156,6 +162,8 @@ impl Method {
             "card.get",
             "card.set_status",
             "card.advance",
+            "card.approve",
+            "card.exit_status",
             "card.append_event",
             "card.add",
             "project.add",
