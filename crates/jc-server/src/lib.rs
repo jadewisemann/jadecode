@@ -12,6 +12,7 @@ pub mod instances;
 pub mod intake;
 pub mod rpc;
 pub mod server;
+pub mod service;
 pub mod stages;
 pub mod worktree;
 
