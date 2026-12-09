@@ -46,7 +46,7 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 <td width="50%"><img src="docs/screenshots/zoom/approval.png" alt="대화 안의 권한 요청과 질문"><br><sub>워커의 대화 안에서 바로 승인하거나 질문에 답한다</sub></td>
 </tr>
 <tr>
-<td width="50%"><img src="docs/screenshots/zoom/diff.png" alt="카드 워크트리의 diff"><br><sub>카드마다 열린 <code>git worktree</code>의 변경사항</sub></td>
+<td width="50%"><img src="docs/screenshots/zoom/diff.png" alt="카드 워크트리의 diff"><br><sub>카드마다 열린 <code>git worktree</code>의 변경사항: 구문 강조 · 줄 번호 · 보내기 전 코멘트</sub></td>
 <td width="50%"><img src="docs/screenshots/zoom/palette.png" alt="명령 팔레트"><br><sub><kbd>⌘K</kbd> 명령 팔레트: 화면·카드·명령을 한 칸에서</sub></td>
 </tr>
 </table>
@@ -57,6 +57,12 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 
 <img src="docs/screenshots/zoom/gate.png" alt="카드 패널의 종료 조건 점검표와 승인 단추" width="440">
 
+### 변경사항을 코드 리뷰처럼 보고, 줄 코멘트를 워커에게
+
+카드의 변경사항 탭은 워크트리의 diff를 파일 목록(상태 글자 · +/− 수)과 파일마다 접히는 hunk로 보인다. 원시 `diff --git` 머리 줄은 숨기고, 옛·새 줄 번호와 가벼운 구문 강조(rs · ts/js · py · go · md · toml · json · yaml)를 붙인다. 이름 바꿈 · 삭제 · 바이너리 · 권한 변경은 알약으로, 큰 파일과 잠금 파일은 접어 둔다. 줄 번호를 누르면 그 줄에 코멘트를 달고, 모은 코멘트는 "워커에게 보내기"로 `src/login.ts:42 — 코멘트` 꼴의 한 메시지가 되어 카드 대화로 간다.
+
+<img src="docs/screenshots/zoom/review.png" alt="변경사항 탭: 파일 목록, hunk, 줄 코멘트 칸과 보내기 단추" width="772">
+
 ### 어디서든 <kbd>⌘J</kbd>로 맡기기
 
 <img src="docs/screenshots/zoom/quick-ask.png" alt="오케스트레이터에게 바로 맡기기" width="880">
@@ -66,7 +72,7 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 <img src="docs/screenshots/zoom/bots.png" alt="봇 목록: 오케스트레이터, 리서처, 리뷰어, 워커" width="880">
 
 <details>
-<summary><b>모든 화면 보기 (18장)</b></summary>
+<summary><b>모든 화면 보기 (19장)</b></summary>
 
 | | |
 |---|---|
@@ -79,6 +85,7 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 | <img src="docs/screenshots/latest/12-settings-agents.png" alt="설정 에이전트"><br><sub>설정 · 에이전트와 봇</sub> | <img src="docs/screenshots/latest/13-new-card.png" alt="새 카드"><br><sub>새 카드</sub> |
 | <img src="docs/screenshots/latest/14-new-project.png" alt="새 프로젝트"><br><sub>새 프로젝트</sub> | <img src="docs/screenshots/latest/15-narrow.png" alt="좁은 창"><br><sub>좁은 창</sub> |
 | <img src="docs/screenshots/latest/16-card-gate.png" alt="카드 종료 조건"><br><sub>카드 · 종료 조건과 승인</sub> | <img src="docs/screenshots/latest/17-inbox-gate.png" alt="확인 요청의 단계 승인"><br><sub>확인 요청 · 단계 승인</sub> |
+| <img src="docs/screenshots/latest/18-card-review.png" alt="변경사항 줄 코멘트"><br><sub>카드 · 변경사항에 줄 코멘트</sub> | |
 
 </details>
 
