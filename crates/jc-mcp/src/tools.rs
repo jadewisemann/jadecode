@@ -282,12 +282,9 @@ impl Tools {
         }
     }
 
+    /// 내가 말을 남기는 주제. 서버(`journal_topic`)와 같다: 카드 주제, 카드가 없으면 프로젝트 주제.
     fn topic(&self) -> String {
-        match (&self.handle.card, self.handle.role) {
-            (Some(c), _) => jc_core::topic::card_topic(c),
-            (None, Role::Orchestrator) => instance_topic(None, &self.handle.project),
-            (None, Role::Worker) => "global".to_string(),
-        }
+        instance_topic(self.handle.card.as_deref(), &self.handle.project)
     }
 
     fn call_inner(&self, name: &str, args: &Value) -> Result<Value> {
@@ -747,5 +744,32 @@ mod tests {
             .map(|(_, p)| p["status"].clone())
             .collect();
         assert_eq!(st, [json!("waiting_human"), json!("working")]);
+    }
+
+    /// 카드 없는 워커의 보고도 프로젝트 주제에 남는다(`global`이면 오케스트레이터를 깨우지 못한다).
+    #[test]
+    fn cardless_worker_reports_to_the_project_topic() {
+        let (sock, log) = fake_server(false);
+        let t = worker_on(sock, None);
+        for (tool, args) in [
+            ("report", json!({"status": "done", "summary": "s"})),
+            ("ask", json!({"question": "q"})),
+            ("error", json!({"message": "m"})),
+        ] {
+            let r = t.call(tool, &args);
+            assert_eq!(r["isError"], false, "{tool}: {r}");
+        }
+        let got = appends(&log);
+        assert_eq!(got.len(), 3, "{got:?}");
+        for g in &got {
+            assert_eq!(g["topic"], "project/p1", "{g}");
+            assert_eq!(g["body"]["actor"]["card"], Value::Null);
+        }
+        // 카드가 없으니 카드 상태 칸은 건드리지 않는다.
+        assert!(!log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "card.set_status"));
     }
 }
