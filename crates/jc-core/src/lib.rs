@@ -12,6 +12,7 @@ pub mod event;
 pub mod index;
 pub mod names;
 pub mod policy;
+pub mod proto;
 pub mod scaffold;
 pub mod store;
 pub mod taskmd;
@@ -30,3 +31,7 @@ pub use store::{Fsync, RecoveryStats, Store};
 pub use taskmd::CardState;
 pub use topic::{journal_for_topic, topic_matches};
 pub use workspace::{short_temp_root, socket_path_len_ok, Workspace};
+
+/// 내보낸 매크로(`for_each_method!`)가 쓰는 경로.
+#[doc(hidden)]
+pub use serde_json as __serde_json;

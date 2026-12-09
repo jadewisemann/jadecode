@@ -1,0 +1,611 @@
+//! RPC 메서드의 인자(params)와 결과(result) 모양.
+//!
+//! - 칸 이름은 지금 선(wire) 이름 그대로다.
+//! - 모르는 칸은 거절하지 않는다(`deny_unknown_fields` 없음). 예전 클라이언트가 보내는 여분 칸
+//!   (`permission.request`의 `card` 등)이 그대로 통한다.
+//! - 기본값이 있는 칸은 `Option`이고 같은 이름의 메서드가 기본값을 채운다. `null`도 "없음"이다.
+//! - 정수 칸은 너그럽다: 숫자나 숫자 문자열(`"30"`)을 받는다. 모델이 넘긴 인자를 MCP가 그대로 전한다.
+//! - 참·거짓 칸은 엄격하다(`"true"` 문자열은 오류).
+//! - 모양이 열린 결과는 `Value`다.
+
+use super::status::{default_path, Role, DEFAULT_PATH};
+use crate::taskmd::RepoRef;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// 인자 칸 하나의 설명(`server.info`가 알려 줄 수 있다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ParamSpec {
+    pub name: &'static str,
+    pub required: bool,
+    /// `string`·`integer`·`boolean`·`object`·`array`·`string[]`·`any`.
+    pub ty: &'static str,
+}
+
+/// 인자 구조체가 자기 칸 목록을 알려 준다.
+pub trait ParamFields {
+    const FIELDS: &'static [ParamSpec];
+}
+
+/// 메서드 하나: 이름과 인자·결과 형. `proto::method::m`의 표지 형이 구현한다.
+pub trait Rpc {
+    const METHOD: super::method::Method;
+    type Params: Serialize + serde::de::DeserializeOwned + ParamFields;
+    type Result: Serialize + serde::de::DeserializeOwned;
+}
+
+/// 인자 JSON을 구조체로 읽는다. `null`은 `{}`로 본다.
+/// 빠진 필수 칸은 `params.<칸> required`, 그 밖의 모양 오류는 `bad params: ...`(둘 다 -32602).
+pub fn from_params<P: serde::de::DeserializeOwned>(v: &Value) -> Result<P, super::error::RpcError> {
+    let v = if v.is_null() {
+        Value::Object(Map::new())
+    } else {
+        v.clone()
+    };
+    serde_json::from_value(v).map_err(|e| {
+        let m = e.to_string();
+        match m
+            .strip_prefix("missing field `")
+            .and_then(|r| r.split('`').next())
+        {
+            Some(f) => super::error::RpcError::invalid_params(format!("params.{f} required")),
+            None => super::error::RpcError::invalid_params(format!("bad params: {m}")),
+        }
+    })
+}
+
+/// 너그러운 정수 읽기.
+pub mod lenient {
+    use serde::{Deserialize, Deserializer};
+    use serde_json::Value;
+
+    /// 숫자 또는 숫자 문자열 → `Some(n)`, `null`·없음 → `None`, 그 밖은 오류.
+    pub fn opt_u64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        match Option::<Value>::deserialize(d)? {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(|| {
+                serde::de::Error::custom(format!("expected a non-negative integer, got {n}"))
+            }),
+            Some(Value::String(s)) => {
+                s.trim().parse::<u64>().map(Some).map_err(|_| {
+                    serde::de::Error::custom(format!("expected an integer, got {s:?}"))
+                })
+            }
+            Some(other) => Err(serde::de::Error::custom(format!(
+                "expected an integer, got {other}"
+            ))),
+        }
+    }
+}
+
+/// 인자 구조체와 칸 목록을 한 번에 만든다.
+/// 칸마다 `이름: 형 => req|opt|int "형 이름",`. `opt`·`int`는 `Option`이고 없거나 `null`이면 `None`,
+/// `int`는 너그러운 정수다.
+macro_rules! params_struct {
+    // 다 모았다.
+    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]) => {
+        $(#[$sm])*
+        #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+        pub struct $name { $($done)* }
+        impl ParamFields for $name {
+            const FIELDS: &'static [ParamSpec] = &[$($spec)*];
+        }
+    };
+    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]
+        $(#[$fm:meta])* $f:ident : $t:ty => req $ty:literal, $($rest:tt)*) => {
+        params_struct!(@build [$(#[$sm])*] $name
+            [$($done)* $(#[$fm])* pub $f: $t,]
+            [$($spec)* ParamSpec { name: stringify!($f), required: true, ty: $ty },]
+            $($rest)*);
+    };
+    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]
+        $(#[$fm:meta])* $f:ident : $t:ty => opt $ty:literal, $($rest:tt)*) => {
+        params_struct!(@build [$(#[$sm])*] $name
+            [$($done)* $(#[$fm])* #[serde(default, skip_serializing_if = "Option::is_none")] pub $f: $t,]
+            [$($spec)* ParamSpec { name: stringify!($f), required: false, ty: $ty },]
+            $($rest)*);
+    };
+    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]
+        $(#[$fm:meta])* $f:ident : $t:ty => int $ty:literal, $($rest:tt)*) => {
+        params_struct!(@build [$(#[$sm])*] $name
+            [$($done)* $(#[$fm])*
+             #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient::opt_u64")]
+             pub $f: $t,]
+            [$($spec)* ParamSpec { name: stringify!($f), required: false, ty: $ty },]
+            $($rest)*);
+    };
+    ($( $(#[$sm:meta])* pub struct $name:ident { $($body:tt)* } )*) => {
+        $( params_struct!(@build [$(#[$sm])*] $name [] [] $($body)*); )*
+    };
+}
+
+params_struct! {
+    /// 인자 없음(`{}`·`null` 모두 받는다).
+    pub struct NoParams {}
+
+    /// `events.append {topic, kind?, body?}`
+    pub struct EventsAppendParams {
+        topic: Option<String> => opt "string",
+        kind: Option<String> => opt "string",
+        body: Option<Value> => opt "any",
+    }
+
+    /// `events.subscribe {topics?, from_seq?}`
+    pub struct EventsSubscribeParams {
+        topics: Option<Vec<String>> => opt "string[]",
+        from_seq: Option<u64> => int "integer",
+    }
+
+    /// `events.tail {topics?, limit?, before_seq?}`
+    pub struct EventsTailParams {
+        topics: Option<Vec<String>> => opt "string[]",
+        limit: Option<u64> => int "integer",
+        before_seq: Option<u64> => int "integer",
+    }
+
+    /// `cards.list {project?, stage?}`
+    pub struct CardsListParams {
+        project: Option<String> => opt "string",
+        stage: Option<String> => opt "string",
+    }
+
+    /// `card.get {card}`·`card.exit_status {card}`
+    pub struct CardRefParams {
+        card: String => req "string",
+    }
+
+    /// `card.set_status {card, status}`
+    pub struct CardSetStatusParams {
+        card: String => req "string",
+        status: String => req "string",
+    }
+
+    /// `card.advance {card, to?, expect_stage?}`
+    pub struct CardAdvanceParams {
+        card: String => req "string",
+        to: Option<String> => opt "string",
+        expect_stage: Option<String> => opt "string",
+    }
+
+    /// `card.approve {card, note?}`
+    pub struct CardApproveParams {
+        card: String => req "string",
+        note: Option<String> => opt "string",
+    }
+
+    /// `card.append_event {card, kind?, body?}`
+    pub struct CardAppendEventParams {
+        card: String => req "string",
+        kind: Option<String> => opt "string",
+        body: Option<Value> => opt "any",
+    }
+
+    /// `card.add {project, title, path?, repos?, depends_on?, parent?, body?}`
+    pub struct CardAddParams {
+        project: String => req "string",
+        title: String => req "string",
+        path: Option<Vec<String>> => opt "string[]",
+        repos: Option<Vec<RepoRef>> => opt "array",
+        depends_on: Option<Vec<String>> => opt "string[]",
+        parent: Option<String> => opt "string",
+        body: Option<String> => opt "string",
+    }
+
+    /// `project.add {name, repo_path?, repo?}`
+    pub struct ProjectAddParams {
+        name: String => req "string",
+        repo_path: Option<String> => opt "string",
+        repo: Option<String> => opt "string",
+    }
+
+    /// `instance.start {role?, project, bot?, card?, model?, agent?, id?}`
+    pub struct InstanceStartParams {
+        role: Option<Role> => opt "string",
+        project: String => req "string",
+        bot: Option<String> => opt "string",
+        card: Option<String> => opt "string",
+        model: Option<String> => opt "string",
+        agent: Option<String> => opt "string",
+        id: Option<String> => opt "string",
+    }
+
+    /// `instance.send {instance, text, from?}`
+    pub struct InstanceSendParams {
+        instance: String => req "string",
+        text: String => req "string",
+        from: Option<String> => opt "string",
+    }
+
+    /// `instance.stop {instance}`
+    pub struct InstanceStopParams {
+        instance: String => req "string",
+    }
+
+    /// `permission.request {instance, tool_name?, input?, tool_use_id?, card?}`.
+    /// `card`는 두 호출자가 보내지만 서버는 읽지 않는다.
+    pub struct PermissionRequestParams {
+        instance: String => req "string",
+        tool_name: Option<String> => opt "string",
+        input: Option<Value> => opt "any",
+        tool_use_id: Option<String> => opt "string",
+        card: Option<String> => opt "string",
+    }
+
+    /// `permission.resolve {request_seq, allow, message?}`
+    pub struct PermissionResolveParams {
+        request_seq: Option<u64> => int "integer",
+        allow: Option<bool> => opt "boolean",
+        message: Option<String> => opt "string",
+    }
+
+    /// `intake.add {project, title, source?, body?, url?, from?, external_id?, connector?, raw_id?}`
+    pub struct IntakeAddParams {
+        project: String => req "string",
+        title: String => req "string",
+        source: Option<String> => opt "string",
+        body: Option<String> => opt "string",
+        url: Option<String> => opt "string",
+        from: Option<String> => opt "string",
+        external_id: Option<String> => opt "string",
+        connector: Option<String> => opt "string",
+        raw_id: Option<String> => opt "string",
+    }
+
+    /// `intake.list {project?, state?}`
+    pub struct IntakeListParams {
+        project: Option<String> => opt "string",
+        state: Option<String> => opt "string",
+    }
+
+    /// `intake.get {id}`
+    pub struct IntakeIdParams {
+        id: String => req "string",
+    }
+
+    /// `intake.triage {id, decision?, title?, brief?, done_when?, note?}`
+    pub struct IntakeTriageParams {
+        id: String => req "string",
+        decision: Option<String> => opt "string",
+        title: Option<String> => opt "string",
+        brief: Option<String> => opt "string",
+        done_when: Option<String> => opt "string",
+        note: Option<String> => opt "string",
+    }
+
+    /// `intake.close {id, note?}`
+    pub struct IntakeCloseParams {
+        id: String => req "string",
+        note: Option<String> => opt "string",
+    }
+
+    /// `intake.reply {id, text}`
+    pub struct IntakeReplyParams {
+        id: String => req "string",
+        text: String => req "string",
+    }
+
+    /// `intake.sync_github {project, repo, limit?}`
+    pub struct IntakeSyncGithubParams {
+        project: String => req "string",
+        repo: String => req "string",
+        limit: Option<u64> => int "integer",
+    }
+
+    /// `connectors.save {name, project, preset, fields?}`
+    pub struct ConnectorsSaveParams {
+        name: String => req "string",
+        project: String => req "string",
+        preset: String => req "string",
+        fields: Option<Map<String, Value>> => opt "object",
+    }
+
+    /// `connectors.remove {name}`·`connectors.test {name}`
+    pub struct ConnectorNameParams {
+        name: String => req "string",
+    }
+
+    /// `connectors.sync {name?}`
+    pub struct ConnectorsSyncParams {
+        name: Option<String> => opt "string",
+    }
+}
+
+impl EventsAppendParams {
+    pub fn topic(&self) -> &str {
+        self.topic.as_deref().unwrap_or("")
+    }
+    pub fn kind(&self) -> &str {
+        self.kind.as_deref().unwrap_or(super::kind::DEFAULT_APPEND)
+    }
+    pub fn body(&self) -> Value {
+        self.body.clone().unwrap_or(Value::Null)
+    }
+}
+
+impl EventsSubscribeParams {
+    pub fn topics(&self) -> Vec<String> {
+        self.topics.clone().unwrap_or_default()
+    }
+    pub fn from_seq(&self) -> u64 {
+        self.from_seq.unwrap_or(0)
+    }
+}
+
+impl EventsTailParams {
+    pub const DEFAULT_LIMIT: u64 = 50;
+    pub const MAX_LIMIT: u64 = 1000;
+    pub fn topics(&self) -> Vec<String> {
+        self.topics.clone().unwrap_or_default()
+    }
+    /// 기본 50, 많아야 1000.
+    pub fn limit(&self) -> u64 {
+        self.limit
+            .unwrap_or(Self::DEFAULT_LIMIT)
+            .min(Self::MAX_LIMIT)
+    }
+}
+
+impl CardApproveParams {
+    pub fn note(&self) -> &str {
+        self.note.as_deref().unwrap_or("")
+    }
+}
+
+impl CardAppendEventParams {
+    pub fn kind(&self) -> &str {
+        self.kind.as_deref().unwrap_or(super::kind::CARD_NOTE)
+    }
+    pub fn body(&self) -> Value {
+        self.body.clone().unwrap_or(Value::Null)
+    }
+}
+
+impl CardAddParams {
+    /// 경로가 없으면 기본 단계(`DEFAULT_PATH`).
+    pub fn path(&self) -> Vec<String> {
+        self.path.clone().unwrap_or_else(default_path)
+    }
+    pub fn default_path() -> &'static [&'static str] {
+        DEFAULT_PATH
+    }
+}
+
+impl InstanceStartParams {
+    pub fn role(&self) -> Role {
+        self.role.unwrap_or(Role::Worker)
+    }
+    pub fn bot(&self) -> &str {
+        self.bot.as_deref().unwrap_or("worker")
+    }
+}
+
+impl InstanceSendParams {
+    /// 보낸 쪽. 없으면 사람.
+    pub fn from(&self) -> &str {
+        self.from.as_deref().unwrap_or("human")
+    }
+    pub fn is_human(&self) -> bool {
+        self.from() == "human"
+    }
+}
+
+impl PermissionRequestParams {
+    pub fn tool_name(&self) -> &str {
+        self.tool_name.as_deref().unwrap_or("")
+    }
+    pub fn input(&self) -> Value {
+        self.input
+            .clone()
+            .unwrap_or_else(|| Value::Object(Map::new()))
+    }
+    pub fn tool_use_id(&self) -> &str {
+        self.tool_use_id.as_deref().unwrap_or("")
+    }
+}
+
+impl PermissionResolveParams {
+    pub fn request_seq(&self) -> u64 {
+        self.request_seq.unwrap_or(0)
+    }
+    /// 없으면 거절(예전 규칙).
+    pub fn allow(&self) -> bool {
+        self.allow.unwrap_or(false)
+    }
+    pub fn message(&self) -> &str {
+        self.message.as_deref().unwrap_or("")
+    }
+}
+
+impl IntakeAddParams {
+    pub fn source(&self) -> &str {
+        match self.source.as_deref().map(str::trim) {
+            None | Some("") => "memo",
+            Some(s) => s,
+        }
+    }
+}
+
+impl IntakeTriageParams {
+    pub fn decision(&self) -> &str {
+        self.decision.as_deref().unwrap_or("card")
+    }
+}
+
+impl IntakeSyncGithubParams {
+    pub const DEFAULT_LIMIT: u64 = 30;
+    pub const MAX_LIMIT: u64 = 200;
+    /// 기본 30, 많아야 200.
+    pub fn limit(&self) -> u64 {
+        self.limit
+            .unwrap_or(Self::DEFAULT_LIMIT)
+            .min(Self::MAX_LIMIT)
+    }
+}
+
+impl ConnectorsSaveParams {
+    pub fn fields(&self) -> Map<String, Value> {
+        self.fields.clone().unwrap_or_default()
+    }
+}
+
+// ---------- 결과 ----------
+
+/// `events.append` → `{seqs, seq}`(`seq`는 마지막, 비었으면 null).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EventsAppendResult {
+    pub seqs: Vec<u64>,
+    pub seq: Option<u64>,
+}
+
+/// `events.subscribe` → `{subscription, head_seq, from_seq}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EventsSubscribeResult {
+    pub subscription: u64,
+    pub head_seq: u64,
+    pub from_seq: u64,
+}
+
+/// `events.head` → `{seq}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EventsHeadResult {
+    pub seq: u64,
+}
+
+/// `events.tail`·`permissions.pending` → `{events, head_seq}`(줄은 일지 한 줄 그대로).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EventsPage {
+    pub events: Vec<Value>,
+    pub head_seq: u64,
+}
+
+/// `cards.list` → `{cards, head_seq}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardsListResult {
+    pub cards: Vec<Value>,
+    pub head_seq: u64,
+}
+
+/// `card.append_event` → `{path, kind, seqs}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardAppendEventResult {
+    pub path: String,
+    pub kind: String,
+    pub seqs: Vec<u64>,
+}
+
+/// `card.set_status` → `{path, status, seqs}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardSetStatusResult {
+    pub path: String,
+    pub status: String,
+    pub seqs: Vec<u64>,
+}
+
+/// `card.advance`·`card.approve` → `{path, stage, seqs}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardStageResult {
+    pub path: String,
+    pub stage: String,
+    pub seqs: Vec<u64>,
+}
+
+/// `card.add` → `{path, id, seqs}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardAddResult {
+    pub path: String,
+    pub id: String,
+    pub seqs: Vec<u64>,
+}
+
+/// `project.add` → `{path, slug, seqs}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectAddResult {
+    pub path: String,
+    pub slug: String,
+    pub seqs: Vec<u64>,
+}
+
+/// `instance.send` → `{instance, sent, topic}`(`topic`은 받는 쪽 주제, 모르면 null).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InstanceSendResult {
+    pub instance: String,
+    pub sent: bool,
+    pub topic: Option<String>,
+}
+
+/// `instance.stop` → `{instance, stopped}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InstanceStopResult {
+    pub instance: String,
+    pub stopped: bool,
+}
+
+/// `permission.resolve` → `{request_seq, allow}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PermissionResolveResult {
+    pub request_seq: u64,
+    pub allow: bool,
+}
+
+/// `intake.close` → `{id, seqs}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IntakeCloseResult {
+    pub id: String,
+    pub seqs: Vec<u64>,
+}
+
+/// `intake.reply` → `{id, sent, seqs}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IntakeReplyResult {
+    pub id: String,
+    pub sent: bool,
+    pub seqs: Vec<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn lenient_ints() {
+        let p: EventsTailParams = serde_json::from_value(json!({"limit": "30"})).unwrap();
+        assert_eq!(p.limit(), 30);
+        let p: EventsTailParams = serde_json::from_value(json!({"limit": 30})).unwrap();
+        assert_eq!(p.limit(), 30);
+        let p: EventsTailParams = serde_json::from_value(json!({"limit": null})).unwrap();
+        assert_eq!(p.limit(), 50);
+        assert!(serde_json::from_value::<EventsTailParams>(json!({"limit": "abc"})).is_err());
+        assert!(serde_json::from_value::<EventsTailParams>(json!({"limit": -1})).is_err());
+    }
+
+    #[test]
+    fn no_params_takes_empty_object() {
+        assert!(serde_json::from_value::<NoParams>(json!({})).is_ok());
+        assert!(serde_json::from_value::<NoParams>(json!({"extra": 1})).is_ok());
+        assert!(from_params::<NoParams>(&Value::Null).is_ok());
+    }
+
+    #[test]
+    fn missing_field_message() {
+        let e = from_params::<CardRefParams>(&json!({})).unwrap_err();
+        assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
+        assert_eq!(e.message, "params.card required");
+        let e = from_params::<CardRefParams>(&json!({"card": 3})).unwrap_err();
+        assert!(e.message.starts_with("bad params: "), "{}", e.message);
+        // 참·거짓은 엄격하다.
+        assert!(from_params::<PermissionResolveParams>(&json!({"allow": "true"})).is_err());
+        let p: PermissionResolveParams =
+            from_params(&json!({"request_seq": "7", "allow": true})).unwrap();
+        assert_eq!((p.request_seq(), p.allow()), (7, true));
+    }
+
+    #[test]
+    fn optional_fields_are_not_serialized_when_absent() {
+        let p = CardAdvanceParams {
+            card: "c".into(),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(&p).unwrap(), json!({"card": "c"}));
+    }
+}
