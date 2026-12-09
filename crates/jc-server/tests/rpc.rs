@@ -2283,3 +2283,41 @@ async fn agent_intake_is_scoped_to_its_instance_project() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 정해진 종류인데 모양이 어긋난 본문은 그대로 넣되 `server.stats`의 `malformed_bodies`로 센다.
+/// 모양이 맞는 본문과 모양이 정해지지 않은 종류는 세지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_count_malformed_bodies() {
+    let (h, cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    let r = call(&mut ws, 1, "server.stats", json!({})).await;
+    assert_eq!(r["result"]["malformed_bodies"], 0, "{r}");
+    let actor = json!({"role": "worker", "instance": "w1", "card": null});
+    let appends = [
+        ("msg.error", json!({"message": "ok", "actor": actor})),
+        ("msg.error", json!({"oops": true})),
+        ("test.free_form", json!({"anything": 1})),
+    ];
+    for (i, (kind, body)) in appends.iter().enumerate() {
+        let r = call(
+            &mut ws,
+            10 + i as u64,
+            "events.append",
+            json!({"topic": "project/p1", "kind": kind, "body": body}),
+        )
+        .await;
+        assert!(r.get("result").is_some(), "넣기는 막지 않는다: {r}");
+    }
+    let r = call(
+        &mut ws,
+        20,
+        "card.append_event",
+        json!({"card": cards[0].rel, "kind": "msg.ack", "body": {"upto": "nope"}}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let r = call(&mut ws, 21, "server.stats", json!({})).await;
+    assert_eq!(r["result"]["malformed_bodies"], 2, "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}

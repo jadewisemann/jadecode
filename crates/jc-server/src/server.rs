@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use jc_core::index::{self, CardRow};
 use jc_core::proto::body::{
     Actor, CardAdded, CardApproved, CardCreated, CardExitChecked, CardStageChanged,
-    CardStatusChanged, MsgAck, MsgAsk, MsgDirect, MsgError, MsgEscalation, MsgHuman,
+    CardStatusChanged, Decoded, MsgAck, MsgAsk, MsgDirect, MsgError, MsgEscalation, MsgHuman,
     MsgInstruction, MsgPropose, MsgReply, MsgReport, MsgReportDone, PermissionRequested,
     ProjectCreated,
 };
@@ -108,6 +108,8 @@ pub struct Shared {
     pub sent: AtomicU64,
     /// 살아 있는 구독 작업 수(`server.stats`의 `subscriptions`).
     pub subs_live: AtomicU64,
+    /// 정해진 종류인데 모양이 어긋난 채 RPC로 들어온 본문 수(`server.stats`의 `malformed_bodies`).
+    pub malformed_bodies: AtomicU64,
     pub instances: crate::instances::InstanceManager,
     /// 백엔드별 실행 파일 경로(설정에서 온 것).
     pub agent_bins: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
@@ -724,6 +726,7 @@ where
         started: t0,
         sent: AtomicU64::new(0),
         subs_live: AtomicU64::new(0),
+        malformed_bodies: AtomicU64::new(0),
         instances,
         agent_bins: std::sync::Mutex::new(config.bins.clone()),
         peer_override: config.peer_override,
@@ -1019,6 +1022,13 @@ fn check_body(body: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// 정해진 종류인데 모양이 어긋난 본문을 센다. 넣기는 막지 않는다(옛 도구가 쓴 줄도 받는다).
+fn count_malformed(sh: &Shared, kind: &str, body: &Value) {
+    if let Decoded::Malformed { .. } = jc_core::proto::body::decode(kind, body) {
+        sh.malformed_bodies.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// 서버만 쓰는 종류(`card.approved` 등)는 RPC로 넣을 수 없다. 사람 승인을 흉내 내지 못하게 한다.
 fn check_kind(kind: &str) -> Result<(), Error> {
     if crate::stages::is_reserved(kind) {
@@ -1151,6 +1161,7 @@ pub(crate) async fn server_stats(cx: Cx, _: NoParams) -> Result<Value, Error> {
     v["sent_notifications"] = json!(sh.sent.load(Ordering::Relaxed));
     v["uptime_ms"] = json!(sh.started.elapsed().as_millis() as u64);
     v["subscriptions"] = json!(sh.subs_live.load(Ordering::Relaxed));
+    v["malformed_bodies"] = json!(sh.malformed_bodies.load(Ordering::Relaxed));
     Ok(v)
 }
 
@@ -1202,6 +1213,7 @@ pub(crate) async fn events_append(
     let (kind, body) = (p.kind().to_string(), p.body());
     check_body(&body)?;
     check_writer(&cx.peer, &kind, &body).await?;
+    count_malformed(&cx.sh, &kind, &body);
     let seqs = append(cx.sh, vec![NewEvent::new(p.topic, kind, body)]).await?;
     let seq = seqs.last().copied();
     Ok(EventsAppendResult { seqs, seq })
@@ -1434,6 +1446,7 @@ pub(crate) async fn card_append(
     check_body(&body)?;
     // 앞 글자 검사 뒤에 쓰는 쪽 등급을 본다.
     check_writer(&cx.peer, &kind, &body).await?;
+    count_malformed(&sh, &kind, &body);
     let seqs = append(
         sh.clone(),
         vec![NewEvent::new(card_topic(&rel), kind.clone(), body)],
