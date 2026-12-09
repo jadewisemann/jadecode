@@ -264,6 +264,35 @@ struct ViewCache {
     inbox: Option<Rc<Vec<InboxItem>>>,
     open_q: Option<Rc<std::collections::HashSet<u64>>>,
     threads: HashMap<String, Rc<Vec<EventRow>>>,
+    chats: HashMap<String, Rc<ChatCache>>,
+}
+
+/// 대화 하나를 그릴 준비가 된 값: 채팅 칸, 미리 나눈 마크다운, seq → 이벤트 위치.
+struct ChatCache {
+    events: Rc<Vec<EventRow>>,
+    rows: Vec<vm::ChatRow>,
+    md: HashMap<u64, Vec<MdBlock>>,
+    idx: HashMap<u64, usize>,
+}
+
+impl ChatCache {
+    fn new(events: Rc<Vec<EventRow>>, instances: &[crate::board::Instance]) -> Self {
+        let map = vm::bot_map(&events, instances);
+        let rows = vm::chat_rows(&events, &map);
+        let md = vm::chat_markdown(&rows);
+        let idx = events.iter().enumerate().map(|(i, e)| (e.seq, i)).collect();
+        Self {
+            events,
+            rows,
+            md,
+            idx,
+        }
+    }
+
+    /// seq의 이벤트.
+    fn event(&self, seq: u64) -> Option<&EventRow> {
+        self.idx.get(&seq).map(|&i| &self.events[i])
+    }
 }
 
 /// 읽어 둔 변경사항. 받을 때 한 번만 나눈다(프레임마다 4000줄을 다시 나누지 않게).
@@ -396,12 +425,12 @@ fn history_request(key: &str) -> Action {
         Some(p) => Action::LoadHistory {
             key: key.to_string(),
             topics: vm::orchestrator_topics(p),
-            limit: 1000,
+            limit: vm::ORCH_HISTORY_LIMIT as u64,
         },
         None => Action::LoadHistory {
             key: key.to_string(),
             topics: vec![key.to_string()],
-            limit: 600,
+            limit: vm::CARD_HISTORY_LIMIT as u64,
         },
     }
 }
@@ -1986,6 +2015,17 @@ impl Workspace {
             None => vm::thread(hist, recent, key, false),
         });
         self.cache().threads.insert(key.to_string(), v.clone());
+        v
+    }
+
+    /// 이력 키의 채팅 칸(봇 이름·묶음·마크다운), 판마다 한 번만 만든다.
+    fn chat_of(&self, key: &str) -> Rc<ChatCache> {
+        let hit = self.cache().chats.get(key).cloned();
+        if let Some(v) = hit {
+            return v;
+        }
+        let v = Rc::new(ChatCache::new(self.thread_of(key), &self.snap().instances));
+        self.cache().chats.insert(key.to_string(), v.clone());
         v
     }
 

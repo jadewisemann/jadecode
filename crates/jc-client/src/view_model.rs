@@ -333,8 +333,19 @@ pub fn thread_topics(
     out
 }
 
-/// 불러 둔 대화 이력 하나의 최대 길이.
-pub const HISTORY_CAP: usize = 2000;
+/// 카드 대화를 처음 불러올 때 읽는 이벤트 수(이어 붙여도 이 길이를 넘기지 않는다).
+pub const CARD_HISTORY_LIMIT: usize = 600;
+/// 오케스트레이터 대화를 처음 불러올 때 읽는 이벤트 수.
+pub const ORCH_HISTORY_LIMIT: usize = 1000;
+
+/// 이력 키의 최대 길이: 불러올 때와 같다(열어 둔 대화가 끝없이 길어지지 않게).
+pub fn history_cap(key: &str) -> usize {
+    if key.starts_with("orch/") {
+        ORCH_HISTORY_LIMIT
+    } else {
+        CARD_HISTORY_LIMIT
+    }
+}
 
 /// 이력에 `recent`의 새 이벤트를 붙인다. `synced`는 이력이 빠짐없이 반영한 마지막 seq.
 /// 키는 카드 주제 또는 `orch/<프로젝트>`. `recent`가 `synced` 바로 뒤부터 이어지지 않으면
@@ -366,8 +377,9 @@ pub fn sync_history(
             .filter(|e| is_thread_event(&e.kind) && hit(e))
             .cloned(),
     );
-    if hist.len() > HISTORY_CAP {
-        let cut = hist.len() - HISTORY_CAP;
+    let cap = history_cap(key);
+    if hist.len() > cap {
+        let cut = hist.len() - cap;
         hist.drain(..cut);
     }
     *synced = last.seq;
@@ -889,6 +901,44 @@ fn heading(l: &str) -> Option<MdBlock> {
     } else {
         None
     }
+}
+
+/// 화면에 바로 그릴 블록: 제목·문단·항목의 인라인 서식을 미리 지운다.
+pub fn display_blocks(md: &str) -> Vec<MdBlock> {
+    markdown_blocks(md)
+        .into_iter()
+        .map(|b| match b {
+            MdBlock::Heading(l, t) => MdBlock::Heading(l, strip_inline(&t)),
+            MdBlock::Para(t) => MdBlock::Para(strip_inline(&t)),
+            MdBlock::Bullet(i, t) => MdBlock::Bullet(i, strip_inline(&t)),
+            MdBlock::Check(d, t) => MdBlock::Check(d, strip_inline(&t)),
+            b => b,
+        })
+        .collect()
+}
+
+/// 채팅 칸에서 마크다운으로 그릴 글(봇 말, 권한 요청이 아닌 알림)을 seq별로 미리 나눈다.
+pub fn chat_markdown(rows: &[ChatRow]) -> std::collections::HashMap<u64, Vec<MdBlock>> {
+    let mut m = std::collections::HashMap::new();
+    for r in rows {
+        let ChatRow::Bot { entries, .. } = r else {
+            continue;
+        };
+        for en in entries {
+            match en {
+                ChatEntry::Text { seq, text } => {
+                    m.insert(*seq, display_blocks(text));
+                }
+                ChatEntry::Notice {
+                    seq, kind, text, ..
+                } if kind != "permission.requested" => {
+                    m.insert(*seq, display_blocks(text));
+                }
+                _ => {}
+            }
+        }
+    }
+    m
 }
 
 /// 인라인 서식(`**굵게**`, `` `코드` ``)을 화면에서 지운다. 글자는 그대로 둔다.
@@ -1845,6 +1895,63 @@ mod tests {
         ];
         assert!(sync_history("orch/a", &mut oh, &mut os, &r));
         assert_eq!(oh.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 3]);
+    }
+
+    #[test]
+    fn open_history_stays_within_load_limit() {
+        // 열어 둔 카드 대화는 실시간으로 이어 붙여도 처음 불러온 길이를 넘지 않는다.
+        let key = "project/a/card/1";
+        let mut hist: Vec<EventRow> = (1..=CARD_HISTORY_LIMIT as u64)
+            .map(|s| ev(s, key, "msg.report", json!({})))
+            .collect();
+        let mut synced = CARD_HISTORY_LIMIT as u64;
+        let recent: Vec<EventRow> = (synced + 1..=synced + 300)
+            .map(|s| ev(s, key, "msg.report", json!({})))
+            .collect();
+        assert!(sync_history(key, &mut hist, &mut synced, &recent));
+        assert_eq!(hist.len(), CARD_HISTORY_LIMIT);
+        assert_eq!(hist.first().map(|e| e.seq), Some(301));
+        assert_eq!(hist.last().map(|e| e.seq), Some(synced));
+        assert_eq!(history_cap("orch/a"), ORCH_HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn chat_markdown_parses_bot_text_and_skips_permissions() {
+        let rows = vec![ChatRow::Bot {
+            instance: "w-1".into(),
+            bot: "worker".into(),
+            ts: 0,
+            entries: vec![
+                ChatEntry::Text {
+                    seq: 1,
+                    text: "# **제목**\n\n- __항목__".into(),
+                },
+                ChatEntry::Notice {
+                    seq: 2,
+                    kind: "permission.requested".into(),
+                    head: String::new(),
+                    text: "Bash **x**".into(),
+                    tone: "warn",
+                },
+                ChatEntry::Notice {
+                    seq: 3,
+                    kind: "msg.ask".into(),
+                    head: String::new(),
+                    text: "고를까요?".into(),
+                    tone: "warn",
+                },
+            ],
+        }];
+        let m = chat_markdown(&rows);
+        assert_eq!(
+            m[&1],
+            vec![
+                MdBlock::Heading(1, "제목".into()),
+                MdBlock::Bullet(0, "항목".into())
+            ]
+        );
+        assert!(!m.contains_key(&2));
+        assert_eq!(m[&3], vec![MdBlock::Para("고를까요?".into())]);
     }
 
     #[test]

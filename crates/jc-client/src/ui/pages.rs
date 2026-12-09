@@ -113,7 +113,6 @@ impl Workspace {
         } else {
             self.chat_view(
                 &snap,
-                &events,
                 Scope::Orchestrator(&project),
                 &self.orch_scroll,
                 true,
