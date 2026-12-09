@@ -69,11 +69,15 @@ fn usage() -> &'static str {
   rpc-stream                             stdin의 JSON-RPC 줄을 한 연결로 보낸다
   bot list                               봇 목록
   bot add <name> --agent <a> [--model <m>]
-                                         봇 추가(claude|opencode|omp|pi)
-  agents                                 지원 에이전트와 설치 여부
+                                         봇 추가(claude|opencode|omp|pi|codex|acp)
+  bot add <name> --agent acp [--agent-name <이름>] [--env <변수>]... -- <실행 파일> [인자...]
+                                         일반 ACP 에이전트 봇(`--` 뒤가 명령 argv, 셸을 거치지 않는다.
+                                          --env는 서버 환경에서 넘길 변수 이름. codex·opencode·omp도
+                                          `--` 뒤 명령으로 프리셋을 바꾼다)
+  agents                                 지원 에이전트와 설치 여부(일반 ACP는 봇마다 한 줄)
   instance list                          인스턴스 목록
   instance start <bot> --project <p>     인스턴스 띄우기
-       [--card <card>] [--role worker|orchestrator] [--model <m>]
+       [--card <card>] [--role worker|orchestrator] [--model <m>] [--agent <a>]
   instance send <instance> <text>        인스턴스에 메시지
   instance stop <instance>               인스턴스 멈춤
   permission list                        사람 답을 기다리는 권한 요청
@@ -486,10 +490,23 @@ fn main() -> Result<()> {
         Some("bot") => {
             let ws = open_ws()?;
             if args.get(1).map(|s| s.as_str()) == Some("add") {
+                // `--` 뒤는 ACP 에이전트 명령(argv)이다. 플래그는 그 앞에서만 읽는다.
+                let (args, command) = match args.iter().position(|a| a == "--") {
+                    Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
+                    None => (args.clone(), vec![]),
+                };
                 let name = args.get(2).context("bot add <name> --agent <a>")?;
-                let agent = flag(&args, "--agent").context("--agent claude|opencode|omp|pi")?;
-                jc_driver::AgentKind::parse(&agent)?;
+                let agent =
+                    flag(&args, "--agent").context("--agent claude|opencode|omp|pi|codex|acp")?;
                 let model = flag(&args, "--model");
+                let mut spec = jc_driver::spec::BotSpec::placeholder();
+                spec.name = name.clone();
+                spec.agent = agent.clone();
+                spec.command = command;
+                spec.env = all_values(&args, "--env");
+                spec.agent_name = flag(&args, "--agent-name");
+                let kind = jc_driver::AgentKind::parse(&agent)?;
+                jc_driver::agent::check_bot(kind, &spec, std::env::var_os("PATH"))?;
                 let dir = ws.root.join("bots").join(name);
                 if dir.exists() {
                     bail!("bot exists: {name}");
@@ -499,6 +516,23 @@ fn main() -> Result<()> {
                     format!("name = \"{name}\"\ntitle = \"{name}\"\nagent = \"{agent}\"\n",);
                 if let Some(m) = &model {
                     toml.push_str(&format!("model = \"{m}\"\n"));
+                }
+                // JSON 문자열 표기는 TOML 기본 문자열로도 맞다.
+                let list = |v: &[String]| -> Result<String> {
+                    let items: Vec<String> = v
+                        .iter()
+                        .map(serde_json::to_string)
+                        .collect::<Result<_, _>>()?;
+                    Ok(format!("[{}]", items.join(", ")))
+                };
+                if let Some(n) = &spec.agent_name {
+                    toml.push_str(&format!("agent_name = {}\n", serde_json::to_string(n)?));
+                }
+                if !spec.command.is_empty() {
+                    toml.push_str(&format!("command = {}\n", list(&spec.command)?));
+                }
+                if !spec.env.is_empty() {
+                    toml.push_str(&format!("env = {}\n", list(&spec.env)?));
                 }
                 toml.push_str("instructions = \"instructions.md\"\npolicy = \"default\"\nallowed_skills = []\n");
                 std::fs::write(dir.join("bot.toml"), toml)?;
@@ -531,9 +565,22 @@ fn main() -> Result<()> {
                 "agent", "protocol", "ready", "mcp", "client-fs"
             );
             for a in out["agents"].as_array().cloned().unwrap_or_default() {
+                // 일반 ACP는 봇마다 한 줄이다: `acp:<봇>`, 버전 대신 명령.
+                let agent = match a["bot"].as_str() {
+                    Some(b) => format!("{}:{b}", a["agent"].as_str().unwrap_or("")),
+                    None => a["agent"].as_str().unwrap_or("").to_string(),
+                };
+                let version = match a["command"].as_array() {
+                    Some(c) => c
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    None => a["version"].as_str().unwrap_or("").to_string(),
+                };
                 println!(
                     "{:<10} {:<20} {:<8} {:<8} {:<10} {}",
-                    a["agent"].as_str().unwrap_or(""),
+                    agent,
                     a["protocol"].as_str().unwrap_or(""),
                     if a["available"].as_bool().unwrap_or(false) {
                         "yes"
@@ -550,7 +597,7 @@ fn main() -> Result<()> {
                     } else {
                         "agent"
                     },
-                    a["version"].as_str().unwrap_or(""),
+                    version,
                 );
             }
             Ok(())
