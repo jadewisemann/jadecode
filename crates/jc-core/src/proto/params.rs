@@ -246,7 +246,7 @@ params_struct! {
     /// `permission.resolve {request_seq, allow, message?}`
     pub struct PermissionResolveParams {
         request_seq: u64 => req_int "integer",
-        allow: Option<bool> => opt "boolean",
+        allow: bool => req "boolean",
         message: Option<String> => opt "string",
     }
 
@@ -416,10 +416,6 @@ impl PermissionRequestParams {
 }
 
 impl PermissionResolveParams {
-    /// 없으면 거절(예전 규칙).
-    pub fn allow(&self) -> bool {
-        self.allow.unwrap_or(false)
-    }
     pub fn message(&self) -> &str {
         self.message.as_deref().unwrap_or("")
     }
@@ -606,7 +602,26 @@ mod tests {
         assert!(from_params::<PermissionResolveParams>(&json!({"allow": "true"})).is_err());
         let p: PermissionResolveParams =
             from_params(&json!({"request_seq": "7", "allow": true})).unwrap();
-        assert_eq!((p.request_seq, p.allow()), (7, true));
+        assert_eq!((p.request_seq, p.allow), (7, true));
+    }
+
+    #[test]
+    fn resolve_needs_allow() {
+        // 빠진 allow를 거절로 읽지 않는다.
+        let e = from_params::<PermissionResolveParams>(&json!({"request_seq": 7})).unwrap_err();
+        assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
+        assert_eq!(e.message, "params.allow required");
+        for bad in [json!("true"), json!(1), json!(null)] {
+            let e =
+                from_params::<PermissionResolveParams>(&json!({"request_seq": 7, "allow": bad}))
+                    .unwrap_err();
+            assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
+        }
+        let p: PermissionResolveParams =
+            from_params(&json!({"request_seq": 7, "allow": false})).unwrap();
+        assert!(!p.allow);
+        let spec = PermissionResolveParams::FIELDS;
+        assert!(spec.iter().any(|f| f.name == "allow" && f.required));
     }
 
     #[test]
