@@ -125,17 +125,7 @@ impl Workspace {
             bail!("project exists: {slug}");
         }
         std::fs::create_dir_all(&abs)?;
-        let repos = match repo {
-            Some(r) => format!("[[repos]]\nname = \"{r}\"\n"),
-            None => String::new(),
-        };
-        std::fs::write(
-            abs.join("project.toml"),
-            format!(
-                "# jadecode 프로젝트\nname = \"{}\"\nslug = \"{slug}\"\n{repos}",
-                name.replace('"', "'")
-            ),
-        )?;
+        write_project_toml(&abs, name, &slug, repo, None)?;
         let mut store = self.store()?;
         store.append(vec![NewEvent::new(
             project_topic(&rel),
@@ -196,6 +186,32 @@ impl Workspace {
     pub fn journal_path(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
+}
+
+/// `project.toml`을 쓴다. 값은 TOML 문자열로 이스케이프한다(따옴표·줄바꿈이 든 레포 이름이
+/// 파일을 깨뜨리거나 다른 항목을 끼워 넣지 못하게). 이름의 `"`는 예전처럼 `'`로 바꾼다.
+pub fn write_project_toml(
+    dir: &std::path::Path,
+    name: &str,
+    slug: &str,
+    repo: Option<&str>,
+    repo_path: Option<&str>,
+) -> Result<()> {
+    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let repos = match (repo, repo_path) {
+        (Some(r), Some(p)) => format!("[[repos]]\nname = {}\npath = {}\n", q(r), q(p)),
+        (Some(r), None) => format!("[[repos]]\nname = {}\n", q(r)),
+        _ => String::new(),
+    };
+    std::fs::write(
+        dir.join("project.toml"),
+        format!(
+            "# jadecode 프로젝트\nname = {}\nslug = {}\n{repos}",
+            q(&name.replace('"', "'")),
+            q(slug)
+        ),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -264,6 +280,32 @@ mod tests {
         assert!(r.ok, "{r:?}");
         assert_eq!(r.seq_gaps, 0);
         assert_eq!(r.line_mismatch, 0);
+    }
+
+    #[test]
+    fn project_toml_escapes_repo_name() {
+        // 따옴표·줄바꿈이 든 레포 이름이 파일을 깨거나 표를 끼워 넣으면 안 된다.
+        let d = tempdir();
+        let (mut ws, _) = Workspace::init(&d, "acme").unwrap();
+        let evil = "a\"b\n[evil]\nk = \"v";
+        let p = ws.add_project("p1", Some(evil)).unwrap();
+        let text = std::fs::read_to_string(p.join("project.toml")).unwrap();
+        let t: toml::Table = text.parse().expect("valid toml");
+        assert!(t.get("evil").is_none(), "{text}");
+        let repos = t["repos"].as_array().unwrap();
+        assert_eq!(repos[0]["name"].as_str(), Some(evil));
+        assert_eq!(t["slug"].as_str(), Some("p1"));
+    }
+
+    #[test]
+    fn project_toml_plain_bytes_unchanged() {
+        // 평범한 이름은 예전과 같은 바이트로 쓴다.
+        let d = tempdir();
+        write_project_toml(&d, "Rate \"Limit\"", "rate-limit", Some("api"), None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.join("project.toml")).unwrap(),
+            "# jadecode 프로젝트\nname = \"Rate 'Limit'\"\nslug = \"rate-limit\"\n[[repos]]\nname = \"api\"\n"
+        );
     }
 
     pub fn tempdir() -> PathBuf {
