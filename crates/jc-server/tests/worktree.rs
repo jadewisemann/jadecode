@@ -608,3 +608,65 @@ async fn running_worker_keeps_its_worktree_even_with_force() {
     assert_eq!(r["result"]["results"][0]["removed"], true, "{r}");
     assert!(!wt.exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_paths_not_ignored_in_the_main_checkout_leave_the_exclude_alone() {
+    let mut h = setup("[worktree]\nshared = [\"cache\"]\n").await;
+    // 원본에서 추적하지 않지만 무시하지도 않는 경로.
+    std::fs::create_dir_all(h.src.join("cache")).unwrap();
+    std::fs::write(h.src.join("cache/a"), "1").unwrap();
+    let card = h.card("not ignored").await;
+    let r = h.start(&card).await;
+    assert!(r["result"].is_object(), "{r}");
+    let ev = h.wait(&card, "card.worktree_setup").await;
+    assert_eq!(ev["body"]["shared"][0]["ok"], true, "{ev}");
+    let wt = h.srv.root.join(&card).join("app");
+    assert!(is_link(&wt.join("cache")));
+    // 공통 exclude는 그대로라 원본의 git status도 그대로다.
+    let exclude = std::fs::read_to_string(h.src.join(".git/info/exclude")).unwrap_or_default();
+    assert!(!exclude.contains("/cache"), "{exclude}");
+    let st = git(&h.src, &["status", "--porcelain"]);
+    assert!(st.contains("?? cache/"), "{st}");
+    // 워크트리에서는 링크가 추적하지 않는 파일로 보이지만 정리는 링크를 세지 않는다.
+    let st = git(&wt, &["status", "--porcelain"]);
+    assert!(st.contains("?? cache"), "{st}");
+    h.wait_no_instance(&card).await;
+    let r = h.cleanup(&card, None).await;
+    assert_eq!(r["result"]["results"][0]["removed"], true, "{r}");
+    assert!(!wt.exists());
+    assert_eq!(std::fs::read_to_string(h.src.join("cache/a")).unwrap(), "1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_folder_at_a_shared_path_keeps_the_worktree() {
+    let mut h = setup("[worktree]\nshared = [\"node_modules\"]\n").await;
+    std::fs::create_dir_all(h.src.join("node_modules")).unwrap();
+    let card = h.card("real folder").await;
+    let r = h.start(&card).await;
+    assert!(r["result"].is_object(), "{r}");
+    let wt = h.srv.root.join(&card).join("app");
+    assert!(is_link(&wt.join("node_modules")));
+    h.wait_no_instance(&card).await;
+    // 워커가 링크를 진짜 폴더로 바꿨다. git은 무시하지만 일이 들어 있을 수 있다.
+    std::fs::remove_file(wt.join("node_modules")).unwrap();
+    std::fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+    std::fs::write(wt.join("node_modules/pkg/patch.js"), "work").unwrap();
+    let st = git(&wt, &["status", "--porcelain", "--untracked-files=all"]);
+    assert!(st.trim().is_empty(), "{st}");
+    let r = h.cleanup(&card, None).await;
+    let row = &r["result"]["results"][0];
+    assert_eq!(row["removed"], false, "{r}");
+    assert_eq!(row["reason"], "dirty");
+    assert!(
+        row["detail"].as_str().unwrap().contains("node_modules"),
+        "{r}"
+    );
+    assert!(wt.join("node_modules/pkg/patch.js").exists());
+    // 설정에서 빠져도(공통 exclude에 남은 표시로) 지키고, 강제는 넘는다.
+    std::fs::write(h.srv.root.join("policy/stages.toml"), "").unwrap();
+    let r = h.cleanup(&card, None).await;
+    assert_eq!(r["result"]["results"][0]["reason"], "dirty", "{r}");
+    let r = h.cleanup(&card, Some(true)).await;
+    assert_eq!(r["result"]["results"][0]["removed"], true, "{r}");
+    assert!(!wt.exists());
+}

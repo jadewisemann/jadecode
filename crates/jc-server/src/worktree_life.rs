@@ -23,10 +23,13 @@
 //!   마지막 셋업이 실패한 워크트리는 다음 워커 시작 때 다시 돌린다.
 //! - `shared`: 원본 체크아웃의 그 경로가 있고 git이 추적하지 않으면 워크트리에 심볼릭 링크를 건다.
 //!   절대 경로, `..`, 레포 밖을 가리키는 경로는 거절한다. 이미 같은 링크면 그대로 둔다.
-//!   링크가 추적하지 않는 파일로 보이지 않게 레포의 `info/exclude`에 `/<경로>`를 더한다.
+//!   레포의 `info/exclude`는 원본 체크아웃과 모든 워크트리가 함께 쓰므로, 원본에서 이미 무시하는
+//!   경로일 때만 `/<경로>`를 더한다(`node_modules/`처럼 폴더만 맞는 규칙은 링크를 못 가린다).
+//!   원본에서 무시하지 않는 경로의 링크는 워크트리에서 추적하지 않는 파일로 보인다.
 //! - `cleanup = "on_done"`: 카드 상태가 `done`이 되면 레포 워크트리마다 깨끗하고(공유 링크 말고는
 //!   커밋하지 않은 변경·추적하지 않는 파일이 없음) 브랜치의 커밋이 다른 브랜치나 원격에 있을 때만 지운다.
 //!   아니면 남기고 `card.worktree_preserved {reason}`을 쓴다. 브랜치는 지우지 않는다.
+//!   공유 경로 자리에 링크가 아닌 진짜 파일·폴더가 있으면 git이 무시하더라도 더러운 것으로 본다.
 
 use crate::rpc::Error;
 use crate::server::Shared;
@@ -299,7 +302,7 @@ fn link_one(src: &Path, wt: &Path, p: &str) -> Result<String, String> {
     }
     if let Ok(m) = std::fs::symlink_metadata(&to) {
         if m.file_type().is_symlink() && std::fs::read_link(&to).ok().as_deref() == Some(&from) {
-            add_exclude(wt, p)?;
+            exclude_if_ignored(src, wt, p)?;
             return Ok("already linked".into());
         }
         return Err("already exists in the worktree".into());
@@ -308,12 +311,29 @@ fn link_one(src: &Path, wt: &Path, p: &str) -> Result<String, String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
     std::os::unix::fs::symlink(&from, &to).map_err(|e| format!("symlink: {e}"))?;
-    add_exclude(wt, p)?;
+    exclude_if_ignored(src, wt, p)?;
     Ok("linked".into())
 }
 
-/// 레포의 `info/exclude`에 `/<p>`를 더한다(없을 때만). 링크가 추적하지 않는 파일로 보이거나
-/// `git add -A`로 커밋되지 않게 한다. 공유 경로는 원본에서도 추적하지 않는 것이라 원본에는 영향이 없다.
+/// 원본 체크아웃이 이미 무시하는 경로면 공통 `info/exclude`에 더한다. 원본의 `git status`는
+/// 바뀌지 않고, 워크트리의 링크는 추적하지 않는 파일로 보이거나 `git add -A`로 커밋되지 않는다.
+fn exclude_if_ignored(src: &Path, wt: &Path, p: &str) -> Result<(), String> {
+    let ignored = Command::new("git")
+        .arg("-C")
+        .arg(src)
+        .args(["check-ignore", "-q", "--", p])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ignored {
+        add_exclude(wt, p)?;
+    }
+    Ok(())
+}
+
+/// 레포의 `info/exclude`에 `/<p>`를 더한다(없을 때만).
 fn add_exclude(wt: &Path, p: &str) -> Result<(), String> {
     let info = common_dir(wt)?.join("info");
     std::fs::create_dir_all(&info).map_err(|e| format!("exclude: {e}"))?;
@@ -329,6 +349,47 @@ fn add_exclude(wt: &Path, p: &str) -> Result<(), String> {
     }
     next.push_str(&format!("{EXCLUDE_MARK}\n{line}\n"));
     std::fs::write(&file, next).map_err(|e| format!("exclude: {e}"))
+}
+
+/// 공통 `info/exclude`에 이 서버가 더한 경로들(설정에서 빠진 옛 공유 경로도 본다).
+fn marked_excludes(wt: &Path) -> Vec<String> {
+    let Ok(dir) = common_dir(wt) else {
+        return vec![];
+    };
+    let text = std::fs::read_to_string(dir.join("info/exclude")).unwrap_or_default();
+    let mut out = vec![];
+    let mut marked = false;
+    for l in text.lines() {
+        if l.trim() == EXCLUDE_MARK {
+            marked = true;
+            continue;
+        }
+        if std::mem::take(&mut marked) {
+            if let Some(p) = l.trim().strip_prefix('/') {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 공유 경로 자리에 링크가 아닌 진짜 파일·폴더가 있는 경로들. git이 무시해도 일이 들어 있을 수 있다.
+pub fn shared_not_links(wt: &Path, shared: &[String]) -> Vec<String> {
+    let mut all: Vec<String> = shared
+        .iter()
+        .map(|s| s.trim_end_matches('/').to_string())
+        .collect();
+    for m in marked_excludes(wt) {
+        if !all.contains(&m) {
+            all.push(m);
+        }
+    }
+    all.into_iter()
+        .filter(|p| check_shared_path(p).is_ok())
+        .filter(|p| {
+            std::fs::symlink_metadata(wt.join(p)).is_ok_and(|m| !m.file_type().is_symlink())
+        })
+        .collect()
 }
 
 // ---------- 셋업 ----------
@@ -446,6 +507,16 @@ async fn run_step(
 /// 정리 판단. 지울 수 있으면 `Ok(())`, 아니면 (이유, 설명).
 pub fn check_clean(wt: &Path, shared: &[String]) -> Result<(), (KeepReason, String)> {
     let err = |e: String| (KeepReason::Error, e);
+    let real = shared_not_links(wt, shared);
+    if !real.is_empty() {
+        return Err((
+            KeepReason::Dirty,
+            format!(
+                "shared path is a real file or folder here, not the link: {}",
+                real.join(", ")
+            ),
+        ));
+    }
     let out = git_out(
         wt,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
