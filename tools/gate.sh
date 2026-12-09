@@ -26,6 +26,7 @@ if [ "$UI" = 1 ]; then
 fi
 run "G1 build" cargo build --workspace --bins
 run "G1+G3 test" cargo test --workspace
+run "G1 test(preserve-order)" cargo test -p jc-core --features test-preserve-order
 
 if [ "$BENCH" = 1 ]; then
   echo "== G5 bench"

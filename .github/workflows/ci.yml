@@ -35,6 +35,9 @@ jobs:
         run: cargo build --locked -p jc-client --bins
       - name: test (client 제외)
         run: cargo test --locked --workspace --exclude jc-client
+      # 골든 시험을 키 순서를 지키는 모드로도 돈다(다른 크레이트가 이 기능을 켜도 일지 바이트가 같은지).
+      - name: test jc-core (preserve_order)
+        run: cargo test --locked -p jc-core --features test-preserve-order
       # 끝에서 끝까지: 가짜 에이전트로 사람 → 오케스트레이터 → 카드 → 워커 → 권한 → 보고 → 깨우기,
       # kill -9 반복 뒤 응답받은 seq 대조(G4), 재시작 정리(G7)를 돈다. 단계별 시간은 보고서로 남긴다.
       - name: e2e scenarios
