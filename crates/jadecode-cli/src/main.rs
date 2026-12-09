@@ -13,14 +13,15 @@
 //! jadecode check
 //! ```
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::store::Fsync;
 use jc_core::taskmd::RepoRef;
 use jc_core::workspace::Workspace;
 use jc_core::NewCard;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
 fn usage() -> &'static str {
@@ -762,24 +763,13 @@ fn main() -> Result<()> {
                 .transpose()?
                 .unwrap_or(json!({}));
             let sock = socket_path(&ws, &args);
-            rt().block_on(async move {
-                let stream = tokio::net::UnixStream::connect(&sock).await?;
-                let (ws, _resp) =
-                    tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
-                let (mut w, mut r) = ws.split();
-                w.send(Message::text(
-                    json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
-                ))
-                .await?;
-                while let Some(m) = r.next().await {
-                    let m = m?;
-                    if let Message::Text(t) = m {
-                        println!("{t}");
-                        return Ok(());
-                    }
-                }
-                bail!("no response")
-            })
+            let t = rt().block_on(rpc_raw(&sock, method, params))?;
+            println!("{t}");
+            // 오류 응답이면 실패 종료 코드로 알린다(스크립트가 `&&`로 이어 쓸 수 있게).
+            if frame_is_error(&t) {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         // stdin의 JSON-RPC 줄을 한 연결로 보내고 응답을 그대로 찍는다(스크립트·부하 시험용).
         Some("rpc-stream") => {
@@ -796,15 +786,32 @@ fn main() -> Result<()> {
                 }
             }
             let wait_all = !has_flag(&args, "--no-wait");
+            // 서버는 줄마다(알림·깨진 줄도 id:null 로) 한 번 답한다.
+            let n = lines.len();
+            let timeout = rpc_timeout();
             rt().block_on(async move {
-                let stream = tokio::net::UnixStream::connect(&sock).await?;
-                let (ws, _resp) =
-                    tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
-                let (mut w, mut r) = ws.split();
-                let n = lines.len();
+                let stream = with_timeout(timeout, async {
+                    let stream = tokio::net::UnixStream::connect(&sock)
+                        .await
+                        .with_context(|| format!("서버에 붙을 수 없다: {}", sock.display()))?;
+                    let (ws, _resp) =
+                        tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
+                    Ok(ws)
+                })
+                .await?;
+                let (mut w, mut r) = stream.split();
                 let reader = tokio::spawn(async move {
                     let mut got = 0usize;
-                    while let Some(Ok(m)) = r.next().await {
+                    while got < n {
+                        // 응답 사이 간격에 한도를 둔다(서버가 멈춰도 끝나게).
+                        let next = match timeout {
+                            Some(d) => match tokio::time::timeout(d, r.next()).await {
+                                Ok(x) => x,
+                                Err(_) => break,
+                            },
+                            None => r.next().await,
+                        };
+                        let Some(Ok(m)) = next else { break };
                         if let Message::Text(t) = m {
                             println!("{t}");
                             let is_resp = serde_json::from_str::<Value>(&t)
@@ -812,9 +819,6 @@ fn main() -> Result<()> {
                                 .unwrap_or(false);
                             if is_resp {
                                 got += 1;
-                                if got >= n {
-                                    break;
-                                }
                             }
                         }
                     }
@@ -825,7 +829,10 @@ fn main() -> Result<()> {
                     tokio::task::yield_now().await;
                 }
                 if wait_all {
-                    let _ = reader.await;
+                    let got = reader.await.unwrap_or(0);
+                    if got < n {
+                        bail!("응답 {got}/{n}개만 받았다(연결 끊김 또는 시간 초과)");
+                    }
                 }
                 Ok::<(), anyhow::Error>(())
             })
@@ -879,31 +886,83 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-async fn rpc_call(socket: &PathBuf, method: &str, params: Value) -> Result<Value> {
-    let stream = tokio::net::UnixStream::connect(socket)
-        .await
-        .with_context(|| format!("서버에 붙을 수 없다: {}", socket.display()))?;
-    let (ws, _resp) = tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
-    let (mut w, mut r) = ws.split();
-    w.send(Message::text(
-        json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
-    ))
-    .await?;
-    while let Some(m) = r.next().await {
-        let m = m?;
-        if let Message::Text(t) = m {
-            let v: Value = serde_json::from_str(&t)?;
-            if let Some(e) = v.get("error") {
-                bail!(
-                    "{}: {}",
-                    e["code"],
-                    e["message"].as_str().unwrap_or("error")
-                );
-            }
-            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
-        }
+/// RPC 응답 대기 한도. `JADECODE_RPC_TIMEOUT`(초), 0 이면 끝없이 기다린다.
+fn rpc_timeout() -> Option<Duration> {
+    parse_rpc_timeout(std::env::var("JADECODE_RPC_TIMEOUT").ok().as_deref())
+}
+
+fn parse_rpc_timeout(v: Option<&str>) -> Option<Duration> {
+    match v.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(Duration::from_secs(n)),
+        None => Some(Duration::from_secs(30)),
     }
-    bail!("no response")
+}
+
+async fn with_timeout<T>(
+    limit: Option<Duration>,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match limit {
+        None => fut.await,
+        Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| {
+            anyhow!(
+                "RPC 응답 시간 초과({}초). JADECODE_RPC_TIMEOUT 으로 늘릴 수 있다",
+                d.as_secs()
+            )
+        })?,
+    }
+}
+
+/// 요청 하나를 보내고 첫 텍스트 프레임을 그대로 돌려준다.
+async fn rpc_raw(socket: &Path, method: &str, params: Value) -> Result<String> {
+    rpc_raw_with(rpc_timeout(), socket, method, params).await
+}
+
+async fn rpc_raw_with(
+    limit: Option<Duration>,
+    socket: &Path,
+    method: &str,
+    params: Value,
+) -> Result<String> {
+    with_timeout(limit, async {
+        let stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .with_context(|| format!("서버에 붙을 수 없다: {}", socket.display()))?;
+        let (ws, _resp) = tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
+        let (mut w, mut r) = ws.split();
+        w.send(Message::text(
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+        ))
+        .await?;
+        while let Some(m) = r.next().await {
+            if let Message::Text(t) = m? {
+                return Ok(t.to_string());
+            }
+        }
+        bail!("no response")
+    })
+    .await
+}
+
+/// JSON-RPC 오류 응답인가.
+fn frame_is_error(t: &str) -> bool {
+    serde_json::from_str::<Value>(t)
+        .map(|v| v.get("error").is_some())
+        .unwrap_or(false)
+}
+
+async fn rpc_call(socket: &Path, method: &str, params: Value) -> Result<Value> {
+    let t = rpc_raw(socket, method, params).await?;
+    let v: Value = serde_json::from_str(&t)?;
+    if let Some(e) = v.get("error") {
+        bail!(
+            "{}: {}",
+            e["code"],
+            e["message"].as_str().unwrap_or("error")
+        );
+    }
+    Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
 /// 서버가 살아 있으면 RPC를 쓴다(쓰기 프로세스는 하나여야 한다).
@@ -1028,5 +1087,62 @@ mod tests {
             default_path(),
             vec!["refine", "implement", "verify", "pr", "report"]
         );
+    }
+
+    #[test]
+    fn rpc_error_frame_detected() {
+        assert!(frame_is_error(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"x"}}"#
+        ));
+        assert!(!frame_is_error(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
+        assert!(!frame_is_error("not json"));
+    }
+
+    #[test]
+    fn rpc_timeout_env_parsing() {
+        assert_eq!(parse_rpc_timeout(None), Some(Duration::from_secs(30)));
+        assert_eq!(parse_rpc_timeout(Some("5")), Some(Duration::from_secs(5)));
+        assert_eq!(parse_rpc_timeout(Some("0")), None);
+        assert_eq!(parse_rpc_timeout(Some("x")), Some(Duration::from_secs(30)));
+    }
+
+    /// 응답을 안 주는 서버에 붙어도 한도 안에 끝난다.
+    #[test]
+    fn rpc_times_out_on_silent_server() {
+        let dir = test_dir("rpc-timeout");
+        let sock = dir.join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // 연결은 받지만 아무 말도 하지 않는다(웹소켓 핸드셰이크도 하지 않는다).
+        let h = std::thread::spawn(move || {
+            let c = l.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            drop(c);
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let r = rt.block_on(rpc_raw_with(
+            Some(Duration::from_millis(300)),
+            &sock,
+            "ping",
+            json!({}),
+        ));
+        assert!(r.is_err());
+        assert!(t0.elapsed() < Duration::from_millis(900));
+        h.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    pub(super) fn test_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "jc-cli-test-{tag}-{}-{}",
+            std::process::id(),
+            jc_core::event::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
     }
 }
