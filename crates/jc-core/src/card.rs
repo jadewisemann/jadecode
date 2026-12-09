@@ -1,6 +1,7 @@
 //! 카드 생성·조회.
 
 use crate::event::NewEvent;
+use crate::proto::body::{CardAdded, CardCreated};
 use crate::taskmd::{self, Front, RepoRef, DEFAULT_BODY};
 use crate::topic::{card_topic, project_topic};
 use crate::ulid;
@@ -123,44 +124,30 @@ impl Workspace {
     /// 카드를 만든다. 폴더·`task.md`를 쓰고 `card.created` 이벤트를 남긴다.
     /// **서버가 돌고 있으면 쓰지 않는다** — 그때는 RPC(`card.add`)를 써야 seq가 어긋나지 않는다.
     pub fn add_card(&mut self, c: NewCard) -> Result<PathBuf> {
-        let project_rel = project_dir(&self.root, &c.project)?;
-        let id = ulid::new_id();
-        let dir = card_dir_name(&c.title, &id);
-        let rel = format!("{project_rel}/{dir}");
-        let abs = self.root.join(&rel);
-        if abs.exists() {
-            bail!("card dir exists: {}", abs.display());
-        }
-        let front = Front {
-            id: id.clone(),
-            title: c.title.clone(),
-            project: c.project.clone(),
-            created: crate::ulid::date_from_ms(crate::event::now_ms()),
-            repos: c.repos.clone(),
-            path: c.path.clone(),
-            stage: c.path.first().cloned().unwrap_or_default(),
-            status: "idle".into(),
-            path_index: 0,
-            depends_on: c.depends_on.clone(),
-            parent: c.parent.clone(),
-        };
-        let body = c.body.unwrap_or_else(|| DEFAULT_BODY.to_string());
-        let doc = taskmd::render_new_card(&front, &body)?;
-        write_new_card(&abs, &doc)?;
-        let store = self.store()?;
-        let mut store = store;
-        store.append(vec![NewEvent::new(
+        let (rel, id, front) = materialize(&self.root, &c)?;
+        let project_rel = format!("work/{}", front.project);
+        let mut store = self.store()?;
+        store.append(vec![NewEvent::typed(
             card_topic(&rel),
-            "card.created",
-            serde_json::json!({"id":id,"title":c.title,"project":c.project,"path":c.path,
-                "repos":c.repos,"depends_on":c.depends_on,"parent":c.parent}),
+            &CardCreated {
+                id: id.clone(),
+                title: front.title.clone(),
+                project: front.project.clone(),
+                path: front.path.clone(),
+                repos: front.repos.clone(),
+                depends_on: front.depends_on.clone(),
+                parent: front.parent.clone(),
+            },
         )])?;
-        store.append(vec![NewEvent::new(
+        store.append(vec![NewEvent::typed(
             project_topic(&project_rel),
-            "card.added",
-            serde_json::json!({"card":rel,"id":id,"title":c.title}),
+            &CardAdded {
+                card: rel.clone(),
+                id,
+                title: front.title,
+            },
         )])?;
-        Ok(abs)
+        Ok(self.root.join(&rel))
     }
 }
 
@@ -213,5 +200,64 @@ mod tests {
         };
         assert!(materialize(&d, &ok).is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 일지 파일에서 `kind` 줄의 본문 글자를 그대로 꺼낸다(다시 직렬화하지 않는다).
+    fn body_text(journal: &std::path::Path, kind: &str) -> String {
+        let j = std::fs::read_to_string(journal).unwrap();
+        let line = j
+            .lines()
+            .rfind(|l| l.contains(&format!("\"kind\":\"{kind}\"")))
+            .unwrap_or_else(|| panic!("no {kind}: {j}"));
+        let at = line.find("\"body\":").unwrap() + "\"body\":".len();
+        let mut it =
+            serde_json::Deserializer::from_str(&line[at..]).into_iter::<serde::de::IgnoredAny>();
+        it.next().unwrap().unwrap();
+        line[at..at + it.byte_offset()].to_string()
+    }
+
+    /// add_card가 쓰는 card.created·card.added 줄은 예전 `json!` 글자와 바이트가 같다(두 모드 모두).
+    #[test]
+    fn add_card_writes_old_event_bytes() {
+        let tmp = crate::testkit::TempRoot::new("jcac");
+        let (mut ws, _) = Workspace::init(tmp.path(), "t").unwrap();
+        ws.add_project("p1", None).unwrap();
+        let repos = vec![RepoRef {
+            repo: "api".into(),
+            branch: "feat/x".into(),
+            base: "main".into(),
+        }];
+        let abs = ws
+            .add_card(NewCard {
+                project: "p1".into(),
+                title: "로그인 rate limit".into(),
+                path: vec!["refine".into(), "implement".into()],
+                repos: repos.clone(),
+                depends_on: vec!["work/p1/other".into()],
+                parent: None,
+                body: None,
+            })
+            .unwrap();
+        let rel = abs
+            .strip_prefix(&ws.root)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let cs = crate::taskmd::read_card(&ws.root, &rel).unwrap();
+        let id = cs.id().to_string();
+        let (title, project) = ("로그인 rate limit", "p1");
+        let path = vec!["refine".to_string(), "implement".to_string()];
+        let depends_on = vec!["work/p1/other".to_string()];
+        let parent: Option<String> = None;
+        assert_eq!(
+            body_text(&abs.join("events.jsonl"), "card.created"),
+            serde_json::json!({"id":id,"title":title,"project":project,"path":path,
+                "repos":repos,"depends_on":depends_on,"parent":parent})
+            .to_string()
+        );
+        assert_eq!(
+            body_text(&ws.root.join("work/p1/events.jsonl"), "card.added"),
+            serde_json::json!({"card":rel,"id":id,"title":title}).to_string()
+        );
     }
 }
