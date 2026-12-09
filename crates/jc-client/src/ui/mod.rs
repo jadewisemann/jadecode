@@ -1211,12 +1211,8 @@ fn avatar_mood(look: &vm::BotLook, mood: vm::Mood, size: f32) -> Div {
         .child(gpui::img(bot_image(look, mood)).size(px(size)))
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+/// 하위 화면(chat·pages·board_view)도 이 이름으로 쓴다.
+pub(crate) use jc_core::time::now_ms;
 
 /// 프로젝트 이름(없으면 slug).
 fn project_label(snap: &BoardSnapshot, slug: &str) -> String {

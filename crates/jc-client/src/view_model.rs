@@ -4,12 +4,10 @@
 
 use crate::board::{BoardSnapshot, Card, EventRow};
 use jc_core::proto::body::CardStatusChanged;
-use jc_core::proto::{kind, CardStatus, InstanceState, Role};
+use jc_core::proto::{kind, CardStatus, InstanceState, Role, DEFAULT_PATH};
+use jc_core::text::ellipsize;
 use std::collections::HashSet;
 use std::path::Path;
-
-/// 기본 단계 순서. 프로젝트가 다른 단계를 쓰면 그 뒤에 등장 순서대로 붙는다.
-pub const DEFAULT_STAGES: [&str; 5] = ["refine", "implement", "verify", "pr", "report"];
 
 /// 카드가 사람에게 얼마나 급한가(목록 묶음 순서).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -161,18 +159,18 @@ pub fn group_cards(s: &BoardSnapshot, project: Option<&str>) -> Vec<(Attention, 
     groups
 }
 
-/// 칸반 열: 기본 단계 순서를 먼저, 그 밖의 단계는 등장 순서대로.
+/// 칸반 열: 기본 단계 순서(`DEFAULT_PATH`)를 먼저, 그 밖의 단계는 등장 순서대로.
 pub fn ordered_stages(s: &BoardSnapshot, project: Option<&str>) -> Vec<String> {
     let seen = s.stages(project);
     // 기본 단계는 비어 있어도 열을 보인다(칸반에서 끌어다 놓을 자리).
-    let mut out: Vec<String> = DEFAULT_STAGES.iter().map(|x| x.to_string()).collect();
+    let mut out: Vec<String> = DEFAULT_PATH.iter().map(|x| x.to_string()).collect();
     for st in seen {
         if !out.contains(&st) {
             out.push(st);
         }
     }
     if out.is_empty() {
-        out = DEFAULT_STAGES.iter().map(|x| x.to_string()).collect();
+        out = DEFAULT_PATH.iter().map(|x| x.to_string()).collect();
     }
     out
 }
@@ -272,22 +270,22 @@ pub fn answer_target(e: &EventRow, live: &[crate::board::Instance]) -> Option<An
             instance: inst,
         });
     }
-    let seg: Vec<&str> = e.topic.split('/').collect();
-    match seg.as_slice() {
-        ["project", p, ..] => Some(AnswerTo::Orchestrator {
-            project: p.to_string(),
-        }),
-        _ => None,
-    }
+    project_of_topic(&e.topic).map(|project| AnswerTo::Orchestrator { project })
 }
 
 /// 주제의 카드 경로(`project/p/card/c/...` → `work/p/c`). 카드 주제가 아니면 `None`.
 pub fn card_of_topic(topic: &str) -> Option<String> {
-    let seg: Vec<&str> = topic.split('/').collect();
-    match seg.as_slice() {
-        ["project", p, "card", c, ..] => Some(format!("work/{p}/{c}")),
-        _ => None,
+    jc_core::topic::card_rel_from_topic(topic)
+}
+
+/// 주제의 프로젝트(`project/<p>/...` → `<p>`). 프로젝트 아래 주제가 아니면 `None`.
+pub fn project_of_topic(topic: &str) -> Option<String> {
+    if let Some(rel) = card_of_topic(topic) {
+        return Some(jc_core::topic::project_of_rel(&rel).to_string());
     }
+    // 카드 밖: `project/<p>`, `project/<p>/intake`
+    let p = topic.strip_prefix("project/")?.split('/').next()?;
+    (!p.is_empty()).then(|| p.to_string())
 }
 
 /// 스레드에 보이는 이벤트 종류인가(등록부의 `thread` 표시).
@@ -473,15 +471,10 @@ pub struct ThreadItem {
     pub tone: &'static str,
 }
 
+/// 공백을 한 칸으로 줄이고 `n`글자에서 자른다.
 fn short(s: &str, n: usize) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() <= n {
-        one
-    } else {
-        let mut t: String = one.chars().take(n).collect();
-        t.push('…');
-        t
-    }
+    ellipsize(&one, n)
 }
 
 /// 도구 호출 입력에서 사람이 알아볼 한 줄을 뽑는다.
@@ -758,12 +751,7 @@ pub fn intake_attention(items: &[crate::board::IntakeItem]) -> usize {
 pub fn default_brief(body: &str, title: &str) -> String {
     let t = body.trim();
     let base = if t.is_empty() { title.trim() } else { t };
-    let one: String = base.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() > 400 {
-        one.chars().take(400).collect::<String>() + "…"
-    } else {
-        one
-    }
+    short(base, 400)
 }
 
 /// 마크다운 블록(화면이 쓰는 최소 집합).
@@ -2036,6 +2024,22 @@ mod tests {
         assert_eq!(thread_item(&t[2]).bubble, Bubble::Human);
     }
 
+    #[test]
+    fn topics_name_their_card_and_project() {
+        assert_eq!(
+            card_of_topic("project/a/card/1/instance/i").as_deref(),
+            Some("work/a/1")
+        );
+        assert_eq!(card_of_topic("project/a"), None);
+        assert_eq!(project_of_topic("project/a/card/1").as_deref(), Some("a"));
+        assert_eq!(project_of_topic("project/a/intake").as_deref(), Some("a"));
+        assert_eq!(project_of_topic("project/a").as_deref(), Some("a"));
+        assert_eq!(project_of_topic("global"), None);
+        assert_eq!(project_of_topic("instance/i1"), None);
+        assert_eq!(short("  가  나다라 ", 3), "가 나…");
+        assert_eq!(default_brief("", " 제목 "), "제목");
+    }
+
     /// task.md를 읽지 못하면 스레드에 그 까닭이 보인다.
     #[test]
     fn file_invalid_shows_its_error() {
@@ -2121,8 +2125,8 @@ mod tests {
 
     #[test]
     fn collect_diff_in_card_repo() {
-        let root = std::env::temp_dir().join(format!("jc-vm-diff-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let tmp = jc_core::testkit::TempRoot::new("jcvd");
+        let root = tmp.path();
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let g = |args: &[&str]| {
@@ -2147,12 +2151,11 @@ mod tests {
             ]);
             std::fs::write(repo.join("a.txt"), "two\n").unwrap();
             std::fs::write(repo.join("b.txt"), "new\n").unwrap();
-            let d = collect_diff(&root, 1000);
+            let d = collect_diff(root, 1000);
             assert!(d.contains("## repo"), "{d}");
             assert!(d.contains("+two"), "{d}");
             assert!(d.contains("?? b.txt"), "{d}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

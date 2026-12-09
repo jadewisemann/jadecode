@@ -1226,13 +1226,9 @@ pub fn merge_pending(mut a: Vec<EventRow>, b: Vec<EventRow>) -> Vec<EventRow> {
     a
 }
 
-/// `project/p/card/c` → `work/p/c`
+/// `project/p/card/c` → `work/p/c`. 카드 주제가 아니면 주제 그대로.
 pub fn card_path_from_topic(topic: &str) -> String {
-    let seg: Vec<&str> = topic.split('/').collect();
-    match seg.as_slice() {
-        ["project", p, "card", c, ..] => format!("work/{p}/{c}"),
-        _ => topic.to_string(),
-    }
+    jc_core::topic::card_rel_from_topic(topic).unwrap_or_else(|| topic.to_string())
 }
 
 #[cfg(test)]

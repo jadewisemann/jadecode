@@ -391,7 +391,7 @@ impl Workspace {
                 .unwrap_or_else(|| "오케스트레이터".to_string());
             let project = card
                 .map(|c| c.project.clone())
-                .or_else(|| e.topic.split('/').nth(1).map(String::from))
+                .or_else(|| vm::project_of_topic(&e.topic))
                 .unwrap_or_default();
             let who = vm::bot_look(&vm::bot_of(&e, &vm::bot_map(&[], &snap.instances))).name;
             let (kind_label, text) = match it {
