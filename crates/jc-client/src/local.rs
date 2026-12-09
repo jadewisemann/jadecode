@@ -134,13 +134,35 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
     })
 }
 
+/// 로컬 백엔드 정상 종료 신호와, 끝났음을 알리는 받는 쪽.
+type StopHandle = (
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::mpsc::Receiver<()>,
+);
+static STOP: std::sync::Mutex<Option<StopHandle>> = std::sync::Mutex::new(None);
+
+/// 로컬 백엔드를 정상 종료한다(남은 줄 확정, 색인 clean=1). 앱 종료 직전에 부른다.
+/// 로컬 백엔드가 없으면 아무것도 안 한다. 최대 `timeout`까지 기다린다.
+pub fn stop_embedded(timeout: Duration) {
+    let h = STOP.lock().ok().and_then(|mut g| g.take());
+    if let Some((notify, done)) = h {
+        notify.notify_one();
+        let _ = done.recv_timeout(timeout);
+    }
+}
+
 /// 로컬 백엔드를 백그라운드 스레드에서 띄우고, 소켓이 준비될 때까지 기다린다.
-/// 백엔드는 프로세스가 끝날 때 함께 끝난다.
+/// `stop_embedded`로 정상 종료하지 않으면 프로세스가 끝날 때 함께 끝난다.
 pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
     augment_path();
     let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
     let root = ws.to_path_buf();
     let sock = socket.clone();
+    let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    if let Ok(mut g) = STOP.lock() {
+        *g = Some((notify.clone(), done_rx));
+    }
     std::thread::Builder::new()
         .name("jadecode-local-backend".into())
         .spawn(move || {
@@ -156,7 +178,7 @@ pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
                 }
             };
             let ready = tx.clone();
-            let r = rt.block_on(jc_server::serve(
+            let r = rt.block_on(jc_server::serve_until(
                 root,
                 jc_server::server::Bind::Unix(sock),
                 jc_server::ServerConfig::default(),
@@ -167,7 +189,9 @@ pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
                     };
                     let _ = ready.send(Ok(p));
                 },
+                async move { notify.notified().await },
             ));
+            let _ = done_tx.send(());
             // 준비 전에 끝났으면 오류를 알린다(준비 뒤라면 받는 쪽이 이미 없다).
             let msg = match r {
                 Ok(()) => "로컬 백엔드가 끝났다".to_string(),

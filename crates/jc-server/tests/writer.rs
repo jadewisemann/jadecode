@@ -210,3 +210,62 @@ async fn append_replies_carry_only_own_seq_and_bad_request_fails_alone() {
     assert_eq!(lines, 48, "{text}");
     h.client.abort();
 }
+
+/// 정상 종료: `serve_until`의 종료 신호 → 남은 줄 확정 → clean=1. 다시 열면 기록이 그대로다.
+#[tokio::test(flavor = "multi_thread")]
+async fn graceful_shutdown_marks_index_clean() {
+    let dir = jc_core::short_temp_root("jcq");
+    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
+    ws.add_project("p1", None).unwrap();
+    ws.add_card(NewCard {
+        project: "p1".into(),
+        title: "card".into(),
+        path: vec!["refine".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let rel = ws.cards().unwrap()[0].rel.clone();
+    drop(ws);
+    let socket = dir.join(".jadecode/s.sock");
+    let cfg = ServerConfig {
+        fsync: jc_core::store::Fsync::BatchGroup,
+        watch: false,
+        mcp_socket: socket.clone(),
+        ..Default::default()
+    };
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (root, sock) = (dir.clone(), socket.clone());
+    let server = tokio::spawn(async move {
+        jc_server::serve_until(root, Bind::Unix(sock), cfg, |_| {}, async {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+    let mut c = connect(&socket).await;
+    let r = call_many(
+        &mut c,
+        vec![(
+            1,
+            "card.append_event",
+            json!({"card": rel, "kind":"msg.note","body":{"x":1}}),
+        )],
+    )
+    .await;
+    let seq = r[&1]["result"]["seqs"][0].as_u64().expect("seq");
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("serve_until did not return")
+        .unwrap()
+        .unwrap();
+    assert!(!socket.exists(), "소켓 파일을 지운다");
+    let conn = rusqlite::Connection::open(jc_core::index::index_path(&dir)).unwrap();
+    let clean: i64 = conn
+        .query_row("SELECT v FROM meta WHERE k='clean'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(clean, 1);
+    drop(conn);
+    // 쓰기 잠금도 풀렸다: 바로 다시 열 수 있고, 승인한 seq가 남아 있다.
+    let (st, _, _) = jc_core::store::Store::open(&dir, jc_core::store::Fsync::Batch).unwrap();
+    assert!(st.last_seq() >= seq);
+}

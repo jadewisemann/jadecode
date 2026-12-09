@@ -399,7 +399,11 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             KeyBinding::new("a", InboxAllow, Some("Inbox")),
             KeyBinding::new("d", InboxDeny, Some("Inbox")),
         ]);
-        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+        cx.on_action(|_: &Quit, cx: &mut App| {
+            // 앱 안의 로컬 백엔드를 정상 종료한다(다음 시작이 색인 검사를 건너뛴다).
+            crate::local::stop_embedded(Duration::from_secs(3));
+            cx.quit()
+        });
         cx.on_action(|_: &OpenLogs, _cx: &mut App| {
             let dir = crate::logging::log_dir();
             let _ = std::fs::create_dir_all(&dir);

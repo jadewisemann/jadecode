@@ -471,21 +471,23 @@ fn main() -> Result<()> {
             };
             if let Some(port) = flag_value(&args, "--port") {
                 let port: u16 = port.parse()?;
-                rt().block_on(jc_server::serve(
+                rt().block_on(jc_server::serve_until(
                     ws.root.clone(),
                     jc_server::server::Bind::Tcp("127.0.0.1".into(), port),
                     config,
                     |b| println!("{}", b.endpoint()),
+                    jc_server::shutdown_signal(),
                 ))
             } else {
                 let sock = flag_value(&args, "--socket")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| default_socket(&ws.root));
-                rt().block_on(jc_server::serve(
+                rt().block_on(jc_server::serve_until(
                     ws.root.clone(),
                     jc_server::server::Bind::Unix(sock),
                     config,
                     |b| println!("{}", b.endpoint()),
+                    jc_server::shutdown_signal(),
                 ))
             }
         }

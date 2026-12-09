@@ -114,6 +114,8 @@ pub struct Store {
     pub batch_max: usize,
     /// 되돌리기마저 실패했다. 일지 상태를 믿을 수 없으니 더 쓰지 않는다(재시작해야 한다).
     poisoned: bool,
+    /// `close`를 이미 했다(Drop에서 다시 하지 않는다).
+    closed: bool,
 }
 
 impl Store {
@@ -415,6 +417,7 @@ impl Store {
                 batch_window: std::time::Duration::from_millis(20),
                 batch_max: 256,
                 poisoned: false,
+                closed: false,
             },
             st,
             reconcile_events,
@@ -822,21 +825,37 @@ impl Store {
     }
 }
 
-impl Drop for Store {
-    /// 정상 종료: 모아 둔 줄을 확정하고 '깨끗함'을 남긴다(다음 시작은 quick_check를 건너뛴다).
-    fn drop(&mut self) {
-        if self.poisoned {
-            return;
+impl Store {
+    /// 정상 종료: 모아 둔 줄을 확정하고 '깨끗함'(clean=1)을 남긴다(다음 시작은 quick_check를 건너뛴다).
+    /// 서버는 종료 신호를 받으면 쓰기 스레드에서 이걸 부른다. 실패하면 clean은 0으로 남는다.
+    pub fn close(mut self) -> Result<()> {
+        self.close_inner()
+    }
+
+    fn close_inner(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
         }
+        self.closed = true;
+        self.check_poisoned()?;
         if self.has_pending() {
-            if let Err(e) = self.flush_sync() {
+            self.flush_sync()?;
+        }
+        self.conn
+            .execute("INSERT OR REPLACE INTO meta(k,v) VALUES('clean',1)", [])?;
+        Ok(())
+    }
+}
+
+impl Drop for Store {
+    /// `close`를 부르지 않고 버려도 같은 일을 한다.
+    fn drop(&mut self) {
+        let poisoned = self.poisoned;
+        if let Err(e) = self.close_inner() {
+            if !poisoned {
                 eprintln!("store close: {e}");
-                return;
             }
         }
-        let _ = self
-            .conn
-            .execute("INSERT OR REPLACE INTO meta(k,v) VALUES('clean',1)", []);
     }
 }
 

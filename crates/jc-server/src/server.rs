@@ -68,6 +68,10 @@ pub enum Cmd {
     Stats {
         reply: oneshot::Sender<Value>,
     },
+    /// 정상 종료: 앞선 명령을 마저 확정하고 저장소를 닫는다(clean=1). 이후 명령은 받지 않는다.
+    Shutdown {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 pub struct Shared {
@@ -241,6 +245,7 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
     let mut batches = 0u64;
     let mut appended = 0u64;
     let mut watch_checks = 0u64;
+    let mut shutdown: Vec<oneshot::Sender<Result<(), String>>> = vec![];
     while let Some(first) = rx.blocking_recv() {
         let mut cmds = vec![first];
         while cmds.len() < 512 {
@@ -337,6 +342,7 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                     });
                     replies.push(Reply::Stats(reply, v));
                 }
+                Cmd::Shutdown { reply } => shutdown.push(reply),
             }
         }
         flush_appends(
@@ -367,12 +373,17 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                 }
             }
         }
-    }
-    // 채널이 닫혔다(서버 종료). 남은 것을 확정한다.
-    if st.has_pending() {
-        if let Err(e) = st.flush_sync() {
-            eprintln!("final fsync: {e}");
+        if !shutdown.is_empty() {
+            break;
         }
+    }
+    // 종료 요청이 왔거나 채널이 닫혔다. 남은 것을 확정하고 clean=1을 남긴다.
+    let r = st.close().map_err(|e| e.to_string());
+    if let Err(e) = &r {
+        eprintln!("store close: {e}");
+    }
+    for s in shutdown {
+        let _ = s.send(r.clone());
     }
 }
 
@@ -549,9 +560,26 @@ fn start_watcher(root: PathBuf, cmd: mpsc::Sender<Cmd>, debounce: Duration) -> R
 }
 
 /// 서버를 띄운다. `listener`가 준비되면 `on_ready`를 부른다(테스트·CLI가 포트를 알 수 있게).
+/// 스스로 끝나지 않는다. 정상 종료가 필요하면 `serve_until`을 쓴다.
 pub async fn serve<F>(root: PathBuf, bind: Bind, config: ServerConfig, on_ready: F) -> Result<()>
 where
     F: FnOnce(&Bound),
+{
+    serve_until(root, bind, config, on_ready, std::future::pending()).await
+}
+
+/// `serve`와 같되 `shutdown`이 끝나면 정상 종료한다: 연결 받기를 멈추고, 쓰기 스레드가
+/// 남은 줄을 확정·저장소를 닫은 뒤(clean=1) 돌아온다. 다음 시작은 quick_check를 건너뛴다.
+pub async fn serve_until<F, S>(
+    root: PathBuf,
+    bind: Bind,
+    config: ServerConfig,
+    on_ready: F,
+    shutdown: S,
+) -> Result<()>
+where
+    F: FnOnce(&Bound),
+    S: std::future::Future<Output = ()>,
 {
     let t0 = Instant::now();
     let root = std::fs::canonicalize(&root)
@@ -636,37 +664,84 @@ where
         spawn_connector_loop(shared.clone());
     }
 
-    match bound {
-        Bound::Tcp { listener, .. } => loop {
-            let (sock, _) = listener.accept().await?;
-            let _ = sock.set_nodelay(true);
-            let sh = shared.clone();
-            tokio::spawn(async move {
-                match tokio_tungstenite::accept_async(sock).await {
-                    Ok(ws) => {
-                        if let Err(e) = handle_ws(sh, ws).await {
-                            eprintln!("conn end: {e}");
-                        }
-                    }
-                    Err(e) => eprintln!("handshake: {e}"),
+    tokio::pin!(shutdown);
+    let sock_path = match &bound {
+        Bound::Unix { path, .. } => Some(path.clone()),
+        Bound::Tcp { .. } => None,
+    };
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            r = bound.accept() => match r? {
+                Conn::Tcp(sock) => {
+                    let _ = sock.set_nodelay(true);
+                    spawn_conn(shared.clone(), sock);
                 }
-            });
-        },
-        Bound::Unix { listener, .. } => loop {
-            let (sock, _) = listener.accept().await?;
-            let sh = shared.clone();
-            tokio::spawn(async move {
-                match tokio_tungstenite::accept_async(sock).await {
-                    Ok(ws) => {
-                        if let Err(e) = handle_ws(sh, ws).await {
-                            eprintln!("conn end: {e}");
-                        }
-                    }
-                    Err(e) => eprintln!("handshake: {e}"),
-                }
-            });
-        },
+                Conn::Unix(sock) => spawn_conn(shared.clone(), sock),
+            },
+        }
     }
+    eprintln!("jadecode server shutting down");
+    let (tx, rx) = oneshot::channel();
+    if shared.cmd.send(Cmd::Shutdown { reply: tx }).await.is_ok() {
+        if let Ok(Err(e)) = rx.await {
+            eprintln!("shutdown: {e}");
+        }
+    }
+    if let Some(p) = sock_path {
+        let _ = std::fs::remove_file(p);
+    }
+    // 다음 서버가 이미 썼을 수 있으니 내 pid일 때만 지운다.
+    let sj = root.join(".jadecode/server.json");
+    let mine = std::fs::read_to_string(&sj)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["pid"].as_u64())
+        == Some(std::process::id() as u64);
+    if mine {
+        let _ = std::fs::remove_file(sj);
+    }
+    Ok(())
+}
+
+/// SIGINT(Ctrl-C)·SIGTERM을 기다린다. `serve_until`의 `shutdown`으로 쓴다.
+/// 부르면 이 프로세스에서 두 신호의 기본 동작(즉시 종료)이 꺼진다.
+pub async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let term = async {
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term => {}
+    }
+}
+
+/// 받은 연결 하나.
+enum Conn {
+    Tcp(tokio::net::TcpStream),
+    Unix(tokio::net::UnixStream),
+}
+
+fn spawn_conn<S>(sh: Arc<Shared>, sock: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        match tokio_tungstenite::accept_async(sock).await {
+            Ok(ws) => {
+                if let Err(e) = handle_ws(sh, ws).await {
+                    eprintln!("conn end: {e}");
+                }
+            }
+            Err(e) => eprintln!("handshake: {e}"),
+        }
+    });
 }
 
 /// 어디에 붙을지.
@@ -725,6 +800,13 @@ impl Bind {
 }
 
 impl Bound {
+    async fn accept(&self) -> std::io::Result<Conn> {
+        Ok(match self {
+            Bound::Tcp { listener, .. } => Conn::Tcp(listener.accept().await?.0),
+            Bound::Unix { listener, .. } => Conn::Unix(listener.accept().await?.0),
+        })
+    }
+
     pub fn describe(&self) -> String {
         match self {
             Bound::Tcp { addr, .. } => addr.to_string(),
