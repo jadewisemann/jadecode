@@ -13,11 +13,13 @@
 use crate::proc::{kill_group_now, spawn_stderr_drain, terminate_group, DriverState, PgGuard};
 use crate::spec::PermissionPolicy;
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
+use crate::sys;
 use anyhow::{Context, Result};
 use jc_core::proto::params::AgentMsg;
 use jc_core::proto::{Method, ReportStatus, Wait};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -499,6 +501,7 @@ export default function (pi: ExtensionAPI) {{
 }
 
 impl PiDriver {
+    /// `env`는 에이전트 환경(`sys::child_env`)이다. 그것만 넘기고 새 프로세스 그룹에서 띄운다.
     pub async fn spawn(
         bin: &str,
         cwd: &Path,
@@ -507,28 +510,21 @@ impl PiDriver {
         stderr_path: PathBuf,
         extra_args: &[String],
     ) -> Result<Self> {
-        let mut cmd = tokio::process::Command::new(bin);
-        cmd.arg("--mode")
-            .arg("rpc")
-            .arg("--no-session")
-            .arg("-e")
-            .arg(extension)
-            .args(extra_args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        let mut args: Vec<OsString> = ["--mode", "rpc", "--no-session", "-e"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        args.push(extension.into());
+        args.extend(extra_args.iter().map(OsString::from));
+        // Claude·ACP와 같은 길: 비운 환경에 `env`만, 새 프로세스 그룹.
+        let mut cmd = tokio::process::Command::from(sys::isolated_command(
+            bin,
+            &args,
+            Some(cwd),
+            env,
+            Stdio::piped(),
+        ));
+        cmd.kill_on_drop(false);
         let mut child = cmd.spawn().with_context(|| format!("spawn {bin}"))?;
         let pid = child.id().unwrap_or(0);
         // 아래가 실패하면 그룹을 죽이고 거둔다(실패마다 프로세스가 남지 않게).
@@ -1065,6 +1061,60 @@ const RPC_GRACE_MS = 5000;
         for v in ["actor", "TOPIC", "topic:"] {
             assert!(!s.contains(v), "{v}");
         }
+    }
+
+    /// pi는 비운 환경에 넘긴 것만 받고 자기 프로세스 그룹에서 돈다(Claude·ACP와 같다).
+    #[tokio::test]
+    async fn spawn_isolates_env_and_group() {
+        let tmp = TempRoot::new("jcpi");
+        let d = tmp.path();
+        let bin = d.join("fake-pi");
+        let out = d.join("out.txt");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n{{ env; echo pgid=$(ps -o pgid= -p $$ | tr -d ' '); }} > \"{}.tmp\"\nmv \"{0}.tmp\" \"{0}\"\ncat >/dev/null\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let env: BTreeMap<String, String> = [
+            (
+                "PATH".to_string(),
+                std::env::var("PATH").unwrap_or_default(),
+            ),
+            ("JC_PI_ONLY".to_string(), "1".to_string()),
+        ]
+        .into();
+        // 부모에만 있는 변수(cargo가 시험에 넣는다)는 넘어가지 않아야 한다.
+        assert!(std::env::var("CARGO_PKG_NAME").is_ok());
+        let ext = d.join("ext.ts");
+        let drv = PiDriver::spawn(
+            bin.to_str().unwrap(),
+            d,
+            &env,
+            &ext,
+            d.join("stderr.log"),
+            &[],
+        )
+        .await
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        while !out.exists() {
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(10),
+                "no output"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let text = std::fs::read_to_string(&out).unwrap();
+        let pid = drv.pid;
+        drv.terminate().await.unwrap();
+        assert!(text.lines().any(|l| l == "JC_PI_ONLY=1"), "{text}");
+        assert!(!text.contains("CARGO_PKG_NAME"), "{text}");
+        assert!(text.lines().any(|l| l == format!("pgid={pid}")), "{text}");
     }
 
     /// 만든 확장의 게이트를 node로 직접 돌려 본다(node가 없으면 건너뛴다).
