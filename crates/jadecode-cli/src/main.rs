@@ -16,6 +16,9 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use jc_core::proto::body::{CardStageChanged, CardStatusChanged, EventBody};
+use jc_core::proto::status::default_path;
+use jc_core::proto::{CardStatus, Method, Source};
 use jc_core::store::Fsync;
 use jc_core::taskmd::RepoRef;
 use jc_core::workspace::Workspace;
@@ -107,7 +110,7 @@ fn main() -> Result<()> {
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
                             &sock,
-                            "project.add",
+                            Method::ProjectAdd,
                             json!({"name": name, "repo": repo, "repo_path": repo_path}),
                         ))?;
                         println!(
@@ -151,7 +154,7 @@ fn main() -> Result<()> {
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
                             &sock,
-                            "card.add",
+                            Method::CardAdd,
                             json!({"project":project,"title":title,"path":path,"repos":repos,
                                    "depends_on":depends_on,"parent":parent}),
                         ))?;
@@ -204,12 +207,12 @@ fn main() -> Result<()> {
                 Some("status") => {
                     let needle = args.get(2).context("card status <card> <status>")?;
                     let status = args.get(3).context("card status <card> <status>")?;
-                    check_status(status)?;
+                    let st = check_status(status)?;
                     let c = ws.find_card(needle)?;
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
                             &sock,
-                            "card.set_status",
+                            Method::CardSetStatus,
                             json!({"card": c.rel, "status": status}),
                         ))?;
                         println!("{}\t{}", c.rel, out["seqs"][0].as_u64().unwrap_or(0));
@@ -217,12 +220,12 @@ fn main() -> Result<()> {
                     }
                     let mut store = ws.store()?;
                     let mut front = c.state.front.clone();
-                    front.status = status.clone();
+                    front.status = st.as_str().into();
                     let seqs = store.set_front(
                         &c.rel,
                         &front,
-                        "card.status_changed",
-                        json!({"from": c.state.front.status, "to": status, "source": "cli"}),
+                        CardStatusChanged::KIND,
+                        status_changed_body(&c.state.front.status, st),
                     )?;
                     println!("{}\t{}", c.rel, seqs.last().copied().unwrap_or(0));
                     Ok(())
@@ -235,8 +238,11 @@ fn main() -> Result<()> {
                     };
                     let from = c.state.front.stage.clone();
                     if let Some(sock) = server_up(&ws, &args) {
-                        let out =
-                            rt().block_on(rpc_call(&sock, "card.advance", json!({"card": c.rel})))?;
+                        let out = rt().block_on(rpc_call(
+                            &sock,
+                            Method::CardAdvance,
+                            json!({"card": c.rel}),
+                        ))?;
                         println!(
                             "{}\t{}\t{}",
                             c.rel,
@@ -248,13 +254,13 @@ fn main() -> Result<()> {
                     let mut front = c.state.front.clone();
                     front.path_index += 1;
                     front.stage = next.to_string();
-                    front.status = "idle".into();
+                    front.status = CardStatus::Idle.as_str().into();
                     let mut store = ws.store()?;
                     let seqs = store.set_front(
                         &c.rel,
                         &front,
-                        "card.stage_changed",
-                        json!({"from": from, "to": next, "source": "cli"}),
+                        CardStageChanged::KIND,
+                        stage_changed_body(&from, next),
                     )?;
                     println!("{}\t{}\t{}", c.rel, next, seqs.last().copied().unwrap_or(0));
                     Ok(())
@@ -268,11 +274,15 @@ fn main() -> Result<()> {
                         let note = args[3..].join(" ");
                         rt().block_on(rpc_call(
                             &sock,
-                            "card.approve",
+                            Method::CardApprove,
                             json!({"card": c.rel, "note": note}),
                         ))?
                     } else {
-                        rt().block_on(rpc_call(&sock, "card.exit_status", json!({"card": c.rel})))?
+                        rt().block_on(rpc_call(
+                            &sock,
+                            Method::CardExitStatus,
+                            json!({"card": c.rel}),
+                        ))?
                     };
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())
@@ -514,7 +524,7 @@ fn main() -> Result<()> {
                 println!("{}", dir.display());
                 return Ok(());
             }
-            let out = rt().block_on(rpc_call(&sock, "bots.list", json!({})))?;
+            let out = rt().block_on(rpc_call(&sock, Method::BotsList, json!({})))?;
             for b in out["bots"].as_array().cloned().unwrap_or_default() {
                 println!(
                     "{}\t{}\t{}\t{}\t{}\t{}",
@@ -531,7 +541,7 @@ fn main() -> Result<()> {
         Some("agents") => {
             let ws = open_ws()?;
             let sock = socket_path(&ws, &args);
-            let out = rt().block_on(rpc_call(&sock, "agents.list", json!({})))?;
+            let out = rt().block_on(rpc_call(&sock, Method::AgentsList, json!({})))?;
             println!(
                 "{:<10} {:<20} {:<8} {:<8} {:<10} version",
                 "agent", "protocol", "ready", "mcp", "client-fs"
@@ -564,14 +574,14 @@ fn main() -> Result<()> {
         Some("policy") => {
             let ws = open_ws()?;
             let sock = socket_path(&ws, &args);
-            let out = rt().block_on(rpc_call(&sock, "policy.get", json!({})))?;
+            let out = rt().block_on(rpc_call(&sock, Method::PolicyGet, json!({})))?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
         Some("top") => {
             let ws = open_ws()?;
             let sock = socket_path(&ws, &args);
-            let out = rt().block_on(rpc_call(&sock, "cards.list", json!({})))?;
+            let out = rt().block_on(rpc_call(&sock, Method::CardsList, json!({})))?;
             let cards = out["cards"].as_array().cloned().unwrap_or_default();
             // 단계별로 묶어 보드처럼 보여 준다.
             let mut by_stage: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
@@ -600,7 +610,7 @@ fn main() -> Result<()> {
             let sock = socket_path(&ws, &args);
             match args.get(1).map(|s| s.as_str()) {
                 Some("list") => {
-                    let out = rt().block_on(rpc_call(&sock, "instances.list", json!({})))?;
+                    let out = rt().block_on(rpc_call(&sock, Method::InstancesList, json!({})))?;
                     for i in out["instances"].as_array().cloned().unwrap_or_default() {
                         println!(
                             "{}\t{}\t{}\t{}\t{}\tturns={}\tpid={}",
@@ -638,7 +648,7 @@ fn main() -> Result<()> {
                     if let Some(a) = flag_value(&args, "--agent") {
                         params["agent"] = json!(a);
                     }
-                    let out = rt().block_on(rpc_call(&sock, "instance.start", params))?;
+                    let out = rt().block_on(rpc_call(&sock, Method::InstanceStart, params))?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())
                 }
@@ -650,7 +660,7 @@ fn main() -> Result<()> {
                     }
                     let out = rt().block_on(rpc_call(
                         &sock,
-                        "instance.send",
+                        Method::InstanceSend,
                         json!({"instance": inst, "text": text}),
                     ))?;
                     println!("{}", out);
@@ -658,8 +668,11 @@ fn main() -> Result<()> {
                 }
                 Some("stop") => {
                     let inst = args.get(2).context("instance stop <instance>")?;
-                    let out =
-                        rt().block_on(rpc_call(&sock, "instance.stop", json!({"instance": inst})))?;
+                    let out = rt().block_on(rpc_call(
+                        &sock,
+                        Method::InstanceStop,
+                        json!({"instance": inst}),
+                    ))?;
                     println!("{}", out);
                     Ok(())
                 }
@@ -674,7 +687,7 @@ fn main() -> Result<()> {
                     // 서버가 돌면 RPC로 묻는다(쓰기 프로세스는 서버 하나).
                     // RPC가 실패하면(옛 서버 등) 색인을 직접 읽는다.
                     let rpc = server_up(&ws, &args).map(|sock| {
-                        rt().block_on(rpc_call(&sock, "permissions.pending", json!({})))
+                        rt().block_on(rpc_call(&sock, Method::PermissionsPending, json!({})))
                     });
                     let open = match rpc {
                         Some(Ok(v)) => v["events"].as_array().cloned().unwrap_or_default(),
@@ -712,7 +725,7 @@ fn main() -> Result<()> {
                     };
                     let out = rt().block_on(rpc_call(
                         &sock,
-                        "permission.resolve",
+                        Method::PermissionResolve,
                         json!({"request_seq": seq, "allow": allow, "message": msg}),
                     ))?;
                     println!("{out}");
@@ -817,29 +830,32 @@ fn main() -> Result<()> {
     }
 }
 
-/// 서버 `card.set_status`가 받는 값과 같아야 한다(오프라인 쓰기도 같은 규칙).
-const VALID_STATUSES: &[&str] = &[
-    "idle",
-    "working",
-    "blocked",
-    "waiting_human",
-    "done",
-    "failed",
-];
-
-fn check_status(status: &str) -> Result<()> {
-    if !VALID_STATUSES.contains(&status) {
-        bail!("status must be one of {VALID_STATUSES:?}");
-    }
-    Ok(())
+/// 상태 칸 값 검사. 서버 `card.set_status`와 같은 목록(`CardStatus`)을 쓴다.
+fn check_status(status: &str) -> Result<CardStatus> {
+    CardStatus::parse(status).ok_or_else(|| {
+        let names: Vec<&str> = CardStatus::ALL.iter().map(|s| s.as_str()).collect();
+        anyhow!("status must be one of {names:?}")
+    })
 }
 
-/// 서버 `card.add` 기본 경로와 같아야 한다(보드 칸이 갈라지지 않게).
-fn default_path() -> Vec<String> {
-    ["refine", "implement", "verify", "pr", "report"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
+/// 오프라인 `card status`가 남기는 본문(서버와 같은 모양, `source: cli`).
+fn status_changed_body(from: &str, to: CardStatus) -> Value {
+    serde_json::to_value(CardStatusChanged {
+        from: from.to_string(),
+        to: to.as_str().to_string(),
+        source: Some(Source::Cli),
+    })
+    .expect("body serializes")
+}
+
+/// 오프라인 `card next`가 남기는 본문.
+fn stage_changed_body(from: &str, to: &str) -> Value {
+    serde_json::to_value(CardStageChanged {
+        from: from.to_string(),
+        to: to.to_string(),
+        source: Source::Cli,
+    })
+    .expect("body serializes")
 }
 
 fn open_ws() -> Result<Workspace> {
@@ -947,8 +963,8 @@ fn error_text(e: &Value) -> String {
     s
 }
 
-async fn rpc_call(socket: &Path, method: &str, params: Value) -> Result<Value> {
-    let t = rpc_raw(socket, method, params).await?;
+async fn rpc_call(socket: &Path, method: Method, params: Value) -> Result<Value> {
+    let t = rpc_raw(socket, method.name(), params).await?;
     let v: Value = serde_json::from_str(&t)?;
     if let Some(e) = v.get("error") {
         bail!("{}", error_text(e));
@@ -1232,19 +1248,42 @@ mod tests {
 
     #[test]
     fn status_whitelist_matches_server() {
-        for s in VALID_STATUSES {
-            check_status(s).unwrap();
+        for s in CardStatus::ALL {
+            assert_eq!(check_status(s.as_str()).unwrap(), *s);
         }
         assert!(check_status("bogus_zzz").is_err());
         assert!(check_status("").is_err());
+        // 오류 문구는 예전 그대로다.
+        assert_eq!(
+            check_status("x").unwrap_err().to_string(),
+            r#"status must be one of ["idle", "working", "blocked", "waiting_human", "done", "failed"]"#
+        );
     }
 
     #[test]
     fn default_path_matches_server() {
         assert_eq!(
-            default_path(),
-            vec!["refine", "implement", "verify", "pr", "report"]
+            jc_core::proto::DEFAULT_PATH,
+            ["refine", "implement", "verify", "pr", "report"]
         );
+        assert_eq!(default_path(), jc_core::proto::DEFAULT_PATH);
+    }
+
+    /// 오프라인 생산자 본문의 바이트는 예전 `json!` 글자와 같다.
+    #[test]
+    fn offline_bodies_keep_bytes() {
+        let (from, to) = ("idle".to_string(), "blocked".to_string());
+        assert_eq!(
+            status_changed_body(&from, CardStatus::Blocked).to_string(),
+            json!({"from": from, "to": to, "source": "cli"}).to_string()
+        );
+        let (from, next) = ("refine".to_string(), "implement");
+        assert_eq!(
+            stage_changed_body(&from, next).to_string(),
+            json!({"from": from, "to": next, "source": "cli"}).to_string()
+        );
+        assert_eq!(CardStatusChanged::KIND, "card.status_changed");
+        assert_eq!(CardStageChanged::KIND, "card.stage_changed");
     }
 
     #[test]
@@ -1314,6 +1353,7 @@ mod tests {
 
     #[test]
     fn pending_permission_survives_busy_journal() {
+        use jc_core::proto::kind;
         use jc_core::NewEvent;
         let dir = test_dir("perm");
         let (ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
@@ -1322,7 +1362,7 @@ mod tests {
         let req = |i: &str| {
             NewEvent::new(
                 topic,
-                "permission.requested",
+                kind::PERMISSION_REQUESTED,
                 json!({"instance": i, "tool": "Bash", "input": {}}),
             )
         };
@@ -1331,7 +1371,7 @@ mod tests {
         store
             .append(vec![NewEvent::new(
                 topic,
-                "permission.resolved",
+                kind::PERMISSION_RESOLVED,
                 json!({"decision": "allow", "request_seq": b}),
             )])
             .unwrap();
@@ -1339,13 +1379,13 @@ mod tests {
         store
             .append(vec![NewEvent::new(
                 topic,
-                "permission.resolved",
+                kind::PERMISSION_RESOLVED,
                 json!({"decision": "deny"}),
             )])
             .unwrap();
         // 다른 카드의 출력이 잔뜩 쌓여도 대기 요청은 남아 있어야 한다.
         let noise: Vec<NewEvent> = (0..600)
-            .map(|i| NewEvent::new("project/p1/card/c2", "instance.output", json!({"i": i})))
+            .map(|i| NewEvent::new("project/p1/card/c2", kind::INSTANCE_OUTPUT, json!({"i": i})))
             .collect();
         store.append(noise).unwrap();
         drop(store);
