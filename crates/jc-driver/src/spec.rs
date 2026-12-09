@@ -398,16 +398,7 @@ pub fn isolation_mcp_servers(
 
 /// MCP 서버 실행 파일: 환경변수 → 실행 파일 옆 → PATH.
 pub fn mcp_command() -> String {
-    if let Some(p) = std::env::var_os("JADECODE_MCP") {
-        return p.to_string_lossy().to_string();
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let sib = exe.with_file_name("jadecode-mcp");
-        if sib.exists() {
-            return sib.to_string_lossy().to_string();
-        }
-    }
-    "jadecode-mcp".to_string()
+    crate::sys::sibling_bin("JADECODE_MCP", "jadecode-mcp")
 }
 
 #[cfg(test)]

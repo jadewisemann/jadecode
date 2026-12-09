@@ -87,20 +87,7 @@ impl AgentDriver {
                 let bin = config.bin().to_string();
                 let ext = files.dir.join("jadecode-extension.ts");
                 // jadecode CLI 경로: 환경변수 → 실행 파일 옆 → PATH.
-                let jc_bin = std::env::var("JADECODE_BIN").unwrap_or_else(|_| {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|e| {
-                            let s = e.with_file_name("jadecode");
-                            if s.exists() {
-                                Some(s)
-                            } else {
-                                None
-                            }
-                        })
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "jadecode".to_string())
-                });
+                let jc_bin = sys::sibling_bin("JADECODE_BIN", "jadecode");
                 crate::pi::write_extension(
                     &ext,
                     &config.socket,
