@@ -187,7 +187,7 @@ mod tests {
         // 부모를 모르면(끝난 프로세스) 거짓
         assert_eq!(is_descendant(7, 100, |_| None), Some(false));
         // 자기 자신을 가리키는 고리
-        assert_eq!(is_descendant(7, 100, |p| Some(p)), Some(false));
+        assert_eq!(is_descendant(7, 100, Some), Some(false));
         // 끝없이 깊은 사슬: 상한을 넘으면 모른다(None → 에이전트로 본다)
         assert_eq!(is_descendant(10_000, 100, |p| Some(p + 1)), None);
         // 상한 안쪽의 깊은 사슬은 찾는다
