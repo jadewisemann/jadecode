@@ -76,11 +76,16 @@ pub mod lenient {
             ))),
         }
     }
+
+    /// 꼭 있어야 하는 정수. `opt_u64`와 같고 `null`이면 오류다(칸이 없으면 serde가 `missing field`).
+    pub fn u64<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        opt_u64(d)?.ok_or_else(|| serde::de::Error::custom("expected an integer, got null"))
+    }
 }
 
 /// 인자 구조체와 칸 목록을 한 번에 만든다.
-/// 칸마다 `이름: 형 => req|opt|int "형 이름",`. `opt`·`int`는 `Option`이고 없거나 `null`이면 `None`,
-/// `int`는 너그러운 정수다.
+/// 칸마다 `이름: 형 => req|req_int|opt|int "형 이름",`. `opt`·`int`는 `Option`이고 없거나 `null`이면
+/// `None`, `int`·`req_int`는 너그러운 정수다. `req`·`req_int`는 없으면 오류다.
 macro_rules! params_struct {
     // 다 모았다.
     (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]) => {
@@ -95,6 +100,13 @@ macro_rules! params_struct {
         $(#[$fm:meta])* $f:ident : $t:ty => req $ty:literal, $($rest:tt)*) => {
         params_struct!(@build [$(#[$sm])*] $name
             [$($done)* $(#[$fm])* pub $f: $t,]
+            [$($spec)* ParamSpec { name: stringify!($f), required: true, ty: $ty },]
+            $($rest)*);
+    };
+    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]
+        $(#[$fm:meta])* $f:ident : $t:ty => req_int $ty:literal, $($rest:tt)*) => {
+        params_struct!(@build [$(#[$sm])*] $name
+            [$($done)* $(#[$fm])* #[serde(deserialize_with = "lenient::u64")] pub $f: $t,]
             [$($spec)* ParamSpec { name: stringify!($f), required: true, ty: $ty },]
             $($rest)*);
     };
@@ -233,7 +245,7 @@ params_struct! {
 
     /// `permission.resolve {request_seq, allow, message?}`
     pub struct PermissionResolveParams {
-        request_seq: Option<u64> => int "integer",
+        request_seq: u64 => req_int "integer",
         allow: Option<bool> => opt "boolean",
         message: Option<String> => opt "string",
     }
@@ -404,9 +416,6 @@ impl PermissionRequestParams {
 }
 
 impl PermissionResolveParams {
-    pub fn request_seq(&self) -> u64 {
-        self.request_seq.unwrap_or(0)
-    }
     /// 없으면 거절(예전 규칙).
     pub fn allow(&self) -> bool {
         self.allow.unwrap_or(false)
@@ -597,7 +606,30 @@ mod tests {
         assert!(from_params::<PermissionResolveParams>(&json!({"allow": "true"})).is_err());
         let p: PermissionResolveParams =
             from_params(&json!({"request_seq": "7", "allow": true})).unwrap();
-        assert_eq!((p.request_seq(), p.allow()), (7, true));
+        assert_eq!((p.request_seq, p.allow()), (7, true));
+    }
+
+    #[test]
+    fn required_lenient_int() {
+        // 없으면 0으로 채우지 않는다(예전엔 seq 0을 찾다 refused).
+        let e = from_params::<PermissionResolveParams>(&json!({"allow": true})).unwrap_err();
+        assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
+        assert_eq!(e.message, "params.request_seq required");
+        let e =
+            from_params::<PermissionResolveParams>(&json!({"request_seq": null, "allow": true}))
+                .unwrap_err();
+        assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
+        for bad in [json!("x"), json!(-1), json!(true)] {
+            let e =
+                from_params::<PermissionResolveParams>(&json!({"request_seq": bad, "allow": true}))
+                    .unwrap_err();
+            assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
+        }
+        let p: PermissionResolveParams =
+            from_params(&json!({"request_seq": 7, "allow": false})).unwrap();
+        assert_eq!(p.request_seq, 7);
+        let spec = PermissionResolveParams::FIELDS;
+        assert!(spec.iter().any(|f| f.name == "request_seq" && f.required));
     }
 
     #[test]
