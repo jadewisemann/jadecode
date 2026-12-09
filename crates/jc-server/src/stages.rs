@@ -1,0 +1,556 @@
+//! 단계 종료 조건(기준 C1).
+//!
+//! 조건은 사람만 고치는 `policy/stages.toml`에 둔다. 프로젝트 폴더(`work/`)에 두면 봇이 파일을 고쳐
+//! 관문을 풀 수 있으므로 거기에 두지 않는다.
+//!
+//! ```toml
+//! [stage.verify]                     # 모든 프로젝트
+//! exit = [ { command = "cargo test", timeout_sec = 600 } ]
+//! [stage.pr]
+//! exit = [ { human = true } ]
+//! [project.api.stage.implement]      # 프로젝트 api에서는 stage.implement 대신 이것
+//! exit = [ { report = "done" }, { review = "reviewer" } ]
+//! ```
+//!
+//! 조건 종류:
+//! - `command`: 카드 작업 폴더(첫 레포 워크트리, 없으면 카드 폴더)에서 `sh -c`로 돌려 종료 코드 0이면 통과.
+//! - `report`: 지금 단계에 들어온 뒤 카드 주제에 그 상태의 보고(`done`이면 `msg.report_done`)가 있으면 통과.
+//! - `review`: 지금 단계에 들어온 뒤 그 이름의 봇으로 띄운 인스턴스가 `msg.report_done`을 남겼으면 통과.
+//! - `human`: 지금 단계에 들어온 뒤 그 단계의 `card.approved`가 있으면 통과. `card.approved`는
+//!   사람만 부를 수 있는 `card.approve`로만 생긴다(`events.append`로는 넣을 수 없다).
+//!
+//! `report`·`review`는 보고 본문의 `actor`(인스턴스가 스스로 밝힌 값)를 믿는다. 서버가 강제하는 것은
+//! `command`와 `human`이고, 나머지 둘은 협조하는 봇 사이의 약속이다.
+
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const STAGES_FILE: &str = "policy/stages.toml";
+pub const DEFAULT_TIMEOUT_SEC: u64 = 600;
+/// 명령 출력은 끝부분만 남긴다.
+pub const OUTPUT_TAIL: usize = 2048;
+
+/// 서버만 쓰는 이벤트 종류. `events.append`·`card.append_event`로는 넣을 수 없다.
+pub const RESERVED_KINDS: &[&str] = &["card.approved", "card.exit_checked", "security.refused"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cond {
+    Command { command: String, timeout_sec: u64 },
+    Report { status: String },
+    Review { bot: String },
+    Human,
+}
+
+impl Cond {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Cond::Command { .. } => "command",
+            Cond::Report { .. } => "report",
+            Cond::Review { .. } => "review",
+            Cond::Human => "human",
+        }
+    }
+
+    /// 결과 줄에 함께 넣는 조건 칸.
+    pub fn fields(&self) -> Value {
+        match self {
+            Cond::Command {
+                command,
+                timeout_sec,
+            } => json!({"kind": "command", "command": command, "timeout_sec": timeout_sec}),
+            Cond::Report { status } => json!({"kind": "report", "report": status}),
+            Cond::Review { bot } => json!({"kind": "review", "review": bot}),
+            Cond::Human => json!({"kind": "human", "human": true}),
+        }
+    }
+
+    /// 사람이 읽는 한 줄.
+    pub fn describe(&self) -> String {
+        match self {
+            Cond::Command { command, .. } => format!("command `{command}`"),
+            Cond::Report { status } => format!("report {status}"),
+            Cond::Review { bot } => format!("review by {bot}"),
+            Cond::Human => "human approval".to_string(),
+        }
+    }
+}
+
+/// `policy/stages.toml`에서 `project`의 `stage` 종료 조건을 읽는다. 파일이 없으면 조건 없음.
+pub fn load(root: &Path, project: &str, stage: &str) -> Result<Vec<Cond>, String> {
+    match std::fs::read_to_string(root.join(STAGES_FILE)) {
+        Ok(text) => parse(&text, project, stage),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(format!("{STAGES_FILE}: {e}")),
+    }
+}
+
+/// 프로젝트 항목(`project.<p>.stage.<s>.exit`)이 있으면 그것만, 없으면 `stage.<s>.exit`.
+/// 프로젝트 항목의 `exit = []`는 "이 프로젝트에서는 조건 없음"이다.
+pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String> {
+    let t: toml::Table = text.parse().map_err(|e| format!("{STAGES_FILE}: {e}"))?;
+    let exit_of = |v: Option<&toml::Value>| -> Option<toml::Value> {
+        v?.get("stage")?.get(stage)?.get("exit").cloned()
+    };
+    let exit = exit_of(t.get("project").and_then(|p| p.get(project)))
+        .or_else(|| exit_of(Some(&toml::Value::Table(t.clone()))));
+    let Some(exit) = exit else {
+        return Ok(vec![]);
+    };
+    let bad = |what: String| format!("{STAGES_FILE}: stage {stage}: {what}");
+    let items = exit
+        .as_array()
+        .ok_or_else(|| bad("exit must be an array of tables".into()))?;
+    let mut out = vec![];
+    for it in items {
+        let tb = it
+            .as_table()
+            .ok_or_else(|| bad(format!("exit item must be a table: {it}")))?;
+        if let Some(c) = tb.get("command") {
+            let command = c
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| bad("command must be a non-empty string".into()))?;
+            let timeout_sec = match tb.get("timeout_sec") {
+                None => DEFAULT_TIMEOUT_SEC,
+                Some(v) => v
+                    .as_integer()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| bad("timeout_sec must be a positive integer".into()))?
+                    as u64,
+            };
+            out.push(Cond::Command {
+                command: command.to_string(),
+                timeout_sec,
+            });
+        } else if let Some(r) = tb.get("report") {
+            let status = r
+                .as_str()
+                .filter(|s| ["done", "progress", "blocked"].contains(s))
+                .ok_or_else(|| bad("report must be done|progress|blocked".into()))?;
+            out.push(Cond::Report {
+                status: status.to_string(),
+            });
+        } else if let Some(r) = tb.get("review") {
+            let bot = r
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| bad("review must be a bot name".into()))?;
+            out.push(Cond::Review {
+                bot: bot.to_string(),
+            });
+        } else if let Some(h) = tb.get("human") {
+            match h.as_bool() {
+                Some(true) => out.push(Cond::Human),
+                Some(false) => {}
+                None => return Err(bad("human must be true or false".into())),
+            }
+        } else {
+            return Err(bad(format!(
+                "unknown exit condition {it} (command|report|review|human)"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// 명령을 돌릴 폴더: 카드의 첫 레포 워크트리, 없으면 카드 폴더.
+pub fn work_dir(root: &Path, card_rel: &str) -> PathBuf {
+    let card = root.join(card_rel);
+    let first = std::fs::read_to_string(card.join("task.md"))
+        .ok()
+        .and_then(|d| jc_core::taskmd::card_state(&d).ok())
+        .and_then(|cs| cs.front.repos.first().map(|r| r.repo.clone()));
+    match first {
+        Some(repo) if crate::worktree::validate_name("repo", &repo).is_ok() => {
+            let wt = card.join(repo);
+            if crate::worktree::is_git_repo(&wt) {
+                wt
+            } else {
+                card
+            }
+        }
+        _ => card,
+    }
+}
+
+/// 카드가 지금 단계에 들어온 seq: 마지막 `card.stage_changed`(없으면 `card.created`). 둘 다 없으면 0.
+pub fn stage_entry_seq(conn: &Connection, topic: &str) -> rusqlite::Result<u64> {
+    let v: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM events
+         WHERE topic = ?1 AND kind IN ('card.stage_changed', 'card.created')",
+        [topic],
+        |r| r.get(0),
+    )?;
+    Ok(v.max(0) as u64)
+}
+
+/// 명령이 아닌 조건 하나를 일지(색인)로 본다. (통과 여부, 설명)
+pub fn check_event(
+    conn: &Connection,
+    topic: &str,
+    since: u64,
+    stage: &str,
+    cond: &Cond,
+) -> rusqlite::Result<(bool, String)> {
+    let since = since as i64;
+    Ok(match cond {
+        Cond::Report { status } => {
+            let hit: Option<i64> = if status == "done" {
+                conn.query_row(
+                    "SELECT seq FROM events WHERE topic = ?1 AND seq > ?2 AND kind = 'msg.report_done'
+                     ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![topic, since],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                conn.query_row(
+                    "SELECT seq FROM events WHERE topic = ?1 AND seq > ?2 AND kind = 'msg.report'
+                       AND json_extract(line, '$.body.status') = ?3
+                     ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![topic, since, status],
+                    |r| r.get(0),
+                )
+                .optional()?
+            };
+            match hit {
+                Some(s) => (true, format!("{status} report #{s}")),
+                None => (false, format!("no {status} report since entering {stage}")),
+            }
+        }
+        Cond::Review { bot } => {
+            // 보고한 인스턴스의 봇 이름은 그 인스턴스의 `instance.started`에 있다.
+            let hit: Option<i64> = conn
+                .query_row(
+                    "SELECT r.seq FROM events r
+                     WHERE r.topic = ?1 AND r.seq > ?2 AND r.kind = 'msg.report_done'
+                       AND EXISTS (
+                         SELECT 1 FROM events s
+                         WHERE s.kind = 'instance.started'
+                           AND json_extract(s.line, '$.body.instance') = json_extract(r.line, '$.body.actor.instance')
+                           AND json_extract(s.line, '$.body.bot') = ?3)
+                     ORDER BY r.seq DESC LIMIT 1",
+                    rusqlite::params![topic, since, bot],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match hit {
+                Some(s) => (true, format!("done report from {bot} #{s}")),
+                None => (
+                    false,
+                    format!("no done report from bot {bot} since entering {stage}"),
+                ),
+            }
+        }
+        Cond::Human => {
+            let hit: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM events WHERE topic = ?1 AND seq > ?2 AND kind = 'card.approved'
+                       AND json_extract(line, '$.body.stage') = ?3
+                     ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![topic, since, stage],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match hit {
+                Some(s) => (true, format!("approved #{s}")),
+                None => (
+                    false,
+                    "waiting for human approval (card.approve)".to_string(),
+                ),
+            }
+        }
+        Cond::Command { .. } => (false, "not run".to_string()),
+    })
+}
+
+/// 문자열 끝 `max` 바이트(글자 경계에서 자른다).
+pub fn tail(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut i = s.len() - max;
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    s[i..].to_string()
+}
+
+/// 명령 조건 하나를 돌린다. 시간을 넘기면 프로세스 그룹째 죽인다.
+pub async fn run_command(command: &str, dir: &Path, timeout_sec: u64) -> Value {
+    let mut base = Cond::Command {
+        command: command.to_string(),
+        timeout_sec,
+    }
+    .fields();
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            base["ok"] = json!(false);
+            base["detail"] = json!(format!("failed to start: {e}"));
+            return base;
+        }
+    };
+    let pid = child.id();
+    let r = tokio::time::timeout(Duration::from_secs(timeout_sec), child.wait_with_output()).await;
+    match r {
+        Ok(Ok(out)) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let code = out.status.code();
+            base["ok"] = json!(out.status.success());
+            base["exit_code"] = json!(code);
+            base["detail"] = json!(match code {
+                Some(c) => format!("exit {c}"),
+                None => "killed by signal".to_string(),
+            });
+            base["output"] = json!(tail(&text, OUTPUT_TAIL));
+        }
+        Ok(Err(e)) => {
+            base["ok"] = json!(false);
+            base["detail"] = json!(format!("wait failed: {e}"));
+        }
+        Err(_) => {
+            // 셸은 kill_on_drop으로 죽지만 손자 프로세스가 남을 수 있어 그룹째 죽인다.
+            if let Some(p) = pid {
+                unsafe {
+                    libc::kill(-(p as i32), libc::SIGKILL);
+                }
+            }
+            base["ok"] = json!(false);
+            base["detail"] = json!(format!("timed out after {timeout_sec}s"));
+        }
+    }
+    base
+}
+
+/// 조건을 모두 확인한다(명령은 실제로 돌린다). 결과 줄: `{kind, ok, detail, ...조건 칸}`.
+pub async fn evaluate(
+    root: &Path,
+    card_rel: &str,
+    stage: &str,
+    conds: &[Cond],
+) -> Result<Vec<Value>, String> {
+    let topic = jc_core::topic::card_topic(card_rel);
+    let (r, t, s, c) = (
+        root.to_path_buf(),
+        topic.clone(),
+        stage.to_string(),
+        conds.to_vec(),
+    );
+    // 일지 조건을 먼저 본다(명령은 오래 걸릴 수 있다).
+    let mut out: Vec<Option<Value>> = tokio::task::spawn_blocking(move || {
+        let conn = jc_core::index::open_index_ro(&r).map_err(|e| e.to_string())?;
+        let since = stage_entry_seq(&conn, &t).map_err(|e| e.to_string())?;
+        c.iter()
+            .map(|cond| {
+                if matches!(cond, Cond::Command { .. }) {
+                    return Ok(None);
+                }
+                let (ok, detail) =
+                    check_event(&conn, &t, since, &s, cond).map_err(|e| e.to_string())?;
+                let mut v = cond.fields();
+                v["ok"] = json!(ok);
+                v["detail"] = json!(detail);
+                Ok(Some(v))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let dir = work_dir(root, card_rel);
+    for (i, cond) in conds.iter().enumerate() {
+        if let Cond::Command {
+            command,
+            timeout_sec,
+        } = cond
+        {
+            out[i] = Some(run_command(command, &dir, *timeout_sec).await);
+        }
+    }
+    Ok(out.into_iter().flatten().collect())
+}
+
+/// 명령을 돌리지 않고 지금 상태를 본다(카드 화면의 조건 목록용).
+/// 명령은 이 단계에 들어온 뒤 마지막 `card.exit_checked`의 결과를 보여 준다. 없으면 `ok: null`, "not run".
+pub fn status(
+    conn: &Connection,
+    card_rel: &str,
+    stage: &str,
+    conds: &[Cond],
+) -> rusqlite::Result<Vec<Value>> {
+    let topic = jc_core::topic::card_topic(card_rel);
+    let since = stage_entry_seq(conn, &topic)?;
+    let last: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT seq, line FROM events WHERE topic = ?1 AND seq > ?2 AND kind = 'card.exit_checked'
+               AND json_extract(line, '$.body.stage') = ?3
+             ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![topic, since as i64, stage],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let last_results: Vec<Value> = last
+        .as_ref()
+        .and_then(|(_, l)| serde_json::from_str::<Value>(l).ok())
+        .and_then(|v| v["body"]["results"].as_array().cloned())
+        .unwrap_or_default();
+    let mut out = vec![];
+    for cond in conds {
+        let mut v = cond.fields();
+        match cond {
+            Cond::Command { command, .. } => {
+                let hit = last_results
+                    .iter()
+                    .find(|r| r["kind"] == "command" && r["command"] == json!(command));
+                match hit {
+                    Some(r) => {
+                        v["ok"] = r["ok"].clone();
+                        v["detail"] = r["detail"].clone();
+                        v["exit_code"] = r["exit_code"].clone();
+                        v["output"] = r["output"].clone();
+                        v["checked_seq"] = json!(last.as_ref().map(|l| l.0));
+                    }
+                    None => {
+                        v["ok"] = Value::Null;
+                        v["detail"] = json!("not run");
+                    }
+                }
+            }
+            _ => {
+                let (ok, detail) = check_event(conn, &topic, since, stage, cond)?;
+                v["ok"] = json!(ok);
+                v["detail"] = json!(detail);
+            }
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+[stage.verify]
+exit = [ { command = "cargo test", timeout_sec = 30 } ]
+[stage.pr]
+exit = [ { human = true } ]
+[stage.implement]
+exit = [ { report = "done" } ]
+[project.api.stage.implement]
+exit = [ { report = "done" }, { review = "reviewer" } ]
+[project.web.stage.verify]
+exit = []
+"#;
+
+    #[test]
+    fn parse_global_and_project_override() {
+        assert_eq!(
+            parse(SAMPLE, "x", "verify").unwrap(),
+            vec![Cond::Command {
+                command: "cargo test".into(),
+                timeout_sec: 30
+            }]
+        );
+        assert_eq!(parse(SAMPLE, "x", "pr").unwrap(), vec![Cond::Human]);
+        assert_eq!(
+            parse(SAMPLE, "x", "implement").unwrap(),
+            vec![Cond::Report {
+                status: "done".into()
+            }]
+        );
+        // 프로젝트 항목이 전역 항목을 대신한다
+        assert_eq!(
+            parse(SAMPLE, "api", "implement").unwrap(),
+            vec![
+                Cond::Report {
+                    status: "done".into()
+                },
+                Cond::Review {
+                    bot: "reviewer".into()
+                }
+            ]
+        );
+        // 프로젝트 항목에 없는 단계는 전역을 쓴다
+        assert_eq!(parse(SAMPLE, "api", "pr").unwrap(), vec![Cond::Human]);
+        // 프로젝트의 빈 목록은 조건 없음
+        assert!(parse(SAMPLE, "web", "verify").unwrap().is_empty());
+        // 없는 단계
+        assert!(parse(SAMPLE, "x", "refine").unwrap().is_empty());
+        assert!(parse("", "x", "refine").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_defaults_and_errors() {
+        let c = parse("[stage.a]\nexit = [{ command = \"true\" }]", "p", "a").unwrap();
+        assert_eq!(
+            c,
+            vec![Cond::Command {
+                command: "true".into(),
+                timeout_sec: DEFAULT_TIMEOUT_SEC
+            }]
+        );
+        assert!(parse("[stage.a]\nexit = [{ human = false }]", "p", "a")
+            .unwrap()
+            .is_empty());
+        for bad in [
+            "[stage.a]\nexit = [{ nope = 1 }]",
+            "[stage.a]\nexit = [{ command = \"\" }]",
+            "[stage.a]\nexit = [{ command = \"x\", timeout_sec = 0 }]",
+            "[stage.a]\nexit = [{ report = \"finished\" }]",
+            "[stage.a]\nexit = [{ review = \"\" }]",
+            "[stage.a]\nexit = [{ human = \"yes\" }]",
+            "[stage.a]\nexit = \"x\"",
+            "[stage.a]\nexit = [1]",
+            "not toml [",
+        ] {
+            assert!(parse(bad, "p", "a").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tail_keeps_char_boundary() {
+        assert_eq!(tail("abc", 10), "abc");
+        assert_eq!(tail("abcdef", 3), "def");
+        // '한'은 3바이트: 4바이트 끝을 자르면 글자 경계로 물러선다
+        assert_eq!(tail("가나다", 4), "다");
+    }
+
+    #[tokio::test]
+    async fn command_exit_code_output_and_timeout() {
+        let d = std::env::temp_dir();
+        let ok = run_command("echo hi; echo err >&2", &d, 10).await;
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["exit_code"], 0);
+        assert!(ok["output"].as_str().unwrap().contains("hi"));
+        assert!(ok["output"].as_str().unwrap().contains("err"));
+        let fail = run_command("exit 3", &d, 10).await;
+        assert_eq!(fail["ok"], false);
+        assert_eq!(fail["exit_code"], 3);
+        assert_eq!(fail["detail"], "exit 3");
+        let t0 = std::time::Instant::now();
+        let slow = run_command("sleep 30", &d, 1).await;
+        assert_eq!(slow["ok"], false);
+        assert!(slow["detail"].as_str().unwrap().contains("timed out"));
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        // 긴 출력은 끝부분만
+        let long = run_command("yes x | head -c 10000", &d, 10).await;
+        assert!(long["output"].as_str().unwrap().len() <= OUTPUT_TAIL);
+    }
+}

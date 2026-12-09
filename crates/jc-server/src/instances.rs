@@ -1000,6 +1000,10 @@ const WAKE_KINDS: &[&str] = &[
     "card.stage_changed",
     "card.file_missing",
     "card.state_change_rejected",
+    // 사람이 단계를 승인했다: 오케스트레이터가 깨어나 카드를 옮길 수 있다.
+    // `card.exit_checked`는 넣지 않는다. 거절은 card.advance를 부른 쪽이 응답으로 바로 받고,
+    // 오케스트레이터가 부른 거절로 다시 깨우면 같은 이동을 되풀이하는 고리가 생긴다.
+    "card.approved",
     "intake.received",
 ];
 
@@ -1613,7 +1617,8 @@ pub fn build_brief(spec: &InstanceSpec) -> String {
             s.push_str("\n\n## 역할\n\n");
             s.push_str("- 사람의 의도를 받아 카드를 만들고 단계 경로를 정한다. `card_add` 도구를 쓴다(project·title, path 선택).\n");
             s.push_str("- 워커를 띄우려면 `instance_start` 도구를 쓴다(card, bot=worker).\n");
-            s.push_str("- 카드를 다음 단계로 옮기려면 `card_advance`를 쓴다.\n");
+            s.push_str("- 카드를 다음 단계로 옮기려면 `card_advance`를 쓴다. 단계에 종료 조건이 있으면 서버가 확인하고, 못 채우면 거절하며 이유를 준다.\n");
+            s.push_str("- 권한 승인과 단계 승인(`card.approve`)은 사람만 한다. `jadecode permission allow` 같은 명령으로 대신하지 마라(서버가 거절하고 기록한다).\n");
             s.push_str("- 워커 메시지가 오면 다이제스트 사용자 턴으로 전달된다. 처리한 마지막 seq를 `ack`로 남긴다.\n");
             s.push_str("- 사람 결정이 필요하면 `escalate`로 올린다. 네가 승인하지 않는다.\n");
             s.push_str(

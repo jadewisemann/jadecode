@@ -19,6 +19,19 @@ pub fn call(socket: &Path, method: &str, params: Value) -> Result<Value> {
     rt.block_on(async move { call_async(&sock, &method, params).await })
 }
 
+/// 오류 응답 한 줄: `코드: 메시지 (이유)`. 서버 거절의 `data.reason`(예: `exit_unmet`, `human_only`)을 붙인다.
+pub fn error_text(e: &Value) -> String {
+    let mut s = format!(
+        "{}: {}",
+        e["code"],
+        e["message"].as_str().unwrap_or("error")
+    );
+    if let Some(r) = e["data"]["reason"].as_str() {
+        s.push_str(&format!(" ({r})"));
+    }
+    s
+}
+
 /// 이미 런타임 안이면 이걸 쓴다.
 pub async fn call_async(socket: &Path, method: &str, params: Value) -> Result<Value> {
     let stream = tokio::net::UnixStream::connect(socket)
@@ -37,11 +50,7 @@ pub async fn call_async(socket: &Path, method: &str, params: Value) -> Result<Va
             continue; // 구독 알림 등
         }
         if let Some(e) = v.get("error") {
-            bail!(
-                "{}: {}",
-                e["code"],
-                e["message"].as_str().unwrap_or("error")
-            );
+            bail!("{}", error_text(e));
         }
         let _ = ws.close(None).await;
         return Ok(v.get("result").cloned().unwrap_or(Value::Null));

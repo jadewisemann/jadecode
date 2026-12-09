@@ -8,6 +8,7 @@
 //! jadecode card show <card>
 //! jadecode card status <card> <status>
 //! jadecode card next <card>
+//! jadecode card approve <card> [note]
 //! jadecode server [--socket <path>] [--port <p>] [--fsync batch] [--no-watch]
 //! jadecode tail [--topics a,b] [--limit 20]
 //! jadecode check
@@ -34,7 +35,9 @@ fn usage() -> &'static str {
   card list [--project <p>]              카드 목록
   card show <card>                       카드 하나(파일 그대로)
   card status <card> <status>            상태 칸 쓰기
-  card next <card>                       다음 단계로
+  card next <card>                       다음 단계로(서버가 단계 종료 조건을 확인한다)
+  card approve <card> [note]             지금 단계를 사람이 승인(human 조건, 사람만)
+  card gates <card>                      지금 단계의 종료 조건과 상태
   server [--socket <p>] [--port <p>]     서버 띄우기(기본 .jadecode/jadecode.sock)
   tail [--topics a,b] [--limit n]        최근 이벤트
   check                                  일지·색인 전수 검사
@@ -254,6 +257,24 @@ fn main() -> Result<()> {
                         json!({"from": from, "to": next, "source": "cli"}),
                     )?;
                     println!("{}\t{}\t{}", c.rel, next, seqs.last().copied().unwrap_or(0));
+                    Ok(())
+                }
+                // 사람 승인과 조건 보기는 서버가 있어야 한다(승인은 서버만 기록한다).
+                Some("approve") | Some("gates") => {
+                    let needle = args.get(2).context("card approve|gates <card>")?;
+                    let c = ws.find_card(needle)?;
+                    let sock = server_up(&ws, &args).context("서버가 떠 있지 않다")?;
+                    let out = if args[1] == "approve" {
+                        let note = args[3..].join(" ");
+                        rt().block_on(rpc_call(
+                            &sock,
+                            "card.approve",
+                            json!({"card": c.rel, "note": note}),
+                        ))?
+                    } else {
+                        rt().block_on(rpc_call(&sock, "card.exit_status", json!({"card": c.rel})))?
+                    };
+                    println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())
                 }
                 _ => bail!(usage()),
@@ -921,15 +942,24 @@ fn frame_is_error(t: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 오류 응답 한 줄: `코드: 메시지 (이유)`. 서버 거절의 `data.reason`을 붙인다(예: `exit_unmet`, `human_only`).
+fn error_text(e: &Value) -> String {
+    let mut s = format!(
+        "{}: {}",
+        e["code"],
+        e["message"].as_str().unwrap_or("error")
+    );
+    if let Some(r) = e["data"]["reason"].as_str() {
+        s.push_str(&format!(" ({r})"));
+    }
+    s
+}
+
 async fn rpc_call(socket: &Path, method: &str, params: Value) -> Result<Value> {
     let t = rpc_raw(socket, method, params).await?;
     let v: Value = serde_json::from_str(&t)?;
     if let Some(e) = v.get("error") {
-        bail!(
-            "{}: {}",
-            e["code"],
-            e["message"].as_str().unwrap_or("error")
-        );
+        bail!("{}", error_text(e));
     }
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }

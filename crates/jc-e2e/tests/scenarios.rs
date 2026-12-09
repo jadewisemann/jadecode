@@ -47,4 +47,6 @@ scenarios!(
     instance_stop,
     restart_pending_permission,
     cli_flow,
+    stage_gates,
+    no_self_approval,
 );

@@ -50,8 +50,8 @@ market.md의 공백 순위를 따른다. '완료' 조건은 사람이 한 번 �
 
 | # | 기능 | 완료 조건 | 지금 |
 |---|---|---|---|
-| C1 | 단계 종료 조건 | `project.toml`의 단계마다 command(종료 코드 0), reviewer(리뷰 봇 판정), human(사람 승인) 조건을 둘 수 있다. 못 채우면 `card.advance`가 이유와 함께 거절하고, 카드 화면에 조건 목록이 보인다 | 없음 |
-| C2 | 사람 절차 강제 | 정책이 사람 승인을 요구하는 단계는 오케스트레이터나 워커가 스스로 넘길 수 없다. 승인은 사람 연결에서만 받는다 | 없음 |
+| C1 | 단계 종료 조건 | `project.toml`의 단계마다 command(종료 코드 0), reviewer(리뷰 봇 판정), human(사람 승인) 조건을 둘 수 있다. 못 채우면 `card.advance`가 이유와 함께 거절하고, 카드 화면에 조건 목록이 보인다 | 서버 쪽 완료: 조건은 봇이 고칠 수 없게 `project.toml` 대신 `policy/stages.toml`(전역·프로젝트별)에 둔다. command·report·review·human, `exit_unmet` 거절과 `card.exit_checked`, `card.exit_status`. 카드 화면 목록은 남음. e2e `stage_gates` |
+| C2 | 사람 절차 강제 | 정책이 사람 승인을 요구하는 단계는 오케스트레이터나 워커가 스스로 넘길 수 없다. 승인은 사람 연결에서만 받는다 | 됨: 서버 자손 프로세스(에이전트)의 `permission.resolve`·`card.approve`·`intake.reply`·`connectors.save/remove`를 `human_only`로 거절하고 `security.refused`를 남긴다. 승인 이벤트는 RPC로 흉내 낼 수 없다. 트리를 벗어나는 적대적 프로세스는 범위 밖. e2e `no_self_approval` |
 | C3 | 상주 실행 | `jadecode service install`로 launchd·systemd 유닛을 설치하고, 앱은 이 데몬에 붙는다. 앱을 닫아도 워커가 계속 돈다 | 수동 `jadecode server`만 |
 | C4 | 원격 승인 | 인박스 승인과 거절만이라도 다른 기기에서 할 수 있다 | 없음 |
 | C5 | 구조화된 diff | 파일 트리, hunk 접기, 구문 강조, 원시 `diff --git` 헤더 숨김, 줄 코멘트를 모아 워커에게 보내기 | 원시 텍스트 |
