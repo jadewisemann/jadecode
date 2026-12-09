@@ -1348,7 +1348,7 @@ impl Workspace {
             .max_w(px(860.))
             .child(txt(FS_BODY, TEXT).font_weight(W_SEMI).child("연결된 출처"))
             .child(txt(FS_SUB, FAINT).child(
-                "MCP 서버로 바깥 출처를 연결합니다. 새 메시지는 보드의 들어온 일 열에 쌓이고, 사람이 승인한 회신만 다시 보냅니다. 토큰은 이 컴퓨터의 .jadecode/connectors.toml(권한 0600)에만 저장합니다.",
+                "Slack 같은 바깥 출처의 새 메시지를 보드의 들어온 일 열로 가져옵니다. 회신은 사람이 승인한 것만 보냅니다. 토큰은 이 컴퓨터에만 저장합니다(.jadecode/connectors.toml, 권한 0600).",
             ));
         if self.connectors.is_empty() {
             col = col.child(
@@ -1477,7 +1477,7 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(LINE))
                     .child(txt(FS_SUB, MUTED).child(
-                        "Slack 앱을 만들고 봇 권한 channels:history, chat:write, users:read를 준 뒤 채널에 봇을 초대하세요. Node.js(npx)가 설치되어 있어야 합니다.",
+                        "Slack에서 앱을 만들어 봇 권한(channels:history, chat:write, users:read)을 주고, 연결할 채널에 봇을 초대하세요. 이 컴퓨터에 Node.js(npx)가 있어야 합니다.",
                     ))
                     .child(
                         div()
@@ -1512,7 +1512,7 @@ impl Workspace {
                     .child("다른 MCP 서버"),
             )
             .child(txt(FS_SUB, FAINT).child(
-                "이메일·Linear·Notion 같은 다른 출처는 .jadecode/connectors.toml에 preset = \"custom\"으로 command·args·fetch(도구 이름과 필드 경로)를 적으면 같은 방식으로 수집합니다. 형식은 docs/implementation.md에 있습니다.",
+                "이메일·Linear·Notion 같은 다른 출처도 MCP 서버로 연결합니다. .jadecode/connectors.toml에 preset = \"custom\"과 실행 명령(command·args), 가져오기 도구와 필드 경로(fetch)를 적으세요. 자세한 형식은 docs/implementation.md의 커넥터 절에 있습니다.",
             ));
         div()
             .id("connectors")
