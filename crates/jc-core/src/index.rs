@@ -240,7 +240,9 @@ pub fn last_chat_line(conn: &Connection, topic: &str) -> Result<Option<String>> 
 /// 최근 N개만 보면 바쁜 워커 출력에 밀려 사라지므로 색인 전체를 묻는다(`events_kind`를 탄다).
 /// 상관 서브쿼리는 요청마다 events 전체를 훑으므로, 해결된 seq 집합을 한 번만 만든다.
 /// NOT IN 안에 NULL 이 섞이면 결과가 비므로 request_seq 없는 행은 거른다.
-/// request_seq는 정수로 바꿔 비교한다(문자열 "5"도 seq 5를 닫는다. 예전 정리 질의와 같다).
+/// request_seq는 CAST로 정수로 바꿔 비교한다. 정리 질의와 같게 하려고 드러내 적은 것이다.
+/// 문자열 "5"는 CAST 없이도 r.seq의 INTEGER 친화성 덕에 이미 seq 5를 닫았다.
+/// CAST가 결과를 바꾸는 건 "4abc" 같은 숫자로 시작하는 군더더기 문자열뿐이다(앞 숫자 4로 읽는다).
 pub const PENDING_PERMS_SQL: &str = "SELECT r.line FROM events r
      WHERE r.kind = 'permission.requested'
        AND r.seq <= COALESCE((SELECT v FROM meta WHERE k = 'last_seq'), r.seq)
@@ -383,7 +385,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// `request_seq`가 문자열 "5"여도 seq 5 요청을 닫는다(예전 정리 질의의 CAST와 같게).
+    /// 동작 고정: 문자열 `request_seq`도 정수로 읽어 요청을 닫는다(정리 질의의 CAST와 같게).
+    /// "5"는 친화성만으로도 닫히지만 "4abc"는 CAST가 있어야 seq 4를 닫는다.
     #[test]
     fn pending_permissions_casts_string_request_seq() {
         let root = crate::short_temp_root("jcis");
@@ -398,13 +401,15 @@ mod tests {
         };
         row(4, "permission.requested", json!({"instance": "a"}));
         row(5, "permission.requested", json!({"instance": "b"}));
-        row(6, "permission.resolved", json!({"request_seq": "5"}));
-        row(7, "permission.resolved", json!({"decision": "deny"}));
-        c.execute("INSERT INTO meta(k,v) VALUES('last_seq',7)", [])
+        row(6, "permission.requested", json!({"instance": "c"}));
+        row(7, "permission.resolved", json!({"request_seq": "5"}));
+        row(8, "permission.resolved", json!({"request_seq": "4abc"}));
+        row(9, "permission.resolved", json!({"decision": "deny"}));
+        c.execute("INSERT INTO meta(k,v) VALUES('last_seq',9)", [])
             .unwrap();
         let open = pending_permissions(&c).unwrap();
         let seqs: Vec<u64> = open.iter().filter_map(|e| e["seq"].as_u64()).collect();
-        assert_eq!(seqs, vec![4]);
+        assert_eq!(seqs, vec![6]);
         drop(c);
         let _ = fs::remove_dir_all(&root);
     }
