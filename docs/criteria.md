@@ -21,10 +21,10 @@ jadecode를 고칠 때 맞춰 보는 기준이다. 근거는 [market.md](market.
 |---|---|---|---|---|
 | G1 | 빌드, 테스트, 서식 | `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`(`--features jc-client/ui` 포함), `cargo fmt --check` 모두 통과 | 있음(ci.yml) | 통과 |
 | G2 | 커버리지 | 줄 커버리지가 `docs/coverage-baseline.txt` 아래로 내려가지 않는다(래칫). 장기 목표 80% | `tools/coverage.sh`(e2e 자식 프로세스 포함), CI coverage 잡 | 75.00%(60.34%에서 올림) |
-| G3 | e2e 시나리오 | `crates/jc-e2e/scenarios/` 아래 모든 시나리오가 가짜 에이전트로 처음부터 끝까지 통과한다 | `cargo test -p jc-e2e`, CI server 잡 | 11개 통과, 전부 1.3초 |
+| G3 | e2e 시나리오 | `crates/jc-e2e/scenarios/` 아래 모든 시나리오가 가짜 에이전트로 처음부터 끝까지 통과한다 | `cargo test -p jc-e2e`, CI server 잡 | 13개 통과 |
 | G4 | 응답한 seq의 내구성 | 서버를 쓰기 도중 kill -9로 끊는 동안 클라이언트가 받은 ack seq를 모두 기록하고, 재시작 뒤 일지에 전부 있는지 대조한다. 유실 0, `jadecode check` 어긋남 0 | 시나리오 `crash_ack`(12라운드) | 통과 |
-| G5 | 쓰기 경로 성능 | `jc-bench append`(batch 1, 100)와 `rebuild`, `check`, `subscribe`, `client`가 기준선 대비 +20% 이내 | jc-bench 있음, 비교 스크립트 필요 | 기준선 기록됨 |
-| G6 | 서버 경로 지연 | 가짜 에이전트에서 `msg.human` 덧붙임부터 워커 `instance.started`까지 서버가 더하는 시간 p95. 권한 요청부터 인박스 구독 수신까지 p95 | e2e 하네스가 기록 | 없음 |
+| G5 | 쓰기 경로 성능 | `jc-bench append`(batch 1, 100)와 `rebuild`, `check`, `subscribe`, `client`가 기준선 대비 +20% 이내 | `tools/gate.sh --bench`, `tools/bench-compare.py` | 통과. 기준선을 2026-12-09 값으로 갱신(첫 기준선 대비 모든 지표 6~37% 빠름) |
+| G6 | 서버 경로 지연 | 가짜 에이전트에서 `msg.human` 덧붙임부터 워커 `instance.started`까지 서버가 더하는 시간 p95. 권한 요청부터 인박스 구독 수신까지 p95 | e2e 하네스 `span` 단계 | 중앙값만 잼(6회): 사람 말 → 워커 시작 47ms, 사람 말 → 오케스트레이터 응답 99ms(tick 방식 296ms). p95는 표본이 적어 아직 없음 |
 | G7 | 승인 요청 유실 없음 | 서버가 죽었다 다시 뜨면 주인 없는 요청을 `permission.resolved(source=restart)`로 닫아 인박스에 유령이 남지 않는다. 상한을 넘으면 `source=timeout`으로 닫는다 | 시나리오 `restart_pending_permission` | 통과(e2e가 찾은 결함을 고침) |
 | G8 | 앞머리 보호 | task.md를 밖에서 고쳐 `jadecode:` 칸을 바꾸면 100% 되돌리고 `card.state_change_rejected`를 남긴다. 본문 편집은 그대로 둔다 | 시나리오 `front_protection`, 단위 테스트 | 통과 |
 | G9 | ACP 쓰기 범위 | ACP 백엔드가 카드 폴더와 워크트리 밖에 쓰려 하면 100% 거절한다(심볼릭 링크 포함). claude 백엔드는 이 장치가 없다는 점을 문서에 적는다 | 단위 테스트 있음 | 통과 |
