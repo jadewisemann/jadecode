@@ -3,6 +3,7 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// 기본 단계 순서. 프로젝트가 다른 단계를 쓰면 그 뒤에 등장 순서대로 붙는다.
@@ -50,32 +51,74 @@ pub fn pending_permissions_of(s: &BoardSnapshot, card_path: &str) -> usize {
 }
 
 pub fn attention(s: &BoardSnapshot, c: &Card) -> Attention {
-    let q: Vec<String> = open_questions(s).into_iter().map(|e| e.topic).collect();
-    attention_with(s, c, &q)
+    let q = open_questions(s);
+    AttentionCtx::new(s, &q).of(c)
 }
 
-fn attention_with(s: &BoardSnapshot, c: &Card, question_topics: &[String]) -> Attention {
-    if c.status == "done" {
-        return Attention::Done;
+/// 급한 정도를 가르는 데 필요한 것을 한 번만 모은다.
+/// 카드마다 권한·질문 목록을 훑으면 카드 수 × 요청 수만큼 할당했다.
+struct AttentionCtx<'a> {
+    /// 권한 요청·열린 질문 주제의 마디 앞부분 전부.
+    need: HashSet<&'a str>,
+    /// 인스턴스가 붙은 카드 경로.
+    busy: HashSet<&'a str>,
+}
+
+impl<'a> AttentionCtx<'a> {
+    fn new(s: &'a BoardSnapshot, questions: &'a [EventRow]) -> Self {
+        let topics = s
+            .pending_permissions
+            .iter()
+            .chain(questions.iter())
+            .map(|e| e.topic.as_str());
+        Self {
+            need: topic_prefixes(topics),
+            busy: s
+                .instances
+                .iter()
+                .filter_map(|i| i.card.as_deref())
+                .collect(),
+        }
     }
-    if matches!(c.status.as_str(), "blocked" | "waiting_human" | "failed")
-        || pending_permissions_of(s, &c.path) > 0
-        || question_topics.iter().any(|t| topic_is_card(t, &c.path))
-    {
-        return Attention::NeedsYou;
+
+    fn of(&self, c: &Card) -> Attention {
+        if c.status == "done" {
+            return Attention::Done;
+        }
+        if matches!(c.status.as_str(), "blocked" | "waiting_human" | "failed")
+            || self.need.contains(card_topic(&c.path).as_str())
+        {
+            return Attention::NeedsYou;
+        }
+        if c.status == "working" || self.busy.contains(c.path.as_str()) {
+            return Attention::Running;
+        }
+        Attention::Idle
     }
-    if c.status == "working" || !s.instances_of(&c.path).is_empty() {
-        return Attention::Running;
+}
+
+/// 주제마다 `/` 마디 앞부분을 모두 모은다. `topic_matches(p, t)`는
+/// `p`가 이 집합에 있는 것과 같다.
+fn topic_prefixes<'a>(topics: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
+    let mut set = HashSet::new();
+    for t in topics {
+        set.insert(t);
+        for (i, b) in t.bytes().enumerate() {
+            if b == b'/' {
+                set.insert(&t[..i]);
+            }
+        }
     }
-    Attention::Idle
+    set
 }
 
 /// 모든 카드의 급한 정도(카드 경로 → 묶음). 질문 목록을 한 번만 계산한다.
 pub fn attention_map(s: &BoardSnapshot) -> std::collections::HashMap<String, Attention> {
-    let q: Vec<String> = open_questions(s).into_iter().map(|e| e.topic).collect();
+    let q = open_questions(s);
+    let ctx = AttentionCtx::new(s, &q);
     s.cards
         .iter()
-        .map(|c| (c.path.clone(), attention_with(s, c, &q)))
+        .map(|c| (c.path.clone(), ctx.of(c)))
         .collect()
 }
 
@@ -1628,6 +1671,46 @@ mod tests {
                 .sum::<usize>(),
             5
         );
+    }
+
+    /// 집합으로 찾는 결과가 카드마다 `topic_matches`로 훑던 것과 같다.
+    #[test]
+    fn attention_map_matches_segment_prefixes() {
+        let mut s = BoardSnapshot::default();
+        for p in ["work/a/1", "work/a/11", "work/a/2", "work/a/3", "work/b/1"] {
+            s.cards.push(card(p, "idle", "implement"));
+        }
+        // 하위 주제는 그 카드에 맞고, 이름이 겹치는 다른 카드(11)에는 맞지 않는다.
+        s.pending_permissions.push(ev(
+            1,
+            "project/a/card/1/sub",
+            "permission.requested",
+            json!({}),
+        ));
+        s.messages.push(ev(
+            2,
+            "project/a/card/2",
+            "msg.ask",
+            json!({"question":"?"}),
+        ));
+        s.instances.push(Instance {
+            id: "w".into(),
+            card: Some("work/a/3".into()),
+            ..Default::default()
+        });
+        let m = attention_map(&s);
+        assert_eq!(m["work/a/1"], Attention::NeedsYou);
+        assert_eq!(m["work/a/11"], Attention::Idle);
+        assert_eq!(m["work/a/2"], Attention::NeedsYou);
+        assert_eq!(m["work/a/3"], Attention::Running);
+        assert_eq!(m["work/b/1"], Attention::Idle);
+        let q: Vec<String> = open_questions(&s).into_iter().map(|e| e.topic).collect();
+        for c in &s.cards {
+            let slow = pending_permissions_of(&s, &c.path) > 0
+                || q.iter().any(|t| topic_is_card(t, &c.path));
+            assert_eq!(m[&c.path] == Attention::NeedsYou, slow, "{}", c.path);
+            assert_eq!(attention(&s, c), m[&c.path]);
+        }
     }
 
     #[test]
