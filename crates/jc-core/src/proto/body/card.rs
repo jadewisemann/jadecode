@@ -2,7 +2,7 @@
 
 use super::EventBody;
 use crate::proto::kind as k;
-use crate::proto::status::{CardStatus, Source};
+use crate::proto::status::{CardStatus, CleanupTrigger, KeepReason, Source};
 use crate::taskmd::RepoRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -149,6 +149,55 @@ pub struct CardStateChangeRejected {
     pub source: String,
 }
 
+/// 셋업 명령 한 단계의 결과. `cmd`는 사람이 읽는 한 줄(인자를 셸 인용으로 이은 것)이다.
+/// `exit_code`는 시작하지 못했거나 신호·시간 초과로 끝났으면 `None`이다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupStep {
+    pub cmd: String,
+    pub exit_code: Option<i32>,
+    pub ms: u64,
+    pub detail: String,
+}
+
+/// 공유 경로 하나의 결과(원본 체크아웃 → 워크트리 심볼릭 링크).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedLink {
+    pub path: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// `card.worktree_setup` — 새 워크트리를 준비했다. `ok`는 셋업 명령이 모두 통과했나다
+/// (명령이 하나도 없으면 참). 실패한 단계 뒤의 명령은 돌리지 않는다. `log`는 워크스페이스 기준 경로.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardWorktreeSetup {
+    pub repo: String,
+    pub ok: bool,
+    pub required: bool,
+    pub steps: Vec<SetupStep>,
+    pub shared: Vec<SharedLink>,
+    pub log: String,
+}
+
+/// `card.worktree_removed` — 카드 워크트리를 지웠다(브랜치는 남긴다).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardWorktreeRemoved {
+    pub repo: String,
+    pub path: String,
+    pub forced: bool,
+    pub trigger: CleanupTrigger,
+}
+
+/// `card.worktree_preserved` — 워크트리를 지우지 않고 남겼다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardWorktreePreserved {
+    pub repo: String,
+    pub path: String,
+    pub reason: KeepReason,
+    pub detail: String,
+    pub trigger: CleanupTrigger,
+}
+
 super::event_body! {
     CardCreated => k::CARD_CREATED,
     CardAdded => k::CARD_ADDED,
@@ -163,4 +212,7 @@ super::event_body! {
     CardFileInvalid => k::CARD_FILE_INVALID,
     CardFileChanged => k::CARD_FILE_CHANGED,
     CardStateChangeRejected => k::CARD_STATE_CHANGE_REJECTED,
+    CardWorktreeSetup => k::CARD_WORKTREE_SETUP,
+    CardWorktreeRemoved => k::CARD_WORKTREE_REMOVED,
+    CardWorktreePreserved => k::CARD_WORKTREE_PRESERVED,
 }

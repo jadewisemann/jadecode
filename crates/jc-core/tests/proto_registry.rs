@@ -65,6 +65,13 @@ const KNOWN_V1: &[&str] = &[
     "msg",
 ];
 
+/// v1 뒤에 새로 더한 종류(워크트리 수명, 기준 C10). 서버가 쓰고 스레드에 보인다.
+const ADDED_KINDS: &[&str] = &[
+    "card.worktree_setup",
+    "card.worktree_removed",
+    "card.worktree_preserved",
+];
+
 /// 예전 jc-server instances.rs `WAKE_KINDS`.
 const OLD_WAKE: &[&str] = &[
     "msg.report_done",
@@ -240,13 +247,26 @@ fn names(specs: &[kind::KindSpec]) -> Vec<&'static str> {
 #[test]
 fn known_kinds_are_frozen() {
     assert_eq!(KNOWN_V1.len(), 51);
-    assert_eq!(kind::ALL.len(), 45, "실행 중에 쓰는 종류는 45개");
+    assert_eq!(
+        kind::ALL.len(),
+        48,
+        "실행 중에 쓰는 종류는 45개 + 새 종류 3개"
+    );
     let all = names(kind::ALL);
     assert_eq!(set(all.iter().copied()).len(), all.len(), "이름이 겹친다");
     let mut union = set(all.iter().copied());
     union.extend(kind::TEST_ONLY.iter().copied());
     union.insert(kind::DEFAULT_APPEND);
-    assert_eq!(union, set(KNOWN_V1.iter().copied()));
+    let mut want = set(KNOWN_V1.iter().copied());
+    want.extend(ADDED_KINDS.iter().copied());
+    assert_eq!(union, want);
+    for k in ADDED_KINDS {
+        let s = kind::spec(k).unwrap();
+        assert_eq!(s.writer, Writer::Server, "{k}");
+        assert!(s.thread, "{k}");
+        assert!(matches!(s.wake, Wake::Never), "{k}");
+        assert!(!KNOWN_V1.contains(k), "{k}");
+    }
     for t in kind::TEST_ONLY {
         assert!(kind::spec(t).is_none(), "{t}는 등록하지 않는다");
     }
@@ -413,10 +433,13 @@ fn every_registered_kind_has_a_body_except_free_ones() {
 #[test]
 fn method_names_are_frozen_in_order() {
     // 예전 39개는 그대로, 새 메서드는 끝에만 붙는다.
-    assert_eq!(Method::ALL.len(), 40);
+    assert_eq!(Method::ALL.len(), 41);
     let names = method::names();
     assert_eq!(&names[..OLD_METHOD_NAMES.len()], OLD_METHOD_NAMES);
-    assert_eq!(&names[OLD_METHOD_NAMES.len()..], &["msg.post"]);
+    assert_eq!(
+        &names[OLD_METHOD_NAMES.len()..],
+        &["msg.post", "card.worktree_cleanup"]
+    );
     for m in Method::ALL {
         assert_eq!(Method::parse(m.name()), Some(*m));
         assert_eq!(m.spec().name, m.name());
@@ -434,7 +457,7 @@ fn for_each_method_visits_every_method() {
         };
     }
     let rows: Vec<(Method, &str, &str, &str)> = jc_core::for_each_method!(collect);
-    assert_eq!(rows.len(), 40);
+    assert_eq!(rows.len(), 41);
     for (i, (m, n, p, _r)) in rows.iter().enumerate() {
         assert_eq!(Method::ALL[i], *m);
         assert_eq!(m.name(), *n);
@@ -452,7 +475,8 @@ fn method_flags() {
         let want = match m.name() {
             "permission.request" => Wait::Human,
             "connectors.sync" | "connectors.test" | "intake.sync_github" => Wait::Long,
-            "card.advance" => Wait::Gate,
+            // 새 워크트리의 셋업 명령을 돌리고 답한다(명령마다 서버가 한도를 둔다).
+            "card.advance" | "instance.start" => Wait::Gate,
             _ => Wait::Default,
         };
         assert_eq!(m.spec().wait, want, "{}", m.name());
@@ -488,9 +512,9 @@ fn old_error_text(e: &Value) -> String {
 #[test]
 fn reasons_round_trip() {
     let mut all: Vec<&str> = OLD_REASONS.to_vec();
-    all.extend(["not_found", "ambiguous"]);
-    assert_eq!(all.len(), 20);
-    assert_eq!(Reason::KNOWN.len(), 20);
+    all.extend(["not_found", "ambiguous", "setup_failed"]);
+    assert_eq!(all.len(), 21);
+    assert_eq!(Reason::KNOWN.len(), 21);
     for s in &all {
         let r = Reason::from(*s);
         assert!(!matches!(r, Reason::Other(_)), "{s}");

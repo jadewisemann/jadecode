@@ -314,6 +314,7 @@ macro_rules! handler {
     ($a:tt, ConnectorsSync) => { run!($a, ConnectorsSync, server::connectors_sync) };
     ($a:tt, ConnectorsTest) => { run!($a, ConnectorsTest, server::connectors_test) };
     ($a:tt, MsgPost) => { run!($a, MsgPost, server::msg_post) };
+    ($a:tt, CardWorktreeCleanup) => { run!($a, CardWorktreeCleanup, server::card_worktree_cleanup) };
 }
 
 /// 메서드 표를 펼쳐 `match Method`를 만든다(`_` 갈래 없음).

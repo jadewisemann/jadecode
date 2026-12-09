@@ -57,6 +57,8 @@ pub enum Reason {
     NotFound,
     /// 여럿이 맞음.
     Ambiguous,
+    /// 워크트리 셋업이 실패했고 워커 시작 전에 꼭 필요하다(`setup_required`).
+    SetupFailed,
     Other(String),
 }
 
@@ -83,6 +85,7 @@ impl Reason {
         Reason::GhFailed,
         Reason::NotFound,
         Reason::Ambiguous,
+        Reason::SetupFailed,
     ];
 
     pub fn as_str(&self) -> &str {
@@ -107,6 +110,7 @@ impl Reason {
             Reason::GhFailed => "gh_failed",
             Reason::NotFound => "not_found",
             Reason::Ambiguous => "ambiguous",
+            Reason::SetupFailed => "setup_failed",
             Reason::Other(s) => s,
         }
     }

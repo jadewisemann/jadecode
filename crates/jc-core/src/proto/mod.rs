@@ -14,4 +14,7 @@ pub use body::{Body, Decoded, EventBody};
 pub use error::{error_text, Reason, RpcError};
 pub use method::{Method, MethodSpec, Wait};
 pub use params::{ParamSpec, Rpc};
-pub use status::{CardStatus, Decision, InstanceState, ReportStatus, Role, Source, DEFAULT_PATH};
+pub use status::{
+    CardStatus, CleanupTrigger, Decision, InstanceState, KeepReason, ReportStatus, Role, Source,
+    DEFAULT_PATH,
+};

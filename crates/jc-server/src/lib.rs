@@ -14,6 +14,7 @@ pub mod rpc;
 pub mod server;
 pub mod stages;
 pub mod worktree;
+pub mod worktree_life;
 
 pub use caller::Caller;
 pub use instances::{InstanceInfo, InstanceManager, InstanceSpec, Role};
