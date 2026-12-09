@@ -1856,3 +1856,23 @@ async fn rpc_stream_style_batch_still_works() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 같은 id로 두 번 시작하면 `exists` 거절이다. 예전에는 -32603(서버 내부 오류)이었다.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_start_twice_is_an_exists_refusal() {
+    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
+        cfg.claude_bin = Some(fake_claude(dir));
+    })
+    .await;
+    let mut ws = connect(&h.socket).await;
+    let p = json!({"role":"worker","project":"p1","bot":"worker","card":cards[0].rel,"id":"w7"});
+    let r = call(&mut ws, 1, "instance.start", p.clone()).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let r = call(&mut ws, 2, "instance.start", p).await;
+    assert_eq!(r["error"]["code"], 4000, "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "exists", "{r}");
+    let r = call(&mut ws, 3, "instance.stop", json!({"instance":"w7"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}

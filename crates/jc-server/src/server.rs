@@ -2169,12 +2169,19 @@ async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error>
         spec.agent =
             jc_driver::AgentKind::parse(a).map_err(|e| Error::invalid_params(e.to_string()))?;
     }
-    let info = sh
-        .instances
-        .start(spec)
-        .await
-        .map_err(|e| Error::internal(e.to_string()))?;
+    let info = sh.instances.start(spec).await.map_err(start_error)?;
     Ok(json!({"instance": info}))
+}
+
+/// 시작 실패를 RPC 오류로. 같은 id가 살아 있으면 `exists` 거절(부른 쪽이 고칠 일),
+/// 나머지(띄우기 실패 등)는 서버 쪽 문제(-32603).
+fn start_error(e: anyhow::Error) -> Error {
+    let m = e.to_string();
+    if m.starts_with("instance exists") {
+        Error::refused(m, Reason::Exists)
+    } else {
+        Error::internal(m)
+    }
 }
 
 /// `instance.send {instance, text, from?}` → `{instance, sent, topic}`
@@ -2707,6 +2714,15 @@ mod tests {
             materialize_error(bad).code,
             rpc::error_codes::INVALID_PARAMS
         );
+    }
+
+    #[test]
+    fn duplicate_instance_is_an_exists_refusal() {
+        let e = start_error(anyhow::anyhow!("instance exists: w1"));
+        assert_eq!(e.code, rpc::error_codes::REFUSED);
+        assert_eq!(e.reason(), Some(Reason::Exists));
+        let e = start_error(anyhow::anyhow!("spawn failed"));
+        assert_eq!(e.code, rpc::error_codes::INTERNAL);
     }
 
     #[test]
