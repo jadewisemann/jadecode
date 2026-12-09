@@ -21,7 +21,6 @@ impl Workspace {
     pub(super) fn chat_view(
         &self,
         snap: &BoardSnapshot,
-        events: &[EventRow],
         scope: Scope,
         scroll: &ScrollHandle,
         wide: bool,
@@ -31,7 +30,11 @@ impl Workspace {
             snap.pending_permissions.iter().map(|p| p.seq).collect();
         let open_q = self.open_question_seqs();
         let now = now_ms();
-        let by_seq: HashMap<u64, &EventRow> = events.iter().map(|e| (e.seq, e)).collect();
+        // 묶음·마크다운은 데이터가 바뀔 때만 다시 만든다(애니메이션은 매 프레임 그린다).
+        let chat = self.chat_of(&match scope {
+            Scope::Card(c) => vm::card_topic(c),
+            Scope::Orchestrator(p) => format!("orch/{p}"),
+        });
         let mut col = div()
             .flex()
             .flex_col()
@@ -42,134 +45,133 @@ impl Workspace {
             .pt(px(24.))
             .pb(px(12.));
 
-        let map = vm::bot_map(events, &snap.instances);
-        for row in vm::chat_rows(events, &map) {
-            col = match row {
-                vm::ChatRow::Human { seq, ts, text } => col.child(parts::rise_in(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .max_w(relative(0.78))
-                                .px(px(14.))
-                                .py(px(10.))
-                                .rounded(px(16.))
-                                .rounded_br(px(4.))
-                                .bg(rgb(HUMAN_BUBBLE))
-                                .border_1()
-                                .border_color(rgba(alpha(ACCENT, 0.3)))
-                                .text_size(px(FS_BODY))
-                                .line_height(px(22.))
-                                .text_color(rgb(TEXT))
-                                .child(text),
-                        )
-                        .child(txt(11., FAINT).child(format::ago(now, ts))),
-                    ("h", seq as usize),
-                )),
-                vm::ChatRow::System { seq, text, tone } => col.child(parts::rise_in(
-                    div().flex().flex_row().justify_center().child(
+        for row in &chat.rows {
+            col =
+                match row {
+                    vm::ChatRow::Human { seq, ts, text } => col.child(parts::rise_in(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .max_w(relative(0.9))
-                            .px(px(12.))
-                            .py(px(4.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .text_size(px(12.))
-                            .text_color(rgb(if tone == "err" { 0xffadae } else { FAINT }))
-                            .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(
-                                match tone {
-                                    "err" => RED,
-                                    "warn" => AMBER,
-                                    "ok" => GREEN,
-                                    "muted" => LINE2,
-                                    _ => ACCENT,
-                                },
-                            )))
-                            .child(div().truncate().child(text))
-                            .children(
-                                by_seq
-                                    .get(&seq)
-                                    .map(|e| div().flex_none().child(format::ago(now, e.ts))),
-                            ),
-                    ),
-                    ("s", seq as usize),
-                )),
-                vm::ChatRow::Action(a) => {
-                    let key = a.seq as usize;
-                    col.child(parts::rise_in(
-                        div().pl(px(42.)).child(self.action_card(snap, a, cx)),
-                        ("a", key),
-                    ))
-                }
-                vm::ChatRow::Bot {
-                    instance,
-                    bot,
-                    ts,
-                    entries,
-                } => {
-                    let look = vm::bot_look(&bot);
-                    let first = entries
-                        .iter()
-                        .find_map(|e| match e {
-                            vm::ChatEntry::Text { seq, .. } | vm::ChatEntry::Notice { seq, .. } => {
-                                Some(*seq)
-                            }
-                            vm::ChatEntry::Tools { first_seq, .. } => Some(*first_seq),
-                            vm::ChatEntry::Action(a) => Some(a.seq),
-                            vm::ChatEntry::TurnEnd { .. } => None,
-                        })
-                        .unwrap_or(ts);
-                    let mut body = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
+                            .flex_col()
+                            .items_end()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .max_w(relative(0.78))
+                                    .px(px(14.))
+                                    .py(px(10.))
+                                    .rounded(px(16.))
+                                    .rounded_br(px(4.))
+                                    .bg(rgb(HUMAN_BUBBLE))
+                                    .border_1()
+                                    .border_color(rgba(alpha(ACCENT, 0.3)))
+                                    .text_size(px(FS_BODY))
+                                    .line_height(px(22.))
+                                    .text_color(rgb(TEXT))
+                                    .child(text.clone()),
+                            )
+                            .child(txt(11., FAINT).child(format::ago(now, *ts))),
+                        ("h", *seq as usize),
+                    )),
+                    vm::ChatRow::System { seq, text, tone } => col.child(parts::rise_in(
+                        div().flex().flex_row().justify_center().child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .items_baseline()
+                                .items_center()
                                 .gap(px(8.))
-                                .child(
-                                    txt(FS_SM, TEXT)
-                                        .font_weight(W_SEMI)
-                                        .child(look.name.clone()),
-                                )
-                                .child(txt(12., FAINT).child(format::ago(now, ts)))
-                                .when(instance.len() > 2, |d| {
-                                    d.child(
-                                        txt(11., LINE2)
-                                            .font_family(MONO)
-                                            .child(instance.chars().take(6).collect::<String>()),
-                                    )
-                                }),
-                        );
-                    for en in entries {
-                        body = body.child(
-                            self.chat_entry(en, scope, &pending, &open_q, &by_seq, now, snap, cx),
-                        );
+                                .max_w(relative(0.9))
+                                .px(px(12.))
+                                .py(px(4.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .text_size(px(12.))
+                                .text_color(rgb(if *tone == "err" { 0xffadae } else { FAINT }))
+                                .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(
+                                    match *tone {
+                                        "err" => RED,
+                                        "warn" => AMBER,
+                                        "ok" => GREEN,
+                                        "muted" => LINE2,
+                                        _ => ACCENT,
+                                    },
+                                )))
+                                .child(div().truncate().child(text.clone()))
+                                .children(
+                                    chat.event(*seq)
+                                        .map(|e| div().flex_none().child(format::ago(now, e.ts))),
+                                ),
+                        ),
+                        ("s", *seq as usize),
+                    )),
+                    vm::ChatRow::Action(a) => {
+                        let key = a.seq as usize;
+                        col.child(parts::rise_in(
+                            div()
+                                .pl(px(42.))
+                                .child(self.action_card(snap, a.clone(), cx)),
+                            ("a", key),
+                        ))
                     }
-                    col.child(parts::rise_in(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(12.))
-                            .child(avatar(&look, 30.))
-                            .child(body),
-                        ("b", first as usize),
-                    ))
-                }
-            };
+                    vm::ChatRow::Bot {
+                        instance,
+                        bot,
+                        ts,
+                        entries,
+                    } => {
+                        let look = vm::bot_look(bot);
+                        let first = entries
+                            .iter()
+                            .find_map(|e| match e {
+                                vm::ChatEntry::Text { seq, .. }
+                                | vm::ChatEntry::Notice { seq, .. } => Some(*seq),
+                                vm::ChatEntry::Tools { first_seq, .. } => Some(*first_seq),
+                                vm::ChatEntry::Action(a) => Some(a.seq),
+                                vm::ChatEntry::TurnEnd { .. } => None,
+                            })
+                            .unwrap_or(*ts);
+                        let mut body =
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_baseline()
+                                        .gap(px(8.))
+                                        .child(
+                                            txt(FS_SM, TEXT)
+                                                .font_weight(W_SEMI)
+                                                .child(look.name.clone()),
+                                        )
+                                        .child(txt(12., FAINT).child(format::ago(now, *ts)))
+                                        .when(instance.len() > 2, |d| {
+                                            d.child(txt(11., LINE2).font_family(MONO).child(
+                                                instance.chars().take(6).collect::<String>(),
+                                            ))
+                                        }),
+                                );
+                        for en in entries {
+                            body = body.child(
+                                self.chat_entry(en, scope, &pending, &open_q, &chat, now, snap, cx),
+                            );
+                        }
+                        col.child(parts::rise_in(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(12.))
+                                .child(avatar(&look, 30.))
+                                .child(body),
+                            ("b", first as usize),
+                        ))
+                    }
+                };
         }
 
         // 일하는 봇: 얼굴 옆에 입력 중 점.
@@ -220,19 +222,24 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     fn chat_entry(
         &self,
-        en: vm::ChatEntry,
+        en: &vm::ChatEntry,
         scope: Scope,
         pending: &std::collections::HashSet<u64>,
         open_q: &std::collections::HashSet<u64>,
-        by_seq: &HashMap<u64, &EventRow>,
+        chat: &ChatCache,
         now: u64,
         snap: &BoardSnapshot,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match en {
-            vm::ChatEntry::Text { text, .. } => md_view(&text, true).into_any_element(),
-            vm::ChatEntry::Action(a) => self.action_card(snap, a, cx).into_any_element(),
+            vm::ChatEntry::Text { seq, text } => match chat.md.get(seq) {
+                Some(b) => md_blocks_view(b, true),
+                None => md_view(text, true),
+            }
+            .into_any_element(),
+            vm::ChatEntry::Action(a) => self.action_card(snap, a.clone(), cx).into_any_element(),
             vm::ChatEntry::Tools { first_seq, lines } => {
+                let first_seq = *first_seq;
                 let open = self.open_tools.contains(&first_seq);
                 let n = lines.len();
                 let mut b = div().flex().flex_col().gap(px(4.)).child(
@@ -282,7 +289,7 @@ impl Workspace {
                         .bg(rgb(BG))
                         .border_1()
                         .border_color(rgb(LINE));
-                    for l in lines {
+                    for l in lines.iter() {
                         list = list.child(
                             txt(11.5, MUTED)
                                 .font_family(MONO)
@@ -295,8 +302,8 @@ impl Workspace {
                 b.into_any_element()
             }
             vm::ChatEntry::TurnEnd { text, tone } => {
-                txt(11.5, if tone == "err" { RED } else { FAINT })
-                    .child(text)
+                txt(11.5, if *tone == "err" { RED } else { FAINT })
+                    .child(text.clone())
                     .into_any_element()
             }
             vm::ChatEntry::Notice {
@@ -306,11 +313,12 @@ impl Workspace {
                 text,
                 tone,
             } => {
+                let (seq, tone) = (*seq, *tone);
                 let is_perm = kind == "permission.requested";
                 let live =
                     (is_perm && pending.contains(&seq)) || (!is_perm && open_q.contains(&seq));
                 let accent = tone_color(tone);
-                let when = by_seq.get(&seq).map(|e| format::ago(now, e.ts));
+                let when = chat.event(seq).map(|e| format::ago(now, e.ts));
                 let mut card = div()
                     .flex()
                     .flex_col()
@@ -336,7 +344,7 @@ impl Workspace {
                                 div()
                                     .font_weight(W_SEMI)
                                     .text_color(rgb(accent))
-                                    .child(head),
+                                    .child(head.clone()),
                             )
                             .children(when.map(|w| div().text_color(rgb(FAINT)).child(w)))
                             .when(!live && (is_perm || kind == "msg.ask"), |d| {
@@ -355,10 +363,13 @@ impl Workspace {
                             .font_family(MONO)
                             .text_size(px(12.))
                             .text_color(rgb(TEXT))
-                            .child(text),
+                            .child(text.clone()),
                     );
                 } else {
-                    card = card.child(md_view(&text, true));
+                    card = card.child(match chat.md.get(&seq) {
+                        Some(b) => md_blocks_view(b, true),
+                        None => md_view(text, true),
+                    });
                 }
                 if live && is_perm {
                     card = card.child(
@@ -380,12 +391,12 @@ impl Workspace {
                             )),
                     );
                 } else if live && kind == "msg.ask" {
-                    if let Some(e) = by_seq.get(&seq) {
+                    if let Some(e) = chat.event(seq) {
                         let opts = vm::ask_options(e);
                         if !opts.is_empty() {
                             let mut row = div().flex().flex_row().flex_wrap().gap(px(8.));
                             for (k, o) in opts.into_iter().enumerate() {
-                                let ev = (*e).clone();
+                                let ev = e.clone();
                                 let label = o.clone();
                                 row = row.child(
                                     btn_sm(("opt", seq as usize * 8 + k), o, Btn::Secondary)
@@ -553,10 +564,15 @@ impl Workspace {
 
 /// 마크다운을 대화용으로 그린다. `compact`면 대화 글 크기와 줄 간격.
 pub(super) fn md_view(md: &str, compact: bool) -> Div {
+    md_blocks_view(&vm::display_blocks(md), compact)
+}
+
+/// 미리 나눈 블록(`vm::display_blocks`)을 그린다.
+pub(super) fn md_blocks_view(blocks: &[MdBlock], compact: bool) -> Div {
     let body = FS_BODY;
     let lh = px(if compact { 23. } else { 24. });
     let mut col = div().flex().flex_col().gap(px(8.)).min_w(px(0.));
-    for b in vm::markdown_blocks(md) {
+    for b in blocks {
         col = col.child(match b {
             MdBlock::Heading(l, t) => txt(
                 match l {
@@ -568,32 +584,32 @@ pub(super) fn md_view(md: &str, compact: bool) -> Div {
             )
             .font_weight(W_SEMI)
             .pt(px(4.))
-            .child(vm::strip_inline(&t)),
-            MdBlock::Para(t) => txt(body, BODY).line_height(lh).child(vm::strip_inline(&t)),
+            .child(t.clone()),
+            MdBlock::Para(t) => txt(body, BODY).line_height(lh).child(t.clone()),
             MdBlock::Bullet(ind, t) => div()
                 .flex()
                 .flex_row()
                 .gap(px(8.))
-                .pl(px(4. + 14. * ind as f32))
+                .pl(px(4. + 14. * *ind as f32))
                 .text_size(px(body))
                 .line_height(lh)
                 .text_color(rgb(BODY))
                 .child(div().flex_none().text_color(rgb(FAINT)).child("•"))
-                .child(div().flex_1().min_w(px(0.)).child(vm::strip_inline(&t))),
+                .child(div().flex_1().min_w(px(0.)).child(t.clone())),
             MdBlock::Check(done, t) => div()
                 .flex()
                 .flex_row()
                 .gap(px(8.))
                 .text_size(px(body))
                 .line_height(lh)
-                .text_color(rgb(if done { MUTED } else { BODY }))
+                .text_color(rgb(if *done { MUTED } else { BODY }))
                 .child(
                     div()
                         .flex_none()
-                        .text_color(rgb(if done { GREEN } else { FAINT }))
-                        .child(if done { "☑" } else { "☐" }),
+                        .text_color(rgb(if *done { GREEN } else { FAINT }))
+                        .child(if *done { "☑" } else { "☐" }),
                 )
-                .child(div().flex_1().min_w(px(0.)).child(vm::strip_inline(&t))),
+                .child(div().flex_1().min_w(px(0.)).child(t.clone())),
             MdBlock::Code(lines) => {
                 let mut c = div()
                     .id("code")
@@ -613,7 +629,7 @@ pub(super) fn md_view(md: &str, compact: bool) -> Div {
                     c = c.child(div().whitespace_nowrap().child(if l.is_empty() {
                         " ".to_string()
                     } else {
-                        l
+                        l.clone()
                     }));
                 }
                 div().child(c)
@@ -624,7 +640,7 @@ pub(super) fn md_view(md: &str, compact: bool) -> Div {
                 .border_color(rgb(LINE2))
                 .text_size(px(body))
                 .text_color(rgb(MUTED))
-                .child(t),
+                .child(t.clone()),
             MdBlock::Rule => div().h(px(1.)).bg(rgb(LINE)),
         });
     }

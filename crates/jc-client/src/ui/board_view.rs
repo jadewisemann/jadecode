@@ -1142,14 +1142,7 @@ impl Workspace {
                     )
                     .into_any_element()
                 } else {
-                    self.chat_view(
-                        &snap,
-                        &events,
-                        Scope::Card(&path),
-                        &self.thread_scroll,
-                        false,
-                        cx,
-                    )
+                    self.chat_view(&snap, Scope::Card(&path), &self.thread_scroll, false, cx)
                 }
             }
             CardTab::Changes => self.diff_body(&path, cx),
