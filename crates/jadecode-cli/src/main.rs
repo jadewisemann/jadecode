@@ -10,7 +10,7 @@
 //! jadecode card next <card>
 //! jadecode card approve <card> [note]
 //! jadecode server [--root <ws>] [--socket <path>] [--port <p>] [--fsync batch] [--no-watch]
-//! jadecode service install|uninstall|status|logs [--root <ws>]
+//! jadecode service install|uninstall|status|logs|list [--root <ws>]
 //! jadecode tail [--topics a,b] [--limit 20]
 //! jadecode check
 //! ```
@@ -56,7 +56,9 @@ fn usage() -> &'static str {
   server [--root <ws>] [--socket <p>] [--port <p>]
                                          서버 띄우기(기본 .jadecode/jadecode.sock). 이미 돌면 물러난다(75)
   service install [--root <ws>]          이 워크스페이스 서버를 상주 서비스로(launchd·systemd)
-  service uninstall|status [--root <ws>] 서비스 내리기 / 상태
+  service uninstall|status [--root <ws>] 서비스 내리기 / 상태(지운 워크스페이스도 된다)
+  service uninstall --id <id>            이름으로 내리기(service list에서 본 이름)
+  service list                           설치된 jadecode 서비스(워크스페이스가 없는 것도)
   service logs [--root <ws>] [-n 50]     서비스 로그 끝(.jadecode/logs/server.log)
   tail [--topics a,b] [--limit n]        최근 이벤트
   check                                  일지·색인 전수 검사

@@ -71,6 +71,20 @@ impl Platform {
     }
 }
 
+/// 루트를 정규화한다. 폴더가 지워졌으면 부모만 정규화해 이름을 붙이고, 그것도 안 되면 받은 그대로.
+/// 지워진 워크스페이스의 서비스도 설치할 때와 같은 이름으로 찾게 한다.
+pub fn canonical_root(root: &Path) -> PathBuf {
+    if let Ok(p) = std::fs::canonicalize(root) {
+        return p;
+    }
+    match (root.parent(), root.file_name()) {
+        (Some(d), Some(n)) if !d.as_os_str().is_empty() => std::fs::canonicalize(d)
+            .map(|d| d.join(n))
+            .unwrap_or_else(|_| root.to_path_buf()),
+        _ => root.to_path_buf(),
+    }
+}
+
 /// 워크스페이스의 서비스 이름: `jadecode-<폴더 이름>-<경로 해시 12자>`.
 /// 정규화한 경로를 받는다(같은 폴더를 다른 경로로 불러도 같은 이름이 되게).
 pub fn service_id(root: &Path) -> String {
@@ -118,7 +132,7 @@ impl Spec {
         path_env: Option<String>,
         lang: Option<String>,
     ) -> Self {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = canonical_root(root);
         let id = service_id(&root);
         let mut env = vec![(SERVICE_ENV.to_string(), id.clone())];
         if let Some(p) = path_env.filter(|p| !p.is_empty()) {
@@ -729,6 +743,80 @@ pub fn uninstall(spec: &Spec, runner: &mut dyn Runner) -> Result<bool> {
     Ok(had)
 }
 
+/// 유닛 폴더에 있는 jadecode 서비스 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    pub unit: PathBuf,
+    /// 유닛 글에서 읽은 워크스페이스(읽지 못했으면 None).
+    pub root: Option<PathBuf>,
+}
+
+impl Listed {
+    /// 워크스페이스가 아직 있는가(없으면 남은 유닛이다).
+    pub fn root_exists(&self) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|r| r.join("jadecode.toml").is_file())
+    }
+}
+
+/// 유닛 폴더의 jadecode 서비스들(이름 차례). 워크스페이스를 지운 뒤 남은 유닛을 찾을 때 쓴다.
+pub fn list(platform: Platform, unit_dir: &Path) -> Vec<Listed> {
+    let Ok(rd) = std::fs::read_dir(unit_dir) else {
+        return vec![];
+    };
+    let mut v: Vec<Listed> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = match platform {
+                Platform::Launchd => name
+                    .strip_prefix(LABEL_PREFIX)?
+                    .strip_suffix(".plist")?
+                    .to_string(),
+                Platform::Systemd => name.strip_suffix(".service")?.to_string(),
+            };
+            if !id.starts_with("jadecode-") {
+                return None;
+            }
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            Some(Listed {
+                id,
+                unit: e.path(),
+                root: unit_root(platform, &text),
+            })
+        })
+        .collect();
+    v.sort_by(|a, b| a.id.cmp(&b.id));
+    v
+}
+
+/// 유닛 글에서 워크스페이스 경로(`WorkingDirectory`)를 읽는다.
+pub fn unit_root(platform: Platform, text: &str) -> Option<PathBuf> {
+    let raw = match platform {
+        Platform::Launchd => {
+            let (_, rest) = text.split_once("<key>WorkingDirectory</key>")?;
+            let (_, rest) = rest.split_once("<string>")?;
+            let (v, _) = rest.split_once("</string>")?;
+            xml_unescape(v)
+        }
+        Platform::Systemd => text
+            .lines()
+            .find_map(|l| l.strip_prefix("WorkingDirectory="))?
+            .replace("%%", "%"),
+    };
+    (!raw.is_empty()).then(|| PathBuf::from(raw))
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 fn remove_if_exists(p: &Path) -> Result<()> {
     match std::fs::remove_file(p) {
         Ok(()) => Ok(()),
@@ -1026,6 +1114,63 @@ mod tests {
         assert!(uninstall(&s, &mut r).unwrap());
         assert_eq!(r.calls, [format!("launchctl bootout {target}")]);
         assert!(!s.unit_path().exists());
+    }
+
+    /// 워크스페이스를 지운 뒤에도 같은 이름으로 찾아 내리고, 목록에서 남은 유닛을 알아본다.
+    #[test]
+    fn orphaned_unit_is_found_and_removed() {
+        for platform in [Platform::Systemd, Platform::Launchd] {
+            let (s, tmp) = temp_spec(platform);
+            install(&s, &mut DryRun::new(false)).unwrap();
+            let listed = list(platform, &s.unit_dir);
+            assert_eq!(
+                listed,
+                [Listed {
+                    id: s.id.clone(),
+                    unit: s.unit_path(),
+                    root: Some(s.root.clone()),
+                }]
+            );
+            assert!(listed[0].root_exists());
+
+            std::fs::remove_dir_all(&s.root).unwrap();
+            assert!(!list(platform, &s.unit_dir)[0].root_exists());
+            // 지운 폴더를 다시 불러도 같은 서비스다.
+            let again = Spec::new(
+                platform,
+                &tmp.path().join("ws"),
+                Path::new("/bin/sh"),
+                &s.unit_dir,
+                501,
+                None,
+                None,
+            );
+            assert_eq!(again.id, s.id);
+            assert!(uninstall(&again, &mut DryRun::new(false)).unwrap());
+            assert!(list(platform, &s.unit_dir).is_empty());
+        }
+        // jadecode 유닛이 아닌 파일은 보지 않는다.
+        let tmp = jc_core::testkit::TempRoot::new("jsl");
+        std::fs::write(tmp.path().join("other.service"), "").unwrap();
+        std::fs::write(tmp.path().join("dev.jadewisemann.x.plist"), "").unwrap();
+        assert!(list(Platform::Systemd, tmp.path()).is_empty());
+        assert!(list(Platform::Launchd, tmp.path()).is_empty());
+        assert!(list(Platform::Systemd, &tmp.path().join("none")).is_empty());
+    }
+
+    #[test]
+    fn unit_root_reads_escaped_paths() {
+        let s = spec(Platform::Launchd, "/w/a&b <c>", "/u");
+        assert_eq!(
+            unit_root(Platform::Launchd, &s.unit_text()),
+            Some(PathBuf::from("/w/a&b <c>"))
+        );
+        let s = spec(Platform::Systemd, "/w/my ws 100%", "/u");
+        assert_eq!(
+            unit_root(Platform::Systemd, &s.unit_text()),
+            Some(PathBuf::from("/w/my ws 100%"))
+        );
+        assert_eq!(unit_root(Platform::Systemd, "[Unit]\n"), None);
     }
 
     #[test]

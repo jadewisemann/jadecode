@@ -1,4 +1,4 @@
-//! `jadecode service install|uninstall|status|logs [--root <ws>]`: 워크스페이스 서버를 상주 서비스로.
+//! `jadecode service install|uninstall|status|logs|list [--root <ws>]`: 워크스페이스 서버를 상주 서비스로.
 //! 유닛 글과 설치는 `jc_server::service`가 한다(앱의 설정 화면도 같은 코드를 쓴다).
 //! `JADECODE_SERVICE_DRYRUN=1`이면 `launchctl`·`systemctl`을 부르지 않고 명령만 찍는다.
 
@@ -9,18 +9,20 @@ use jc_server::service::{self, Change, Spec};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "service install|uninstall|status|logs [--root <ws>] [-n <줄 수>]";
+pub const USAGE: &str =
+    "service install|uninstall|status|logs [--root <ws>] [-n <줄 수>] | service uninstall --id <id> | service list";
 
 pub fn run(args: &[String]) -> Result<()> {
     let sub = args.get(1).map(String::as_str);
-    let root = service_root(args)?;
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .context("jadecode 실행 파일 경로를 알 수 없다")?;
-    let spec = Spec::from_env(&root, &exe)?;
+    let exe = || {
+        std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .context("jadecode 실행 파일 경로를 알 수 없다")
+    };
     let mut runner = service::runner_from_env();
     match sub {
         Some("install") => {
+            let spec = Spec::from_env(&service_root(args, true)?, &exe()?)?;
             let got = service::install(&spec, runner.as_mut())?;
             let what = match got.change {
                 Change::Created => "설치했다",
@@ -40,6 +42,10 @@ pub fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("uninstall") => {
+            let spec = match flag(args, "--id") {
+                Some(id) => spec_for_id(&id, &exe()?)?,
+                None => Spec::from_env(&service_root(args, false)?, &exe()?)?,
+            };
             let had = service::uninstall(&spec, runner.as_mut())?;
             if had {
                 println!("서비스 {}: 내리고 지웠다", spec.id);
@@ -49,11 +55,18 @@ pub fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("status") => {
+            let spec = Spec::from_env(&service_root(args, false)?, &exe()?)?;
             let st = service::status(&spec, runner.as_mut());
             print!("{}", status_text(&spec, &st, &server_info(&spec.root)));
             Ok(())
         }
+        Some("list") => {
+            let (platform, dir) = unit_dir()?;
+            print!("{}", list_text(&service::list(platform, &dir), &dir));
+            Ok(())
+        }
         Some("logs") => {
+            let spec = Spec::from_env(&service_root(args, false)?, &exe()?)?;
             let n = flag(args, "-n")
                 .or_else(|| flag(args, "--lines"))
                 .map(|s| s.parse::<usize>())
@@ -74,17 +87,19 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 }
 
-/// `--root`(워크스페이스여야 한다) 또는 `JADECODE_WORKSPACE`·현재 폴더에서 위로 찾은 워크스페이스.
-fn service_root(args: &[String]) -> Result<PathBuf> {
+/// `--root` 또는 `JADECODE_WORKSPACE`·현재 폴더에서 위로 찾은 워크스페이스.
+/// 설치(`need_ws`)만 워크스페이스를 요구한다. 내리기·상태·로그는 지웠거나 옮긴 워크스페이스의
+/// 경로도 받는다(남은 유닛을 치울 수 있게).
+fn service_root(args: &[String], need_ws: bool) -> Result<PathBuf> {
     if let Some(r) = flag(args, "--root") {
         let p = PathBuf::from(&r);
-        if !p.join("jadecode.toml").is_file() {
+        if need_ws && !p.join("jadecode.toml").is_file() {
             bail!(
                 "jadecode 워크스페이스가 아니다(jadecode.toml 없음): {}",
                 p.display()
             );
         }
-        return Ok(std::fs::canonicalize(&p).unwrap_or(p));
+        return Ok(service::canonical_root(&p));
     }
     let start = std::env::var_os("JADECODE_WORKSPACE")
         .filter(|v| !v.is_empty())
@@ -93,10 +108,61 @@ fn service_root(args: &[String]) -> Result<PathBuf> {
         .unwrap_or_else(std::env::current_dir)?;
     jc_core::workspace::find_root(&start).with_context(|| {
         format!(
-            "jadecode 워크스페이스를 찾을 수 없다({}). --root <ws>로 정하라",
-            start.display()
+            "jadecode 워크스페이스를 찾을 수 없다({}). --root <ws>로 정하라{}",
+            start.display(),
+            if need_ws {
+                ""
+            } else {
+                " (남은 서비스는 service list, service uninstall --id <id>)"
+            }
         )
     })
+}
+
+/// 이 환경의 서비스 관리자와 유닛 폴더.
+fn unit_dir() -> Result<(service::Platform, PathBuf)> {
+    // 유닛 폴더만 쓰므로 루트·실행 파일은 아무 값이나 된다.
+    let spec = Spec::from_env(Path::new("/"), Path::new("/"))?;
+    Ok((spec.platform, spec.unit_dir))
+}
+
+/// `service list`에서 본 이름으로 설정을 만든다. 워크스페이스는 유닛 글에서 읽는다.
+fn spec_for_id(id: &str, exe: &Path) -> Result<Spec> {
+    let (platform, dir) = unit_dir()?;
+    let Some(l) = service::list(platform, &dir)
+        .into_iter()
+        .find(|l| l.id == id)
+    else {
+        bail!(
+            "그런 서비스가 없다: {id} ({}). service list로 이름을 보라",
+            dir.display()
+        );
+    };
+    let root = l.root.unwrap_or_else(|| PathBuf::from("/"));
+    let mut spec = Spec::from_env(&root, exe)?;
+    spec.id = l.id;
+    Ok(spec)
+}
+
+/// `service list` 출력.
+pub fn list_text(units: &[service::Listed], dir: &Path) -> String {
+    if units.is_empty() {
+        return format!("설치된 jadecode 서비스가 없다 ({})\n", dir.display());
+    }
+    let mut o = String::new();
+    for l in units {
+        let root = match &l.root {
+            Some(r) if l.root_exists() => r.display().to_string(),
+            Some(r) => format!(
+                "{} (워크스페이스 없음: service uninstall --id {})",
+                r.display(),
+                l.id
+            ),
+            None => format!("(워크스페이스를 읽지 못함: {})", l.unit.display()),
+        };
+        o.push_str(&format!("{}\t{root}\n", l.id));
+    }
+    o
 }
 
 /// 워크스페이스에 떠 있는 서버(`server.json` + 실제로 붙는가).
@@ -145,6 +211,12 @@ pub fn status_text(spec: &Spec, st: &service::Status, srv: &ServerInfo) -> Strin
         spec.id,
         spec.platform.as_str()
     ));
+    if !spec.marker().is_file() {
+        o.push_str(&format!(
+            "워크스페이스: 없음 ({}, 지웠거나 옮겼다. 남은 유닛은 service uninstall로 치운다)\n",
+            spec.root.display()
+        ));
+    }
     o.push_str(&format!(
         "유닛: {} ({})\n",
         spec.unit_path().display(),

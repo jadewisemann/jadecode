@@ -178,6 +178,51 @@ fn install_refuses_non_workspace() {
     assert!(err.contains("--root"), "{err}");
 }
 
+/// 워크스페이스를 지운 뒤에도 서비스를 찾아 내린다(--root 그대로, 또는 service list의 이름으로).
+#[test]
+fn orphaned_service_can_be_listed_and_removed() {
+    for platform in ["systemd", "launchd"] {
+        let e = Env::new("jcov");
+        let ws = e.ws.display().to_string();
+        let id = e.id();
+        let (ok, out, err) = e.run(platform, &["service", "install", "--root", &ws]);
+        assert!(ok, "{out}\n{err}");
+        let (ok, out, _) = e.run(platform, &["service", "list"]);
+        assert!(ok);
+        assert_eq!(out, format!("{id}\t{ws}\n"));
+
+        std::fs::remove_dir_all(&e.ws).unwrap();
+        let (_, out, _) = e.run(platform, &["service", "list"]);
+        assert!(out.contains("워크스페이스 없음"), "{out}");
+        assert!(
+            out.contains(&format!("service uninstall --id {id}")),
+            "{out}"
+        );
+        let (ok, out, err) = e.run(platform, &["service", "status", "--root", &ws]);
+        assert!(ok, "{err}");
+        assert!(out.contains(&format!("서비스: {id}")), "{out}");
+        assert!(out.contains("워크스페이스: 없음"), "{out}");
+        // 설치는 여전히 거절한다.
+        let (ok, _, err) = e.run(platform, &["service", "install", "--root", &ws]);
+        assert!(!ok && err.contains("워크스페이스가 아니다"), "{err}");
+
+        let (ok, out, err) = if platform == "systemd" {
+            e.run(platform, &["service", "uninstall", "--root", &ws])
+        } else {
+            e.run(platform, &["service", "uninstall", "--id", &id])
+        };
+        assert!(ok, "{out}\n{err}");
+        assert!(
+            out.contains(&format!("서비스 {id}: 내리고 지웠다")),
+            "{out}"
+        );
+        let (_, out, _) = e.run(platform, &["service", "list"]);
+        assert!(out.contains("설치된 jadecode 서비스가 없다"), "{out}");
+        let (ok, _, err) = e.run(platform, &["service", "uninstall", "--id", &id]);
+        assert!(!ok && err.contains("그런 서비스가 없다"), "{err}");
+    }
+}
+
 #[test]
 fn logs_prints_the_tail() {
     let e = Env::new("jcgv");
