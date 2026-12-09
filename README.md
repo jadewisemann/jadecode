@@ -173,6 +173,7 @@ open /Applications/jadecode.app    # macOS 앱 (또는 jadecode-client)
 
 1. 워크스페이스: 인자 → `JADECODE_WORKSPACE` → 현재 폴더에서 위로 → `~/jc/work`(없으면 만든다).
 2. 그 워크스페이스의 서버(`jadecode server`)가 떠 있으면 거기 붙는다. 헤더 오른쪽에 `서버 연결`로 보인다.
+   서버는 CLI·MCP와 같은 차례로 찾는다(`JADECODE_SOCKET` → `server.json` → 기본 소켓, [RPC](#rpc) 참고).
 3. 없으면 같은 프로세스 안에서 로컬 백엔드(`jc-server`)를 띄우고 붙는다. 헤더에 `로컬 백엔드`로 보인다.
    같은 소켓을 열기 때문에 앱이 켜져 있는 동안 CLI·MCP도 그대로 붙는다. 앱을 닫으면 함께 끝난다.
 4. 외부 서버만 쓰려면 `JADECODE_NO_EMBED=1`.
@@ -188,8 +189,8 @@ jadecode agents     # claude·opencode·omp·pi 설치·버전 확인
 
 ```sh
 cargo build --workspace --bins
-cargo test --workspace                      # 230개 남짓. e2e 시나리오 11개 포함(2초 안쪽)
-tools/gate.sh                               # 관문: fmt · clippy · 빌드 · 전체 테스트 (--bench, --cov, --ui)
+cargo test --workspace                      # 500개 남짓. e2e 시나리오 14개 포함(2초 안쪽)
+tools/gate.sh                               # 관문: fmt · clippy · 빌드 · 전체 테스트 · 키 순서 모드(--bench, --cov, --ui)
 
 J=target/debug/jadecode
 export JADECODE_MCP=$PWD/target/debug/jadecode-mcp   # 서버가 인스턴스에 붙일 MCP
@@ -197,7 +198,7 @@ export JADECODE_MCP=$PWD/target/debug/jadecode-mcp   # 서버가 인스턴스에
 $J init ~/jc/acme --name Acme        # 봇 4개(orchestrator/worker/reviewer/researcher)와 policy/가 생긴다
 cd ~/jc/acme
 $J server &                          # .jadecode/jadecode.sock (0600). 쓰기 프로세스는 하나만(flock)
-                                     # 경로가 길면 자동으로 /tmp/jc-<이름>.sock 으로 물러난다(macOS 104자 한도)
+                                     # 경로가 길면 사용자 전용 폴더(보통 /tmp/jc-<uid>)의 jc-<이름>-<해시>.sock 으로 물러난다(macOS 104자 한도)
 $J project add api
 $J card add "로그인 throttle" --project api --path implement,verify
 $J card list
@@ -231,6 +232,10 @@ jadecode-client --dump               # 창 없이 보드 스냅숏 JSON
 | `front_protection` | task.md 앞머리를 밖에서 바꾸면 되돌리고, 본문 편집은 둠 |
 | `instance_stop` | 긴 턴 도중 사람이 멈추면 종료가 기록됨 |
 | `cli_flow` | 사람이 CLI만으로 프로젝트·카드·워커·승인·단계 이동을 함 |
+| `orchestrator_send` | 오케스트레이터의 지시(`msg.post`)가 워커 카드 대화에 한 번만 남음 |
+| `stage_gates` | 명령 조건이 통과해야, 사람이 승인해야 다음 단계로 감 |
+| `no_self_approval` | 오케스트레이터가 CLI로 워커의 권한 요청을 스스로 승인하면 서버가 거절함 |
+| `agent_forgery` | 워커가 CLI로 `instance.started`를 꾸며 리뷰 관문을 열려 하면 `reserved`로 거절함 |
 
 ```sh
 cargo test -p jc-e2e --test scenarios                 # 바이너리를 먼저 빌드해 둘 것
@@ -275,13 +280,16 @@ tools/site-assets.py                                       # site/assets/ (WebP)
 
 ```
 crates/jc-core      일지(정본)·색인(재생성 가능)·task.md·레이아웃·봇 스캐폴드
-crates/jc-driver    에이전트 백엔드: claude stream-json · ACP(opencode·omp) · pi RPC
-crates/jc-mcp       인스턴스용 MCP 서버(report/ask/propose/error, ack/send/reply, permission RPC)
+                    src/proto: 프로토콜 한 곳(이벤트 종류·본문, RPC 메서드·인자·결과·오류)
+crates/jc-rpc       RPC 클라이언트 하나(서버 찾기·응답 대기 한도·오류 서식). CLI·MCP·앱·e2e가 함께 쓴다
+crates/jc-driver    에이전트 백엔드: claude stream-json · ACP(opencode·omp) · pi RPC, 자식 환경·프로세스 그룹(sys)
+crates/jc-mcp       인스턴스용 MCP 서버(report/ask/propose/error, ack/send/reply는 msg.post, permission RPC)
 crates/jc-server    JSON-RPC over WebSocket, 쓰기 스레드, 구독, 감시, 인스턴스·권한·깨우기
 crates/jc-client    GPUI 데스크톱 클라이언트(보드·카드·대화·봇)
 crates/jadecode-cli `jadecode` 바이너리
 vendor/xattr        GPUI 빌드용 xattr 0.2 사본(최신 libc 호환 패치)
 crates/jc-bench     성능 측정(일지·색인·구독·클라이언트 데이터 계층)
+crates/jc-e2e       가짜 에이전트로 도는 끝에서 끝까지 시나리오(scenarios/*.toml)
 tools/              e2e.sh · wake.sh · full.sh · agents.sh · client.sh · crash-test.sh
 ```
 
@@ -331,8 +339,11 @@ jadecode instance start fast --project api --card <카드> --agent omp
 - **`task.md` 동시 편집**: 서버 쓰기는 비교 후 맞바꾸기(`renameat2(RENAME_EXCHANGE)`). 바깥 편집이 앞머리 `jadecode:` 칸을 바꾸면 되돌리고 `card.state_change_rejected`. 본문 변경은 받아들이고 `card.file_changed`.
 - **구독**: 구독자별 버퍼가 없다. `from_seq` 뒤를 색인에서 읽어 보낸다. 주제는 마디 단위 앞부분 일치(`project/p1` ≠ `project/p10`).
 - **인스턴스**: 하나당 `claude` 프로세스 하나, 세션 id는 서버가 만든 UUID. 죽으면 같은 폴더에서 `--resume`. 시작 `init`에 MCP가 `connected`가 아니면 즉시 재시작.
-- **권한**: 정책은 `--settings`로 넣고, 규칙 밖은 `mcp__jadecode__permission` RPC로 온다. 사람 답 상한 25분(< CLI 1800초). 막힘은 `permission.*` 일지가 정본.
+- **권한**: 정책은 `--settings`로 넣고, 규칙 밖은 `mcp__jadecode__permission` RPC로 온다. 사람 답 상한 25분(< CLI 1800초). RPC 클라이언트는 `permission.request`를 1560초(25분 + 1분) 기다린다. 막힘은 `permission.*` 일지가 정본.
 - **깨우기**: 쓰기 스레드가 커밋한 뒤 올리는 head 알림을 받아 15ms 모은 다음, 오케스트레이터에게 다이제스트 사용자 턴으로 넣는다. 2초 주기 확인은 알림을 놓쳤을 때를 위한 안전망이다. 막힘 보고(`msg.report`의 `status: blocked`)는 깨우고, 도구 없는 턴의 자동 보고(`auto: true`)는 깨우지 않는다.
+- **프로토콜은 한 곳**: 이벤트 종류와 본문, RPC 메서드와 인자·결과·오류는 `crates/jc-core/src/proto`에만 정의한다. 선 이름과 기존 종류의 일지 바이트는 바꾸지 않는다(`tests/proto_registry.rs`, `tests/journal_compat.rs`). `crates/*/src`에 종류·메서드 이름을 따옴표로 다시 적으면 `jc-core/tests/proto_lint.rs`가, 시나리오와 `tools/` 스크립트가 등록되지 않은 이름을 쓰면 `jc-e2e/tests/scenario_names.rs`가 실패한다.
+- **에이전트의 말은 `msg.post`**: MCP 도구와 pi 확장은 말의 내용만 보낸다. 말한 쪽(`actor`)·주제·카드 상태는 서버가 연결의 프로세스로 정한다.
+- **자식 환경은 좁게**: 에이전트·단계 명령·커넥터 MCP 서버는 빈 환경에 고른 변수만 받고 자기 프로세스 그룹에서 돈다. 단계 명령과 커넥터에는 에이전트 API 키가 없다.
 
 ## 성능
 
@@ -354,6 +365,17 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 ## RPC
 
 전송은 WebSocket(첫 버전은 유닉스 소켓 0600, `--port`로 루프백 TCP). `server.info`가 메서드 목록과 메서드별 인자 칸(`params`: 이름·필수·형)을 자기 서술한다.
+메서드 표(이름·인자 형·결과 형·사람만·기다림)는 `jc_core::proto::method`에 하나만 있고, 서버 분배와 `server.info`가 그 표에서 나온다.
+
+**서버 찾기.** CLI·MCP·앱·e2e는 모두 `jc_rpc::Endpoint::discover` 하나로 서버를 찾는다. 차례는
+
+1. `JADECODE_SOCKET`(유닉스 소켓 경로),
+2. `.jadecode/server.json`: 서버가 실제로 연 `socket`, 또는 TCP `endpoint.addr` + `endpoint.token`(`Authorization: Bearer`로 낸다),
+3. 기본 소켓 `.jadecode/jadecode.sock`. 경로가 100자를 넘으면 사용자 전용 폴더(보통 `/tmp/jc-<uid>`)의 해시한 짧은 경로(`jc-<이름>-<해시>.sock`).
+
+예외는 셋이다. CLI는 `--socket <p>`가 있으면 그 소켓을 쓰고, `server.json`의 TCP 주소·토큰은 `--tcp`를 줄 때만 쓴다(서버는 TCP 연결을 사람으로 보므로, 저절로 쓰면 에이전트 셸의 `jadecode permission allow`가 사람 승인이 된다). `jadecode-mcp`와 pi 확장은 서버가 띄울 때 넘긴 `--socket`을 쓴다. e2e 하니스는 자기가 띄운 서버에만 붙도록 `JADECODE_SOCKET`을 보지 않는다.
+
+**응답 대기 한도.** `JADECODE_RPC_TIMEOUT`(초, `0`은 끝없이)을 분명히 정하면 모든 메서드에 그 값을 쓴다. 정하지 않으면 메서드 표의 기다림을 따른다: 보통 30초, `permission.request`는 사람 답을 기다리므로 1560초, 바깥 서비스를 부르는 `intake.sync_github`·`connectors.sync`·`connectors.test`는 보통의 10배(300초), `card.advance`는 서버가 단계 명령마다 `timeout_sec`로 끊으므로 끝없이. 붙기와 WebSocket 인사도 이 한도 안에 든다. 숫자가 아닌 값은 정하지 않은 것으로 본다.
 
 | 메서드 | 하는 일 |
 |---|---|
@@ -370,13 +392,15 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 | `permission.request` / `permission.resolve` | 권한 RPC(Claude Code가 부름) / 사람 답 |
 | `permissions.pending` | 아직 답하지 않은 권한 요청 목록(인박스·`jadecode permission list`) |
 | `card.approve` `{card,note?}` / `card.exit_status` `{card}` | 지금 단계의 사람 승인 / 단계 종료 조건 점검표(`policy/stages.toml`) |
-| `bots.list` / `policy.get` | 봇 정의 / 사람이 정한 값 |
+| `bots.list` / `agents.list` / `policy.get` | 봇 정의 / 에이전트 백엔드 설치·버전 / 사람이 정한 값 |
+| `intake.add` / `intake.list` / `intake.get` / `intake.triage` / `intake.close` / `intake.reply` / `intake.sync_github` | 수집함(`docs/implementation.md`의 바깥 사이클) |
+| `connectors.list` / `connectors.presets` / `connectors.save` / `connectors.remove` / `connectors.sync` / `connectors.test` | 수집 커넥터(MCP) 설정·동기화 |
 
 `card` 인자는 카드 폴더 이름, 상대 경로(`work/p/c`), ULID(앞부분) 중 아무거나 된다.
 
-오류: JSON이 아니면 `-32700`(id `null`), 요청 모양이 틀리면(객체가 아님, `jsonrpc`가 `"2.0"`이 아님, `method`가 글이 아님) `-32600`이고 읽을 수 있는 id를 그대로 돌려준다. 인자 오류는 `-32602`이고 메시지가 칸을 가리킨다(`params.<칸> required`, `params.<칸>: <이유>`). 거절은 `4000`과 `data.reason`이다.
+오류: JSON이 아니면 `-32700`(id `null`), 요청 모양이 틀리면(객체가 아님, `jsonrpc`가 `"2.0"`이 아님, `method`가 글이 아님) `-32600`이고 읽을 수 있는 id를 그대로 돌려준다. 인자 오류는 `-32602`이고 메시지가 칸을 가리킨다(`params.<칸> required`, `params.<칸>: <이유>`). 거절은 `4000`과 `data.reason`이다. 코드와 거절 이유는 `jc_core::proto::error`에 있고, 클라이언트는 모두 같은 `error_text`로 `코드: 메시지 (이유)`를 보인다.
 
-`msg.post`는 부른 프로세스(또는 그 조상)가 서버가 띄운 살아 있는 인스턴스일 때만 받는다(아니면 `4000 instance`). 서버가 `actor {role, instance, card}`를 붙이고 주제를 정한다: 자기 말은 자기 카드 주제(카드가 없으면 프로젝트 주제), `reply`·`instruction`은 받는 인스턴스에 먼저 전하고(실패하면 `4000 instance`) 받는 쪽 주제에 남긴다. `report`는 카드 상태 칸도 바꾼다(`done` → `waiting_human`, `blocked` → `blocked`, `progress` → `working`).
+`msg.post`는 부른 프로세스(또는 그 조상)가 서버가 띄운 살아 있는 인스턴스일 때만 받는다(아니면 `4000 instance`). 서버가 `actor {role, instance, card}`를 붙이고 주제를 정한다: 자기 말은 자기 카드 주제(카드가 없으면 프로젝트 주제), `reply`·`instruction`은 받는 인스턴스에 먼저 전하고(실패하면 `4000 instance`) 받는 쪽 주제에 남긴다. `report`는 카드 상태 칸도 바꾼다(`done` → `waiting_human`, `blocked` → `blocked`, `progress` → `working`). MCP 도구(`report`·`ask`·`propose`·`error`·`escalate`·`ack`·`send`·`reply`)와 pi 확장(`jadecode_report`·`jadecode_ask`·`jadecode_propose`)은 모두 이 길로 말한다. 그래서 부르는 쪽이 `actor`를 적어 보내도 서버는 무시한다.
 
 `permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`는 사람만 부를 수 있다.
 서버는 소켓으로 붙은 프로세스가 자기 자손(에이전트)이면 `human_only`로 거절하고 `security.refused`를 남긴다.
