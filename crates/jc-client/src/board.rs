@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::proto::body::{
-    self as proto_body, CardStageChanged, Decoded, EventBody, InstanceStarted,
+    self as proto_body, CardStageChanged, Decoded, EventBody, InstanceStarted, PermissionRequested,
 };
 use jc_core::proto::{kind, CardStatus, InstanceState, Role};
 use serde::{Deserialize, Serialize};
@@ -197,7 +197,8 @@ impl BoardSnapshot {
         for r in &rows {
             note_last(&mut cards, r);
         }
-        let pending = merge_pending(pending_from_rows(&rows), older_pending);
+        let older: Vec<EventRow> = older_pending.into_iter().filter(needs_human).collect();
+        let pending = merge_pending(pending_from_rows(&rows), older);
         let mut messages: Vec<EventRow> = rows
             .iter()
             .filter(|r| kind::is_conversation(&r.kind, &r.body))
@@ -373,7 +374,7 @@ impl BoardSnapshot {
                 }
             }
             kind::PERMISSION_REQUESTED => {
-                if !self.pending_permissions.iter().any(|p| p.seq == ev.seq) {
+                if needs_human(ev) && !self.pending_permissions.iter().any(|p| p.seq == ev.seq) {
                     self.pending_permissions.push(ev.clone());
                 }
             }
@@ -1229,7 +1230,16 @@ fn event_rows(v: &Value) -> Vec<EventRow> {
         .unwrap_or_default()
 }
 
-/// 이벤트 묶음에서 아직 답이 없는 권한 요청.
+/// 사람 답을 기다리는 권한 요청인가. 정책이 바로 허용한 요청(`mode: auto_allow`)은 아니다:
+/// 서버가 요청과 해결을 따로 남기므로 그 사이에 잠깐 받은함에 보일 수 있었다.
+/// 모양이 어긋난 옛 줄은 사람에게 보인다(놓치는 것보다 낫다).
+pub fn needs_human(e: &EventRow) -> bool {
+    e.kind == kind::PERMISSION_REQUESTED
+        && e.body_as::<PermissionRequested>()
+            .is_none_or(|p| p.needs_human())
+}
+
+/// 이벤트 묶음에서 아직 답이 없고 사람을 기다리는 권한 요청.
 pub fn pending_from_rows(rows: &[EventRow]) -> Vec<EventRow> {
     let resolved: std::collections::HashSet<u64> = rows
         .iter()
@@ -1237,7 +1247,7 @@ pub fn pending_from_rows(rows: &[EventRow]) -> Vec<EventRow> {
         .filter_map(|r| r.body["request_seq"].as_u64())
         .collect();
     rows.iter()
-        .filter(|r| r.kind == kind::PERMISSION_REQUESTED && !resolved.contains(&r.seq))
+        .filter(|r| needs_human(r) && !resolved.contains(&r.seq))
         .cloned()
         .collect()
 }
@@ -1557,6 +1567,36 @@ mod tests {
         assert_eq!(b.snapshot.pending_permissions.len(), 1);
         assert_eq!(b.snapshot.messages.len(), 1);
         assert_eq!(b.snapshot.recent.len(), 2);
+    }
+
+    /// 정책이 바로 허용한 요청은 받은함·권한 대기에 들어가지 않는다.
+    #[test]
+    fn auto_allowed_requests_never_wait() {
+        let req = |seq: u64, mode: &str| {
+            ev(
+                seq,
+                "project/api/card/c1",
+                "permission.requested",
+                json!({"instance":"w-1","tool":"Read","tool_use_id":"t","input":{},"mode":mode}),
+            )
+        };
+        let mut b = board();
+        b.apply(&req(1, "auto_allow"));
+        b.apply(&req(2, "ask_human"));
+        let seqs = |v: &[EventRow]| v.iter().map(|r| r.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&b.snapshot.pending_permissions), vec![2]);
+        let rows = vec![req(1, "auto_allow"), req(2, "ask_human")];
+        assert_eq!(seqs(&pending_from_rows(&rows)), vec![2]);
+        let snap = BoardSnapshot::from_tail(vec![], vec![], vec![], 2, vec![], rows);
+        assert_eq!(seqs(&snap.pending_permissions), vec![2]);
+        // 어디서 들어왔든 받은함은 사람을 기다리는 것만 보인다.
+        let s = BoardSnapshot {
+            pending_permissions: vec![req(1, "auto_allow"), req(2, "ask_human")],
+            ..Default::default()
+        };
+        let inbox = crate::view_model::inbox(&s);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].event().seq, 2);
     }
 
     #[test]

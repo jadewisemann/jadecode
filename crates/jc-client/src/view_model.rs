@@ -236,11 +236,12 @@ impl InboxItem {
     }
 }
 
-/// 받은편지함: 권한 승인 먼저, 그다음 질문(최근 것이 위).
+/// 받은편지함: 권한 승인 먼저, 그다음 질문(최근 것이 위). 정책이 바로 허용한 요청은 뺀다.
 pub fn inbox(s: &BoardSnapshot) -> Vec<InboxItem> {
     let mut v: Vec<InboxItem> = s
         .pending_permissions
         .iter()
+        .filter(|e| crate::board::needs_human(e))
         .cloned()
         .map(InboxItem::Permission)
         .collect();
