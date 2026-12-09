@@ -187,8 +187,9 @@ jadecode agents     # claude·opencode·omp·pi 설치·버전 확인
 ## 빠르게
 
 ```sh
-cargo test                                  # 69개
-cargo build
+cargo build --workspace --bins
+cargo test --workspace                      # 230개 남짓. e2e 시나리오 11개 포함(2초 안쪽)
+tools/gate.sh                               # 관문: fmt · clippy · 빌드 · 전체 테스트 (--bench, --cov, --ui)
 
 J=target/debug/jadecode
 export JADECODE_MCP=$PWD/target/debug/jadecode-mcp   # 서버가 인스턴스에 붙일 MCP
@@ -212,6 +213,32 @@ cargo build -p jc-client --features ui    # 클라이언트는 GPUI 기능을 �
 jadecode-client                      # GPUI 창(서버가 없으면 앱 안에서 로컬 백엔드를 띄운다)
 jadecode-client --dump               # 창 없이 보드 스냅숏 JSON
 ```
+
+### 끝에서 끝까지 시험(LLM 없이)
+
+`crates/jc-e2e`는 대본대로 움직이는 가짜 `claude`(`jc-fake-agent`)를 실제 서버·MCP·CLI에 붙여
+시나리오를 처음부터 끝까지 돈다. 시나리오 하나가 워크스페이스 하나다(`crates/jc-e2e/scenarios/*.toml`).
+
+| 시나리오 | 확인하는 것 |
+|---|---|
+| `worker_report` | 카드 → 워커 → 파일 쓰기 → 정책 밖 명령 권한 요청 → 사람 승인 → 보고 |
+| `orchestrator_loop` | 사람 말 → 오케스트레이터가 카드와 워커를 만듦 → 보고 → 깨우기 다이제스트 → 단계 이동과 ack |
+| `intake_triage` | 수집 항목 → 오케스트레이터 분류 → 카드와 워커 → 회신은 사람만 |
+| `policy_and_deny` | 정책이 막는 명령은 묻지 않고 거절, 사람이 거절하면 워커가 막혔다고 보고 |
+| `worker_crash_resume` | 워커가 턴 도중 죽으면 같은 세션으로 다시 붙어 일을 마침 |
+| `crash_ack` | 쓰기 도중 kill -9를 반복해도 응답받은 seq가 하나도 사라지지 않음 |
+| `restart_pending_permission` | 서버가 죽었다 뜨면 주인 없는 권한 요청과 인스턴스를 닫음 |
+| `front_protection` | task.md 앞머리를 밖에서 바꾸면 되돌리고, 본문 편집은 둠 |
+| `instance_stop` | 긴 턴 도중 사람이 멈추면 종료가 기록됨 |
+| `cli_flow` | 사람이 CLI만으로 프로젝트·카드·워커·승인·단계 이동을 함 |
+
+```sh
+cargo test -p jc-e2e --test scenarios                 # 바이너리를 먼저 빌드해 둘 것
+JC_E2E_KEEP=1 JC_E2E_REPORT=target/e2e cargo test -p jc-e2e --test scenarios   # 워크스페이스·단계 시간 남기기
+tools/coverage.sh                                     # 자식 프로세스까지 센 줄 커버리지
+```
+
+실패한 시나리오는 워크스페이스를 지우지 않고 오류에 경로와 서버 로그 끝을 붙인다.
 
 실제 Claude Code로 끝까지 돌려 보려면(구독 로그인 필요, 과금):
 
