@@ -10,7 +10,7 @@ use jc_core::proto::body::{
     Actor, CardAdded, CardApproved, CardCreated, CardExitChecked, CardStageChanged,
     CardStatusChanged, Decoded, MsgAck, MsgAsk, MsgDirect, MsgError, MsgEscalation, MsgHuman,
     MsgInstruction, MsgPropose, MsgReply, MsgReport, MsgReportDone, PermissionRequested,
-    ProjectCreated,
+    ProjectCreated, SecurityRefused,
 };
 use jc_core::proto::kind::{self as k, Writer};
 // 메서드 인자·결과 형.
@@ -1046,14 +1046,20 @@ fn check_kind(kind: &str) -> Result<(), Error> {
 ///   에이전트 연결이 넣을 수 없다. 넣게 두면 리뷰 관문을 통과한 척하거나, 권한 요청을 닫거나,
 ///   단계 진입 seq를 옮기거나, 사람 말인 척할 수 있다.
 /// - 자동 보고(`msg.report`의 `auto: true`)도 서버만 쓴다.
+/// - 본문에 `actor`가 있으면 에이전트 연결은 자기 인스턴스만 적을 수 있다([`check_actor`]).
 ///
 /// 연결 분류(프로세스 표 읽기)는 이 경우에만 한다. 사람·에이전트가 보통 쓰는 종류는 비용이 없다.
-async fn check_writer(peer: &Peer, kind: &str, body: &Value) -> Result<(), Error> {
+async fn check_writer(cx: &Cx, method: rpc::Method, kind: &str, body: &Value) -> Result<(), Error> {
     check_kind(kind)?;
+    let peer = &cx.peer;
     let server_tier = k::writer(kind) == Writer::Server;
     let auto = k::is_auto_report(kind, body);
-    if !(server_tier || auto) || peer.kind().await != Caller::Agent {
+    let actor = body.get("actor").filter(|a| !a.is_null());
+    if !(server_tier || auto || actor.is_some()) || peer.kind().await != Caller::Agent {
         return Ok(());
+    }
+    if let (false, false, Some(actor)) = (server_tier, auto, actor) {
+        return check_actor(cx, method, actor).await;
     }
     let what = if auto {
         format!("automatic {kind} (auto: true)")
@@ -1062,6 +1068,43 @@ async fn check_writer(peer: &Peer, kind: &str, body: &Value) -> Result<(), Error
     };
     Err(Error::refused(
         format!("{what} is written by the server; agent connections cannot append it"),
+        Reason::Reserved,
+    ))
+}
+
+/// 에이전트 연결이 날것으로 넣는 줄의 `actor`는 `msg.post`가 찍는 값(부른 인스턴스)과 같아야 한다.
+/// 적은 칸은 모두 맞아야 하고 `instance`는 꼭 있어야 한다. 다르면 거절하고 `security.refused`를 남긴다.
+/// 그렇지 않으면 워커가 진짜 리뷰 봇의 id로 `msg.report_done`을 지어 리뷰 관문을 넘을 수 있다.
+async fn check_actor(cx: &Cx, method: rpc::Method, actor: &Value) -> Result<(), Error> {
+    let me = calling_instance(cx).await.ok();
+    let ok = me.as_ref().is_some_and(|me| {
+        let stamped = json!(Actor::new(me.role, me.id.clone(), me.card.clone()));
+        actor["instance"] == stamped["instance"]
+            && actor
+                .as_object()
+                .is_some_and(|o| o.iter().all(|(k, v)| stamped.get(k) == Some(v)))
+    });
+    if ok {
+        return Ok(());
+    }
+    let peer = &cx.peer;
+    let _ = cx
+        .sh
+        .append(vec![NewEvent::typed(
+            "global",
+            &SecurityRefused {
+                method: method.name().to_string(),
+                pid: peer.pid,
+                reason: Reason::Reserved,
+            },
+        )])
+        .await;
+    let who = me.map_or_else(|| "no running instance".to_string(), |m| m.id);
+    Err(Error::refused(
+        format!(
+            "body.actor must be the calling instance ({who}); \
+             agent connections cannot write events on behalf of another instance"
+        ),
         Reason::Reserved,
     ))
 }
@@ -1213,7 +1256,7 @@ pub(crate) async fn events_append(
     }
     let (kind, body) = (p.kind().to_string(), p.body());
     check_body(&body)?;
-    check_writer(&cx.peer, &kind, &body).await?;
+    check_writer(&cx, rpc::Method::EventsAppend, &kind, &body).await?;
     count_malformed(&cx.sh, &kind, &body);
     let seqs = append(cx.sh, vec![NewEvent::new(p.topic, kind, body)]).await?;
     let seq = seqs.last().copied();
@@ -1435,7 +1478,7 @@ pub(crate) async fn card_append(
     cx: Cx,
     p: CardAppendEventParams,
 ) -> Result<CardAppendEventResult, Error> {
-    let sh = cx.sh;
+    let sh = cx.sh.clone();
     let rel = resolve_card(&sh, &p.card)?;
     let kind = p.kind().to_string();
     if !kind.starts_with("card.") && !kind.starts_with("msg.") && !kind.starts_with("instance.") {
@@ -1446,7 +1489,7 @@ pub(crate) async fn card_append(
     let body = p.body();
     check_body(&body)?;
     // 앞 글자 검사 뒤에 쓰는 쪽 등급을 본다.
-    check_writer(&cx.peer, &kind, &body).await?;
+    check_writer(&cx, rpc::Method::CardAppendEvent, &kind, &body).await?;
     count_malformed(&sh, &kind, &body);
     let seqs = append(
         sh.clone(),

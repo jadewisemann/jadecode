@@ -19,12 +19,13 @@
 //!   API 키는 `env`에 적지 않으면 없고, 부모 세션 변수(`CLAUDECODE*`·`CLAUDE_CODE_*`, 인증 변수는 빼고)는
 //!   적을 수 없다. stdin은 비어 있다.
 //! - `report`: 지금 단계에 들어온 뒤 카드 주제에 그 상태의 보고(`done`이면 `msg.report_done`)가 있으면 통과.
-//! - `review`: 지금 단계에 들어온 뒤 그 이름의 봇으로 띄운 인스턴스가 `msg.report_done`을 남겼으면 통과.
+//! - `review`: 지금 단계에 들어온 뒤 이 카드에서 그 이름의 봇으로 띄운 인스턴스가 `msg.report_done`을 남겼으면 통과.
+//!   다른 카드나 앞 단계에서 띄운 리뷰 봇은 세지 않는다.
 //! - `human`: 지금 단계에 들어온 뒤 그 단계의 `card.approved`가 있으면 통과. `card.approved`는
 //!   사람만 부를 수 있는 `card.approve`로만 생긴다(`events.append`로는 넣을 수 없다).
 //!
-//! `report`·`review`는 보고 본문의 `actor`(인스턴스가 스스로 밝힌 값)를 믿는다. 서버가 강제하는 것은
-//! `command`와 `human`이고, 나머지 둘은 협조하는 봇 사이의 약속이다.
+//! `review`는 보고 본문의 `actor`로 리뷰 봇을 찾는다. 에이전트 연결이 넣는 `actor`는 부른 인스턴스여야 한다
+//! (`server::check_actor`). `report`는 누가 보고했는지 보지 않는다.
 
 use jc_core::proto::kind::{self as k, Writer};
 use jc_core::proto::ReportStatus;
@@ -272,14 +273,20 @@ pub fn check_event(
         }
         Cond::Review { bot } => {
             // 보고한 인스턴스의 봇 이름은 그 인스턴스의 `instance.started`에 있다.
+            // 같은 id를 다시 띄울 수 있으므로 보고 바로 앞의 마지막 `instance.started`(어느 주제든)를 본다.
+            // 그것이 이 카드 주제에서, 이 단계에 들어온 뒤 그 봇으로 띄운 것이어야 한다
+            // (다른 카드·앞 단계의 리뷰 봇, 보고 뒤에 같은 id로 띄운 리뷰 봇은 안 된다).
             let hit: Option<i64> = conn
                 .query_row(
                     "SELECT r.seq FROM events r
                      WHERE r.topic = ?1 AND r.seq > ?2 AND r.kind = ?4
                        AND EXISTS (
                          SELECT 1 FROM events s
-                         WHERE s.kind = ?5
-                           AND json_extract(s.line, '$.body.instance') = json_extract(r.line, '$.body.actor.instance')
+                         WHERE s.seq = (
+                             SELECT MAX(l.seq) FROM events l
+                             WHERE l.kind = ?5 AND l.seq < r.seq
+                               AND json_extract(l.line, '$.body.instance') = json_extract(r.line, '$.body.actor.instance'))
+                           AND s.topic = ?1 AND s.seq > ?2
                            AND json_extract(s.line, '$.body.bot') = ?3)
                      ORDER BY r.seq DESC LIMIT 1",
                     rusqlite::params![topic, since, bot, k::MSG_REPORT_DONE, k::INSTANCE_STARTED],

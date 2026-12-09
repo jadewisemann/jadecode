@@ -245,7 +245,7 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 - `command` — 카드 작업 폴더(첫 레포 워크트리, 없으면 카드 폴더)에서 `sh -c`로 돌린다. 종료 코드 0이면 통과. 시간 상한 기본 600초, 넘기면 프로세스 그룹째 죽인다. 출력 끝 2KB를 남긴다. stdin은 비어 있고, 환경은 도구 환경과 그 단계의 `env` 목록뿐이다([자식 환경](#자식-환경)).
 - `env = ["이름", …]` — 단계 항목에 두는 선택 칸. 서버 환경에서 명령에 더 넘길 변수 이름이다(`DATABASE_URL`, 테스트용 토큰 등). 프로젝트 항목(`[project.<p>.stage.<s>]`)이 전역 항목을 대신하면 `env`도 그 항목의 것만 쓴다. 이름이 아닌 값(`A=B`, 빈 글, 배열이 아님)과 부모 Claude Code 세션 변수(`CLAUDECODE*`·`CLAUDE_CODE_*`, 인증 변수는 빼고)는 `exit_config`로 거절한다. 서버에 없는 변수는 그냥 빠진다.
 - `report` — 카드가 지금 단계에 들어온 뒤(마지막 `card.stage_changed`, 없으면 `card.created`) 그 상태의 보고가 있으면 통과.
-- `review = "<봇>"` — 같은 기간에 그 봇으로 띄운 인스턴스(`instance.started`의 `bot`)가 `msg.report_done`을 남겼으면 통과.
+- `review = "<봇>"` — 같은 기간에 이 카드에서 그 봇으로 띄운 인스턴스(카드 주제의 `instance.started`, 그 `bot`)가 `msg.report_done`을 남겼으면 통과. 다른 카드나 앞 단계에서 띄운 리뷰 봇은 세지 않는다. 같은 id를 다시 띄울 수 있으므로 보고 바로 앞의 마지막 `instance.started`로 봇을 정한다(보고 뒤에 같은 id로 띄운 리뷰 봇, 리뷰 봇이 끝난 뒤 같은 id로 띄운 다른 봇의 보고는 세지 않는다).
 - `human = true` — 같은 기간에 그 단계의 `card.approved`가 있으면 통과. `card.approved`는 사람만 부를 수 있는 `card.approve`로만 생긴다.
 
 `card.advance`는 앞으로 옮길 때만 확인한다. 하나라도 못 채우면 옮기지 않고 `card.exit_checked {stage, ok:false, results}`를 남긴 뒤 이유 `exit_unmet`으로 거절한다. 메시지에 못 채운 조건이 적히고, 오류 `data.results`에 조건별 결과가 있다. 통과하면 `card.exit_checked(ok:true)`를 남기고 확인한 단계에서만 옮긴다(그새 다른 이동이 있었으면 `stale`). 조건이 있는 단계를 `to`로 건너뛰는 이동은 거절하고, 뒤로 옮기는 것은 막지 않는다. `stages.toml`이 깨져 있으면 관문을 여는 대신 `exit_config`로 거절한다. `card.exit_status`는 명령을 돌리지 않고 조건 목록과 지금 상태를 돌려준다(명령은 이 단계의 마지막 `card.exit_checked` 결과, 없으면 "not run"). CLI는 `jadecode card approve <card> [note]`, `jadecode card gates <card>`.
@@ -258,18 +258,19 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 
 - 유닉스 소켓 연결은 상대 pid를 읽는다. 서버 자신(앱이 서버를 품은 경우)이거나 서버 프로세스의 자손이 아니면 사람, 자손이면 에이전트다. 에이전트가 띄운 셸·`jadecode` CLI·`jadecode-mcp`는 모두 서버의 자손이다. 부모는 리눅스에서 `/proc/<pid>/stat`, 그 밖에서 `ps -o ppid=`로 거슬러 올라가고 64단까지 본다(넘으면 에이전트로 본다). pid를 모르면 사람으로 보고 한 번 기록한다.
 - TCP 연결은 토큰을 냈으므로 사람으로 본다. 그래서 `jadecode` CLI는 `server.json`의 TCP 주소·토큰을 저절로 쓰지 않고 `--tcp`를 줄 때만 쓴다(없으면 기본 소켓). 저절로 쓰면 에이전트 셸의 `jadecode permission allow`가 TCP로 붙어 사람 승인이 된다.
-- 분류는 사람·에이전트를 가려야 할 때(사람만 하는 메서드, 서버 등급 종류·자동 보고 append, `from`이 사람인 `instance.send`, 답장 대상이 있는 `intake.add`) 처음 한 번 하고 연결 동안 기억한다. 에이전트·자유 등급 append는 분류하지 않는다. 사람만 하는 메서드를 에이전트가 부르면 이유 `human_only`로 거절하고 `global` 주제에 `security.refused {method, pid}`를 남긴다.
+- 분류는 사람·에이전트를 가려야 할 때(사람만 하는 메서드, 서버 등급 종류·자동 보고·`actor`가 있는 append, `from`이 사람인 `instance.send`, 답장 대상이 있는 `intake.add`) 처음 한 번 하고 연결 동안 기억한다. 에이전트·자유 등급 append는 분류하지 않는다. 사람만 하는 메서드를 에이전트가 부르면 이유 `human_only`로 거절하고 `global` 주제에 `security.refused {method, pid}`를 남긴다.
 - 일지 종류마다 쓰는 쪽이 정해져 있다(`jc_core::proto::kind::writer`). `events.append`·`card.append_event`는 이 등급을 본다.
   - 서버 전용(`card.approved`·`card.exit_checked`·`security.refused`): 누가 넣든 `reserved`로 거절한다. 사람 승인을 흉내 내지 못하게 하려는 것이다.
   - 서버(`instance.*`, `card.stage_changed`·`card.status_changed` 등 `card.*` 상태, `permission.*`, `msg.human`, `intake.*`, `project.created`): 사람 연결은 넣을 수 있고(손으로 고치는 길), 에이전트 연결은 `reserved`로 거절한다. 그렇지 않으면 워커가 `instance.started {bot:"reviewer"}`를 꾸며 `review` 조건을 채울 수 있었다. 자동 보고(`msg.report`의 `auto:true`)도 서버가 쓰는 것이라 에이전트 연결이면 거절한다.
   - 에이전트(`msg.report`·`msg.report_done`·`msg.ask` 등)와 자유 메모(`msg`, `card.note`): 누구나.
+  - 본문에 `actor`가 있으면(어느 종류든, `null`은 없는 것으로 본다) 에이전트 연결은 자기 인스턴스만 적을 수 있다. `msg.post`처럼 연결의 프로세스로 부른 인스턴스를 찾고, `actor.instance`가 그 id여야 하며 적은 칸(`role`·`card`)도 `msg.post`가 찍을 값과 같아야 한다. 다르거나 부른 쪽이 인스턴스가 아니면 `reserved`로 거절하고 `global` 주제에 `security.refused {method, pid, reason:"reserved"}`를 남긴다. 그렇지 않으면 워커가 진짜 리뷰 봇의 id(`instances.list`·`events.tail`로 보인다)로 `msg.report_done`을 지어 `review` 조건을 채울 수 있었다. 사람 연결은 그대로 넣을 수 있다.
 - `instance.send`는 사람 연결이 보낼 때만(`from`이 없거나 `"human"`) `msg.human`을 남긴다. `from`은 부르는 쪽이 정하므로 에이전트 연결이면 무시하고 아무것도 남기지 않는다. 에이전트가 사람 말을 지어내 오케스트레이터를 움직이지 못하게 하려는 것이다.
 - 에이전트 연결의 `intake.add`는 `connector`·`raw_id`를 정할 수 없다(`human_only`). 이 둘이 `intake.reply`가 답을 보낼 곳을 정하기 때문이다.
 - 에이전트 연결의 `intake.get`·`intake.triage`·`intake.close`는 부른 인스턴스의 프로젝트 수집함에서만 찾는다. 다른 프로젝트 항목은 `not_found`로 거절하고, 인스턴스로 이어지지 않는 에이전트 연결은 `instance`로 거절한다. 예전에는 모든 프로젝트에서 id로 찾아 p1 워커가 p2 항목을 카드로 만들거나 닫을 수 있었다.
 - `msg.post`는 말한 인스턴스를 연결의 프로세스로 정한다. 상대 pid부터 부모를 거슬러 올라가(`Peer::ancestor_pids`) 살아 있는 인스턴스의 pid(`instances.list`의 `pid`)를 찾고, 서버가 `actor {role, instance, card}`와 주제를 붙인다. 찾지 못하면 `instance`로 거절한다.
 - 프로젝트 이름은 slug 규칙을 따른다: 영문·숫자로 시작하고 영문·숫자·`_`·`-`만, 128자 이내(`jc_core::names::check_project`). 이름이 주제·환경 변수·프롬프트로 흘러가므로 경로 칸보다 좁다. `project.add`는 이름을 `slugify`(영문·숫자는 소문자, 나머지는 `-`)한 뒤 맞지 않으면 거절하고, `project`를 받는 다른 메서드(`cards.list`, `card.add`, `intake.*`, `connectors.save`)는 바꾸지 않고 `-32602`로 거절한다.
 
-한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `report`·`review` 조건은 보고의 `actor`를 믿는다. MCP `report`와 pi `jadecode_report`는 `msg.post`로 보고하므로 서버가 `actor`를 붙이지만, 에이전트가 `events.append`·`card.append_event`로 직접 넣은 보고의 `actor`는 아직 인스턴스가 스스로 밝힌 값이다. 서버가 강제하는 것은 `command`와 `human`이다. 서버가 꺼져 있을 때 CLI의 `card next`는 지금 단계에 종료 조건이 있으면(또는 `stages.toml`을 읽지 못하면) 옮기지 않는다. 조건을 확인할 서버가 없기 때문이다. claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
+한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `review` 조건은 보고의 `actor`로 리뷰 봇을 찾는다. 에이전트 연결이 넣는 `actor`는 부른 인스턴스로 강제하므로(위) 워커가 리뷰 봇인 척할 수 없다. 다만 에이전트도 `instance.start`로 리뷰 봇을 띄우고 `instance.send`로 말을 걸 수 있으므로, 리뷰가 독립적인지는 리뷰 봇이 워커의 지시를 따르지 않는 데 달려 있다. `report` 조건은 누가 보고했는지 보지 않으므로 카드의 어느 에이전트든 채울 수 있다. 서버가 꺼져 있을 때 CLI의 `card next`는 지금 단계에 종료 조건이 있으면(또는 `stages.toml`을 읽지 못하면) 옮기지 않는다. 조건을 확인할 서버가 없기 때문이다. claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
 
 ## 명세 대비 남은 것
 
