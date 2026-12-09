@@ -35,9 +35,43 @@ jobs:
         run: cargo build --locked -p jc-client --bins
       - name: test (client 제외)
         run: cargo test --locked --workspace --exclude jc-client
+      # 끝에서 끝까지: 가짜 에이전트로 사람 → 오케스트레이터 → 카드 → 워커 → 권한 → 보고 → 깨우기,
+      # kill -9 반복 뒤 응답받은 seq 대조(G4), 재시작 정리(G7)를 돈다. 단계별 시간은 보고서로 남긴다.
+      - name: e2e scenarios
+        env:
+          JC_E2E_REPORT: target/e2e
+        run: cargo test --locked -p jc-e2e --test scenarios
+      - name: e2e report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.os }}
+          path: target/e2e
+          if-no-files-found: ignore
       # kill -9 반복 뒤 일지·색인 복구 시험(바이너리와 jq 만 있으면 된다).
       - name: crash test
         run: tools/crash-test.sh 8 2000
+
+  # 줄 커버리지 래칫(G2): e2e가 띄우는 서버·MCP·가짜 에이전트 자식 프로세스까지 센다.
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: measure
+        run: |
+          cargo llvm-cov --locked --workspace --summary-only --json --output-path target/cov.json
+          PCT=$(python3 -c 'import json; print(round(json.load(open("target/cov.json"))["data"][0]["totals"]["lines"]["percent"],2))')
+          BASE=$(cat docs/coverage-baseline.txt)
+          echo "줄 커버리지 ${PCT}% (기준선 ${BASE}%)" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -c "import sys; sys.exit(0 if ${PCT} + 0.05 >= ${BASE} else 1)"
 
   # 클라이언트: GPUI가 X11/Wayland/Vulkan/fontconfig 헤더를 요구한다(리눅스).
   client:

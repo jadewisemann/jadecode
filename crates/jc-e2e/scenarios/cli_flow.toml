@@ -1,0 +1,96 @@
+name = "사람이 터미널(CLI)만으로 프로젝트·카드·워커·승인·단계 이동을 한다"
+
+[bots]
+worker = [
+  { on = "", once = true, do = [
+    { write = "notes.md", content = "# 메모\n" },
+    { bash = "wc -l notes.md" },
+    { mcp = "report", args = { status = "done", summary = "메모를 남겼다" } },
+  ] },
+  { on = "", do = [ { say = "받았다: ${msg}" } ] },
+]
+
+[[step]]
+cli = ["project", "add", "api"]
+
+[[step]]
+cli = ["card", "add", "CLI로 만든 카드", "--project", "api", "--path", "implement,verify"]
+save_line = "card"
+
+[[step]]
+cli = ["card", "list", "--project", "api"]
+expect_stdout = "${card}"
+
+[[step]]
+cli = ["card", "show", "${card_dir}"]
+expect_stdout = "stage: implement"
+
+[[step]]
+cli = ["instance", "start", "worker", "--project", "api", "--card", "${card_dir}"]
+save = { worker = "/instance/id" }
+
+[[step]]
+wait = { kind = "permission.requested", topic = "${card_topic}" }
+save = { req = "/seq" }
+
+[[step]]
+cli = ["permission", "list"]
+expect_stdout = "wc -l notes.md"
+
+[[step]]
+cli = ["permission", "allow", "${req}", "좋다"]
+
+[[step]]
+wait = { kind = "msg.report_done", topic = "${card_topic}" }
+
+[[step]]
+cli = ["instance", "send", "${worker}", "한 가지 더 확인해 줘"]
+
+[[step]]
+wait = { kind = "instance.output", topic = "${card_topic}", body = { text = "받았다: 한 가지 더 확인해 줘" } }
+
+[[step]]
+cli = ["card", "next", "${card_dir}"]
+
+[[step]]
+cli = ["card", "show", "${card_dir}"]
+expect_stdout = "stage: verify"
+
+[[step]]
+cli = ["card", "status", "${card_dir}", "done"]
+
+[[step]]
+cli = ["tail", "--topics", "${card_topic}", "--limit", "100"]
+expect_stdout = "msg.report_done"
+
+[[step]]
+cli = ["instance", "list"]
+expect_stdout = "${worker}"
+
+[[step]]
+cli = ["bot", "list"]
+expect_stdout = "orchestrator"
+
+[[step]]
+cli = ["policy"]
+expect_stdout = "permission_timeout_min"
+
+[[step]]
+cli = ["agents"]
+expect_stdout = "claude"
+
+[[step]]
+cli = ["top"]
+
+[[step]]
+cli = ["rpc", "server.info"]
+expect_stdout = "\"methods\""
+
+[[step]]
+cli = ["instance", "stop", "${worker}"]
+
+[[step]]
+wait = { kind = "instance.exited", topic = "${card_topic}", body = { reason = "stopped" } }
+
+[[step]]
+check = true

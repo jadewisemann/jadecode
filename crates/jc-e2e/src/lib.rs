@@ -508,7 +508,10 @@ impl World {
         } else if let Some(args) = s["cli"].as_array() {
             let args: Vec<String> = args
                 .iter()
-                .map(|a| a.as_str().unwrap_or("").to_string())
+                .map(|a| match a {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
                 .collect();
             let out = self.cli(&args)?;
             if let Some(want) = s["expect_stdout"].as_str() {
@@ -518,6 +521,21 @@ impl World {
             }
             let v = serde_json::from_str(out.trim()).unwrap_or(Value::String(out.trim().into()));
             self.save(&s, &v);
+            // `save_line = "이름"`: 출력의 마지막 줄을 저장한다. 워크스페이스 안 절대 경로면 상대 경로로 바꾼다.
+            if let Some(name) = s["save_line"].as_str() {
+                let last = out
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("");
+                let root = format!("{}/", self.root.display());
+                let rel = last
+                    .trim()
+                    .strip_prefix(&root)
+                    .unwrap_or(last.trim())
+                    .to_string();
+                self.save(&json!({"save": {name: ""}}), &Value::String(rel));
+            }
             ("cli".into(), args.join(" "))
         } else if s.get("wait").is_some() {
             let e = self.wait_event(&s["wait"])?;

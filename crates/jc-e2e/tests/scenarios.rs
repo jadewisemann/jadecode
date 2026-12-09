@@ -46,4 +46,5 @@ scenarios!(
     front_protection,
     instance_stop,
     restart_pending_permission,
+    cli_flow,
 );

@@ -37,7 +37,7 @@ fn emit(v: Value) {
 /// jadecode-mcp와 stdio JSON-RPC로 대화한다.
 struct Mcp {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
 }
@@ -68,7 +68,7 @@ impl Mcp {
         let stdout = BufReader::new(child.stdout.take().context("mcp stdout")?);
         let mut m = Mcp {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout,
             next_id: 1,
         };
@@ -76,23 +76,21 @@ impl Mcp {
             "initialize",
             json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"jc-fake-agent","version":"0"}}),
         )?;
-        writeln!(
-            m.stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
-        )?;
+        m.write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
         Ok(m)
+    }
+
+    fn write(&mut self, v: Value) -> Result<()> {
+        let w = self.stdin.as_mut().context("mcp stdin closed")?;
+        writeln!(w, "{v}")?;
+        w.flush()?;
+        Ok(())
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        writeln!(
-            self.stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-        )?;
-        self.stdin.flush()?;
+        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         let mut line = String::new();
         loop {
             line.clear();
@@ -123,7 +121,15 @@ impl Mcp {
 }
 
 impl Drop for Mcp {
+    /// stdin을 닫아 스스로 끝나게 한다(SIGKILL이면 커버리지 기록이 남지 않는다). 1초 뒤에도 살아 있으면 죽인다.
     fn drop(&mut self) {
+        self.stdin.take();
+        for _ in 0..50 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -376,6 +382,7 @@ impl Agent {
         } else if let Some(code) = a.get("exit").and_then(|x| x.as_i64()) {
             // 비정상 종료 흉내. 서버는 같은 세션으로 --resume 해야 한다.
             self.save();
+            self.mcp.take();
             std::process::exit(code as i32);
         } else if let Some(m) = a.get("fail_turn").and_then(|x| x.as_str()) {
             return Ok(Some((true, m.to_string())));
