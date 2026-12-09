@@ -671,7 +671,15 @@ fn main() -> Result<()> {
             let sock = socket_path(&ws, &args);
             match args.get(1).map(|s| s.as_str()) {
                 Some("list") => {
-                    let open = pending_permissions(&ws.root)?;
+                    // 서버가 돌면 RPC로 묻는다(쓰기 프로세스는 서버 하나).
+                    // RPC가 실패하면(옛 서버 등) 색인을 직접 읽는다.
+                    let rpc = server_up(&ws, &args).map(|sock| {
+                        rt().block_on(rpc_call(&sock, "permissions.pending", json!({})))
+                    });
+                    let open = match rpc {
+                        Some(Ok(v)) => v["events"].as_array().cloned().unwrap_or_default(),
+                        _ => pending_permissions(&ws.root)?,
+                    };
                     if open.is_empty() {
                         println!("(대기 중인 권한 요청 없음)");
                     }
@@ -854,28 +862,10 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-/// 사람 답을 기다리는 권한 요청: `permission.requested` 중 짝 `permission.resolved`가 없는 것.
-/// 최근 N개만 보면 바쁜 워커 출력에 밀려 사라지므로 색인 전체를 묻는다.
-/// 상관 서브쿼리는 요청마다 events 전체를 훑으므로, 해결된 seq 집합을 한 번만 만든다.
-/// NOT IN 안에 NULL 이 섞이면 결과가 비므로 request_seq 없는 행은 거른다.
-const PENDING_PERMS_SQL: &str = "SELECT r.line FROM events r
-     WHERE r.kind = 'permission.requested'
-       AND r.seq <= COALESCE((SELECT v FROM meta WHERE k = 'last_seq'), r.seq)
-       AND r.seq NOT IN (
-         SELECT json_extract(x.line, '$.body.request_seq') FROM events x
-         WHERE x.kind = 'permission.resolved'
-           AND json_extract(x.line, '$.body.request_seq') IS NOT NULL)
-     ORDER BY r.seq";
-
+/// 사람 답을 기다리는 권한 요청(오프라인: 색인을 직접 읽는다).
 fn pending_permissions(root: &Path) -> Result<Vec<Value>> {
     let conn = jc_core::index::open_index_ro(root)?;
-    let mut st = conn.prepare(PENDING_PERMS_SQL)?;
-    let out = st
-        .query_map([], |r| r.get::<_, String>(0))?
-        .filter_map(|x| x.ok())
-        .filter_map(|l| serde_json::from_str(&l).ok())
-        .collect();
-    Ok(out)
+    jc_core::index::pending_permissions(&conn)
 }
 
 /// RPC 응답 대기 한도. `JADECODE_RPC_TIMEOUT`(초), 0 이면 끝없이 기다린다.
@@ -1366,7 +1356,10 @@ mod tests {
         // 요청마다 events 를 다시 훑는 상관 서브쿼리가 아니어야 한다.
         let conn = jc_core::index::open_index_ro(&ws.root).unwrap();
         let plan: Vec<String> = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {PENDING_PERMS_SQL}"))
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                jc_core::index::PENDING_PERMS_SQL
+            ))
             .unwrap()
             .query_map([], |r| r.get::<_, String>(3))
             .unwrap()

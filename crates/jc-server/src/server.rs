@@ -1353,6 +1353,16 @@ where
                     let _ = out.send(resp).await;
                 });
             }
+            Method::PermissionsPending => {
+                let sh2 = sh.clone();
+                spawn_req(permit, async move {
+                    let resp = match permissions_pending(sh2).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
+            }
             Method::BotsList => {
                 let sh2 = sh.clone();
                 spawn_req(permit, async move {
@@ -1580,7 +1590,9 @@ fn check_repo(s: &str) -> Result<(), Error> {
 }
 
 /// 카드 폴더를 찾는다(상대 경로·폴더 이름·ULID·ULID 앞부분).
-/// 정확한 경로면 바로, 아니면 색인으로 찾는다. 색인에 없을 때만 모든 `task.md`를 읽는다.
+/// 정확한 경로면 바로 쓴다. 온전한 ULID는 색인에서 찾으면 끝이다.
+/// 폴더 이름·ULID 앞부분은 아직 색인에 없는 카드(감시 지연)와도 겹칠 수 있으므로,
+/// 폴더를 훑어 색인에 없는 카드만 `task.md`를 읽어 함께 본다.
 fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
     let needle = needle.trim_end_matches('/');
     if needle.is_empty() {
@@ -1590,32 +1602,45 @@ fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
     if is_card_rel(needle) && has_task(needle) {
         return Ok(needle.to_string());
     }
-    if let Ok(conn) = index::open_index_ro(&sh.root) {
-        if let Ok(hits) = index_card_hits(&conn, needle) {
-            let hits: Vec<String> = hits.into_iter().filter(|c| has_task(c)).collect();
-            if !hits.is_empty() {
-                return pick_card(hits, needle);
-            }
-        }
+    let indexed: Vec<(String, String)> = index::open_index_ro(&sh.root)
+        .ok()
+        .and_then(|conn| index_card_ids(&conn).ok())
+        .unwrap_or_default();
+    let mut hits: Vec<String> = indexed
+        .iter()
+        .filter(|(path, id)| card_matches(path, id, needle) && has_task(path))
+        .map(|(path, _)| path.clone())
+        .collect();
+    if jc_core::ulid::is_ulid(needle) && !hits.is_empty() {
+        return pick_card(hits, needle);
     }
+    let known: std::collections::HashSet<&str> = indexed.iter().map(|(p, _)| p.as_str()).collect();
     let layout = index::scan_layout(&sh.root).map_err(|e| Error::internal(e.to_string()))?;
-    let mut hits: Vec<String> = vec![];
     for c in layout.cards {
-        let dir = c.rsplit('/').next().unwrap_or("").to_string();
-        if dir == needle || c == needle {
+        if known.contains(c.as_str()) {
+            continue;
+        }
+        if card_matches(&c, "", needle) {
             hits.push(c);
             continue;
         }
         let p = sh.root.join(&c).join("task.md");
         if let Ok(content) = std::fs::read_to_string(p) {
             if let Ok(cs) = card_state(&content) {
-                if cs.front.id == needle || cs.front.id.starts_with(needle) {
+                if card_matches("", &cs.front.id, needle) {
                     hits.push(c);
                 }
             }
         }
     }
     pick_card(hits, needle)
+}
+
+/// 카드가 찾는 말에 맞는가(경로·폴더 이름·ULID·ULID 앞부분). 빈 칸은 보지 않는다.
+fn card_matches(path: &str, id: &str, needle: &str) -> bool {
+    let dir = path.rsplit('/').next().unwrap_or("");
+    (!path.is_empty() && (dir == needle || path == needle))
+        || (!id.is_empty() && id.starts_with(needle))
 }
 
 /// `work/<p>` 또는 `work/<p>/<c>` 모양의 카드 경로인가(`..` 등은 아니다).
@@ -1628,19 +1653,11 @@ fn is_card_rel(s: &str) -> bool {
             .all(|p| crate::worktree::validate_name("card", p).is_ok())
 }
 
-/// 색인에서 카드 찾기(폴더 이름·경로·ULID·ULID 앞부분). 폴더 훑기와 같은 규칙이다.
-fn index_card_hits(conn: &rusqlite::Connection, needle: &str) -> rusqlite::Result<Vec<String>> {
+/// 색인에 든 카드 (경로, ULID) 전부.
+fn index_card_ids(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, String)>> {
     let mut st = conn.prepare_cached("SELECT path, COALESCE(id,'') FROM cards ORDER BY path")?;
     let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut hits = vec![];
-    for row in rows {
-        let (path, id) = row?;
-        let dir = path.rsplit('/').next().unwrap_or("");
-        if dir == needle || path == needle || id == needle || id.starts_with(needle) {
-            hits.push(path);
-        }
-    }
-    Ok(hits)
+    rows.collect()
 }
 
 fn pick_card(mut hits: Vec<String>, needle: &str) -> Result<String, Error> {
@@ -2081,7 +2098,8 @@ async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error>
     Ok(json!({"instance": info}))
 }
 
-/// `instance.send {instance, text}`
+/// `instance.send {instance, text, from?}` → `{instance, sent, topic}`
+/// `topic`은 받는 인스턴스의 주제(카드면 카드 주제). 봇은 자기 말을 그 주제에 남긴다.
 async fn instance_send(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let inst = require_str(params, "instance")?;
     let text = require_str(params, "text")?;
@@ -2089,26 +2107,32 @@ async fn instance_send(sh: &Shared, params: &Value) -> Result<Value, Error> {
         .send(&inst, &text)
         .await
         .map_err(|e| Error::refused(e.to_string(), "instance"))?;
-    // 사람이 보낸 말도 이력으로 남긴다(늦게 봐도 대화 앞뒤가 이어지도록).
-    if let Some(info) = sh.instances.list().await.into_iter().find(|i| i.id == inst) {
-        let topic = match &info.card {
+    let topic = sh
+        .instances
+        .list()
+        .await
+        .into_iter()
+        .find(|i| i.id == inst)
+        .map(|info| match &info.card {
             Some(c) => card_topic(c),
             None => format!("project/{}", info.project),
-        };
-        let from = params
-            .get("from")
-            .and_then(|v| v.as_str())
-            .unwrap_or("human")
-            .to_string();
+        });
+    // 사람이 보낸 말도 이력으로 남긴다(늦게 봐도 대화 앞뒤가 이어지도록).
+    // 봇이 보낸 말(`from`이 사람이 아님)은 MCP 도구가 받는 쪽 주제에 `msg.instruction`·`msg.reply`로 남긴다.
+    let human = params
+        .get("from")
+        .and_then(|v| v.as_str())
+        .is_none_or(|f| f == "human");
+    if let (true, Some(t)) = (human, &topic) {
         let _ = sh
             .append(vec![NewEvent::new(
-                topic,
+                t.clone(),
                 "msg.human",
-                json!({"instance": inst, "text": text, "from": from}),
+                json!({"instance": inst, "text": text, "from": "human"}),
             )])
             .await;
     }
-    Ok(json!({"instance": inst, "sent": true}))
+    Ok(json!({"instance": inst, "sent": true, "topic": topic}))
 }
 
 /// `permission.request {tool_name, input, tool_use_id, instance}`
@@ -2139,6 +2163,20 @@ async fn permission_request(sh: Arc<Shared>, params: &Value) -> Result<Value, Er
     } else {
         json!({"behavior": "deny", "message": d.message})
     })
+}
+
+/// `permissions.pending` — 답이 없는 `permission.requested` 줄(색인, seq 순).
+/// 멈춤·재시작·시간 초과·서버 재시작(sweep_orphans)이 모두 `permission.resolved`를 남기므로
+/// 색인만으로 살아 있는 대기와 맞는다.
+async fn permissions_pending(sh: Arc<Shared>) -> Result<Value, Error> {
+    let root = sh.root.clone();
+    let head = *sh.head.borrow();
+    blocking(move || {
+        let conn = index::open_index_ro(&root).map_err(|e| Error::internal(e.to_string()))?;
+        let rows = index::pending_permissions(&conn).map_err(|e| Error::internal(e.to_string()))?;
+        Ok(json!({"events": rows, "head_seq": head}))
+    })
+    .await
 }
 
 /// AskUserQuestion → `msg.ask` 이벤트 → 사람/오케스트레이터가 `permission.resolve`로 답하면
@@ -2382,6 +2420,10 @@ async fn project_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().to_string())
         });
+    // 레포 이름은 카드 폴더 아래 한 칸이 된다. 잘못된 이름을 적으면 모든 카드가 워크트리를 못 연다.
+    if let Some(r) = &repo {
+        check_repo(r)?;
+    }
     let root = sh.root.clone();
     let slug: String = name
         .chars()

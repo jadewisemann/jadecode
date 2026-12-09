@@ -1,0 +1,55 @@
+name = "오케스트레이터 지시 → 워커 카드 대화에 한 번만 남는다"
+
+[bots]
+orchestrator = [
+  # 사람이 대상 워커를 알려 주면 그 워커에게 지시를 보낸다.
+  { on = "지시#1", capture = { w = "대상 " }, do = [
+    { mcp = "send", args = { instance = "${w}", text = "README를 읽어라" } },
+    { say = "워커에게 보냈다." },
+  ] },
+  { on = "", do = [ { say = "준비됐다." } ] },
+]
+worker = [
+  { on = "", do = [ { say = "받았다." } ] },
+]
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "지시 시험", path = ["implement"] }
+save = { card = "/path" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "worker" }
+save = { worker = "/instance/id" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "orchestrator", project = "api", bot = "orchestrator" }
+save = { orch = "/instance/id" }
+
+[[step]]
+wait = { kind = "instance.turn_end", body = { instance = "${orch}" } }
+
+[[step]]
+rpc = "instance.send"
+params = { instance = "${orch}", text = "지시#1 대상 ${worker} 에게 README를 읽게 해라" }
+
+# 지시는 받는 워커의 카드 주제에 남아 카드 대화에서 보인다.
+[[step]]
+wait = { kind = "msg.instruction", topic = "${card_topic}", body = { to = "${worker}", text = "README를 읽어라", actor = { role = "orchestrator" } } }
+
+# 워커가 받았다.
+[[step]]
+wait = { kind = "instance.output", topic = "${card_topic}", body = { text = "받았다." }, count = 2 }
+
+# 같은 말이 사람 말(`msg.human`)로 한 번 더 남지 않는다.
+[[step]]
+absent = { kind = "msg.human", body = { text = "README를 읽어라" }, settle_ms = 300 }
+
+[[step]]
+check = true

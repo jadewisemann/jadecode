@@ -17,6 +17,11 @@ struct Harness {
 }
 
 async fn setup(path: &[&str]) -> (Harness, Vec<jc_core::workspace::CardEntry>) {
+    setup_with(path, true).await
+}
+
+/// `watch`가 거짓이면 시작한 뒤 디스크에 생긴 카드는 색인에 들어가지 않는다(감시 지연 흉내).
+async fn setup_with(path: &[&str], watch: bool) -> (Harness, Vec<jc_core::workspace::CardEntry>) {
     // macOS 유닉스 소켓 경로 한도(104) 때문에 짧은 경로를 쓴다.
     let dir = jc_core::short_temp_root("jcr");
     let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
@@ -40,7 +45,7 @@ async fn setup(path: &[&str]) -> (Harness, Vec<jc_core::workspace::CardEntry>) {
     let sock = socket.clone();
     let cfg = ServerConfig {
         fsync: jc_core::store::Fsync::Batch,
-        watch: true,
+        watch,
         debounce: Duration::from_millis(20),
         mcp_socket: socket.clone(),
         ..Default::default()
@@ -943,6 +948,62 @@ async fn card_lookup_by_path_dir_and_id_prefix() {
     h.client.abort();
 }
 
+/// 아직 색인에 없는 카드(감시 지연)도 폴더 이름·ULID 앞부분 찾기에 들어간다.
+/// 겹치면 색인 쪽 하나로 조용히 고르지 않고 "N cards match"로 알린다.
+#[tokio::test(flavor = "multi_thread")]
+async fn card_lookup_sees_cards_not_yet_indexed() {
+    let (h, cards) = setup_with(&["refine"], false).await;
+    let mut ws = connect(&h.socket).await;
+    let rel0 = cards[0].rel.clone();
+    let id0 = cards[0].state.front.id.clone();
+    let dir0 = rel0.rsplit('/').next().unwrap().to_string();
+    let g = call(&mut ws, 1, "card.get", json!({"card": dir0})).await;
+    assert_eq!(g["result"]["path"], rel0.as_str(), "{g}");
+    assert!(g["result"]["indexed"].is_object(), "{g}");
+
+    // 같은 폴더 이름, 같은 ULID 앞 20자를 가진 카드를 디스크에만 만든다.
+    let md = std::fs::read_to_string(h.ws.root.join(&rel0).join("task.md")).unwrap();
+    let tail = if id0.ends_with("ZZZZZZ") {
+        "YYYYYY"
+    } else {
+        "ZZZZZZ"
+    };
+    let twin_id = format!("{}{tail}", &id0[..20]);
+    let twin = format!("work/p2/{dir0}");
+    std::fs::create_dir_all(h.ws.root.join(&twin)).unwrap();
+    std::fs::write(
+        h.ws.root.join(&twin).join("task.md"),
+        md.replace(&id0, &twin_id),
+    )
+    .unwrap();
+    let fresh = "work/p2/fresh-card";
+    std::fs::create_dir_all(h.ws.root.join(fresh)).unwrap();
+    let fresh_id = jc_core::ulid::new_id();
+    std::fs::write(
+        h.ws.root.join(fresh).join("task.md"),
+        md.replace(&id0, &fresh_id),
+    )
+    .unwrap();
+
+    for (i, needle) in [dir0.clone(), id0[..20].to_string()].iter().enumerate() {
+        let r = call(&mut ws, 10 + i as u64, "card.get", json!({"card": needle})).await;
+        let msg = r["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("2 cards match"), "{needle}: {r}");
+    }
+    // 온전한 ULID는 색인 결과로 끝난다. 색인에 없는 ULID는 폴더를 훑어 찾는다.
+    let r = call(&mut ws, 20, "card.get", json!({"card": id0})).await;
+    assert_eq!(r["result"]["path"], rel0.as_str(), "{r}");
+    let r = call(&mut ws, 21, "card.get", json!({"card": twin_id})).await;
+    assert_eq!(r["result"]["path"], twin.as_str(), "{r}");
+    assert!(r["result"]["indexed"].is_null(), "{r}");
+    let r = call(&mut ws, 22, "card.get", json!({"card": "fresh-card"})).await;
+    assert_eq!(r["result"]["path"], fresh, "{r}");
+    let r = call(&mut ws, 23, "card.get", json!({"card": &fresh_id[..22]})).await;
+    assert_eq!(r["result"]["path"], fresh, "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
+
 /// 너무 큰 사건 본문은 일지에 넣지 않는다.
 #[tokio::test(flavor = "multi_thread")]
 async fn oversized_event_body_is_rejected() {
@@ -1025,4 +1086,57 @@ async fn startup_reconcile_is_indexed_before_head_batch_group() {
     let max = evs.iter().filter_map(|e| e["seq"].as_u64()).max().unwrap();
     assert_eq!(max, head, "head는 색인에 있는 seq여야 한다");
     client.abort();
+}
+
+/// 프로젝트의 레포 이름도 경로 한 칸이어야 한다(잘못 적히면 모든 카드가 워크트리를 못 연다).
+#[tokio::test(flavor = "multi_thread")]
+async fn project_add_rejects_path_like_repo_names() {
+    let (h, _cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    for (i, repo) in ["org/app", "..", ".", "-x", "a\\b"].iter().enumerate() {
+        let name = format!("bad{i}");
+        let r = call(
+            &mut ws,
+            1 + i as u64,
+            "project.add",
+            json!({"name": name, "repo": repo}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], -32602, "{repo}: {r}");
+        assert!(
+            !h.ws.root.join("work").join(&name).exists(),
+            "{repo}: 거절하면 폴더도 남기지 않는다"
+        );
+    }
+    // 레포 폴더 이름에서 얻은 이름도 같은 검사를 받는다.
+    let src = h.ws.root.join("-app");
+    std::fs::create_dir_all(&src).unwrap();
+    let st = std::process::Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let r = call(
+        &mut ws,
+        10,
+        "project.add",
+        json!({"name": "dash", "repo_path": src.display().to_string()}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(!h.ws.root.join("work/dash").exists());
+    let ok = call(
+        &mut ws,
+        11,
+        "project.add",
+        json!({"name": "good", "repo": "app"}),
+    )
+    .await;
+    assert_eq!(ok["result"]["slug"], "good", "{ok}");
+    let toml = std::fs::read_to_string(h.ws.root.join("work/good/project.toml")).unwrap();
+    assert!(toml.contains("name = \"app\""), "{toml}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
 }

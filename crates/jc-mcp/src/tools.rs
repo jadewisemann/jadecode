@@ -405,13 +405,18 @@ impl Tools {
                 });
                 // 먼저 전달한다. 실패(없는·끝난 인스턴스)는 도구 오류로 돌려 성공처럼 보이지 않게 한다.
                 // `from`을 넘겨 서버가 사람 말(`human`)로 남기지 않게 한다.
-                self.rpc(
+                let sent = self.rpc(
                     "instance.send",
                     json!({"instance": inst, "text": text, "from": self.handle.role.as_str()}),
                 )?;
+                // 받는 쪽 주제(카드 대화)에 한 번만 남긴다. 서버가 주제를 모르면 내 주제에.
+                let topic = sent["topic"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| self.topic());
                 self.rpc(
                     "events.append",
-                    json!({"topic": self.topic(), "kind": kind, "body": body}),
+                    json!({"topic": topic, "kind": kind, "body": body}),
                 )
             }
             "escalate" => {
@@ -623,6 +628,9 @@ mod tests {
                         let resp = if m == "instance.send" && fail_send {
                             json!({"jsonrpc":"2.0","id":1,
                                    "error":{"code":-32001,"message":"unknown instance"}})
+                        } else if m == "instance.send" {
+                            json!({"jsonrpc":"2.0","id":1,"result":{"sent":true,
+                                   "topic":"project/p1/card/0001-x"}})
                         } else {
                             json!({"jsonrpc":"2.0","id":1,"result":{"seq":5}})
                         };
@@ -667,5 +675,24 @@ mod tests {
         assert_eq!(methods, ["instance.send", "events.append"]);
         assert_eq!(log[0].1["from"], "orchestrator");
         assert_eq!(log[1].1["kind"], "msg.reply");
+    }
+
+    /// 보낸 말은 받는 쪽 주제(서버가 알려 준 카드 주제)에 남는다. 내 프로젝트 주제가 아니다.
+    #[test]
+    fn send_is_journaled_on_the_recipient_topic() {
+        let (sock, log) = fake_server(false);
+        let t = orchestrator(sock);
+        let r = t.call("send", &json!({"instance": "w1", "text": "go"}));
+        assert_eq!(r["isError"], false, "{r}");
+        let log = log.lock().unwrap();
+        let appends: Vec<&Value> = log
+            .iter()
+            .filter(|(m, _)| m == "events.append")
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(appends.len(), 1, "{log:?}");
+        assert_eq!(appends[0]["kind"], "msg.instruction");
+        assert_eq!(appends[0]["topic"], "project/p1/card/0001-x");
+        assert_eq!(appends[0]["body"]["to"], "w1");
     }
 }

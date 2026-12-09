@@ -39,6 +39,7 @@ macro_rules! scenarios {
 scenarios!(
     worker_report,
     orchestrator_loop,
+    orchestrator_send,
     policy_and_deny,
     worker_crash_resume,
     crash_ack,

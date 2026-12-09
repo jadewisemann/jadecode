@@ -917,3 +917,181 @@ async fn failed_spawn_frees_the_id_before_replying() {
     }
     t.abort();
 }
+
+/// 봇이 `from`을 밝혀 보낸 말은 사람 말(`msg.human`)로 남기지 않는다.
+/// 대신 받는 쪽 주제를 돌려줘 MCP 도구가 그 주제(카드 대화)에 한 번 남기게 한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn bot_sends_are_not_journaled_as_human() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "hm", "connected")).await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w7"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let path = r["result"]["instance"]["card"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let topic = format!("project/p1/card/{}", path.trim_start_matches("work/p1/"));
+    wait_for_file(&dir.join("hm.log"), "[jadecode]", 10).await;
+    let sends = [
+        json!({"instance":"w7","text":"from-orch","from":"orchestrator"}),
+        json!({"instance":"w7","text":"from-human"}),
+        json!({"instance":"w7","text":"from-human-2","from":"human"}),
+    ];
+    for (i, p) in sends.iter().enumerate() {
+        let r = call(&mut ws, 10 + i as u64, "instance.send", p.clone()).await;
+        assert!(r.get("result").is_some(), "{r}");
+        // 받는 워커의 카드 주제를 알려 준다.
+        assert_eq!(r["result"]["topic"], topic.as_str(), "{r}");
+    }
+    // 세 말 모두 인스턴스에는 닿는다.
+    wait_for_file(&dir.join("hm.log"), "from-human-2", 10).await;
+    let log = std::fs::read_to_string(dir.join("hm.log")).unwrap();
+    assert!(log.contains("from-orch"), "{log}");
+    let tail = call(
+        &mut ws,
+        20,
+        "events.tail",
+        json!({"topics":[topic],"limit":200}),
+    )
+    .await;
+    let human: Vec<&str> = tail["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "msg.human")
+        .map(|e| e["body"]["text"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(human, ["from-human", "from-human-2"], "{tail}");
+    // 카드 없는 오케스트레이터에게 보내면 프로젝트 주제를 알려 준다.
+    let r = call(
+        &mut ws,
+        25,
+        "instance.start",
+        json!({"role":"orchestrator","project":"p1","bot":"orchestrator","id":"o7"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let r = call(
+        &mut ws,
+        26,
+        "instance.send",
+        json!({"instance":"o7","text":"done","from":"worker"}),
+    )
+    .await;
+    assert_eq!(r["result"]["topic"], "project/p1", "{r}");
+    for (i, inst) in ["w7", "o7"].iter().enumerate() {
+        let r = call(
+            &mut ws,
+            30 + i as u64,
+            "instance.stop",
+            json!({"instance":inst}),
+        )
+        .await;
+        assert!(r.get("result").is_some(), "{r}");
+    }
+    t.abort();
+}
+
+async fn pending_seqs(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    id: u64,
+) -> Vec<(u64, String)> {
+    let r = call(ws, id, "permissions.pending", json!({})).await;
+    let evs = r["result"]["events"].as_array().expect("events");
+    assert!(
+        evs.iter().all(|e| e["kind"] == "permission.requested"),
+        "{r}"
+    );
+    evs.iter()
+        .map(|e| {
+            (
+                e["seq"].as_u64().unwrap(),
+                e["body"]["tool_use_id"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// `permissions.pending`은 답이 없는 요청만 돌려준다(답한 것·멈춘 인스턴스의 것은 빠진다).
+#[tokio::test(flavor = "multi_thread")]
+async fn permissions_pending_lists_only_unresolved_requests() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "pp", "connected")).await;
+    let mut ws = connect(&socket).await;
+    assert!(pending_seqs(&mut ws, 1).await.is_empty());
+    let r = call(
+        &mut ws,
+        2,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w8"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    wait_for_file(&dir.join("pp.log"), "[jadecode]", 10).await;
+    let ask = |tuid: &'static str| {
+        let s = socket.clone();
+        tokio::spawn(async move {
+            let mut c = connect(&s).await;
+            call(
+                &mut c,
+                1,
+                "permission.request",
+                json!({"instance":"w8","tool_name":"Bash","input":{"command":tuid},"tool_use_id":tuid}),
+            )
+            .await
+        })
+    };
+    let a1 = ask("t1");
+    let a2 = ask("t2");
+    let t0 = std::time::Instant::now();
+    let seqs = loop {
+        let s = pending_seqs(&mut ws, 3).await;
+        if s.len() == 2 {
+            break s;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "requests not pending: {s:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let t1 = seqs.iter().find(|(_, u)| u == "t1").unwrap().0;
+    let t2 = seqs.iter().find(|(_, u)| u == "t2").unwrap().clone();
+    let r = call(
+        &mut ws,
+        4,
+        "permission.resolve",
+        json!({"request_seq": t1, "allow": true, "message": "ok"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), a1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "allow", "{d}");
+    // 답한 요청은 `permission.resolved`가 일지에 들어간 뒤로 목록에서 빠진다.
+    let t0 = std::time::Instant::now();
+    while pending_seqs(&mut ws, 5).await != [t2.clone()] {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "resolved request still pending"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // 인스턴스를 멈추면 남은 요청도 빠진다.
+    let r = call(&mut ws, 6, "instance.stop", json!({"instance":"w8"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), a2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "deny", "{d}");
+    assert!(pending_seqs(&mut ws, 7).await.is_empty());
+    t.abort();
+}

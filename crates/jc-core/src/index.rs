@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS events(
   line    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_topic ON events(topic, seq);
+CREATE INDEX IF NOT EXISTS events_kind ON events(kind, seq);
 CREATE TABLE IF NOT EXISTS journals(path TEXT PRIMARY KEY, off INTEGER NOT NULL, last_seq INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cards(
   path TEXT PRIMARY KEY, id TEXT, title TEXT, project TEXT,
@@ -192,6 +193,9 @@ pub fn card_rows(conn: &Connection) -> Result<Vec<CardRow>> {
 /// 카드 대화에서 사람에게 보일 마지막 말(목록 미리보기). 없으면 None.
 pub const CHAT_KINDS: &[&str] = &[
     "msg.human",
+    // 봇끼리 주고받은 말은 받는 쪽 카드 주제에 남는다.
+    "msg.instruction",
+    "msg.reply",
     "instance.output",
     "msg.ask",
     "msg.report",
@@ -217,6 +221,30 @@ pub fn last_chat_line(conn: &Connection, topic: &str) -> Result<Option<String>> 
         Some(r) => Some(r.get::<_, String>(0)?),
         None => None,
     })
+}
+
+/// 사람 답을 기다리는 권한 요청: `permission.requested` 중 짝 `permission.resolved`가 없는 것.
+/// 최근 N개만 보면 바쁜 워커 출력에 밀려 사라지므로 색인 전체를 묻는다(`events_kind`를 탄다).
+/// 상관 서브쿼리는 요청마다 events 전체를 훑으므로, 해결된 seq 집합을 한 번만 만든다.
+/// NOT IN 안에 NULL 이 섞이면 결과가 비므로 request_seq 없는 행은 거른다.
+pub const PENDING_PERMS_SQL: &str = "SELECT r.line FROM events r
+     WHERE r.kind = 'permission.requested'
+       AND r.seq <= COALESCE((SELECT v FROM meta WHERE k = 'last_seq'), r.seq)
+       AND r.seq NOT IN (
+         SELECT json_extract(x.line, '$.body.request_seq') FROM events x
+         WHERE x.kind = 'permission.resolved'
+           AND json_extract(x.line, '$.body.request_seq') IS NOT NULL)
+     ORDER BY r.seq";
+
+/// 아직 답이 없는 권한 요청 줄(seq 순).
+pub fn pending_permissions(conn: &Connection) -> Result<Vec<serde_json::Value>> {
+    let mut st = conn.prepare_cached(PENDING_PERMS_SQL)?;
+    let out = st
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|x| x.ok())
+        .filter_map(|l| serde_json::from_str(&l).ok())
+        .collect();
+    Ok(out)
 }
 
 /// seq → topic/kind 머리(검사·디버그용).
@@ -268,5 +296,98 @@ pub fn open_or_rebuild(root: &Path) -> Result<(Connection, u64, bool)> {
             let (c, last) = attempt()?;
             Ok((c, last, true))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 예전 스키마로 만든 색인도 열 때 `events_kind`가 생기고, 대기 권한 질의가 그것을 탄다.
+    #[test]
+    fn kind_index_is_added_to_existing_databases() {
+        let root = crate::short_temp_root("jcix");
+        fs::create_dir_all(root.join(".jadecode")).unwrap();
+        let has_kind = |c: &Connection| -> bool {
+            let n: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='events_kind'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            n == 1
+        };
+        {
+            let old = Connection::open(index_path(&root)).unwrap();
+            old.execute_batch(&SCHEMA.replace(
+                "CREATE INDEX IF NOT EXISTS events_kind ON events(kind, seq);",
+                "",
+            ))
+            .unwrap();
+            assert!(!has_kind(&old));
+        }
+        let c = open_index(&root).unwrap();
+        assert!(has_kind(&c));
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {PENDING_PERMS_SQL}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        assert!(plan.iter().any(|l| l.contains("events_kind")), "{plan:?}");
+        assert!(!plan.iter().any(|l| l.contains("CORRELATED")), "{plan:?}");
+        drop(c);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_permissions_skips_resolved_requests() {
+        let root = crate::short_temp_root("jcip");
+        let c = open_index(&root).unwrap();
+        let row = |seq: i64, kind: &str, body: serde_json::Value| {
+            let line = json!({"seq": seq, "kind": kind, "body": body}).to_string();
+            c.execute(
+                "INSERT INTO events(seq,ts,topic,kind,journal,line) VALUES(?1,0,'t',?2,'j',?3)",
+                rusqlite::params![seq, kind, line],
+            )
+            .unwrap();
+        };
+        row(1, "permission.requested", json!({"instance": "a"}));
+        row(2, "permission.requested", json!({"instance": "b"}));
+        row(3, "permission.resolved", json!({"request_seq": 2}));
+        // request_seq 없는 해결 줄이 있어도 목록이 비면 안 된다(NOT IN 의 NULL).
+        row(4, "permission.resolved", json!({"decision": "deny"}));
+        c.execute("INSERT INTO meta(k,v) VALUES('last_seq',4)", [])
+            .unwrap();
+        let open = pending_permissions(&c).unwrap();
+        let seqs: Vec<u64> = open.iter().filter_map(|e| e["seq"].as_u64()).collect();
+        assert_eq!(seqs, vec![1]);
+        drop(c);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 오케스트레이터가 카드 워커에게 보낸 지시도 카드 미리보기의 마지막 말이 된다.
+    #[test]
+    fn last_chat_line_includes_bot_instructions() {
+        let root = crate::short_temp_root("jclc");
+        let c = open_index(&root).unwrap();
+        let row = |seq: i64, kind: &str, text: &str| {
+            let line = json!({"seq": seq, "kind": kind, "body": {"text": text}}).to_string();
+            c.execute(
+                "INSERT INTO events(seq,ts,topic,kind,journal,line) VALUES(?1,0,'card',?2,'j',?3)",
+                rusqlite::params![seq, kind, line],
+            )
+            .unwrap();
+        };
+        row(1, "instance.output", "시작");
+        row(2, "msg.instruction", "README를 읽어라");
+        row(3, "msg.ack", "");
+        let last = last_chat_line(&c, "card").unwrap().unwrap();
+        assert!(last.contains("README를 읽어라"), "{last}");
+        drop(c);
+        let _ = fs::remove_dir_all(&root);
     }
 }
