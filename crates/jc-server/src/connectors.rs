@@ -33,9 +33,11 @@
 //! 프리셋(`preset = "slack"`)을 쓰면 위 내용을 몇 칸(토큰·팀·채널·프로젝트)으로 만들 수 있다.
 
 use anyhow::{anyhow, bail, Context, Result};
+use jc_driver::sys;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -513,8 +515,21 @@ pub fn reply_args(spec: &ReplySpec, raw_id: &str, text: &str) -> Value {
 
 // ---------- MCP 클라이언트(stdio) ----------
 
+/// 커넥터 MCP 서버의 환경: 도구 환경 + 커넥터의 `env`. 서버의 API 키·부모 세션 변수는 넘기지 않는다.
+pub fn connector_env<I, K, V>(parent: I, c: &Connector) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    sys::tool_env(parent, &c.env)
+}
+
 /// MCP 서버 하나와의 세션. 요청마다 프로세스를 띄우고 닫는다(가끔 부르므로 단순한 쪽을 택했다).
+/// 서버는 자기 프로세스 그룹에서 돌고, 세션이 끝나면(버려져도) 그룹째 죽는다(`npx`의 자식까지).
 pub struct McpSession {
+    // 그룹을 먼저 죽이도록 `child`보다 앞에 둔다(필드는 선언 순서로 버려진다).
+    group: sys::PgGuard,
     child: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
@@ -523,20 +538,29 @@ pub struct McpSession {
 
 impl McpSession {
     pub async fn start(c: &Connector) -> Result<Self> {
-        let mut cmd = tokio::process::Command::new(&c.command);
-        cmd.args(&c.args)
-            .envs(&c.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        Self::start_with(c, &connector_env(sys::parent_env(), c)).await
+    }
+
+    /// `env`만 둔 환경에서 띄운다.
+    async fn start_with(c: &Connector, env: &BTreeMap<String, String>) -> Result<Self> {
+        let mut cmd = tokio::process::Command::from(sys::isolated_command(
+            &c.command,
+            &c.args,
+            None,
+            env,
+            Stdio::piped(),
+        ));
+        // stderr는 읽지 않으므로 버린다(파이프가 차서 서버가 멈추지 않게).
+        cmd.stderr(Stdio::null()).kill_on_drop(true);
         // 인자에 토큰이 있을 수 있어 오류에는 명령만 남긴다(상태 화면에 보인다).
         let mut child = cmd
             .spawn()
             .with_context(|| format!("MCP 서버를 띄우지 못했다: {}", c.command))?;
+        let group = sys::PgGuard::new(child.id().unwrap_or(0));
         let stdin = child.stdin.take().context("stdin")?;
         let stdout = child.stdout.take().context("stdout")?;
         let mut s = Self {
+            group,
             child,
             stdin,
             lines: BufReader::new(stdout).lines(),
@@ -618,8 +642,9 @@ impl McpSession {
             .unwrap_or_default())
     }
 
+    /// 그룹째 죽이고 리더를 거둔다.
     pub async fn close(mut self) {
-        let _ = self.child.kill().await;
+        sys::kill_group_now(&mut self.child, &mut self.group).await;
     }
 }
 
@@ -778,10 +803,9 @@ mod tests {
         assert_eq!(at(&v, "a.x"), None);
     }
 
-    /// 실제 MCP 서버처럼 도는 작은 셸 스크립트로 가져오기·답장을 확인한다.
-    #[tokio::test]
-    async fn talks_to_stdio_mcp_server() {
-        let tmp = TempRoot::new("jcmcp");
+    /// 실제 MCP 서버처럼 도는 작은 파이썬 스크립트. `env` 도구는 받은 환경을 돌려준다.
+    /// python3이 없으면 `None`.
+    fn fake_server(tmp: &TempRoot) -> Option<Connector> {
         let script = tmp.path().join("fake.py");
         std::fs::write(
             &script,
@@ -797,6 +821,9 @@ for line in sys.stdin:
         r = {"tools": [{"name": "list_items"}, {"name": "reply"}]}
     elif meth == "tools/call" and m["params"]["name"] == "list_items":
         r = {"content": [{"type": "text", "text": json.dumps({"items": [{"id": "7", "title": "hello", "body": "b"}]})}]}
+    elif meth == "tools/call" and m["params"]["name"] == "env":
+        import os
+        r = {"content": [{"type": "text", "text": json.dumps(dict(os.environ))}]}
     else:
         r = {"content": [{"type": "text", "text": "ok " + m["params"]["arguments"]["text"]}]}
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
@@ -808,9 +835,9 @@ for line in sys.stdin:
             .output()
             .is_err()
         {
-            return;
+            return None;
         }
-        let c = Connector {
+        Some(Connector {
             name: "fake".into(),
             project: "p".into(),
             command: "python3".into(),
@@ -828,11 +855,101 @@ for line in sys.stdin:
                 args: json!({"text": "{text}"}).as_object().cloned().unwrap(),
             }),
             ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn talks_to_stdio_mcp_server() {
+        let tmp = TempRoot::new("jcmcp");
+        let Some(c) = fake_server(&tmp) else {
+            return;
         };
         assert_eq!(test(&c).await.unwrap(), vec!["list_items", "reply"]);
         let items = fetch(&c).await.unwrap();
         assert_eq!(items[0].raw_id, "7");
         assert_eq!(items[0].title, "hello");
         reply(&c, "7", "done").await.unwrap();
+    }
+
+    /// 커넥터 서버는 화이트리스트 변수와 커넥터의 `env`만 본다(서버의 API 키·세션 변수는 없다).
+    #[tokio::test]
+    async fn mcp_server_sees_only_whitelisted_env() {
+        let tmp = TempRoot::new("jcmcp");
+        let Some(mut c) = fake_server(&tmp) else {
+            return;
+        };
+        c.env.insert("CONN_TOKEN".into(), "c-1".into());
+        let seen = |env: &BTreeMap<String, String>| {
+            let c = c.clone();
+            let env = env.clone();
+            async move {
+                let mut s = McpSession::start_with(&c, &env).await.unwrap();
+                let r = s.call_tool("env", json!({})).await.unwrap();
+                s.close().await;
+                result_json(&r)
+            }
+        };
+        let allowed = |k: &str| {
+            sys::ENV_WHITELIST.contains(&k)
+                || sys::TOOLCHAIN_ENV.contains(&k)
+                || sys::NETWORK_ENV.contains(&k)
+                || k.starts_with("LC_")
+                || k == "CONN_TOKEN"
+        };
+        // 부모에 키·세션 변수가 있어도 넘어가지 않는다.
+        let parent = vec![
+            (
+                "PATH".to_string(),
+                std::env::var("PATH").unwrap_or_default(),
+            ),
+            ("ANTHROPIC_API_KEY".to_string(), "sk-secret".to_string()),
+            ("CLAUDECODE".to_string(), "1".to_string()),
+            ("FOO".to_string(), "bar".to_string()),
+        ];
+        let got = seen(&connector_env(parent, &c)).await;
+        assert_eq!(got["CONN_TOKEN"], "c-1", "{got}");
+        for k in ["ANTHROPIC_API_KEY", "CLAUDECODE", "FOO"] {
+            assert!(got.get(k).is_none(), "{k}: {got}");
+        }
+        // 실제 서버 환경(`cargo test`가 CARGO_PKG_* 등을 넣는다)도 걸러진다.
+        let got = seen(&connector_env(sys::parent_env(), &c)).await;
+        for k in got.as_object().unwrap().keys() {
+            assert!(allowed(k), "{k} leaked: {got}");
+        }
+        assert_eq!(got["CONN_TOKEN"], "c-1");
+    }
+
+    /// 세션을 닫으면 서버가 띄운 자손까지 죽는다(그룹째).
+    #[tokio::test]
+    async fn close_kills_the_server_group() {
+        let tmp = TempRoot::new("jcmcp");
+        let pidfile = tmp.path().join("bg.pid");
+        // 자손 하나를 남기고, 초기화에 답한 뒤 멈춰 있는 서버.
+        let c = Connector {
+            name: "g".into(),
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "sleep 300 & echo $! > {}; read l; \
+                     echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}'; sleep 300",
+                    pidfile.display()
+                ),
+            ],
+            ..Default::default()
+        };
+        let s = McpSession::start(&c).await.unwrap();
+        let bg: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(sys::pid_alive(bg));
+        s.close().await;
+        let t0 = std::time::Instant::now();
+        while sys::pid_alive(bg) && t0.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!sys::pid_alive(bg), "grandchild {bg} survived close");
     }
 }
