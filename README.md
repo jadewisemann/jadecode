@@ -210,7 +210,7 @@ jadecode agents     # claude·opencode·omp·pi 설치·버전 확인
 
 ```sh
 cargo build --workspace --bins
-cargo test --workspace                      # 500개 남짓. e2e 시나리오 14개 포함(2초 안쪽)
+cargo test --workspace                      # 500개 남짓. e2e 시나리오 16개 포함(2초 안쪽)
 tools/gate.sh                               # 관문: fmt · clippy · 빌드 · 전체 테스트 · 키 순서 모드(--bench, --cov, --ui)
 
 J=target/debug/jadecode
@@ -258,6 +258,7 @@ jadecode-client --dump               # 창 없이 보드 스냅숏 JSON
 | `no_self_approval` | 오케스트레이터가 CLI로 워커의 권한 요청을 스스로 승인하면 서버가 거절함 |
 | `agent_forgery` | 워커가 CLI로 `instance.started`를 꾸며 리뷰 관문을 열려 하면 `reserved`로 거절함 |
 | `card_pr` | 앞선 커밋이 없으면 거절, 워커가 커밋하면 사람이 PR을 열고(로컬 bare 원격으로 푸시, 가짜 `gh`), 다시 열면 같은 PR, 체크가 바뀌면 기록, 병합되면 읽기를 멈추고 단계는 그대로 |
+| `card_pr_agent` | 워커가 CLI로 워크트리를 `main`으로 바꿔 PR을 열거나 남의 카드 PR을 열면 거절(원격 `main`은 그대로), 자기 카드 PR은 초안으로 열림 |
 
 ```sh
 cargo test -p jc-e2e --test scenarios                 # 바이너리를 먼저 빌드해 둘 것
@@ -435,7 +436,8 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 
 - 에이전트 연결은 에이전트 종류(`msg.report` 등)와 자유 메모(`msg`, `card.note`)만 넣을 수 있다. 서버 종류(`instance.*`, `card.stage_changed`, `permission.*`, `msg.human` 등)와 자동 보고(`msg.report`의 `auto:true`)는 `reserved`로 거절한다.
 - 서버 전용 종류(`card.approved`, `card.exit_checked`, `security.refused`)는 사람이 넣어도 `reserved`로 거절한다. `card.pr_opened`·`card.pr_status`는 서버 종류라 에이전트 연결은 넣을 수 없다.
-- `card.pr_open`·`card.pr_status`는 에이전트도 부를 수 있지만, 서버가 띄운 살아 있는 인스턴스여야 하고(아니면 `instance`) 자기 프로젝트 카드만 찾는다(`not_found`). 에이전트가 여는 PR은 늘 초안이다. 병합은 사람이 한다.
+- `card.pr_open`·`card.pr_status`는 에이전트도 부를 수 있지만, 서버가 띄운 살아 있는 인스턴스여야 하고(아니면 `instance`) 워커는 자기 카드만, 오케스트레이터는 자기 프로젝트 카드만 찾는다(`not_found`). 에이전트가 여는 PR은 늘 초안이다. 병합은 사람이 한다.
+- 서버가 올리는 것은 카드 브랜치뿐이다. 워크트리가 다른 브랜치에 있으면 `state`로 거절한다. 서버의 git은 레포 훅·fsmonitor를 돌리지 않고, 레포 설정에 명령을 띄우는 키(`core.sshCommand`, `credential.helper` 등)가 있으면 인증 정보를 든 git·gh를 띄우지 않는다. 그런 설정은 전역 설정에 둔다.
 - `instance.send`는 사람 연결이 보낼 때만(`from`이 없거나 `"human"`) `msg.human`을 남긴다. 에이전트 연결이면 `from`과 상관없이 서버는 아무것도 남기지 않는다(봇끼리의 말은 MCP 도구가 `msg.instruction`·`msg.reply`로 남긴다).
 - 에이전트 연결의 `intake.add`는 `connector`·`raw_id`(답장 대상)를 정할 수 없다(`human_only`).
 - 에이전트 연결의 `intake.get`·`intake.triage`·`intake.close`는 자기 인스턴스의 프로젝트 항목만 찾는다(다른 프로젝트 항목은 `not_found`).
