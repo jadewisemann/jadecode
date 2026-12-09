@@ -235,12 +235,13 @@ fn main() -> Result<()> {
                         )?;
                         serde_json::to_value(r)?
                     } else {
-                        call::<m::CardExitStatus>(
+                        let r = call::<m::CardExitStatus>(
                             &cl,
                             &CardRefParams {
                                 card: c.rel.clone(),
                             },
-                        )?
+                        )?;
+                        serde_json::to_value(r)?
                     };
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())

@@ -633,6 +633,76 @@ pub struct CardStageResult {
     pub seqs: Vec<u64>,
 }
 
+/// 종료 조건 한 줄. `card.exit_status`의 `conditions` 줄이고, `exit_unmet` 거절의 `data.results`
+/// 줄도 이 모양으로 읽힌다(칸 순서는 서버가 쓰는 `json!` 순서와 같다).
+///
+/// 조건 칸은 종류마다 하나다: `command`(+`timeout_sec`)·`report`·`review`·`human`.
+/// `skip`(조건 있는 단계를 건너뛰려 함)은 거절 결과에만 있고 `stage`를 싣는다.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExitCondition {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// 통과했나. 명령을 이 단계에서 아직 돌리지 않았으면 null.
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default)]
+    pub detail: String,
+    /// 명령 결과 칸. 없으면 쓰지 않고, 확인했지만 값이 없으면 null(`Some(None)`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::body::nullable::deserialize"
+    )]
+    pub exit_code: Option<Option<i64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::body::nullable::deserialize"
+    )]
+    pub output: Option<Option<String>>,
+    /// 명령 결과를 읽은 `card.exit_checked`의 seq.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::body::nullable::deserialize"
+    )]
+    pub checked_seq: Option<Option<u64>>,
+}
+
+impl ExitCondition {
+    /// 통과했다(null은 아니다).
+    pub fn met(&self) -> bool {
+        self.ok == Some(true)
+    }
+}
+
+/// `card.exit_status` → `{path, stage, conditions, ok, config}`.
+/// 조건 파일을 읽지 못하면 `{path, stage, conditions: [], ok: false, error}`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardExitStatusResult {
+    pub path: String,
+    pub stage: String,
+    pub conditions: Vec<ExitCondition>,
+    pub ok: bool,
+    /// 조건 파일 경로(`policy/stages.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
+    /// 조건 파일 오류.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// `card.add` → `{path, id, seqs}`
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CardAddResult {

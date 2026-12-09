@@ -1714,24 +1714,35 @@ pub(crate) async fn card_approve(cx: Cx, p: CardApproveParams) -> Result<CardSta
 
 /// `card.exit_status {card}` — 지금 단계의 종료 조건과 상태. 명령은 돌리지 않는다
 /// (마지막 `card.exit_checked`의 결과를 보여 주고, 없으면 "not run").
-pub(crate) fn card_exit_status(sh: &Shared, p: CardRefParams) -> Result<Value, Error> {
+pub(crate) fn card_exit_status(
+    sh: &Shared,
+    p: CardRefParams,
+) -> Result<CardExitStatusResult, Error> {
     let rel = resolve_card(sh, &p.card)?;
     let front = read_front(sh, &rel)?;
     let conds = match crate::stages::load(&sh.root, &project_of(&rel), &front.stage) {
         Ok(c) => c,
         Err(e) => {
-            return Ok(json!({"path": rel, "stage": front.stage, "conditions": [],
-                             "ok": false, "error": e}))
+            return Ok(CardExitStatusResult {
+                path: rel,
+                stage: front.stage,
+                error: Some(e),
+                ..Default::default()
+            })
         }
     };
     let conn = index::open_index_ro(&sh.root).map_err(|e| Error::internal(e.to_string()))?;
     let rows = crate::stages::status(&conn, &rel, &front.stage, &conds)
         .map_err(|e| Error::internal(e.to_string()))?;
-    let ok = rows.iter().all(|r| r["ok"] == true);
-    Ok(
-        json!({"path": rel, "stage": front.stage, "conditions": rows, "ok": ok,
-              "config": crate::stages::STAGES_FILE}),
-    )
+    let ok = rows.iter().all(|r| r.met());
+    Ok(CardExitStatusResult {
+        path: rel,
+        stage: front.stage,
+        conditions: rows,
+        ok,
+        config: Some(crate::stages::STAGES_FILE.to_string()),
+        error: None,
+    })
 }
 
 /// `projects.list`

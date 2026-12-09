@@ -28,6 +28,7 @@
 //! (`server::check_actor`). `report`는 누가 보고했는지 보지 않는다.
 
 use jc_core::proto::kind::{self as k, Writer};
+use jc_core::proto::params::ExitCondition;
 use jc_core::proto::ReportStatus;
 use jc_driver::sys;
 use rusqlite::{Connection, OptionalExtension};
@@ -88,6 +89,28 @@ impl Cond {
             Cond::Review { bot } => json!({"kind": "review", "review": bot}),
             Cond::Human => json!({"kind": "human", "human": true}),
         }
+    }
+
+    /// 조건 칸만 채운 결과 줄(`fields`와 같은 칸).
+    pub fn row(&self) -> ExitCondition {
+        let mut r = ExitCondition {
+            kind: self.kind().to_string(),
+            ..Default::default()
+        };
+        match self {
+            Cond::Command {
+                command,
+                timeout_sec,
+                ..
+            } => {
+                r.command = Some(command.clone());
+                r.timeout_sec = Some(*timeout_sec);
+            }
+            Cond::Report { status } => r.report = Some(status.clone()),
+            Cond::Review { bot } => r.review = Some(bot.clone()),
+            Cond::Human => r.human = Some(true),
+        }
+        r
     }
 
     /// 사람이 읽는 한 줄.
@@ -464,7 +487,7 @@ pub fn status(
     card_rel: &str,
     stage: &str,
     conds: &[Cond],
-) -> rusqlite::Result<Vec<Value>> {
+) -> rusqlite::Result<Vec<ExitCondition>> {
     let topic = jc_core::topic::card_topic(card_rel);
     let since = stage_entry_seq(conn, &topic)?;
     let last: Option<(i64, String)> = conn
@@ -483,7 +506,7 @@ pub fn status(
         .unwrap_or_default();
     let mut out = vec![];
     for cond in conds {
-        let mut v = cond.fields();
+        let mut v = cond.row();
         match cond {
             Cond::Command { command, .. } => {
                 let hit = last_results
@@ -491,22 +514,22 @@ pub fn status(
                     .find(|r| r["kind"] == "command" && r["command"] == json!(command));
                 match hit {
                     Some(r) => {
-                        v["ok"] = r["ok"].clone();
-                        v["detail"] = r["detail"].clone();
-                        v["exit_code"] = r["exit_code"].clone();
-                        v["output"] = r["output"].clone();
-                        v["checked_seq"] = json!(last.as_ref().map(|l| l.0));
+                        v.ok = r["ok"].as_bool();
+                        v.detail = r["detail"].as_str().unwrap_or_default().to_string();
+                        v.exit_code = Some(r["exit_code"].as_i64());
+                        v.output = Some(r["output"].as_str().map(String::from));
+                        v.checked_seq = Some(last.as_ref().map(|l| l.0.max(0) as u64));
                     }
                     None => {
-                        v["ok"] = Value::Null;
-                        v["detail"] = json!("not run");
+                        v.ok = None;
+                        v.detail = "not run".to_string();
                     }
                 }
             }
             _ => {
                 let (ok, detail) = check_event(conn, &topic, since, stage, cond)?;
-                v["ok"] = json!(ok);
-                v["detail"] = json!(detail);
+                v.ok = Some(ok);
+                v.detail = detail;
             }
         }
         out.push(v);

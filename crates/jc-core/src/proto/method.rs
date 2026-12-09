@@ -52,7 +52,7 @@ macro_rules! __jc_method_table {
             (CardSetStatus, "card.set_status", $crate::proto::params::CardSetStatusParams, $crate::proto::params::CardSetStatusResult; human = false, wait = Default),
             (CardAdvance, "card.advance", $crate::proto::params::CardAdvanceParams, $crate::proto::params::CardStageResult; human = false, wait = Gate),
             (CardApprove, "card.approve", $crate::proto::params::CardApproveParams, $crate::proto::params::CardStageResult; human = true, wait = Default),
-            (CardExitStatus, "card.exit_status", $crate::proto::params::CardRefParams, $crate::__serde_json::Value; human = false, wait = Default),
+            (CardExitStatus, "card.exit_status", $crate::proto::params::CardRefParams, $crate::proto::params::CardExitStatusResult; human = false, wait = Default),
             (CardAppendEvent, "card.append_event", $crate::proto::params::CardAppendEventParams, $crate::proto::params::CardAppendEventResult; human = false, wait = Default),
             (CardAdd, "card.add", $crate::proto::params::CardAddParams, $crate::proto::params::CardAddResult; human = false, wait = Default),
             (ProjectAdd, "project.add", $crate::proto::params::ProjectAddParams, $crate::proto::params::ProjectAddResult; human = false, wait = Default),
