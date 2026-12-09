@@ -648,3 +648,338 @@ async fn project_with_repo_path_gives_cards_a_worktree() {
     assert!(wt.join("README").exists());
     h.client.abort();
 }
+
+/// TCP는 토큰이 있어야 붙고, 브라우저(`Origin`)는 토큰이 있어도 막힌다.
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_requires_token_and_refuses_browser_origin() {
+    let dir = jc_core::short_temp_root("jct");
+    let (ws, _) = Workspace::init(&dir, "t").unwrap();
+    let root = ws.root.clone();
+    let cfg = ServerConfig {
+        watch: false,
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
+    let mut tx = Some(tx);
+    let r2 = root.clone();
+    let server = tokio::spawn(async move {
+        let _ = serve(r2, Bind::Tcp("127.0.0.1".into(), 0), cfg, move |b| {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(b.endpoint());
+            }
+        })
+        .await;
+    });
+    let ep = tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let addr = ep["addr"].as_str().unwrap().to_string();
+    let token = ep["token"].as_str().unwrap().to_string();
+    assert!(token.len() >= 32, "{ep}");
+
+    // server.json에 토큰이 있고 주인만 읽는다.
+    let sj = root.join(".jadecode/server.json");
+    for _ in 0..100 {
+        if sj.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&sj).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let sjv: Value = serde_json::from_str(&std::fs::read_to_string(&sj).unwrap()).unwrap();
+    assert_eq!(sjv["endpoint"]["token"], token.as_str());
+
+    let bearer = format!("Bearer {token}");
+    assert!(tcp_connect(&addr, "/", &[]).await.is_none(), "no token");
+    assert!(
+        tcp_connect(&addr, "/", &[("authorization", "Bearer wrong")])
+            .await
+            .is_none(),
+        "wrong token"
+    );
+    assert!(
+        tcp_connect(
+            &addr,
+            "/",
+            &[
+                ("authorization", &bearer),
+                ("origin", "https://evil.example")
+            ]
+        )
+        .await
+        .is_none(),
+        "browser origin"
+    );
+    let mut ok = tcp_connect(&addr, "/", &[("authorization", &bearer)])
+        .await
+        .expect("bearer token");
+    ok.send(Message::text(
+        json!({"jsonrpc":"2.0","id":1,"method":"server.info","params":{}}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(10), ok.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+    assert_eq!(v["result"]["name"], "jadecode");
+    assert!(tcp_connect(&addr, &format!("/?token={token}"), &[])
+        .await
+        .is_some());
+    server.abort();
+}
+
+async fn tcp_connect(
+    addr: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Option<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+    let mut req = format!("ws://{addr}{path}").into_client_request().unwrap();
+    for (k, v) in headers {
+        req.headers_mut().insert(
+            HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio_tungstenite::client_async(req, s)
+        .await
+        .ok()
+        .map(|(ws, _)| ws)
+}
+
+/// 이름은 경로 한 칸이어야 한다: 워크스페이스·카드 폴더 밖을 가리키는 이름은 거절한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn path_like_names_are_rejected() {
+    let (h, cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role": "worker", "project": "p1", "card": cards[0].rel, "bot": "../work/p1/x"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let r = call(
+        &mut ws,
+        2,
+        "instance.start",
+        json!({"role": "orchestrator", "project": "../..", "bot": "orchestrator"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let r = call(
+        &mut ws,
+        3,
+        "card.add",
+        json!({"project": "../..", "title": "escape"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let r = call(
+        &mut ws,
+        4,
+        "card.add",
+        json!({"project": "p1", "title": "abs repo", "repos": [{"repo": "/home/u/real"}]}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let r = call(
+        &mut ws,
+        5,
+        "card.add",
+        json!({"project": "p1", "title": "dash branch", "repos": [{"repo": "app", "branch": "--force"}]}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let r = call(
+        &mut ws,
+        6,
+        "connectors.save",
+        json!({"name": "x", "project": "../work/p1", "preset": "custom", "fields": {}}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let ok = call(
+        &mut ws,
+        7,
+        "card.add",
+        json!({"project": "p1", "title": "fine", "repos": [{"repo": "app"}]}),
+    )
+    .await;
+    assert!(ok["result"]["path"].is_string(), "{ok}");
+    h.client.abort();
+}
+
+async fn stat_subs(ws: &mut Conn, id: u64) -> u64 {
+    call(ws, id, "server.stats", json!({})).await["result"]["subscriptions"]
+        .as_u64()
+        .unwrap()
+}
+
+/// 닫기 프레임 없이 끊긴 연결의 구독도 정리된다. 연결당 구독 수에는 한도가 있다.
+#[tokio::test(flavor = "multi_thread")]
+async fn abrupt_disconnect_releases_subscriptions() {
+    let (h, _cards) = setup(&["refine"]).await;
+    let mut watcher = connect(&h.socket).await;
+    let mut a = connect(&h.socket).await;
+    for i in 0..3 {
+        let r = call(
+            &mut a,
+            i + 1,
+            "events.subscribe",
+            json!({"topics": ["project/zzz"]}),
+        )
+        .await;
+        assert!(r["result"]["subscription"].is_u64(), "{r}");
+    }
+    assert_eq!(stat_subs(&mut watcher, 1).await, 3);
+    // 닫기 핸드셰이크 없이 소켓을 버린다.
+    drop(a);
+    let mut n = u64::MAX;
+    for i in 0..100 {
+        n = stat_subs(&mut watcher, 10 + i).await;
+        if n == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(n, 0, "subscriptions leaked after abrupt disconnect");
+
+    // 한도: 64개까지, 그 다음은 거절.
+    let mut b = connect(&h.socket).await;
+    for i in 0..64 {
+        let r = call(&mut b, i + 1, "events.subscribe", json!({"topics": ["x"]})).await;
+        assert!(r["result"]["subscription"].is_u64(), "{r}");
+    }
+    let r = call(&mut b, 100, "events.subscribe", json!({"topics": ["x"]})).await;
+    assert_eq!(r["error"]["code"], 4000, "{r}");
+    h.client.abort();
+}
+
+/// 서버가 뜬 뒤 만든 프로젝트의 카드도 `task.md` 감시를 받는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn watcher_covers_projects_created_after_start() {
+    let (h, _cards) = setup(&["refine"]).await;
+    let mut ws = connect(&h.socket).await;
+    let p = call(&mut ws, 1, "project.add", json!({"name": "newp"})).await;
+    assert_eq!(p["result"]["slug"], "newp", "{p}");
+    let c = call(
+        &mut ws,
+        2,
+        "card.add",
+        json!({"project": "newp", "title": "late"}),
+    )
+    .await;
+    let rel = c["result"]["path"].as_str().unwrap().to_string();
+    // 감시가 새 폴더를 붙일 시간을 준다.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let head = call(&mut ws, 3, "events.head", json!({})).await["result"]["seq"]
+        .as_u64()
+        .unwrap();
+    call(
+        &mut ws,
+        4,
+        "events.subscribe",
+        json!({"from_seq": head, "topics": [jc_core::topic::card_topic(&rel)]}),
+    )
+    .await;
+    let f = h.ws.root.join(&rel).join("task.md");
+    let md = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, md.replace("## 목표", "## 목표\n\n나중에 쓴 목표")).unwrap();
+    let n = next_notification(&mut ws).await;
+    assert_eq!(n["params"]["event"]["kind"], "card.file_changed", "{n}");
+    h.client.abort();
+}
+
+/// 새 카드는 경로·폴더 이름·ULID 앞부분으로 찾는다(색인 경로).
+#[tokio::test(flavor = "multi_thread")]
+async fn card_lookup_by_path_dir_and_id_prefix() {
+    let (h, cards) = setup(&["refine"]).await;
+    let mut ws = connect(&h.socket).await;
+    let c = call(
+        &mut ws,
+        1,
+        "card.add",
+        json!({"project": "p1", "title": "lookup"}),
+    )
+    .await;
+    let rel = c["result"]["path"].as_str().unwrap().to_string();
+    let id = c["result"]["id"].as_str().unwrap().to_string();
+    let dir = rel.rsplit('/').next().unwrap().to_string();
+    for (i, needle) in [rel.clone(), dir.clone(), id.clone(), id[..20].to_string()]
+        .into_iter()
+        .enumerate()
+    {
+        let g = call(&mut ws, 10 + i as u64, "card.get", json!({"card": needle})).await;
+        assert_eq!(g["result"]["path"], rel.as_str(), "{needle}: {g}");
+        assert!(g["result"]["indexed"].is_object(), "{g}");
+    }
+    let a = call(
+        &mut ws,
+        20,
+        "card.append_event",
+        json!({"card": cards[0].rel, "kind": "card.note", "body": {"t": "x"}}),
+    )
+    .await;
+    assert_eq!(a["result"]["path"], cards[0].rel.as_str(), "{a}");
+    // `..`가 섞인 경로는 카드 경로로 보지 않는다.
+    let bad = call(
+        &mut ws,
+        21,
+        "card.get",
+        json!({"card": format!("work/p1/../p1/{dir}")}),
+    )
+    .await;
+    assert!(bad["error"].is_object(), "{bad}");
+    h.client.abort();
+}
+
+/// 너무 큰 사건 본문은 일지에 넣지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_event_body_is_rejected() {
+    let (h, cards) = setup(&["refine"]).await;
+    let mut ws = connect(&h.socket).await;
+    let big = "x".repeat(2 << 20);
+    let r = call(
+        &mut ws,
+        1,
+        "events.append",
+        json!({"topic": "project/p1", "kind": "msg.note", "body": {"t": big}}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{}", r["error"]);
+    let r = call(
+        &mut ws,
+        2,
+        "card.append_event",
+        json!({"card": cards[0].rel, "kind": "card.note", "body": {"t": big}}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{}", r["error"]);
+    let ok = call(
+        &mut ws,
+        3,
+        "events.append",
+        json!({"topic": "project/p1", "kind": "msg.note", "body": {"t": "small"}}),
+    )
+    .await;
+    assert!(ok["result"]["seq"].is_u64(), "{ok}");
+    // 막히는 처리로 옮긴 목록 RPC도 그대로 답한다.
+    for (i, m) in ["agents.list", "bots.list", "policy.get"]
+        .iter()
+        .enumerate()
+    {
+        let r = call(&mut ws, 10 + i as u64, m, json!({})).await;
+        assert!(r["result"].is_object(), "{m}: {r}");
+    }
+    h.client.abort();
+}

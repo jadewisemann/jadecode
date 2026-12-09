@@ -9,6 +9,31 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// 경로 한 칸으로 쓸 이름인지 검사한다(봇·프로젝트·레포 이름).
+/// `.`·`..`·절대 경로·구분자·앞 `-`를 막아 워크스페이스(카드 폴더) 밖으로 나가지 못하게 한다.
+pub fn validate_name(what: &str, s: &str) -> Result<()> {
+    use std::path::Component;
+    let mut comps = Path::new(s).components();
+    let one_normal = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
+    if s.is_empty()
+        || s.len() > 128
+        || !one_normal
+        || s.contains(['/', '\\', '\0'])
+        || s.starts_with('-')
+    {
+        bail!("잘못된 {what} 이름: {s:?}");
+    }
+    Ok(())
+}
+
+/// git 인자로 넘길 브랜치·기준 이름 검사(옵션으로 읽히는 `-` 시작을 막는다).
+fn validate_ref(what: &str, s: &str) -> Result<()> {
+    if s.starts_with('-') || s.contains(['\0', '\n']) {
+        bail!("잘못된 {what}: {s:?}");
+    }
+    Ok(())
+}
+
 /// 프로젝트에 적힌 레포 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRepo {
@@ -93,7 +118,15 @@ pub fn ensure_one(
     branch: &str,
     base: &str,
 ) -> Result<PathBuf> {
-    let wt = root.join(card_rel).join(repo);
+    // task.md는 손으로 고칠 수 있으므로 여기서도 검사한다.
+    validate_name("레포", repo)?;
+    validate_ref("브랜치", branch.trim())?;
+    validate_ref("기준", base.trim())?;
+    let card_dir = root.join(card_rel);
+    let wt = card_dir.join(repo);
+    if !wt.starts_with(&card_dir) {
+        bail!("레포 워크트리가 카드 폴더 밖이다: {}", wt.display());
+    }
     if is_git_repo(&wt) {
         return Ok(wt);
     }
@@ -110,6 +143,8 @@ pub fn ensure_one(
         bail!("{}가 이미 있고 비어 있지 않다", wt.display());
     }
     let branch = branch_for(card_rel, branch);
+    git(&src, &["check-ref-format", "--branch", &branch])
+        .with_context(|| format!("잘못된 브랜치 이름: {branch:?}"))?;
     let wt_s = wt.display().to_string();
     let exists = git(
         &src,
@@ -205,6 +240,44 @@ mod tests {
         assert_eq!(head, "jc/c1");
         // 두 번째는 그대로 둔다.
         ensure_one(&root, "p", "work/p/c1", "app", "", "").unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_name_rejects_escapes() {
+        for ok in ["app", "my.repo", "worker", "p1", "a-b_c", ".dotfiles"] {
+            validate_name("x", ok).unwrap();
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "/abs",
+            "/home/u/repo",
+            "a/.",
+            "-x",
+            "a\\b",
+        ] {
+            assert!(validate_name("x", bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_name("x", &"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn ensure_one_refuses_absolute_or_parent_repo() {
+        let tmp = std::env::temp_dir().join(format!("jc-wt-{}", jc_core::ulid::uuid4()));
+        // 진짜 레포(작업 원본)를 흉내 낸다: `.git`이 있으면 레포로 본다.
+        let real = tmp.join("real-repo");
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        let root = tmp.join("ws");
+        std::fs::create_dir_all(root.join("work/p/c1")).unwrap();
+        let abs = real.display().to_string();
+        assert!(ensure_one(&root, "p", "work/p/c1", &abs, "", "").is_err());
+        assert!(ensure_one(&root, "p", "work/p/c1", "../../../real-repo", "", "").is_err());
+        assert!(ensure_one(&root, "p", "work/p/c1", "app", "--force", "").is_err());
+        assert!(ensure_one(&root, "p", "work/p/c1", "app", "", "-x").is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
