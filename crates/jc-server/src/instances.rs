@@ -1301,12 +1301,6 @@ fn continue_prompt(spec: &InstanceSpec) -> String {
     )
 }
 
-/// 인스턴스 이벤트를 일지에 넣는다. seq 답은 기다리지 않는다.
-/// 모든 종류를 `send().await`로 넣는다(`try_send`로 버리지 않는다):
-/// - 수명·결정 이벤트(turn_end·exited·failed·restarted, permission.*, msg.report)는 정본이다.
-///   빠지면 일지·화면·오케스트레이터 깨우기가 어긋나고 되살릴 길이 없다.
-/// - 출력 조각(instance.output)도 같은 길로 넣는다. 한 인스턴스 안에서 순서가 섞이지 않고,
-///   쓰기 큐는 묶여 있어(4096) 차면 이 루프만 기다린다. 쓰기 스레드는 밀리지 않는다.
 /// `instance.failed` 본문. 원문은 원인까지(`{e:#}`), 화면 글은 `code`로 클라이언트가 만든다.
 fn instance_failed(spec: &InstanceSpec, phase: &str, e: &anyhow::Error) -> InstanceFailed {
     InstanceFailed {
@@ -1318,6 +1312,12 @@ fn instance_failed(spec: &InstanceSpec, phase: &str, e: &anyhow::Error) -> Insta
     }
 }
 
+/// 인스턴스 이벤트를 일지에 넣는다. seq 답은 기다리지 않는다.
+/// 모든 종류를 `send().await`로 넣는다(`try_send`로 버리지 않는다):
+/// - 수명·결정 이벤트(turn_end·exited·failed·restarted, permission.*, msg.report)는 정본이다.
+///   빠지면 일지·화면·오케스트레이터 깨우기가 어긋나고 되살릴 길이 없다.
+/// - 출력 조각(instance.output)도 같은 길로 넣는다. 한 인스턴스 안에서 순서가 섞이지 않고,
+///   쓰기 큐는 묶여 있어(4096) 차면 이 루프만 기다린다. 쓰기 스레드는 밀리지 않는다.
 async fn emit_instance(store_cmd: &mpsc::Sender<crate::server::Cmd>, events: Vec<NewEvent>) {
     if events.is_empty() {
         return;

@@ -1296,7 +1296,7 @@ pub fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -4810,7 +4810,7 @@ mod tests {
             "app 워크트리 남김 · 봇이 일하는 중 · 봇이 끝나면 다시 정리"
         );
         // 카드 패널은 긴 이유를 쓰고, 봇이 돈다는 자세한 글은 이름과 겹쳐 뺀다.
-        let l = worktree_lines(&[e.clone()]);
+        let l = worktree_lines(std::slice::from_ref(&e));
         assert_eq!(
             l[0].text,
             "워크트리를 남겼습니다 · 아직 일하는 봇이 있습니다 · 봇이 끝나면 다시 정리합니다"
