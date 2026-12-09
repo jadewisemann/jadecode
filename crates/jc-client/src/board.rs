@@ -7,9 +7,10 @@ use anyhow::{Context, Result};
 use jc_core::proto::body::{CardStageChanged, InstanceStarted, PermissionRequested};
 use jc_core::proto::method::m;
 use jc_core::proto::params::{
-    CardAddParams, CardAdvanceParams, CardRefParams, CardSetStatusParams, CardsListParams,
-    ConnectorNameParams, ConnectorsSaveParams, ConnectorsSyncParams, EventsSubscribeParams,
-    EventsTailParams, InstanceSendParams, InstanceStartParams, InstanceStopParams, IntakeAddParams,
+    CardAddParams, CardAdvanceParams, CardApproveParams, CardExitStatusResult, CardRefParams,
+    CardSetStatusParams, CardsListParams, ConnectorNameParams, ConnectorsSaveParams,
+    ConnectorsSyncParams, EventsSubscribeParams, EventsTailParams, ExitCondition,
+    InstanceSendParams, InstanceStartParams, InstanceStopParams, IntakeAddParams,
     IntakeCloseParams, IntakeListParams, IntakeReplyParams, IntakeTriageParams, NoParams,
     PermissionResolveParams, ProjectAddParams,
 };
@@ -831,6 +832,27 @@ impl Board {
         Ok(r.stage)
     }
 
+    /// 지금 단계의 종료 조건과 상태(`card.exit_status`). 명령은 돌리지 않는다
+    /// (명령 줄은 이 단계에서 마지막으로 확인한 결과, 없으면 `ok: null`).
+    pub async fn exit_status(&mut self, card: &str) -> Result<CardExitStatusResult> {
+        self.rpc::<m::CardExitStatus>(CardRefParams { card: card.into() })
+            .await
+    }
+
+    /// 사람이 지금 단계를 승인한다(`card.approve`, 사람만). 돌려주는 값은 승인한 단계.
+    pub async fn approve(&mut self, card: &str, note: Option<&str>) -> Result<String> {
+        let r = self
+            .rpc::<m::CardApprove>(CardApproveParams {
+                card: card.into(),
+                note: note
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(String::from),
+            })
+            .await?;
+        Ok(r.stage)
+    }
+
     /// 프로젝트의 오케스트레이터에게 보낸다. 떠 있지 않으면 먼저 띄운다.
     pub async fn send_to_orchestrator(&mut self, project: &str, text: &str) -> Result<()> {
         let inst = self.orchestrator_of(project).await?;
@@ -1268,6 +1290,29 @@ pub fn connection_lost(e: &anyhow::Error) -> bool {
         c.downcast_ref::<ClientError>()
             .is_some_and(ClientError::is_connection_lost)
     })
+}
+
+/// 종료 조건 때문에 단계를 옮기지 못한 거절(`exit_unmet`)이면 (단계, 확인한 조건 줄).
+/// 다른 오류면 `None`. 줄은 거절의 `data.results`다(모양이 어긋난 줄은 건너뛴다).
+pub fn exit_unmet(e: &anyhow::Error) -> Option<(String, Vec<ExitCondition>)> {
+    let rpc = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<ClientError>())
+        .and_then(ClientError::rpc)?;
+    if rpc.reason() != Some(jc_core::proto::Reason::ExitUnmet) {
+        return None;
+    }
+    let data = rpc.data.as_ref()?;
+    let stage = data["stage"].as_str().unwrap_or("").to_string();
+    let rows = data["results"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| serde_json::from_value(r.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((stage, rows))
 }
 
 /// 구독 알림에서 이벤트를 꺼낸다. 다른 알림이면 `None`.
@@ -1838,6 +1883,84 @@ mod tests {
                 .expect("ClientError");
             assert_eq!(ce.reason(), Some(jc_core::proto::Reason::ExitUnmet));
             assert!(b.is_connected(), "거절은 연결을 버리지 않는다");
+        });
+    }
+
+    /// 종료 조건 거절은 오류 글이 아니라 확인한 조건 줄로 꺼낸다.
+    #[test]
+    fn exit_unmet_refusal_carries_rows() {
+        rt().block_on(async {
+            let (_dir, sock, seen) = fake_server(|req| {
+                vec![json!({"jsonrpc":"2.0","id":req["id"],"error":{
+                    "code":4000,"message":"exit conditions of stage verify are not met: human approval: waiting",
+                    "data":{"reason":"exit_unmet","stage":"verify","results":[
+                        {"kind":"command","command":"cargo test","timeout_sec":600,
+                         "ok":true,"exit_code":0,"detail":"exit 0","output":""},
+                        {"kind":"human","human":true,"ok":false,
+                         "detail":"waiting for human approval (card.approve)"},
+                        "모양이 어긋난 줄"]}}})]
+            });
+            let mut b = Connection {
+                endpoint: Endpoint::Unix(sock),
+            }
+            .open_rpc()
+            .await
+            .unwrap();
+            let e = b.advance("work/p/c1", "verify").await.unwrap_err();
+            let (stage, rows) = exit_unmet(&e).expect("exit_unmet");
+            assert_eq!(stage, "verify");
+            assert_eq!(rows.len(), 2);
+            assert!(rows[0].met());
+            assert_eq!(rows[1].kind, "human");
+            assert!(!rows[1].met());
+            assert_eq!(seen.lock().unwrap()[0]["method"], m::CardAdvance::METHOD.name());
+            // 다른 거절은 조건 거절이 아니다.
+            let other = anyhow::Error::from(ClientError::Rpc(jc_core::proto::RpcError::refused(
+                "stale",
+                jc_core::proto::Reason::Stale,
+            )));
+            assert!(exit_unmet(&other).is_none());
+        });
+    }
+
+    /// 조건 상태와 승인은 정해진 형으로 오간다(빈 메모는 보내지 않는다).
+    #[test]
+    fn exit_status_and_approve_are_typed() {
+        rt().block_on(async {
+            let (_dir, sock, seen) = fake_server(|req| {
+                let result = if req["method"] == m::CardExitStatus::METHOD.name() {
+                    json!({"path":"work/p/c1","stage":"pr","ok":false,"config":"policy/stages.toml",
+                        "conditions":[
+                            {"kind":"command","command":"make check","timeout_sec":600,
+                             "ok":null,"detail":"not run"},
+                            {"kind":"human","human":true,"ok":false,
+                             "detail":"waiting for human approval (card.approve)"}]})
+                } else {
+                    json!({"path":req["params"]["card"],"stage":"pr","seqs":[9]})
+                };
+                vec![json!({"jsonrpc":"2.0","id":req["id"],"result":result})]
+            });
+            let mut b = Connection {
+                endpoint: Endpoint::Unix(sock),
+            }
+            .open_rpc()
+            .await
+            .unwrap();
+            let st = b.exit_status("work/p/c1").await.unwrap();
+            assert_eq!(st.stage, "pr");
+            assert_eq!(st.conditions.len(), 2);
+            assert_eq!(st.conditions[0].ok, None);
+            assert_eq!(st.conditions[0].command.as_deref(), Some("make check"));
+            assert_eq!(b.approve("work/p/c1", Some("  ")).await.unwrap(), "pr");
+            assert_eq!(b.approve("work/p/c1", Some("좋아요")).await.unwrap(), "pr");
+            let sent = seen.lock().unwrap().clone();
+            assert_eq!(sent[0]["params"], json!({"card":"work/p/c1"}));
+            assert_eq!(sent[1]["method"], m::CardApprove::METHOD.name());
+            assert_eq!(sent[1]["params"], json!({"card":"work/p/c1"}));
+            assert_eq!(
+                sent[2]["params"],
+                json!({"card":"work/p/c1","note":"좋아요"})
+            );
         });
     }
 
