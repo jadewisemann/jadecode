@@ -3,7 +3,7 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
-use jc_core::proto::body::CardStatusChanged;
+use jc_core::proto::body::{CardStatusChanged, PermissionResolved};
 use jc_core::proto::{kind, CardStatus, InstanceState, Role, DEFAULT_PATH};
 use jc_core::text::ellipsize;
 use std::collections::HashSet;
@@ -673,20 +673,22 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             crate::format::permission_line(e),
             "warn",
         ),
-        kind::PERMISSION_RESOLVED => (
-            Bubble::System,
-            String::new(),
-            format!(
-                "권한 #{} {}",
-                b["request_seq"].as_u64().unwrap_or(0),
-                if b["allow"].as_bool() == Some(true) {
-                    "승인됨"
-                } else {
-                    "거절됨"
-                }
-            ),
-            "muted",
-        ),
+        // 생산자는 `allow`가 아니라 `decision`을 쓴다.
+        kind::PERMISSION_RESOLVED => {
+            let allowed = e
+                .body_as::<PermissionResolved>()
+                .is_some_and(|p| p.decision.is_allow());
+            (
+                Bubble::System,
+                String::new(),
+                format!(
+                    "권한 #{} {}",
+                    b["request_seq"].as_u64().unwrap_or(0),
+                    if allowed { "승인됨" } else { "거절됨" }
+                ),
+                "muted",
+            )
+        }
         k => {
             let (head, text) = crate::format::event_line(e);
             let tone = match k {
@@ -2038,6 +2040,30 @@ mod tests {
         assert_eq!(project_of_topic("instance/i1"), None);
         assert_eq!(short("  가  나다라 ", 3), "가 나…");
         assert_eq!(default_brief("", " 제목 "), "제목");
+    }
+
+    /// 권한 결정은 `decision`에 있다. 허용이 거절로 보이면 안 된다.
+    #[test]
+    fn resolved_permission_shows_decision() {
+        let body = |d: &str| json!({"instance":"w-1","tool":"Bash","decision":d,"source":"human","request_seq":7,"message":"사람"});
+        let ok = thread_item(&ev(
+            8,
+            "project/a/card/1",
+            "permission.resolved",
+            body("allow"),
+        ));
+        assert_eq!(ok.text, "권한 #7 승인됨");
+        let no = thread_item(&ev(
+            9,
+            "project/a/card/1",
+            "permission.resolved",
+            body("deny"),
+        ));
+        assert_eq!(no.text, "권한 #7 거절됨");
+        // 정책 허용은 `message`가 없다.
+        let policy = json!({"instance":"w-1","tool":"Read","decision":"allow","source":"policy","request_seq":3});
+        let p = thread_item(&ev(4, "project/a/card/1", "permission.resolved", policy));
+        assert_eq!(p.text, "권한 #3 승인됨");
     }
 
     /// task.md를 읽지 못하면 스레드에 그 까닭이 보인다.
