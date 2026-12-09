@@ -22,6 +22,11 @@ fn starts_embedded_backend_when_no_server_then_reuses_it() {
     let mut board = rt.block_on(b.conn.open()).expect("연결");
     rt.block_on(board.refresh()).unwrap();
     assert_eq!(board.snapshot().head_seq, 0);
+    // 설정 화면의 Slack 칸 이름은 서버 프리셋에서 온다.
+    let presets = rt.block_on(board.connector_presets()).unwrap();
+    let slack = presets.iter().find(|p| p.preset == "slack").expect("slack");
+    let keys: Vec<&str> = slack.fields.iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(keys, ["token", "team_id", "channel_id"]);
 
     // 이미 떠 있으면 새로 띄우지 않고 그 백엔드에 붙는다.
     let again = ensure_backend(Some(&ws)).unwrap();

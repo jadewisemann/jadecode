@@ -22,7 +22,7 @@ pub mod theme;
 
 use crate::board::{
     AgentInfo, Board, BoardSnapshot, BotInfo, Card as CardData, CardDetail, ConnectorInfo,
-    EventRow, IntakeItem,
+    EventRow, IntakeItem, PresetInfo,
 };
 use crate::format;
 use crate::view_model::{self as vm, Attention, DiffKind, InboxItem, MdBlock};
@@ -231,6 +231,9 @@ enum Action {
     RunUpdate,
 }
 
+/// 설정 화면이 바로 입력 칸을 그리는 커넥터 프리셋.
+const SLACK_PRESET: &str = "slack";
+
 /// 백그라운드 동작의 결과.
 enum Outcome {
     Info(String),
@@ -250,7 +253,8 @@ enum Outcome {
     CardAdded(String),
     Agents(Vec<AgentInfo>, Vec<BotInfo>),
     Intake(Vec<IntakeItem>),
-    Connectors(Vec<ConnectorInfo>),
+    /// 커넥터 목록과 프리셋(프리셋을 못 읽었으면 빈 목록).
+    Connectors(Vec<ConnectorInfo>, Vec<PresetInfo>),
     /// 새 판(태그). 없으면 None.
     Update {
         latest: Option<String>,
@@ -355,6 +359,8 @@ pub struct Workspace {
     bots: Vec<BotInfo>,
     intake: Vec<IntakeItem>,
     connectors: Vec<ConnectorInfo>,
+    /// 커넥터 프리셋(입력 칸 이름). 커넥터 목록과 함께 읽는다.
+    presets: Vec<PresetInfo>,
     last_intake_seq: u64,
     conn_project: Option<String>,
     /// 새 판이 있으면 그 태그.
@@ -926,7 +932,7 @@ fn run_action(
             }
         }
         Action::LoadConnectors => match rt.block_on(b.connectors()) {
-            Ok(v) => Outcome::Connectors(v),
+            Ok(v) => Outcome::Connectors(v, rt.block_on(b.connector_presets()).unwrap_or_default()),
             Err(e) => fail("커넥터 읽기 실패", e),
         },
         Action::SaveConnector {
@@ -1539,6 +1545,7 @@ impl Workspace {
             card_body,
             intake: vec![],
             connectors: vec![],
+            presets: vec![],
             last_intake_seq: 0,
             conn_project: None,
             update_available: None,
@@ -1681,7 +1688,12 @@ impl Workspace {
                     self.bots = b;
                 }
                 Outcome::Intake(v) => self.intake = v,
-                Outcome::Connectors(v) => self.connectors = v,
+                Outcome::Connectors(v, presets) => {
+                    self.connectors = v;
+                    if !presets.is_empty() {
+                        self.presets = presets;
+                    }
+                }
                 Outcome::Update { latest, manual } => {
                     if manual {
                         match &latest {
@@ -1899,12 +1911,23 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // 칸 이름은 서버 프리셋에서 온다. 입력 칸(토큰·팀·채널)은 프리셋 칸 차례와 같다.
+        let Some(preset) = self.presets.iter().find(|p| p.preset == SLACK_PRESET) else {
+            self.toast(
+                "커넥터 설정을 아직 읽지 못했습니다. 잠시 뒤 다시 저장하세요",
+                true,
+            );
+            self.send(Action::LoadConnectors);
+            cx.notify();
+            return;
+        };
+        let fields = preset.fill(&[&token, &team, &channel]);
         let name = format!("slack-{}", channel.trim().to_lowercase());
         self.send(Action::SaveConnector {
             name,
             project,
-            preset: "slack".into(),
-            fields: serde_json::json!({"token": token.trim(), "team_id": team.trim(), "channel_id": channel.trim()}),
+            preset: SLACK_PRESET.into(),
+            fields,
         });
         self.send(Action::LoadConnectors);
         self.conn_token.update(cx, |i, cx| i.clear(cx));

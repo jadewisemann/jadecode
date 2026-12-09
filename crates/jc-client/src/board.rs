@@ -536,6 +536,53 @@ pub struct ConnectorInfo {
     pub status: Option<(bool, String)>,
 }
 
+/// 커넥터 프리셋 하나(`connectors.presets`). 화면의 입력 칸이 어느 칸 이름으로 가는지 정한다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PresetInfo {
+    pub preset: String,
+    pub label: String,
+    /// 입력 칸들. 서버가 화면에 보일 차례대로 준다.
+    pub fields: Vec<PresetField>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PresetField {
+    pub key: String,
+    pub label: String,
+    /// 비밀(토큰)이라 가려 보일 칸.
+    pub secret: bool,
+}
+
+impl From<&Value> for PresetInfo {
+    fn from(v: &Value) -> Self {
+        PresetInfo {
+            preset: str_of(v, "preset"),
+            label: str_of(v, "label"),
+            fields: list_of(v, "fields")
+                .iter()
+                .map(|f| PresetField {
+                    key: str_of(f, "key"),
+                    label: str_of(f, "label"),
+                    secret: f["secret"].as_bool().unwrap_or(false),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl PresetInfo {
+    /// 입력 값들을 칸 이름에 맞춰 `connectors.save`의 `fields`로 만든다.
+    /// 값은 칸 차례대로 주고 앞뒤 공백을 지운다. 칸보다 값이 적으면 남은 칸은 비운다.
+    pub fn fill(&self, values: &[&str]) -> Value {
+        let mut m = serde_json::Map::new();
+        for (i, f) in self.fields.iter().enumerate() {
+            let v = values.get(i).map(|v| v.trim()).unwrap_or("");
+            m.insert(f.key.clone(), Value::String(v.to_string()));
+        }
+        Value::Object(m)
+    }
+}
+
 /// 서버 주소(유닉스 소켓 또는 TCP + 토큰). 바깥 크레이트가 `Connection`을 만들 때 쓴다.
 pub use jc_rpc::Endpoint;
 
@@ -1080,6 +1127,15 @@ impl Board {
                     ))
                 },
             })
+            .collect())
+    }
+
+    /// 커넥터 프리셋들(입력 칸 이름과 설명).
+    pub async fn connector_presets(&mut self) -> Result<Vec<PresetInfo>> {
+        let v = self.rpc::<m::ConnectorsPresets>(NoParams {}).await?;
+        Ok(list_of(&v, "presets")
+            .iter()
+            .map(PresetInfo::from)
             .collect())
     }
 
@@ -1884,6 +1940,24 @@ mod tests {
                 source: gone,
             }
         )));
+    }
+
+    /// 프리셋 칸 이름은 서버가 정한다. 화면은 칸 차례대로 값을 채운다.
+    #[test]
+    fn preset_fill_uses_server_keys() {
+        let p = PresetInfo::from(&json!({"preset":"slack","label":"Slack","fields":[
+            {"key":"token","label":"봇 토큰","secret":true},
+            {"key":"team_id","label":"워크스페이스 ID"},
+            {"key":"channel_id","label":"채널 ID"}]}));
+        assert!(p.fields[0].secret && !p.fields[1].secret);
+        assert_eq!(
+            p.fill(&[" xoxb-1 ", "T1", "C9"]),
+            json!({"token":"xoxb-1","team_id":"T1","channel_id":"C9"})
+        );
+        assert_eq!(
+            p.fill(&["x"]),
+            json!({"token":"x","team_id":"","channel_id":""})
+        );
     }
 
     /// 알림만 보내고 답하지 않는 서버에서도 RPC는 기한 안에 끝난다.
