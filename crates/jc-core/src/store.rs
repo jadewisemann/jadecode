@@ -8,6 +8,7 @@
 
 use crate::event::{now_ms, parse_line_head, parse_line_meta, NewEvent};
 use crate::index::{self, sha, CardRow};
+use crate::proto::body::{self, EventBody, StageStatus};
 use crate::taskmd::{card_state, with_front, CardState};
 use crate::topic::{card_topic, journal_for_topic};
 use anyhow::{anyhow, bail, Context, Result};
@@ -378,16 +379,21 @@ impl Store {
                             ])?;
                             if let Some(old) = other {
                                 st.cards_reconciled += 1;
-                                reconcile_events.push(NewEvent::new(
+                                reconcile_events.push(NewEvent::typed(
                                     card_topic(c),
-                                    "card.reconciled",
-                                    serde_json::json!({
-                                        "source":"recovery",
-                                        "prev_hash":old.file_hash,
-                                        "hash":row.file_hash,
-                                        "prev":{"stage":old.stage,"status":old.status},
-                                        "now":{"stage":row.stage,"status":row.status},
-                                    }),
+                                    &body::CardReconciled {
+                                        source: "recovery".into(),
+                                        prev_hash: old.file_hash.clone(),
+                                        hash: row.file_hash.clone(),
+                                        prev: StageStatus {
+                                            stage: old.stage.clone(),
+                                            status: old.status.clone(),
+                                        },
+                                        now: StageStatus {
+                                            stage: row.stage.clone(),
+                                            status: row.status.clone(),
+                                        },
+                                    },
                                 ));
                             }
                         }
@@ -679,6 +685,17 @@ impl Store {
         })
     }
 
+    /// `set_front`의 정해진 모양 판: 사건 종류는 본문 타입이 정한다(`card.status_changed` 등).
+    pub fn set_front_typed<B: EventBody>(
+        &mut self,
+        card: &str,
+        f: &crate::taskmd::Front,
+        body: &B,
+    ) -> Result<Vec<u64>> {
+        let v = serde_json::to_value(body)?;
+        self.set_front(card, f, B::KIND, v)
+    }
+
     /// 앞머리 읽기-고치기-쓰기를 쓰기 스레드 안에서 한 번에 한다.
     /// `edit`는 지금 파일의 앞머리(읽을 수 없으면 None)를 받아 (새 앞머리, 사건 종류, 사건 본문)을 돌려준다.
     /// None을 돌려주면 쓰지 않는다. 밖에서 미리 읽은 앞머리를 쓰면 동시 변경이 서로를 덮는다.
@@ -755,10 +772,13 @@ impl Store {
             Ok(c) => c,
             Err(e) => {
                 // 반쯤 쓴 파일이거나 앞머리가 깨짐. 다음 알림에서 다시 본다. 사건은 남긴다.
-                let seqs = self.append(vec![NewEvent::new(
+                let seqs = self.append(vec![NewEvent::typed(
                     card_topic(card),
-                    "card.file_invalid",
-                    serde_json::json!({"hash":h,"error":e.to_string(),"source":source}),
+                    &body::CardFileInvalid {
+                        hash: h.clone(),
+                        error: e.to_string(),
+                        source: source.into(),
+                    },
                 )])?;
                 let mut k = prev.unwrap_or_default();
                 k.file_hash = h;
@@ -776,10 +796,13 @@ impl Store {
             .map(|p| p.body_hash != cs.body_hash)
             .unwrap_or(true);
         if body_changed {
-            evs.push(NewEvent::new(
+            evs.push(NewEvent::typed(
                 card_topic(card),
-                "card.file_changed",
-                serde_json::json!({"prev_hash":prev.as_ref().map(|p| p.file_hash.clone()),"hash":h,"source":source}),
+                &body::CardFileChanged {
+                    prev_hash: prev.as_ref().map(|p| p.file_hash.clone()),
+                    hash: h.clone(),
+                    source: source.into(),
+                },
             ));
         }
         let mut final_cs = cs.clone();
@@ -804,14 +827,19 @@ impl Store {
                 return Ok([seqs, more].concat());
             }
             self.known.insert(card.to_string(), final_cs.clone());
-            evs.push(NewEvent::new(
+            evs.push(NewEvent::typed(
                 card_topic(card),
-                "card.state_change_rejected",
-                serde_json::json!({
-                    "attempted":{"stage":cs.stage(),"status":cs.status()},
-                    "kept":{"stage":p.stage(),"status":p.status()},
-                    "source":source
-                }),
+                &body::CardStateChangeRejected {
+                    attempted: StageStatus {
+                        stage: cs.stage().into(),
+                        status: cs.status().into(),
+                    },
+                    kept: StageStatus {
+                        stage: p.stage().into(),
+                        status: p.status().into(),
+                    },
+                    source: source.into(),
+                },
             ));
         } else {
             self.known.insert(card.to_string(), final_cs.clone());
@@ -1176,4 +1204,111 @@ pub fn read_tail(root: &Path, topics: &[String], limit: u64) -> Result<Vec<serde
 #[allow(dead_code)]
 fn _ctx<T>(r: Result<T>) -> Result<T> {
     r.context("store")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::body::CardStatusChanged;
+    use crate::proto::Source;
+    use crate::testkit::workspace_with_cards_on;
+    use serde_json::json;
+
+    /// 카드 일지에서 `kind` 줄을 찾아 본문 글자를 돌려준다(줄 그대로, 다시 직렬화하지 않는다).
+    fn body_text(root: &Path, rel: &str, kind: &str) -> String {
+        let j = fs::read_to_string(root.join(rel).join("events.jsonl")).unwrap();
+        let line = j
+            .lines()
+            .rfind(|l| l.contains(&format!("\"kind\":\"{kind}\"")))
+            .unwrap_or_else(|| panic!("no {kind}: {j}"));
+        let at = line.find("\"body\":").unwrap() + "\"body\":".len();
+        // 본문 객체가 끝나는 곳까지(키 순서는 모드마다 다르다).
+        let mut it =
+            serde_json::Deserializer::from_str(&line[at..]).into_iter::<serde::de::IgnoredAny>();
+        it.next().unwrap().unwrap();
+        line[at..at + it.byte_offset()].to_string()
+    }
+
+    /// 정해진 모양으로 바꾼 생산자도 예전 `json!` 글자와 같은 바이트를 쓴다(두 모드 모두).
+    #[test]
+    fn typed_producers_write_old_bytes() {
+        let (ws, tmp, cards) = workspace_with_cards_on(&["refine", "implement"], 1);
+        let root = tmp.path();
+        let rel = cards[0].rel.clone();
+        let p = root.join(&rel).join("task.md");
+        let mut store = ws.store().unwrap();
+
+        // set_front_typed: card.status_changed
+        let mut front = cards[0].state.front.clone();
+        front.status = "working".into();
+        store
+            .set_front_typed(
+                &rel,
+                &front,
+                &CardStatusChanged {
+                    from: "idle".into(),
+                    to: "working".into(),
+                    source: Some(Source::Cli),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            body_text(root, &rel, "card.status_changed"),
+            json!({"from": "idle", "to": "working", "source": "cli"}).to_string()
+        );
+
+        // 본문과 서버 칸을 함께 바깥에서 고친다: file_changed + state_change_rejected.
+        let before = fs::read_to_string(&p).unwrap();
+        let prev_hash = sha(before.as_bytes());
+        let hacked = before
+            .replace("status: working", "status: done")
+            .replace("## 목표", "## 목표\n\n사람이 쓴 목표");
+        fs::write(&p, &hacked).unwrap();
+        let h = sha(hacked.as_bytes());
+        store.check_card(&rel, "watch").unwrap();
+        assert_eq!(
+            body_text(root, &rel, "card.file_changed"),
+            json!({"prev_hash": Some(prev_hash), "hash": h, "source": "watch"}).to_string()
+        );
+        assert_eq!(
+            body_text(root, &rel, "card.state_change_rejected"),
+            json!({
+                "attempted": {"stage": "refine", "status": "done"},
+                "kept": {"stage": "refine", "status": "working"},
+                "source": "watch"
+            })
+            .to_string()
+        );
+        // 되돌린 파일(색인에 들어간 마지막 모양).
+        let kept = fs::read_to_string(&p).unwrap();
+
+        // 깨진 앞머리: card.file_invalid
+        let broken = "---\nfoo: [\n";
+        fs::write(&p, broken).unwrap();
+        store.check_card(&rel, "watch").unwrap();
+        let err = card_state(broken).unwrap_err().to_string();
+        assert_eq!(
+            body_text(root, &rel, "card.file_invalid"),
+            json!({"hash": sha(broken.as_bytes()), "error": err, "source": "watch"}).to_string()
+        );
+        drop(store);
+
+        // 서버가 꺼진 동안 바뀐 상태: 복구가 card.reconciled를 남긴다.
+        let now = before.replace("status: working", "status: blocked");
+        fs::write(&p, &now).unwrap();
+        let (mut store, _, evs) = Store::open(root, Fsync::Batch).unwrap();
+        store.append(evs).unwrap();
+        drop(store);
+        assert_eq!(
+            body_text(root, &rel, "card.reconciled"),
+            json!({
+                "source": "recovery",
+                "prev_hash": sha(kept.as_bytes()),
+                "hash": sha(now.as_bytes()),
+                "prev": {"stage": "refine", "status": "working"},
+                "now": {"stage": "refine", "status": "blocked"},
+            })
+            .to_string()
+        );
+    }
 }
