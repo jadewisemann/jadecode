@@ -1,0 +1,22 @@
+[Unit]
+Description=jadecode server (/home/me/jc/acme)
+ConditionPathExists=/home/me/jc/acme/jadecode.toml
+
+[Service]
+Type=simple
+ExecStart="/Applications/jadecode.app/Contents/MacOS/jadecode" "server" "--root" "/home/me/jc/acme"
+WorkingDirectory=/home/me/jc/acme
+Environment="JADECODE_SERVICE=@ID@"
+Environment="PATH=/opt/homebrew/bin:/usr/bin:/bin"
+Environment="LANG=ko_KR.UTF-8"
+Restart=on-failure
+RestartSec=10
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30
+SuccessExitStatus=130 143
+StandardOutput=append:/home/me/jc/acme/.jadecode/logs/server.log
+StandardError=append:/home/me/jc/acme/.jadecode/logs/server.log
+
+[Install]
+WantedBy=default.target

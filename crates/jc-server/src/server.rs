@@ -149,6 +149,9 @@ pub struct ServerConfig {
     /// 시험용: 모든 연결을 이 분류로 본다(프로세스 트리를 보지 않는다). 운영에서는 `None`.
     #[doc(hidden)]
     pub peer_override: Option<Caller>,
+    /// 서비스(launchd·systemd)로 떴으면 그 이름. `server.json`의 `service`에 남겨
+    /// 앱이 상주 서버인지 알아보게 한다(`service::SERVICE_ENV`).
+    pub service: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -163,6 +166,7 @@ impl Default for ServerConfig {
             wake_interval: Duration::from_secs(2),
             bins: Default::default(),
             peer_override: None,
+            service: None,
         }
     }
 }
@@ -684,12 +688,12 @@ where
     );
     let _ = std::fs::create_dir_all(root.join(".jadecode"));
     // TCP 토큰이 들어 있으므로 주인만 읽게 쓴다(0600).
-    let _ = write_private(
-        &root.join(".jadecode/server.json"),
-        &json!({"pid": std::process::id(), "endpoint": bound.endpoint(), "started": jc_core::event::now_ms(),
-               "socket": match &bound { Bound::Unix{path,..} => path.display().to_string(), _ => String::new() }})
-            .to_string(),
-    );
+    let mut info = json!({"pid": std::process::id(), "endpoint": bound.endpoint(), "started": jc_core::event::now_ms(),
+           "socket": match &bound { Bound::Unix{path,..} => path.display().to_string(), _ => String::new() }});
+    if let Some(name) = config.service.as_deref().filter(|s| !s.is_empty()) {
+        info["service"] = json!(name);
+    }
+    let _ = write_private(&root.join(".jadecode/server.json"), &info.to_string());
     let unix_path = match &bound {
         Bound::Unix { path, .. } => Some(path.clone()),
         Bound::Tcp { .. } => None,

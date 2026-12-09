@@ -2085,10 +2085,139 @@ pub fn bot_svg(key: &str, color: u32, mood: Mood) -> String {
     s
 }
 
+// ---------- 백엔드와 상주 서비스(설정 → 일반) ----------
+
+/// 백엔드 칸의 제목과 설명.
+pub fn backend_text(kind: crate::local::BackendKind) -> (&'static str, &'static str) {
+    use crate::local::BackendKind as K;
+    match kind {
+        K::Service => (
+            "서비스로 상주 중",
+            "로그인하면 뜨고, 앱을 닫아도 워커가 계속 돕니다",
+        ),
+        K::External => (
+            "따로 띄운 서버",
+            "앱을 닫아도 서버는 계속 돕니다. 앱은 붙기만 합니다",
+        ),
+        K::Embedded => (
+            "앱 안의 로컬 백엔드",
+            "앱을 닫으면 백엔드와 워커가 함께 멈춥니다",
+        ),
+    }
+}
+
+/// 서비스 상태 한 줄.
+pub fn service_line(v: &crate::local::ServiceView) -> String {
+    let st = &v.status;
+    let mgr = v.platform;
+    if !st.installed {
+        return format!("{mgr} 서비스 · 설치 안 됨");
+    }
+    match (st.running, st.starting, st.loaded, st.pid) {
+        (true, _, _, Some(p)) => format!("{mgr} 서비스 · 도는 중 (pid {p})"),
+        (true, _, _, None) => format!("{mgr} 서비스 · 도는 중"),
+        (false, true, _, _) => format!("{mgr} 서비스 · 멈춤 (곧 다시 띄웁니다)"),
+        (false, false, true, _) => format!("{mgr} 서비스 · 멈춤"),
+        (false, false, false, _) => format!("{mgr} 서비스 · 설치됨, 올라가 있지 않음"),
+    }
+}
+
+/// 설치 단추 아래 안내. 누르면 무엇이 바뀌는지 미리 알린다.
+pub fn service_hint(v: &crate::local::ServiceView) -> Option<&'static str> {
+    use crate::local::BackendKind as K;
+    match (v.status.installed, v.current) {
+        (false, K::Embedded) => {
+            Some("설치하면 로컬 백엔드를 닫고 서비스가 이어받습니다. 돌던 워커는 멈춥니다")
+        }
+        (false, K::External) => Some("지금 서버가 끝나면 서비스가 이어받습니다"),
+        (true, K::Service) => {
+            Some("제거하면 서비스와 워커가 멈추고, 앱 안의 로컬 백엔드로 돌아갑니다")
+        }
+        _ => None,
+    }
+}
+
+/// 설치가 끝난 뒤 알릴 말.
+pub fn service_installed_text(r: &jc_server::service::Installed) -> String {
+    use jc_server::service::Change;
+    let head = match (r.change, r.started) {
+        (Change::Created, _) => "서비스로 설치했습니다. 이제 앱을 닫아도 워커가 계속 돕니다",
+        (Change::Updated, _) => "서비스 설정을 고쳐 다시 띄웠습니다",
+        (Change::Unchanged, true) => "서비스를 다시 올렸습니다",
+        (Change::Unchanged, false) => "이미 서비스로 설치돼 있습니다",
+    };
+    match r.notes.first() {
+        Some(n) => format!("{head} · {n}"),
+        None => head.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::board::Instance;
+
+    #[test]
+    fn service_texts_follow_state() {
+        use crate::local::{BackendKind as K, ServiceView};
+        use jc_server::service::{Change, Installed, Status};
+        let mut v = ServiceView {
+            current: K::Embedded,
+            platform: "launchd",
+            id: "jadecode-a-1".into(),
+            unit: "/u".into(),
+            log: "/l".into(),
+            status: Status::default(),
+        };
+        assert_eq!(service_line(&v), "launchd 서비스 · 설치 안 됨");
+        assert!(service_hint(&v).unwrap().contains("로컬 백엔드를 닫고"));
+        v.current = K::External;
+        assert!(service_hint(&v).unwrap().contains("이어받습니다"));
+        v.status = Status {
+            installed: true,
+            loaded: true,
+            running: true,
+            starting: false,
+            pid: Some(42),
+        };
+        v.current = K::Service;
+        assert_eq!(service_line(&v), "launchd 서비스 · 도는 중 (pid 42)");
+        assert!(service_hint(&v)
+            .unwrap()
+            .contains("로컬 백엔드로 돌아갑니다"));
+        v.status.running = false;
+        v.status.starting = true;
+        assert_eq!(service_line(&v), "launchd 서비스 · 멈춤 (곧 다시 띄웁니다)");
+        v.status.starting = false;
+        assert_eq!(service_line(&v), "launchd 서비스 · 멈춤");
+        v.status.loaded = false;
+        assert_eq!(
+            service_line(&v),
+            "launchd 서비스 · 설치됨, 올라가 있지 않음"
+        );
+        // 서비스가 설치돼 있는데 다른 서버에 붙어 있으면 따로 말하지 않는다.
+        v.current = K::External;
+        assert_eq!(service_hint(&v), None);
+
+        assert_eq!(backend_text(K::Service).0, "서비스로 상주 중");
+        assert!(backend_text(K::Embedded).1.contains("함께 멈춥니다"));
+
+        let mut r = Installed {
+            change: Change::Created,
+            started: true,
+            unit: "/u".into(),
+            log: "/l".into(),
+            notes: vec![],
+        };
+        assert!(service_installed_text(&r).starts_with("서비스로 설치했습니다"));
+        r.change = Change::Unchanged;
+        r.started = false;
+        r.notes = vec!["로그아웃하면 멈춘다".into()];
+        assert_eq!(
+            service_installed_text(&r),
+            "이미 서비스로 설치돼 있습니다 · 로그아웃하면 멈춘다"
+        );
+    }
 
     #[test]
     fn goal_summary_prefers_goal_section() {

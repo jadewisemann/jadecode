@@ -9,7 +9,8 @@
 //! jadecode card status <card> <status>
 //! jadecode card next <card>
 //! jadecode card approve <card> [note]
-//! jadecode server [--socket <path>] [--port <p>] [--fsync batch] [--no-watch]
+//! jadecode server [--root <ws>] [--socket <path>] [--port <p>] [--fsync batch] [--no-watch]
+//! jadecode service install|uninstall|status|logs|list [--root <ws>]
 //! jadecode tail [--topics a,b] [--limit 20]
 //! jadecode check
 //! ```
@@ -36,6 +37,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod service;
+use service::already_running;
+
 fn usage() -> &'static str {
     "jadecode <command>
 
@@ -49,7 +53,13 @@ fn usage() -> &'static str {
   card next <card>                       다음 단계로(서버가 단계 종료 조건을 확인한다)
   card approve <card> [note]             지금 단계를 사람이 승인(human 조건, 사람만)
   card gates <card>                      지금 단계의 종료 조건과 상태
-  server [--socket <p>] [--port <p>]     서버 띄우기(기본 .jadecode/jadecode.sock)
+  server [--root <ws>] [--socket <p>] [--port <p>]
+                                         서버 띄우기(기본 .jadecode/jadecode.sock). 이미 돌면 물러난다(75)
+  service install [--root <ws>]          이 워크스페이스 서버를 상주 서비스로(launchd·systemd)
+  service uninstall|status [--root <ws>] 서비스 내리기 / 상태(지운 워크스페이스도 된다)
+  service uninstall --id <id>            이름으로 내리기(service list에서 본 이름)
+  service list                           설치된 jadecode 서비스(워크스페이스가 없는 것도)
+  service logs [--root <ws>] [-n 50]     서비스 로그 끝(.jadecode/logs/server.log)
   tail [--topics a,b] [--limit n]        최근 이벤트
   check                                  일지·색인 전수 검사
   rpc <method> [json]                    서버에 JSON-RPC 한 번
@@ -394,39 +404,55 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("server") => {
-            let ws = open_ws()?;
+            let ws = match flag(&args, "--root") {
+                Some(r) => open_root(Path::new(&r))?,
+                None => open_ws()?,
+            };
             let fsync = flag(&args, "--fsync")
                 .map(|s| s.parse::<Fsync>())
                 .transpose()?
                 .unwrap_or(Fsync::Batch);
+            // 서비스 유닛이 넣어 준 이름(앱이 상주 서버인지 알아본다). 자식이 물려받지 않게 환경에서 지운다.
+            let service = jc_server::service::take_service_env();
+            if service.is_some() {
+                // 서비스 출력은 로그 파일로 간다. 너무 커졌으면 뜰 때 넘긴다.
+                let log = ws.root.join(jc_server::service::LOG_FILE);
+                if let Err(e) =
+                    jc_server::service::rotate_log(&log, jc_server::service::LOG_MAX_BYTES)
+                {
+                    eprintln!("로그를 넘기지 못했다: {e:#}");
+                }
+            }
             let config = jc_server::ServerConfig {
                 fsync,
                 watch: !has_flag(&args, "--no-watch"),
+                service,
                 ..Default::default()
             };
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            if let Some(port) = flag(&args, "--port") {
-                let port: u16 = port.parse()?;
-                rt.block_on(jc_server::serve(
-                    ws.root.clone(),
-                    jc_server::server::Bind::Tcp("127.0.0.1".into(), port),
-                    config,
-                    |b| println!("{}", b.endpoint()),
-                ))
-            } else {
-                let sock = flag(&args, "--socket")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| default_socket(&ws.root));
-                rt.block_on(jc_server::serve(
-                    ws.root.clone(),
-                    jc_server::server::Bind::Unix(sock),
-                    config,
-                    |b| println!("{}", b.endpoint()),
-                ))
+            let bind = match flag(&args, "--port") {
+                Some(port) => jc_server::server::Bind::Tcp("127.0.0.1".into(), port.parse()?),
+                None => jc_server::server::Bind::Unix(
+                    flag(&args, "--socket")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| default_socket(&ws.root)),
+                ),
+            };
+            let r = rt.block_on(jc_server::serve(ws.root.clone(), bind, config, |b| {
+                println!("{}", b.endpoint())
+            }));
+            if let Err(e) = &r {
+                if e.downcast_ref::<jc_core::store::WriterLocked>().is_some() {
+                    // 같은 워크스페이스에 서버는 하나다. 먼저 돌던 서버는 건드리지 않고 물러난다.
+                    eprintln!("{}", already_running(&ws.root));
+                    std::process::exit(jc_server::service::EXIT_LOCKED);
+                }
             }
+            r
         }
+        Some("service") => service::run(&args),
         Some("tail") => {
             let ws = open_ws()?;
             let topics: Vec<String> = flag(&args, "--topics")
@@ -874,6 +900,17 @@ fn stage_changed_body(from: &str, to: &str) -> Value {
         source: Source::Cli,
     })
     .expect("body serializes")
+}
+
+/// `--root <ws>`로 준 워크스페이스. 워크스페이스가 아니면 거절한다(서비스 유닛이 부르는 길).
+fn open_root(root: &Path) -> Result<Workspace> {
+    if !root.join("jadecode.toml").is_file() {
+        bail!(
+            "jadecode 워크스페이스가 아니다(jadecode.toml 없음): {}",
+            root.display()
+        );
+    }
+    Workspace::open(root)
 }
 
 fn open_ws() -> Result<Workspace> {

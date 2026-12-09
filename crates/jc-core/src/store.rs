@@ -885,6 +885,25 @@ fn fsync_dir(d: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 다른 프로세스(보통 다른 서버)가 쓰기 잠금을 잡고 있다. 부르는 쪽이 `downcast_ref`로 가린다
+/// (같은 워크스페이스의 두 번째 서버는 이 오류로 깨끗이 물러난다).
+#[derive(Debug)]
+pub struct WriterLocked {
+    pub lock: PathBuf,
+}
+
+impl std::fmt::Display for WriterLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "workspace is already open for writing by another process ({}). 서버가 돌고 있으면 RPC를 써라: jadecode rpc …",
+            self.lock.display()
+        )
+    }
+}
+
+impl std::error::Error for WriterLocked {}
+
 /// 워크스페이스 쓰기 잠금. 서버가 살아 있는 동안 CLI가 직접 쓰면 seq가 어긋난다
 /// (두 프로세스가 각자 `next_seq`를 들고 색인에 쓰면 `UNIQUE constraint failed: events.seq`).
 pub fn acquire_writer_lock(root: &Path) -> Result<File> {
@@ -915,10 +934,7 @@ pub fn acquire_writer_lock(root: &Path) -> Result<File> {
     if r != 0 {
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            bail!(
-                "workspace is already open for writing by another process ({}). 서버가 돌고 있으면 RPC를 써라: jadecode rpc …",
-                p.display()
-            );
+            return Err(WriterLocked { lock: p }.into());
         }
         return Err(anyhow!("flock: {e}"));
     }

@@ -13,7 +13,7 @@
 | `jc-mcp` | 인스턴스용 MCP 서버(stdio): `report`/`ask`/`propose`/`error`/`read_card`, 오케스트레이터용 `ack`/`send`/`reply`/`escalate`/`read_event`, `permission` RPC |
 | `jc-server` | JSON-RPC 2.0 over WebSocket(Unix 0600 / 루프백 TCP), 단일 쓰기 스레드, 구독, `task.md` 감시, 인스턴스 관리자, 권한 게이트, 오케스트레이터 깨우기 |
 | `jc-client` | **GPUI 데스크톱 클라이언트**: 보드(프로젝트별/전체 칸반), 카드 상세(경로 진행·메시지·task.md), 오케스트레이터 대화 + 권한 승인, 봇·인스턴스 화면. `--dump`로 창 없이 스냅숏 확인 |
-| `jadecode-cli` | `init` `project add` `card add/list/show/status/next` `server` `rpc` `rpc-stream` `tail` `check` `bot list/add` `agents` `instance list/start/send/stop` `permission list/allow/deny` `policy` `top` |
+| `jadecode-cli` | `init` `project add` `card add/list/show/status/next` `server` `service install/uninstall/status/logs/list` `rpc` `rpc-stream` `tail` `check` `bot list/add` `agents` `instance list/start/send/stop` `permission list/allow/deny` `policy` `top` |
 
 테스트 95개(`cargo test`) + 실제 에이전트로 도는 시험 스크립트 5종.
 
@@ -111,7 +111,7 @@
   봇이 보낸 말(`from`)은 남기지 않고 받는 쪽 주제를 돌려준다. 봇끼리의 말은 MCP `send`·`reply`가 `msg.post`(`instruction`·`reply`)로 보낸다.
   서버가 받는 인스턴스에 전하고 받는 쪽 주제(카드 대화)에 `msg.instruction`·`msg.reply`를 한 번 남긴다.
 - 쓰기 동작은 별도 스레드·별도 연결로 실행한다(GPUI 실행기와 tokio를 섞지 않는다). 결과는 80ms 주기로 화면에 반영한다.
-- **로컬 백엔드**(`jc-client::local`): 서버에 못 붙으면 앱 프로세스 안의 백그라운드 스레드에서 `jc_server::serve`를 돌리고 그 소켓에 붙는다. 워크스페이스가 없으면 `~/jc/work`를 만든다. macOS 앱은 PATH가 짧아 로그인 셸 PATH와 흔한 설치 위치(`/opt/homebrew/bin` 등)를 붙인다. `JADECODE_NO_EMBED=1`이면 띄우지 않는다.
+- **로컬 백엔드**(`jc-client::local`): 떠 있는 서버(서비스든 직접 띄운 서버든)가 없을 때만 앱 프로세스 안의 백그라운드 스레드에서 `jc_server::serve_until`을 돌리고 그 소켓에 붙는다. 붙은 서버는 앱을 닫아도 멈추지 않는다([상주 실행](#상주-실행서비스)). 워크스페이스가 없으면 `~/jc/work`를 만든다. macOS 앱은 PATH가 짧아 로그인 셸 PATH와 흔한 설치 위치(`/opt/homebrew/bin` 등)를 붙인다. `JADECODE_NO_EMBED=1`이면 띄우지 않는다.
 - `jadecode-client --dump`는 창 없이 스냅숏을 JSON으로 낸다(CI·헤드리스 시험용).
 - **이 컨테이너에서는 창이 검게 나온다**: Vulkan 드라이버가 없어(`/dev/dri` 없음) 렌더 결과가 화면에 오지 않는다. lavapipe(소프트웨어 Vulkan)+Xvfb에서도 창은 뜨지만 픽셀은 검다. 실제 픽셀 확인은 Mac(또는 GPU 있는 리눅스)에서 해야 한다.
 - GPUI 0.2.2가 끌어오는 `zed-async-tar`가 `xattr 0.2`를 고정하는데 그 판이 최신 libc(aarch64)에서 `libc::ENOATTR`로 깨진다 → `vendor/xattr`에 상수만 고친 사본을 두고 `[patch.crates-io]`로 쓴다.
@@ -273,6 +273,36 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 - 프로젝트 이름은 slug 규칙을 따른다: 영문·숫자로 시작하고 영문·숫자·`_`·`-`만, 128자 이내(`jc_core::names::check_project`). 이름이 주제·환경 변수·프롬프트로 흘러가므로 경로 칸보다 좁다. `project.add`는 이름을 `slugify`(영문·숫자는 소문자, 나머지는 `-`)한 뒤 맞지 않으면 거절하고, `project`를 받는 다른 메서드(`cards.list`, `card.add`, `intake.*`, `connectors.save`)는 바꾸지 않고 `-32602`로 거절한다.
 
 한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `review` 조건은 보고의 `actor`로 리뷰 봇을 찾는다. 에이전트 연결이 넣는 `actor`는 부른 인스턴스로 강제하므로(위) 워커가 리뷰 봇인 척할 수 없다. 다만 에이전트도 `instance.start`로 리뷰 봇을 띄우고 `instance.send`로 말을 걸 수 있으므로, 리뷰가 독립적인지는 리뷰 봇이 워커의 지시를 따르지 않는 데 달려 있다. `report` 조건은 누가 보고했는지 보지 않으므로 카드의 어느 에이전트든 채울 수 있다. 서버가 꺼져 있을 때 CLI의 `card next`는 지금 단계에 종료 조건이 있으면(또는 `stages.toml`을 읽지 못하면) 옮기지 않는다. 조건을 확인할 서버가 없기 때문이다. claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
+
+## 상주 실행(서비스)
+
+기준 C3. 앱이 띄우는 로컬 백엔드는 앱을 닫으면 함께 끝나므로, 워커를 밤새 돌리려면 서버를 따로 띄워야 했다. 이제 워크스페이스 서버를 로그인 서비스로 설치한다(`jc-server/src/service.rs`, CLI `jadecode service`, 앱 설정 → 일반 → 백엔드).
+
+| 운영체제 | 유닛 | 올리기 / 내리기 |
+|---|---|---|
+| macOS | `~/Library/LaunchAgents/dev.jadewisemann.<id>.plist`(LaunchAgent: `RunAtLoad`, `KeepAlive`의 `PathState`로 `<ws>/jadecode.toml`이 있는 동안만, `ThrottleInterval` 10, `ExitTimeOut` 30) | `launchctl enable` + `bootstrap gui/<uid> <plist>` / (올라가 있으면) `bootout gui/<uid>/<label>` |
+| 리눅스 | `~/.config/systemd/user/<id>.service`(`XDG_CONFIG_HOME` 따름. `ConditionPathExists=<ws>/jadecode.toml`, `Restart=on-failure`, `RestartSec=10`, `KillMode=mixed`, `TimeoutStopSec=30`, `SuccessExitStatus=130 143`, `WantedBy=default.target`) | `daemon-reload` + `enable --now` / `disable --now` + 파일 삭제 + `daemon-reload` |
+
+- **이름**: `<id>` = `jadecode-<폴더 이름 소문자 16자>-<정규화한 루트 경로 sha256 앞 12자>`(`service::service_id`). 같은 폴더는 늘 같은 서비스, 이름만 같은 다른 폴더는 다른 서비스다.
+- **명령**: 지금 `jadecode`의 절대 경로로 `server --root <ws>`. 작업 폴더는 루트, 출력(표준 출력·오류)은 `<ws>/.jadecode/logs/server.log`. 환경은 `JADECODE_SERVICE=<id>`와 설치할 때의 `PATH`·`LANG`뿐이다(API 키 등은 넣지 않는다. 유닛 파일은 평문이다). 서버는 `JADECODE_SERVICE`를 읽고 바로 환경에서 지운다(`service::take_service_env`): 자식(에이전트, 단계 명령, git)이 물려받아 제가 띄운 서버를 서비스라고 적지 않게.
+- **워크스페이스를 지우면**: 유닛은 `jadecode.toml`이 있는 동안만 서버를 (다시) 띄운다. 지우거나 옮긴 뒤 `open_root` 실패를 10초마다 되풀이하지 않는다. 남은 유닛은 `service uninstall --root <옛 경로>`(폴더가 없으면 부모만 정규화해 같은 이름을 낸다, `service::canonical_root`)나 `service list`(유닛 폴더의 `jadecode-*`를 읽어 `WorkingDirectory`와 워크스페이스가 남았는지 보인다) → `service uninstall --id <id>`로 치운다. 워크스페이스를 요구하는 것은 `install`뿐이다.
+- **로그 돌리기**: 서비스로 뜬 서버는 시작할 때 로그가 8MiB(`LOG_MAX_BYTES`)를 넘으면 `server.log.1`로 복사하고 비운다. 서비스 관리자가 연 서술자는 `O_APPEND`라 비운 파일 앞에서부터 이어 쓴다. 오래 도는 서버는 다시 뜰 때까지 돌리지 않는다.
+- **글은 순수 함수**: `Spec::unit_text`(`plist_text`·`systemd_text`)가 값만으로 글을 만든다. XML은 `&<>"'`를, systemd는 따옴표 인자 안의 `\`·`"`·`%`·`$`를 옮겨 적는다. 따옴표 없이 쓰는 경로(`WorkingDirectory=` 등)에 줄바꿈이 들어가면 지시어를 끼워 넣을 수 있으므로, 루트·실행 파일·환경에 제어 문자가 있으면 설치를 거절한다(`service::check`). 골든 시험은 `crates/jc-server/tests/golden/service.{plist,unit}`.
+- **부르기는 주입**: `launchctl`·`systemctl`은 `service::Runner`로만 부른다. `SystemRunner`가 실제로 부르고, `DryRun`은 명령을 모아 두고(답은 시험이 정한다) 성공으로 답한다. `JADECODE_SERVICE_DRYRUN=1`이면 CLI와 앱이 `DryRun`을 써서 `dry-run: <명령>`만 찍는다. `JADECODE_SERVICE_PLATFORM=launchd|systemd`로 플랫폼을 정할 수 있다(리눅스에서 plist 길을 시험할 때). 시험은 실제 서비스 관리자를 부르지 않는다.
+- **다시 설치**: 유닛 글이 같고 이미 올라가 있으면 아무것도 하지 않는다. 글이 바뀌었으면 새 글을 쓰고 launchd는 `bootout` 뒤 `bootstrap`(막 내린 서비스는 잠시 다시 못 올리므로 400ms 간격으로 5번 더 해 본다), systemd는 `restart`. 없는 폴더(`LaunchAgents`, `systemd/user`, 로그 폴더)는 만든다. 루트에 `jadecode.toml`이 없거나 실행 파일이 절대 경로로 없으면 아무것도 쓰지 않고 거절한다.
+- **내리기**: launchd는 올라가 있을 때만 `bootout`하고, systemd는 `disable --now`. 이 부르기가 실패하면(사용자 버스가 없음 등) 유닛 파일을 남기고 오류를 낸다(서버가 계속 도는데 지웠다고 하지 않게). 유닛 파일이 없으면 오류가 아니다.
+- **상태**: `launchctl print gui/<uid>/<label>`의 `state`·`pid`, `systemctl --user show -p UnitFileState -p ActiveState -p MainPID`. `Status::starting`은 곧 다시 띄울 서비스다(launchd: 올라가 있는데 안 돎, systemd: `activating`). `jadecode service status`는 여기에 `server.json`과 실제 연결로 지금 답하는 서버(이 서비스, 다른 서비스, 직접 띄운 서버 또는 앱의 로컬 백엔드)를 덧붙인다. `service logs [-n N]`은 로그 끝 N줄(기본 50, 끝 256KB만 읽는다).
+- **정상 종료**: 서버는 SIGTERM을 받으면(`serve_until`의 `shutdown_signal`) 인스턴스를 프로세스 그룹째 멈추고, 쓰기 스레드가 남은 줄을 확정·색인을 clean으로 닫고, 자기 `server.json`·소켓을 지운 뒤 143으로 끝난다. 유닛은 그 시간을 30초까지 주고 그 뒤에야 SIGKILL을 보낸다. systemd는 `KillMode=mixed`라 SIGTERM은 서버에만 가고 에이전트는 서버가 거둔다.
+- **두 번째 서버**: 쓰기 잠금(`.jadecode/writer.lock`)을 못 잡으면 `Store::open`이 `jc_core::store::WriterLocked`로 실패한다. 이것은 소켓을 열기 전이라 먼저 돌던 서버의 소켓·`server.json`은 그대로다. `jadecode server`는 이 오류를 가려 "이미 서버가 돈다(서비스 이름·pid·주소)"를 찍고 75(EX_TEMPFAIL)로 끝난다. 서비스 관리자는 10초 뒤 다시 띄우므로 직접 띄운 서버나 앱의 로컬 백엔드가 끝나면 서비스가 이어받는다.
+- **서비스 표시**: 서버는 `ServerConfig::service`(CLI는 `JADECODE_SERVICE`에서 읽는다)를 `server.json`의 `service`에 남긴다. 일지·RPC는 바뀌지 않는다.
+- **앱**(`jc-client::local`): 떠 있는 서버가 있으면 늘 붙고(`local::pick`), `server.json`에 `service`가 있으면 `BackendKind::Service`, 없으면 `External`이다. 붙은 서버는 앱을 닫아도 멈추지 않는다(정상 종료·인스턴스 멈춤은 이 프로세스의 로컬 백엔드만). 사이드바 아래 연결 표시가 `서비스`·`서버`·`로컬 백엔드`를 보인다. 설정 → 일반 → 백엔드는 지금 붙은 백엔드, 서비스 상태(설치·도는 중·pid), 유닛·로그 경로와 "서비스로 설치"/"서비스 제거" 단추를 보인다. 단추는 CLI와 같은 `jc_server::service`를 부르고(셸 명령을 만들지 않는다), 유닛이 돌릴 실행 파일은 앱과 함께 깔린 `jadecode`(`JADECODE_BIN` → 앱 옆 → PATH)다.
+  - 로컬 백엔드로 돌던 앱에서 설치하면: 끊겼을 때 로컬 백엔드를 다시 띄우지 않게 막고(`Backend::embed`), 로컬 백엔드를 정상 종료해 쓰기 잠금을 넘긴 뒤 설치한다. 서비스는 같은 기본 소켓을 열므로 구독은 2초 주기 다시 붙기로 서비스에 붙는다. 설치가 실패하면 로컬 백엔드를 다시 띄울 수 있게 둔다. 돌던 워커는 멈춘다(화면에 미리 적는다).
+  - 서비스에 붙은 앱에서 제거하면: 서비스가 멈춘 뒤 다시 붙을 때 로컬 백엔드를 띄운다.
+  - 앱을 열 때 서버가 안 붙는데 이 워크스페이스의 서비스가 돌거나 곧 다시 뜨면(`Status::up_or_coming`, 유닛 파일이 없으면 서비스 관리자를 부르지 않는다) 로컬 백엔드를 띄우지 않고 최대 15초 기다려 붙는다(`Pick::Wait`). 재시작 간격에 앱을 열어 잠금을 잡고, 서비스가 앱을 닫을 때까지 75로 물러나는 일을 막는다.
+  - 서비스·직접 띄운 서버에 붙어 있다가 끊기면 2초마다 다시 붙어 보고, 3번(`TAKEOVER_MISSES`) 못 붙었는데 서비스가 돌지도 곧 뜨지도 않고 소켓도 답하지 않으면 로컬 백엔드로 이어 간다(`local::take_over`, `Backend::revive(misses)`). CLI로 서비스를 지웠거나 직접 띄운 서버가 끝난 경우다. 서비스가 잠시 재시작하는 동안에는 가로채지 않는다.
+- **시험**: 단위(유닛 골든, 이스케이프, 제어 문자 거절, 상태 출력 읽기·재시작 간격, 다시 설치·바뀐 유닛·`bootstrap` 다시 해 보기·거절, 관리자 실패 때 유닛을 남김, 지운 워크스페이스의 유닛 찾기·내리기, `WorkingDirectory` 읽기, 환경 지우기, 로그 돌리기, `DryRun` 명령 목록), 서버(`tests/service.rs`: 두 번째 서버는 `WriterLocked`, 첫 서버는 그대로 답함, `server.json`의 `service`), CLI(`jadecode-cli/tests/service.rs`: 임시 HOME과 dry-run으로 설치·상태·다시 설치·제거, 워크스페이스가 아니면 거절, 워크스페이스를 지운 뒤 `list`·`status`·`uninstall --root`·`uninstall --id`, 로그 끝, 실제 `jadecode server --root`가 큰 로그를 돌리고 두 번째 서버를 75로 물리며 SIGTERM에 143으로 끝남), 앱(`local::pick`·`take_over` 표, `jc-client/tests/service_backend.rs`: 가짜 서비스 관리자가 이 프로세스 안에 서비스 서버를 띄우는 동안 로컬 백엔드 → 서비스 → 로컬 백엔드로 넘어감, CLI로 지운 서비스를 3번 뒤 이어받음, 재시작 간격의 서비스를 기다려 붙음).
+
+남은 것: 실제 launchd·systemd에서 돌려 본 적은 없다(이 컨테이너에는 사용자 systemd가 없고 Mac이 없다. `PathState`·`ConditionPathExists`가 재시작을 멈추는지도 실기에서 봐야 한다). 로그는 서비스가 뜰 때만 돌린다. linger는 켜 주지 않고 알리기만 한다. 앱 번들을 옮기거나 지우면 유닛이 옛 경로를 가리키므로 다시 설치해야 한다(`jadecode update`는 같은 경로에 갈아 끼우므로 괜찮다). 로컬 백엔드로 도는 앱이 있을 때 CLI로 서비스를 설치하면 서비스는 앱을 닫을 때까지 75로 물러난다(설치가 알린다. 앱의 설치 단추는 넘겨준다). 서비스에 붙은 앱은 서비스가 재시작하는 동안 "다시 연결하는 중…"으로 기다린다.
 
 ## 명세 대비 남은 것
 
