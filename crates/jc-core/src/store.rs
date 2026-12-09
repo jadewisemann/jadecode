@@ -446,16 +446,21 @@ impl Store {
         !self.dirty.is_empty() || !self.pending_rows.is_empty()
     }
 
+    /// 실패하면 모인 줄을 그대로 남긴다(`has_pending`이 참으로 남아 호출자가 승인하지 않는다).
     fn sync_and_commit(&mut self) -> Result<()> {
         let paths: Vec<String> = std::mem::take(&mut self.dirty);
         for j in &paths {
-            self.file(j)?.sync_data()?;
+            if let Err(e) = self.file(j).and_then(|f| Ok(f.sync_data()?)) {
+                self.dirty = paths;
+                return Err(e);
+            }
         }
         let rows = std::mem::take(&mut self.pending_rows);
-        self.pending_group = 0;
-        if !rows.is_empty() {
-            self.commit_rows(&rows)?;
+        if let Err(e) = self.commit_rows(&rows) {
+            self.pending_rows = rows;
+            return Err(e);
         }
+        self.pending_group = 0;
         Ok(())
     }
 
@@ -910,13 +915,20 @@ pub fn write_cas(path: &Path, based: &str, data: &[u8]) -> Result<bool> {
         let _ = fs::remove_file(&tmp);
         return Ok(false);
     }
+    // 바꾼 이름(디렉터리 항목)까지 내려야 전원이 나가도 새 내용이 남는다.
+    let sync_dir = || match path.parent() {
+        Some(d) => fsync_dir(d),
+        None => Ok(()),
+    };
     if !exchange(&tmp, path)? {
         fs::rename(&tmp, path)?;
+        sync_dir()?;
         return Ok(true);
     }
     let displaced = fs::read(&tmp)?;
     if sha(&displaced) == based {
         let _ = fs::remove_file(&tmp);
+        sync_dir()?;
         return Ok(true);
     }
     // 확인과 맞바꾸기 사이에 누가 썼다 → 그 내용을 되돌려 놓고 실패로 알린다.

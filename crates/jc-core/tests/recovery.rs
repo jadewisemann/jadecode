@@ -288,3 +288,26 @@ fn edit_front_sees_current_file() {
     .unwrap();
     assert_eq!(cs.front.stage, "implement");
 }
+
+#[test]
+fn batch_group_failed_flush_keeps_rows_pending_and_stops() {
+    let (mut ws, d) = workspace();
+    add_cards(&mut ws, 1);
+    let mut s = ws.store_with(Fsync::BatchGroup).unwrap();
+    let last = s.last_seq();
+    // 색인 커밋이 UNIQUE 위반으로 실패하게 한다.
+    s.conn
+        .execute(
+            "INSERT INTO events(seq,ts,topic,kind,journal,line) VALUES(?1,0,'x','x','x','x')",
+            [(last + 1) as i64],
+        )
+        .unwrap();
+    s.append(vec![global("a")]).unwrap();
+    assert!(s.flush_sync().is_err());
+    // 확정 못 한 줄은 남아 있어 쓰기 스레드가 승인하지 않는다. 이후 쓰기도 멈춘다.
+    assert!(s.has_pending());
+    assert!(s.flush_sync().is_err());
+    assert!(s.append(vec![global("b")]).is_err());
+    drop(s);
+    let _ = d;
+}
