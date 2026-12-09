@@ -318,3 +318,17 @@ fn stale_card_row_is_detected_while_its_topic_gets_events() {
     assert_eq!(r.card_projection_mismatch, 1, "{r:?}");
     assert_eq!(r.cards_in_flight, 0, "{r:?}");
 }
+
+#[test]
+fn unreadable_card_while_a_writer_runs_is_a_mismatch_not_an_error() {
+    // 다시 보는 동안 끝내 못 읽는 카드 하나 때문에 검사 전체가 실패하지 않는다.
+    let (_ws, tmp, cards) = workspace_with_cards(2);
+    let d = tmp.to_path_buf();
+    let _lock = acquire_writer_lock(&d).unwrap();
+    std::fs::write(d.join(&cards[0].rel).join("task.md"), [0xff, 0xfe, 0xfd]).unwrap();
+    let r = full_check(&d).unwrap();
+    assert!(r.writer_live, "{r:?}");
+    assert!(!r.ok, "{r:?}");
+    assert_eq!(r.card_projection_mismatch, 1, "{r:?}");
+    assert_eq!(r.cards_in_flight, 0, "{r:?}");
+}

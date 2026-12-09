@@ -1162,24 +1162,20 @@ pub fn full_check(root: &Path) -> Result<CheckReport> {
     // 카드 주제에 사건이 늘어나는 것만으로는 쓰는 중으로 보지 않는다(낡은 카드 줄을 숨긴다).
     live = live || writer_lock_held(root);
     let waits: &[u64] = if live { &[20, 50, 100, 200, 400] } else { &[] };
-    for (i, ms) in waits.iter().enumerate() {
+    for ms in waits {
         if card_suspects.is_empty() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(*ms));
-        let last = i + 1 == waits.len();
         let mut still = vec![];
         for (c, prev, _) in card_suspects {
-            let l = match look_card(&conn, root, &c) {
-                Ok(l) => Some(l),
-                // 마지막 판에서도 못 읽으면 예전처럼 오류로 돌려준다.
-                Err(e) if last => return Err(e),
-                Err(_) => None,
-            };
+            // 못 읽은 카드도 검사 전체를 멈추지 않는다. 계속 못 읽으면 어긋남,
+            // 읽히다가 못 읽게 됐으면(또는 그 반대) 바뀌는 중으로 센다.
+            let l = look_card(&conn, root, &c).ok();
             if l.as_ref().is_some_and(|l| l.ok) {
                 continue;
             }
-            let moved = l.is_none() || prev != l;
+            let moved = prev != l;
             still.push((c, l, moved));
         }
         card_suspects = still;
