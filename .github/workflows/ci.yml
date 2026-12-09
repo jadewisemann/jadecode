@@ -67,7 +67,8 @@ jobs:
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: measure
         run: |
-          cargo llvm-cov --locked --workspace --summary-only --json --output-path target/cov.json
+          # 서버·MCP·가짜 에이전트 자식 프로세스까지 세려면 계측 환경에서 바이너리를 먼저 빌드해야 한다.
+          tools/coverage.sh target/cov.json
           PCT=$(python3 -c 'import json; print(round(json.load(open("target/cov.json"))["data"][0]["totals"]["lines"]["percent"],2))')
           BASE=$(cat docs/coverage-baseline.txt)
           echo "줄 커버리지 ${PCT}% (기준선 ${BASE}%)" | tee -a "$GITHUB_STEP_SUMMARY"

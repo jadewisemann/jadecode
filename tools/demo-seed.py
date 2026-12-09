@@ -109,6 +109,8 @@ if first:
         ("instance.file_written", {"path": "src/login.test.ts", **me}),
         ("instance.turn_end", {"turn": 1, "usage": {"input": 18234, "output": 1410, "cost_usd": 0.071}, **me}),
         ("permission.requested", {"tool": "Bash", "input": {"command": "npm test -- login"}, **me}),
+        # 첫 요청은 사람이 허용한 것으로 닫는다. 같은 요청이 인박스에 두 번 남지 않게 한다.
+        ("permission.resolved", {"decision": "allow", "source": "human", "message": ""}),
         ("instance.started", {"agent": "claude", **rv}),
         ("instance.output", {"text": "리뷰어입니다. 변경 내용을 봤습니다. `reportValidity()`는 오류 말풍선을 띄우니, 사용자가 이미 고친 입력에도 말풍선이 한 번 더 뜰 수 있습니다. 첫 제출에서만 부르는 편이 안전합니다.", **rv}),
         ("instance.tool_use", {"tool": "Read", "input": {"file_path": "src/login.ts"}, **rv}),
@@ -117,7 +119,10 @@ if first:
         ("permission.requested", {"tool": "Bash", "input": {"command": "npm test -- login"}, **me}),
         ("msg.ask", {"text": "Safari 15도 지원 대상인가요? 지원한다면 폴리필을 넣어야 합니다.", **me}),
     ]:
-        rpc("events.append", {"topic": topic, "kind": kind, "body": body})
+        if kind == "permission.resolved":
+            body = {**body, "request_seq": last_seq}
+        r = rpc("events.append", {"topic": topic, "kind": kind, "body": body})
+        last_seq = r.get("seq", 0) if isinstance(r, dict) else 0
 
 if first:
     for kind, body in [
