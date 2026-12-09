@@ -155,10 +155,43 @@ args = { message_id = "{id}", text = "{text}" }
 
 RPC: `intake.add|list|get|triage|close|reply|sync_github`, `connectors.list|presets|save|remove|sync|test`.
 
+## 단계 종료 조건과 사람만 하는 일
+
+카드를 다음 단계로 옮기기 전에 서버가 지금 단계의 종료 조건을 확인한다(기준 C1). 조건은 사람만 고치는 `policy/stages.toml`에 둔다. 프로젝트 폴더(`work/`)에 두면 봇이 파일을 고쳐 관문을 풀 수 있기 때문이다. `jadecode init`은 모두 주석인 예시를 쓴다. 기본으로는 관문이 없고, 조건이 없으면 `card.advance`는 예전과 똑같이 움직인다(`jc-server/src/stages.rs`).
+
+```toml
+[stage.verify]                     # 모든 프로젝트
+exit = [ { command = "cargo test", timeout_sec = 600 } ]
+[stage.pr]
+exit = [ { human = true } ]
+[project.api.stage.implement]      # 프로젝트 api에서는 stage.implement 대신 이것
+exit = [ { report = "done" }, { review = "reviewer" } ]
+```
+
+- `command` — 카드 작업 폴더(첫 레포 워크트리, 없으면 카드 폴더)에서 `sh -c`로 돌린다. 종료 코드 0이면 통과. 시간 상한 기본 600초, 넘기면 프로세스 그룹째 죽인다. 출력 끝 2KB를 남긴다.
+- `report` — 카드가 지금 단계에 들어온 뒤(마지막 `card.stage_changed`, 없으면 `card.created`) 그 상태의 보고가 있으면 통과.
+- `review = "<봇>"` — 같은 기간에 그 봇으로 띄운 인스턴스(`instance.started`의 `bot`)가 `msg.report_done`을 남겼으면 통과.
+- `human = true` — 같은 기간에 그 단계의 `card.approved`가 있으면 통과. `card.approved`는 사람만 부를 수 있는 `card.approve`로만 생긴다.
+
+`card.advance`는 앞으로 옮길 때만 확인한다. 하나라도 못 채우면 옮기지 않고 `card.exit_checked {stage, ok:false, results}`를 남긴 뒤 이유 `exit_unmet`으로 거절한다. 메시지에 못 채운 조건이 적히고, 오류 `data.results`에 조건별 결과가 있다. 통과하면 `card.exit_checked(ok:true)`를 남기고 확인한 단계에서만 옮긴다(그새 다른 이동이 있었으면 `stale`). 조건이 있는 단계를 `to`로 건너뛰는 이동은 거절하고, 뒤로 옮기는 것은 막지 않는다. `stages.toml`이 깨져 있으면 관문을 여는 대신 `exit_config`로 거절한다. `card.exit_status`는 명령을 돌리지 않고 조건 목록과 지금 상태를 돌려준다(명령은 이 단계의 마지막 `card.exit_checked` 결과, 없으면 "not run"). CLI는 `jadecode card approve <card> [note]`, `jadecode card gates <card>`.
+
+`card.approved`는 오케스트레이터를 깨운다(사람이 승인했으니 카드를 옮기면 된다). `card.exit_checked`는 깨우지 않는다. 거절은 `card.advance`를 부른 쪽이 응답으로 바로 받고, 오케스트레이터 자신의 거절로 다시 깨우면 같은 이동을 되풀이하는 고리가 생긴다.
+
+### 사람만 하는 일
+
+`permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`는 사람만 부를 수 있다(기준 C2, `jc-server/src/caller.rs`). 오케스트레이터 정책이 `Bash(jadecode:*)`를 허용하므로, 정책만으로는 오케스트레이터가 `jadecode permission allow <seq>`로 워커나 자기 권한 요청을 승인할 수 있었다. 그래서 서버가 연결 상대를 본다.
+
+- 유닉스 소켓 연결은 상대 pid를 읽는다. 서버 자신(앱이 서버를 품은 경우)이거나 서버 프로세스의 자손이 아니면 사람, 자손이면 에이전트다. 에이전트가 띄운 셸·`jadecode` CLI·`jadecode-mcp`는 모두 서버의 자손이다. 부모는 리눅스에서 `/proc/<pid>/stat`, 그 밖에서 `ps -o ppid=`로 거슬러 올라가고 64단까지 본다(넘으면 에이전트로 본다). pid를 모르면 사람으로 보고 한 번 기록한다.
+- TCP 연결은 토큰을 냈으므로 사람으로 본다.
+- 분류는 사람만 하는 메서드를 처음 부를 때 한 번 하고 연결 동안 기억한다. 에이전트면 이유 `human_only`로 거절하고 `global` 주제에 `security.refused {method, pid}`를 남긴다.
+- `card.approved`·`card.exit_checked`·`security.refused`는 서버만 쓴다. `events.append`·`card.append_event`로 넣으면 `reserved`로 거절한다.
+
+한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `report`·`review` 조건은 보고의 `actor`(인스턴스가 스스로 밝힌 값)를 믿는다. 서버가 강제하는 것은 `command`와 `human`이다. 서버가 꺼져 있을 때 CLI의 `card next`는 앞머리를 직접 고치므로 관문을 보지 않는다(그때는 에이전트도 돌지 않는다). claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
+
 ## 명세 대비 남은 것
 
-- **단계 종료 조건·경로 검사·사람 절차 강제** — 지금 `card.advance`는 경로만 따라간다. 종료 조건(명령 검사·봇 판정·사람 승인)과 `policy`의 사람 절차 검사는 다음 단계.
-- **종료 조건 기반 단계 이동** — `card_advance`는 지금 경로만 따라간다. 명령 검사·리뷰 봇 판정·사람 승인을 붙이는 것이 다음.
+- **사람 절차 검사** — `policy.toml`의 `human_procedures`(병합·배포 등)는 아직 봇 지침과 `propose`에 맡긴다. 단계 종료 조건과 사람만 하는 RPC는 들어갔다(아래 절).
+- **카드 화면의 조건 목록** — `card.exit_status`는 있다. 클라이언트에 그리는 것과 승인 단추가 남았다.
 - **봇 버전 관리(git 커밋)·자기개선(RSI)** — 사용자가 범위에서 뺐다. 봇은 폴더 + 기억(`memory/`)까지만.
 - **클라이언트 다음 단계** — 내장 터미널 패널(PTY). (커밋·PR은 워커에게 맡기는 버튼, 여러 줄 입력, 칸반 끌어 놓기, 데스크톱 알림은 들어갔다.)
 - **GPU 프레임 병목** — 이 환경에서 못 잰다(`docs/performance.md` 참고). Mac에서 Metal System Trace로
