@@ -44,10 +44,11 @@
 | S5 구독(seq, 마디 단위 일치) | `topic::topic_matches`, `subscription` | 구독자별 버퍼 없음 |
 | A2 드라이버 계약 | `jc-driver/src/proc.rs`, `spec.rs` | 격리 플래그·화이트리스트 환경·세션 id 규칙·interrupt·종료 |
 | S2 권한 무인 실행 | `crates/jc-server/src/instances.rs`, `permission.request` | 25분 상한, 장애 시 도구 오류, MCP 미연결이면 재시작 |
-| S3 메시지·깨우기 | `jc-mcp/src/tools.rs`, `Manager::wake_loop` | 다이제스트 0.3초 모으기, ack, 자동 보고는 깨우지 않음 |
+| S3 메시지·깨우기 | `jc-mcp/src/tools.rs` → `msg.post`, `Manager::wake_loop` | head 알림 뒤 15ms 모아 다이제스트, ack, 자동 보고는 깨우지 않음 |
 | C1 봇 = 폴더 | `jc-core/src/scaffold.rs`, `jc-driver/src/spec.rs` | 봇 4개 기본, 정책은 `policy/`(봇 밖) |
 | 다중 에이전트(R2) | `jc-driver/src/agent.rs`, `acp.rs`, `pi.rs` | claude·opencode·omp·pi. ACP 2개, pi 확장 |
 | ④ D1 Mac GPUI | `jc-client/src/{board,format,ui}.rs` | 명세 첫 화면 5가지 |
+| 프로토콜 한 곳 | `jc-core/src/proto`, `jc-rpc` | 종류·본문·메서드·인자·오류 표 하나, 클라이언트 하나([아래](#프로토콜-한-곳)) |
 
 ### 스파이크가 정한 규칙 중 코드가 지키는 것
 
@@ -71,8 +72,8 @@
 
 - ACP는 에이전트가 파일을 직접 만지지 않는다. `fs/read_text_file`·`fs/write_text_file`을 클라이언트가 처리하므로 **카드 폴더·워크트리 밖 쓰기는 서버가 거부**한다(`acp::in_scope`).
 - ACP 권한은 `session/request_permission`으로 온다. 사람/정책 답을 `optionId`(allow_once/reject_once)로 돌려준다.
-- pi에는 MCP가 없다("does not include built-in MCP"). 그래서 `pi.registerTool()` 확장 파일을 생성해 `jadecode_report`/`ask`/`propose`/`read_card`를 주입하고, 도구 구현은 `jadecode rpc` CLI를 부른다(절대 경로 + `--socket`).
-- 인증 환경변수(`ANTHROPIC_API_KEY`·`OPENAI_API_KEY`·`DEEPSEEK_API_KEY` 등)만 자식에 넘긴다. `CLAUDECODE*`는 계속 차단한다.
+- pi에는 MCP가 없다("does not include built-in MCP"). 그래서 `pi.registerTool()` 확장 파일을 생성해 `jadecode_report`/`ask`/`propose`/`read_card`를 주입하고, 도구 구현은 `jadecode rpc` CLI를 부른다(절대 경로 + `--socket`). `report`·`ask`·`propose`는 `msg.post`로 말의 내용만 보낸다(말한 쪽·주제·카드 상태는 서버가 정한다). 메서드 이름은 `jc_core::proto`에서 만들어 확장 파일에 넣는다.
+- 인증 환경변수(`ANTHROPIC_API_KEY`·`OPENAI_API_KEY`·`DEEPSEEK_API_KEY` 등)만 자식에 넘긴다. `CLAUDECODE*`는 계속 차단한다. 네 백엔드 모두 `jc_driver::sys::isolated_command`로 빈 환경(`sys::child_env`: 화이트리스트 + 인증 변수)에서 자기 프로세스 그룹으로 띄운다. 도구 환경은 아래 [자식 환경](#자식-환경)에 있다.
 - 봇의 `agent` 칸이 백엔드를 고른다. `instance.start --agent`로 덮어쓸 수 있다. `jadecode agents`가 설치·버전·MCP 지원을 보여 준다.
 
 ## 클라이언트 (GPUI)
@@ -107,8 +108,8 @@
   스냅숏의 `recent`(최근 이벤트 1,000건)와 `events.tail`로 받은 주제별 이력을 합쳐 스레드를 그린다.
 - **연결**: 구독이 끊기면 2초마다 다시 붙는다. 사이드바 아래 점이 빨갛게 바뀐다. 쓰기 스레드도 끊기면 다시 연다.
 - **서버 변경**: `instance.send`가 사람 말을 `msg.human` 이벤트로 남긴다(대화 앞뒤가 이력에 이어진다).
-  봇이 보낸 말(`from`)은 남기지 않고 받는 쪽 주제를 돌려준다. MCP `send`·`reply`가 그 주제(카드 대화)에 `msg.instruction`·`msg.reply`를 한 번 남긴다.
-  `msg.post`의 `reply`·`instruction`은 서버가 전하고 받는 쪽 주제에 같은 종류를 남긴다.
+  봇이 보낸 말(`from`)은 남기지 않고 받는 쪽 주제를 돌려준다. 봇끼리의 말은 MCP `send`·`reply`가 `msg.post`(`instruction`·`reply`)로 보낸다.
+  서버가 받는 인스턴스에 전하고 받는 쪽 주제(카드 대화)에 `msg.instruction`·`msg.reply`를 한 번 남긴다.
 - 쓰기 동작은 별도 스레드·별도 연결로 실행한다(GPUI 실행기와 tokio를 섞지 않는다). 결과는 80ms 주기로 화면에 반영한다.
 - **로컬 백엔드**(`jc-client::local`): 서버에 못 붙으면 앱 프로세스 안의 백그라운드 스레드에서 `jc_server::serve`를 돌리고 그 소켓에 붙는다. 워크스페이스가 없으면 `~/jc/work`를 만든다. macOS 앱은 PATH가 짧아 로그인 셸 PATH와 흔한 설치 위치(`/opt/homebrew/bin` 등)를 붙인다. `JADECODE_NO_EMBED=1`이면 띄우지 않는다.
 - `jadecode-client --dump`는 창 없이 스냅숏을 JSON으로 낸다(CI·헤드리스 시험용).
@@ -126,7 +127,7 @@
 
 ### 커넥터 (MCP)
 
-출처마다 MCP 서버(stdio)를 하나씩 띄워 가져오기 도구를 부르고, 결과를 필드 경로로 수집 항목에 대응시킨다(`jc-server/src/connectors.rs`). 설정은 `.jadecode/connectors.toml`(권한 0600)에만 있고, RPC 응답에서는 비밀 값이 가려진다. 서버는 10초마다 확인해 연결마다 `interval_sec`(최소 15초) 간격으로 동기화한다(`JADECODE_NO_CONNECTORS=1`이면 끈다). 답장은 사람이 앱에서 승인해 보낼 때만 `reply` 도구로 나간다.
+출처마다 MCP 서버(stdio)를 하나씩 띄워 가져오기 도구를 부르고, 결과를 필드 경로로 수집 항목에 대응시킨다(`jc-server/src/connectors.rs`). 설정은 `.jadecode/connectors.toml`(권한 0600)에만 있고, RPC 응답에서는 비밀 값이 가려진다. 서버는 10초마다 확인해 연결마다 `interval_sec`(최소 15초) 간격으로 동기화한다(`JADECODE_NO_CONNECTORS=1`이면 끈다). 답장은 사람이 앱에서 승인해 보낼 때만 `reply` 도구로 나간다. 커넥터 MCP 서버는 도구 환경과 그 커넥터의 `[connector.env]`만 받고 자기 프로세스 그룹에서 돈다(서버의 API 키는 없다, [자식 환경](#자식-환경)).
 
 첫 프리셋은 Slack(`@modelcontextprotocol/server-slack`, Node.js 필요)이다. 다른 출처는 `custom`으로 직접 적는다.
 
@@ -157,6 +158,74 @@ args = { message_id = "{id}", text = "{text}" }
 
 RPC: `intake.add|list|get|triage|close|reply|sync_github`, `connectors.list|presets|save|remove|sync|test`.
 
+## 프로토콜 한 곳
+
+이벤트 종류와 본문, RPC 메서드와 인자·결과·오류를 `crates/jc-core/src/proto`에 하나만 둔다. 서버·CLI·MCP·pi 확장·앱·e2e가 모두 이 정의를 쓰고, 선 이름과 기존 종류의 일지 바이트는 예전 그대로다.
+
+| 파일 | 내용 |
+|---|---|
+| `proto/kind.rs` | 종류 표(`kind::ALL`): 이름, 쓰는 쪽 등급(`writer`), 깨우기(`wakes`), 대화 미리보기·스레드·묶음·이름표. 등록하지 않는 시험용 종류는 `TEST_ONLY`, 기본 종류는 `DEFAULT_APPEND`(`msg`) |
+| `proto/body/` | 종류별 본문 형(`EventBody`). 서버가 쓰는 본문은 이 형으로 만든다. `events.append`·`card.append_event`로 들어온 본문이 형과 어긋나면 막지 않고 `server.stats`의 `malformed_bodies`로 센다 |
+| `proto/method.rs` | 메서드 표: 이름·인자 형·결과 형·사람만·기다림(`Wait`). `Method::ALL`이 `server.info` 순서이고, 서버 분배는 `for_each_method!`로 이 표를 펼친다 |
+| `proto/params.rs` | 메서드별 인자·결과 형과 인자 칸 설명(`server.info`의 `params`). 모르는 칸은 거절하지 않는다 |
+| `proto/error.rs` | 오류 코드(`-32700`·`-32600`·`-32602`·`4000` 등), 거절 이유(`data.reason`), `error_text` |
+| `proto/status.rs` | 카드 상태, 보고 상태, 인스턴스 상태, 역할 등 문자열 값 |
+
+`tests/proto_registry.rs`가 선 이름을, `tests/journal_compat.rs`가 일지 줄 바이트를 고정한다. 골든 시험은 `cargo test -p jc-core --features test-preserve-order`로 키 순서를 지키는 모드에서도 돈다(`tools/gate.sh`, CI).
+
+### 다시 흩어지지 않게 (린트)
+
+- `crates/jc-core/tests/proto_lint.rs`: `crates/*/src`에서 `jc-core/src/proto` 밖, `#[cfg(test)]` 앞에 등록된 종류나 메서드와 같은 따옴표 글이 있으면 실패한다. 새 종류·메서드는 표에 넣고 상수로 쓴다.
+- `crates/jc-e2e/tests/scenario_names.rs`: `scenarios/*.toml`의 종류(`kind`, `wait.kind`)와 메서드(`rpc`, `cli = ["rpc", "<m>"]`), MCP 도구 이름(`mcp`), `tools/*.sh`·`tools/*.py`의 `rpc <m>`과 `"kind": "<k>"`가 표(와 `TEST_ONLY`)에 있는지 본다.
+
+둘 다 `cargo test --workspace`에 든다.
+
+### RPC 클라이언트 하나 (`jc-rpc`)
+
+CLI·`jadecode-mcp`·앱·e2e 하니스·서버 통합 시험이 같은 클라이언트를 쓴다. 요청 id 맞추기, 호출 도중 온 알림 모으기, 한도, 오류 서식이 한 곳에 있다. 동기 코드는 `BlockingClient`(런타임은 처음 한 번 만들고 호출마다 연결을 연다), 비동기 코드는 `Client`를 쓴다.
+
+서버 찾기(`Endpoint::discover`)는 모든 클라이언트가 같다.
+
+1. `JADECODE_SOCKET`
+2. `.jadecode/server.json`: 서버가 연 `socket`, 없으면 TCP `endpoint.addr` + `endpoint.token`(`Authorization: Bearer`)
+3. `jc_core::workspace::default_socket`: `.jadecode/jadecode.sock`, 100자를 넘으면 사용자 전용 폴더의 해시한 짧은 경로
+
+예전에는 앱이 마지막에 `.jadecode/jadecode.sock`을 고정으로 써 긴 경로의 서버를 못 찾았고, CLI는 `server.json`과 `JADECODE_SOCKET`을 보지 않았고, e2e는 경로를 고정했다. 어느 클라이언트도 TCP + 토큰으로 붙지 못했다. 다른 점은 세 군데만 남는다.
+
+- CLI: `--socket <p>`가 먼저다. `server.json`의 TCP 주소는 `--tcp`를 줄 때만 쓴다(TCP 연결은 사람으로 보므로, [사람만 하는 일](#사람만-하는-일)).
+- `jadecode-mcp`·pi 확장: 서버가 띄울 때 넘긴 `--socket`을 쓴다.
+- e2e 하니스: 자기가 띄운 서버만 보도록 `JADECODE_SOCKET`을 보지 않는다(`server.json` → 기본 소켓).
+
+응답 대기 한도(`Timeout::for_method`). 붙기와 WebSocket 인사도 한도 안에 든다.
+
+- `JADECODE_RPC_TIMEOUT`(초)을 분명히 정하면 모든 메서드에 그 값을 쓴다. `0`은 끝없이. pi 확장은 호출마다 이 값을 넘겨 자기 한도(보통 30초, 권한 1560초)를 지킨다.
+- 정하지 않았거나 숫자가 아니면 메서드 표의 기다림을 따른다. 보통 30초. `permission.request`는 사람 답을 기다리므로 1560초(서버 처리 상한 25분 + 1분, CLI 무응답 중단 1800초보다 짧다). 바깥 서비스를 부르는 `intake.sync_github`·`connectors.sync`·`connectors.test`는 보통의 10배(300초). `card.advance`는 끝없이 기다린다(단계 명령은 서버가 `timeout_sec`로 끊는다. 부른 쪽이 먼저 끊으면 서버는 카드를 옮겼는데 부른 쪽은 실패로 안다).
+
+예전에는 CLI만 30초 한도가 있어 pi의 권한 요청이 30초 뒤 거절로 끝났고, MCP와 e2e는 멈춘 서버를 끝없이 기다렸다.
+
+### 에이전트의 말 (`msg.post`)
+
+MCP 도구 `report`·`ask`·`propose`·`error`·`escalate`·`ack`·`send`·`reply`와 pi 확장의 `jadecode_report`·`jadecode_ask`·`jadecode_propose`는 `msg.post {msg}`로 말의 내용만 보낸다(`msg.kind`로 갈린다). 서버가 연결의 프로세스에서 말한 인스턴스를 찾아(찾지 못하면 `instance` 거절)
+
+- `actor {role, instance, card}`를 붙이고(부르는 쪽이 적은 `actor`는 무시한다),
+- 주제를 정하고(자기 카드 주제, 카드가 없으면 프로젝트 주제. `reply`·`instruction`은 받는 인스턴스에 먼저 전하고 받는 쪽 주제),
+- `report`면 카드 상태 칸을 바꾼다(`done` → `waiting_human`, `blocked` → `blocked`, `progress` → `working`).
+
+그래서 본문 모양을 아는 곳은 서버 하나다. 예전에는 MCP와 pi가 따로 본문을 만들고 상태 칸을 따로 바꿨다(pi는 TS 안에 상태 대응표가 있었다).
+
+### 자식 환경
+
+서버가 띄우는 자식은 모두 `jc_driver::sys::isolated_command`로 빈 환경에 고른 변수만 넣고 새 프로세스 그룹에서 띄운다(S1·S4). 끝낼 때는 그룹째 치워 자손이 남지 않는다.
+
+| 자식 | 환경 |
+|---|---|
+| 에이전트(claude·opencode·omp·pi) | `sys::child_env`: 화이트리스트(`HOME`·`PATH`·`LANG`·`USER`·`SHELL`·`TERM`·`TMPDIR`) + 인증 변수(`AUTH_ENV`) + 서버가 정한 값 |
+| 단계 명령(`policy/stages.toml`) | `sys::tool_env`: 화이트리스트 + 빌드 도구(`CARGO_HOME`·`GOPATH`·`JAVA_HOME`·`VIRTUAL_ENV`·`CC` 등) + 네트워크(`HTTP(S)_PROXY`·`NO_PROXY`·CA 파일) + `LC_*` + 그 단계의 `env` 목록 |
+| 커넥터 MCP 서버 | `sys::tool_env` + 그 커넥터의 `[connector.env]` |
+| `--version` 확인 | `sys::tool_env` |
+
+도구 환경에는 에이전트 API 키가 없다. 단계 명령에 키가 필요하면 `stages.toml`의 그 단계에 `env = ["이름"]`으로 적는다. 부모 Claude Code 세션 변수(`CLAUDECODE*`·`CLAUDE_CODE_*`, 인증 변수는 빼고)는 어디에도 넘기지 않고, `env`에 적으면 `exit_config`로 거절한다. 예전에는 단계 명령과 커넥터가 서버 환경을 통째로 물려받아 서버의 API 키와 세션 변수가 그대로 보였다.
+
 ## 단계 종료 조건과 사람만 하는 일
 
 카드를 다음 단계로 옮기기 전에 서버가 지금 단계의 종료 조건을 확인한다(기준 C1). 조건은 사람만 고치는 `policy/stages.toml`에 둔다. 프로젝트 폴더(`work/`)에 두면 봇이 파일을 고쳐 관문을 풀 수 있기 때문이다. `jadecode init`은 모두 주석인 예시를 쓴다. 기본으로는 관문이 없고, 조건이 없으면 `card.advance`는 예전과 똑같이 움직인다(`jc-server/src/stages.rs`).
@@ -164,13 +233,15 @@ RPC: `intake.add|list|get|triage|close|reply|sync_github`, `connectors.list|pres
 ```toml
 [stage.verify]                     # 모든 프로젝트
 exit = [ { command = "cargo test", timeout_sec = 600 } ]
+env = ["DATABASE_URL"]             # 명령에 더 넘길 서버 환경변수(선택)
 [stage.pr]
 exit = [ { human = true } ]
 [project.api.stage.implement]      # 프로젝트 api에서는 stage.implement 대신 이것
 exit = [ { report = "done" }, { review = "reviewer" } ]
 ```
 
-- `command` — 카드 작업 폴더(첫 레포 워크트리, 없으면 카드 폴더)에서 `sh -c`로 돌린다. 종료 코드 0이면 통과. 시간 상한 기본 600초, 넘기면 프로세스 그룹째 죽인다. 출력 끝 2KB를 남긴다.
+- `command` — 카드 작업 폴더(첫 레포 워크트리, 없으면 카드 폴더)에서 `sh -c`로 돌린다. 종료 코드 0이면 통과. 시간 상한 기본 600초, 넘기면 프로세스 그룹째 죽인다. 출력 끝 2KB를 남긴다. stdin은 비어 있고, 환경은 도구 환경과 그 단계의 `env` 목록뿐이다([자식 환경](#자식-환경)).
+- `env = ["이름", …]` — 단계 항목에 두는 선택 칸. 서버 환경에서 명령에 더 넘길 변수 이름이다(`DATABASE_URL`, 테스트용 토큰 등). 프로젝트 항목(`[project.<p>.stage.<s>]`)이 전역 항목을 대신하면 `env`도 그 항목의 것만 쓴다. 이름이 아닌 값(`A=B`, 빈 글, 배열이 아님)과 부모 Claude Code 세션 변수(`CLAUDECODE*`·`CLAUDE_CODE_*`, 인증 변수는 빼고)는 `exit_config`로 거절한다. 서버에 없는 변수는 그냥 빠진다.
 - `report` — 카드가 지금 단계에 들어온 뒤(마지막 `card.stage_changed`, 없으면 `card.created`) 그 상태의 보고가 있으면 통과.
 - `review = "<봇>"` — 같은 기간에 그 봇으로 띄운 인스턴스(`instance.started`의 `bot`)가 `msg.report_done`을 남겼으면 통과.
 - `human = true` — 같은 기간에 그 단계의 `card.approved`가 있으면 통과. `card.approved`는 사람만 부를 수 있는 `card.approve`로만 생긴다.
@@ -196,7 +267,7 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 - `msg.post`는 말한 인스턴스를 연결의 프로세스로 정한다. 상대 pid부터 부모를 거슬러 올라가(`Peer::ancestor_pids`) 살아 있는 인스턴스의 pid(`instances.list`의 `pid`)를 찾고, 서버가 `actor {role, instance, card}`와 주제를 붙인다. 찾지 못하면 `instance`로 거절한다.
 - 프로젝트 이름은 slug 규칙을 따른다: 영문·숫자로 시작하고 영문·숫자·`_`·`-`만, 128자 이내(`jc_core::names::check_project`). 이름이 주제·환경 변수·프롬프트로 흘러가므로 경로 칸보다 좁다. `project.add`는 이름을 `slugify`(영문·숫자는 소문자, 나머지는 `-`)한 뒤 맞지 않으면 거절하고, `project`를 받는 다른 메서드(`cards.list`, `card.add`, `intake.*`, `connectors.save`)는 바꾸지 않고 `-32602`로 거절한다.
 
-한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `report`·`review` 조건은 보고의 `actor`를 믿는다. `msg.post`로 들어온 보고는 서버가 `actor`를 붙이지만, `events.append`·`card.append_event`로 넣은 보고의 `actor`는 아직 인스턴스가 스스로 밝힌 값이다. 서버가 강제하는 것은 `command`와 `human`이다. 서버가 꺼져 있을 때 CLI의 `card next`는 지금 단계에 종료 조건이 있으면(또는 `stages.toml`을 읽지 못하면) 옮기지 않는다. 조건을 확인할 서버가 없기 때문이다. claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
+한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `report`·`review` 조건은 보고의 `actor`를 믿는다. MCP `report`와 pi `jadecode_report`는 `msg.post`로 보고하므로 서버가 `actor`를 붙이지만, 에이전트가 `events.append`·`card.append_event`로 직접 넣은 보고의 `actor`는 아직 인스턴스가 스스로 밝힌 값이다. 서버가 강제하는 것은 `command`와 `human`이다. 서버가 꺼져 있을 때 CLI의 `card next`는 지금 단계에 종료 조건이 있으면(또는 `stages.toml`을 읽지 못하면) 옮기지 않는다. 조건을 확인할 서버가 없기 때문이다. claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
 
 ## 명세 대비 남은 것
 
@@ -288,13 +359,13 @@ CI에서는 `CODESIGN_IDENTITY`·`NOTARY_PROFILE` 저장소 비밀로 같은 일
   통합 테스트 8개가 전부 실패했다(리눅스에서는 108자라 통과).
   → `jc_core::short_temp_root()`(`/tmp/jc<번호>`)로 테스트 경로를 짧게 하고,
   서버는 경로가 한도를 넘으면 **원인이 담긴 오류**로 끝나게 했으며(`"유닉스 소켓 경로가 너무 길다(N자 > 103자)"`),
-  CLI는 기본 소켓이 너무 길면 `/tmp/jc-<워크스페이스>.sock`으로 자동 물러난다.
-  클라이언트는 `.jadecode/server.json`의 `socket` 값을 먼저 본다(서버가 실제로 연 곳).
+  기본 소켓이 너무 길면 사용자 전용 폴더(보통 `/tmp/jc-<uid>`)의 `jc-<워크스페이스>-<해시>.sock`으로 자동 물러난다.
+  클라이언트는 모두 `JADECODE_SOCKET` 다음으로 `.jadecode/server.json`의 `socket` 값을 본다(서버가 실제로 연 곳, [서버 찾기](#rpc-클라이언트-하나-jc-rpc)).
 - 실측: 121자 경로에서 `jadecode server`가 `/tmp/jc-ws.sock`으로 뜨고 RPC가 동작한다.
 
 ## 이 컨테이너에서 발견한 것
 
 - `claude --session-id`는 진짜 UUID를 요구한다(ULID 문자열은 `Invalid session ID`). `jc_core::ulid::uuid4()`를 쓴다.
 - 워크스페이스에 쓰기 프로세스는 하나여야 한다. 서버가 도는 동안 CLI가 직접 쓰면 서로 다른 `next_seq`로 색인에 써서 `UNIQUE constraint failed: events.seq`가 난다 → `flock` 잠금 + 서버가 살아 있으면 CLI가 RPC로 우회.
-- MCP 도구 호출에서 런타임을 매번 새로 만들면 연결이 죽는다. 호출마다 연결을 새로 여는 단순 방식이 안전하다.
+- MCP 도구 호출에서 런타임을 매번 새로 만들면 연결이 죽는다. 호출마다 연결을 새로 여는 단순 방식이 안전하다. 지금은 `jc_rpc::BlockingClient`가 런타임을 한 번만 만들고 호출마다 연결을 연다.
 - 권한 대기를 관리자 루프 안에서 하면 깨우기·메시지가 멈춘다. 별도 태스크로 뺐다.
