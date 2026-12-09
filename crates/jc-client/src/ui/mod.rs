@@ -137,7 +137,11 @@ enum Modal {
 /// 백그라운드에서 실행할 쓰기·읽기 동작.
 #[derive(Debug, Clone)]
 enum Action {
-    Advance(String),
+    /// `from`은 누를 때 화면에 보인 단계(`expect_stage`로 보낸다).
+    Advance {
+        card: String,
+        from: String,
+    },
     SetStatus {
         card: String,
         status: String,
@@ -790,7 +794,7 @@ fn run_action(
         Outcome::Error(format!("{what}: {e:#}"))
     };
     match a {
-        Action::Advance(card) => match rt.block_on(b.advance(&card)) {
+        Action::Advance { card, from } => match rt.block_on(b.advance(&card, &from)) {
             Ok(stage) => Outcome::Info(format!("다음 단계로: {}", format::stage_label(&stage))),
             Err(e) => fail("단계 이동 실패", e),
         },

@@ -842,9 +842,13 @@ impl Workspace {
             ));
         }
         if card.status != CardStatus::Done.as_str() {
+            let from = card.stage.clone();
             acts = acts.child(btn_sm("advance", "다음 단계", Btn::Secondary).on_click(
                 cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                    this.send(Action::Advance(c1.clone()));
+                    this.send(Action::Advance {
+                        card: c1.clone(),
+                        from: from.clone(),
+                    });
                     cx.notify();
                 }),
             ));
