@@ -279,6 +279,14 @@ macro_rules! handler {
     ($a:tt, CardExitStatus) => { blocking!($a, CardExitStatus, server::card_exit_status) };
     ($a:tt, CardAppendEvent) => { run!($a, CardAppendEvent, server::card_append) };
     ($a:tt, CardAdd) => { run!($a, CardAdd, |cx: Cx, p| server::card_add(cx.sh, p)) };
+    // 인스턴스·권한
+    ($a:tt, InstancesList) => { run!($a, InstancesList, server::instances_list) };
+    ($a:tt, InstanceStart) => { run!($a, InstanceStart, server::instance_start) };
+    ($a:tt, InstanceSend) => { run!($a, InstanceSend, server::instance_send) };
+    ($a:tt, InstanceStop) => { run!($a, InstanceStop, server::instance_stop) };
+    ($a:tt, PermissionRequest) => { run!($a, PermissionRequest, server::permission_request) };
+    ($a:tt, PermissionResolve) => { run!($a, PermissionResolve, server::permission_resolve) };
+    ($a:tt, PermissionsPending) => { run!($a, PermissionsPending, server::permissions_pending) };
     // 옮기는 중: 예전 `server.rs`의 큰 `match`가 처리한다.
     (($cn:ident, $id:ident, $p:ident), $v:ident) => {
         server::legacy($cn, Method::$v, $id, $p).await

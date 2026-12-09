@@ -12,11 +12,12 @@ use jc_core::proto::body::{
 };
 use jc_core::proto::kind::{self as k, Writer};
 use jc_core::proto::params::{
-    from_params, CardAddParams, CardAddResult, CardAdvanceParams, CardAppendEventParams,
-    CardAppendEventResult, CardApproveParams, CardRefParams, CardSetStatusParams,
-    CardSetStatusResult, CardStageResult, CardsListParams, CardsListResult, EventsAppendParams,
-    EventsAppendResult, EventsHeadResult, EventsPage, EventsTailParams, NoParams,
-    PermissionResolveParams,
+    CardAddParams, CardAddResult, CardAdvanceParams, CardAppendEventParams, CardAppendEventResult,
+    CardApproveParams, CardRefParams, CardSetStatusParams, CardSetStatusResult, CardStageResult,
+    CardsListParams, CardsListResult, EventsAppendParams, EventsAppendResult, EventsHeadResult,
+    EventsPage, EventsTailParams, InstanceSendParams, InstanceSendResult, InstanceStartParams,
+    InstanceStopParams, InstanceStopResult, NoParams, PermissionRequestParams,
+    PermissionResolveParams, PermissionResolveResult,
 };
 use jc_core::proto::{CardStatus, Reason, Role, Source};
 use jc_core::store::{Fsync, Store};
@@ -1226,82 +1227,6 @@ pub(crate) async fn legacy(
                 let _ = out.send(resp).await;
             });
         }
-        Method::InstancesList => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let mut v = json!({"instances": sh2.instances.list().await});
-                v["head_seq"] = json!(*sh2.head.borrow());
-                let _ = out.send(rpc::ok(&id, v)).await;
-            });
-        }
-        Method::InstanceStart => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match instance_start(sh2, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::InstanceSend => {
-            let sh2 = sh.clone();
-            let peer = peer.clone();
-            spawn_req(permit, async move {
-                let resp = match instance_send(&sh2, &peer, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::InstanceStop => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let inst = match require_str(&params, "instance") {
-                    Ok(x) => x,
-                    Err(e) => {
-                        let _ = out.send(rpc::err(&id, e)).await;
-                        return;
-                    }
-                };
-                let resp = match sh2.instances.stop(&inst).await {
-                    Ok(()) => rpc::ok(&id, json!({"instance": inst, "stopped": true})),
-                    Err(e) => rpc::err(&id, Error::refused(e.to_string(), Reason::Instance)),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::PermissionRequest => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match permission_request(sh2, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::PermissionResolve => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match permission_resolve(&sh2, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::PermissionsPending => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match permissions_pending(sh2).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
         Method::BotsList => {
             let sh2 = sh.clone();
             spawn_req(permit, async move {
@@ -1953,45 +1878,39 @@ pub(crate) async fn subscription(
 
 // ---------- 인스턴스·권한·봇·정책 RPC ----------
 
+/// `instances.list` → `{instances, head_seq}`
+pub(crate) async fn instances_list(cx: Cx, _: NoParams) -> Result<Value, Error> {
+    let mut v = json!({"instances": cx.sh.instances.list().await});
+    v["head_seq"] = json!(*cx.sh.head.borrow());
+    Ok(v)
+}
+
 /// `instance.start {role, project, card?, bot, model?, id?}`
-async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
-    let role = crate::instances::Role::parse(
-        params
-            .get("role")
-            .and_then(|v| v.as_str())
-            .unwrap_or("worker"),
-    );
-    let project = require_str(params, "project")?;
-    let bot = params
-        .get("bot")
-        .and_then(|v| v.as_str())
-        .unwrap_or("worker")
-        .to_string();
-    check_name("project", &project)?;
+pub(crate) async fn instance_start(cx: Cx, p: InstanceStartParams) -> Result<Value, Error> {
+    let sh = &cx.sh;
+    let (role, bot) = (p.role(), p.bot().to_string());
+    check_name("project", &p.project)?;
     check_name("bot", &bot)?;
     let card = match role {
-        crate::instances::Role::Worker => Some(resolve_card(&sh, &require_str(params, "card")?)?),
-        crate::instances::Role::Orchestrator => None,
+        Role::Worker => {
+            let needle = p
+                .card
+                .as_deref()
+                .ok_or_else(|| Error::invalid_params("params.card required"))?;
+            Some(resolve_card(sh, needle)?)
+        }
+        Role::Orchestrator => None,
     };
-    let model = params
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let agent_override = params.get("agent").and_then(|v| v.as_str());
-    let id = params
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .unwrap_or_else(|| {
-            let tag = match role {
-                crate::instances::Role::Worker => "w",
-                crate::instances::Role::Orchestrator => "o",
-            };
-            format!("{tag}-{}", jc_core::ulid::new_id().to_lowercase())
-        });
-    let mut spec = crate::instances::build_spec(&sh.root, id, role, project, card, &bot, model)
+    let id = p.id.clone().unwrap_or_else(|| {
+        let tag = match role {
+            Role::Worker => "w",
+            Role::Orchestrator => "o",
+        };
+        format!("{tag}-{}", jc_core::ulid::new_id().to_lowercase())
+    });
+    let mut spec = crate::instances::build_spec(&sh.root, id, role, p.project, card, &bot, p.model)
         .map_err(|e| Error::invalid_params(e.to_string()))?;
-    if let Some(a) = agent_override {
+    if let Some(a) = p.agent.as_deref() {
         spec.agent =
             jc_driver::AgentKind::parse(a).map_err(|e| Error::invalid_params(e.to_string()))?;
     }
@@ -2012,9 +1931,17 @@ fn start_error(e: anyhow::Error) -> Error {
 
 /// `instance.send {instance, text, from?}` → `{instance, sent, topic}`
 /// `topic`은 받는 인스턴스의 주제(카드면 카드 주제). 봇은 자기 말을 그 주제에 남긴다.
-async fn instance_send(sh: &Shared, peer: &Peer, params: &Value) -> Result<Value, Error> {
-    let inst = require_str(params, "instance")?;
-    let text = require_str(params, "text")?;
+pub(crate) async fn instance_send(
+    cx: Cx,
+    p: InstanceSendParams,
+) -> Result<InstanceSendResult, Error> {
+    let sh = &cx.sh;
+    let says_human = p.is_human();
+    let InstanceSendParams {
+        instance: inst,
+        text,
+        ..
+    } = p;
     sh.instances
         .send(&inst, &text)
         .await
@@ -2030,11 +1957,7 @@ async fn instance_send(sh: &Shared, peer: &Peer, params: &Value) -> Result<Value
     // 봇이 보낸 말(`from`이 사람이 아님)은 MCP 도구가 받는 쪽 주제에 `msg.instruction`·`msg.reply`로 남긴다.
     // `from`은 부르는 쪽이 정하므로, 에이전트 연결이면 `from`과 상관없이 사람 말로 남기지 않는다
     // (에이전트가 `jadecode instance send`를 부르면 `from`이 없다). 서버는 다른 이벤트도 쓰지 않는다.
-    let says_human = params
-        .get("from")
-        .and_then(|v| v.as_str())
-        .is_none_or(|f| f == "human");
-    let human = says_human && peer.kind().await == Caller::Human;
+    let human = says_human && cx.peer.kind().await == Caller::Human;
     if let (true, Some(t)) = (human, &topic) {
         let _ = sh
             .append(vec![NewEvent::typed(
@@ -2047,24 +1970,39 @@ async fn instance_send(sh: &Shared, peer: &Peer, params: &Value) -> Result<Value
             )])
             .await;
     }
-    Ok(json!({"instance": inst, "sent": true, "topic": topic}))
+    Ok(InstanceSendResult {
+        instance: inst,
+        sent: true,
+        topic,
+    })
+}
+
+/// `instance.stop {instance}`
+pub(crate) async fn instance_stop(
+    cx: Cx,
+    p: InstanceStopParams,
+) -> Result<InstanceStopResult, Error> {
+    cx.sh
+        .instances
+        .stop(&p.instance)
+        .await
+        .map_err(|e| Error::refused(e.to_string(), Reason::Instance))?;
+    Ok(InstanceStopResult {
+        instance: p.instance,
+        stopped: true,
+    })
 }
 
 /// `permission.request {tool_name, input, tool_use_id, instance}`
 /// Claude Code의 `--permission-prompt-tool`이 부른다. 응답 계약을 그대로 돌려준다.
-async fn permission_request(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
-    let inst = require_str(params, "instance")?;
-    let tool = params
-        .get("tool_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let input = params.get("input").cloned().unwrap_or(json!({}));
-    let tuid = params
-        .get("tool_use_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+pub(crate) async fn permission_request(cx: Cx, p: PermissionRequestParams) -> Result<Value, Error> {
+    let sh = cx.sh;
+    let (inst, tool, input, tuid) = (
+        p.instance.clone(),
+        p.tool_name().to_string(),
+        p.input(),
+        p.tool_use_id().to_string(),
+    );
     // AskUserQuestion은 권한 RPC가 곧 질문 RPC다(S2). 질문 메시지로 바꾼다.
     if tool == "AskUserQuestion" {
         return ask_user_question(sh, &inst, &input).await;
@@ -2082,21 +2020,27 @@ async fn permission_request(sh: Arc<Shared>, params: &Value) -> Result<Value, Er
 
 /// `permission.resolve {request_seq, allow, message?}`. `allow`가 없거나 참·거짓이 아니면,
 /// `request_seq`가 없으면 -32602로 거절한다(빠진 칸을 거절·seq 0으로 읽지 않는다).
-async fn permission_resolve(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let p: PermissionResolveParams = from_params(params)?;
-    sh.instances
+pub(crate) async fn permission_resolve(
+    cx: Cx,
+    p: PermissionResolveParams,
+) -> Result<PermissionResolveResult, Error> {
+    cx.sh
+        .instances
         .resolve_permission(p.request_seq, p.allow, p.message())
         .await
         .map_err(|e| Error::refused(e.to_string(), Reason::Permission))?;
-    Ok(json!({"request_seq": p.request_seq, "allow": p.allow}))
+    Ok(PermissionResolveResult {
+        request_seq: p.request_seq,
+        allow: p.allow,
+    })
 }
 
 /// `permissions.pending` — 답이 없는 `permission.requested` 줄(색인, seq 순).
 /// 멈춤·재시작·시간 초과·서버 재시작(sweep_orphans)이 모두 `permission.resolved`를 남기므로
 /// 색인만으로 살아 있는 대기와 맞는다.
-async fn permissions_pending(sh: Arc<Shared>) -> Result<Value, Error> {
-    let root = sh.root.clone();
-    let head = *sh.head.borrow();
+pub(crate) async fn permissions_pending(cx: Cx, _: NoParams) -> Result<EventsPage, Error> {
+    let root = cx.sh.root.clone();
+    let head = *cx.sh.head.borrow();
     crate::dispatch::blocking(move || {
         let conn = index::open_index_ro(&root).map_err(|e| Error::internal(e.to_string()))?;
         let rows: Vec<Value> = index::pending_permissions(&conn)
@@ -2104,7 +2048,10 @@ async fn permissions_pending(sh: Arc<Shared>) -> Result<Value, Error> {
             .into_iter()
             .filter(needs_human)
             .collect();
-        Ok(json!({"events": rows, "head_seq": head}))
+        Ok(EventsPage {
+            events: rows,
+            head_seq: head,
+        })
     })
     .await
 }
