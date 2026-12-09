@@ -113,7 +113,7 @@ impl Workspace {
         } else {
             self.chat_view(
                 &snap,
-                events,
+                &events,
                 Scope::Orchestrator(&project),
                 &self.orch_scroll,
                 true,
@@ -204,7 +204,7 @@ impl Workspace {
 
     /// 아직 대화가 없을 때: 무엇을 맡길 수 있는지 보여 준다.
     fn orch_hero(&self, project: &str, snap: &BoardSnapshot) -> AnyElement {
-        let waiting = vm::inbox(snap).len();
+        let waiting = self.inbox().len();
         let cards = snap.cards.iter().filter(|c| c.project == project).count();
         let step = |n: &str, color: u32, title: &str, sub: &str| {
             div()

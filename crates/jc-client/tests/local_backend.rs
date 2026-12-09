@@ -24,6 +24,19 @@ fn starts_embedded_backend_when_no_server_then_reuses_it() {
     let again = ensure_backend(Some(&ws)).unwrap();
     assert_eq!(again.kind, BackendKind::External);
     assert_eq!(again.conn.socket, b.conn.socket);
+
+    // 살아 있는 백엔드는 다시 띄우지 않고, 외부 서버는 되살릴 대상이 아니다.
+    assert!(b
+        .alive
+        .as_ref()
+        .unwrap()
+        .load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!b.revive().unwrap());
+    assert!(!again.revive().unwrap());
+    // 앱을 닫을 때: 로컬 백엔드의 인스턴스를 멈춘다(지금은 없다). 외부 서버는 건드리지 않는다.
+    let t = std::time::Duration::from_secs(5);
+    assert_eq!(b.stop_instances(t).unwrap(), 0);
+    assert_eq!(again.stop_instances(t).unwrap(), 0);
 }
 
 #[test]

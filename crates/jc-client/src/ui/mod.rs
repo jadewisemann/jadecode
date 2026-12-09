@@ -36,6 +36,7 @@ use gpui::{
 use input::{InputEvent, TextInput};
 use parts::Btn;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -235,6 +236,8 @@ enum Outcome {
     History {
         key: String,
         rows: Vec<EventRow>,
+        /// 이력이 빠짐없이 반영한 마지막 seq.
+        upto: u64,
     },
     Diff {
         card: String,
@@ -250,6 +253,35 @@ enum Outcome {
         latest: Option<String>,
         manual: bool,
     },
+}
+
+/// 화면이 한 프레임에 여러 번, 그리고 프레임마다 쓰는 파생 값.
+/// 열쇠(스냅숏 판, 이력 판)가 같으면 다시 계산하지 않는다(애니메이션은 매 프레임 그린다).
+#[derive(Default)]
+struct ViewCache {
+    key: (u64, u64),
+    attention: Option<Rc<HashMap<String, Attention>>>,
+    inbox: Option<Rc<Vec<InboxItem>>>,
+    open_q: Option<Rc<std::collections::HashSet<u64>>>,
+    threads: HashMap<String, Rc<Vec<EventRow>>>,
+}
+
+/// 읽어 둔 변경사항. 받을 때 한 번만 나눈다(프레임마다 4000줄을 다시 나누지 않게).
+struct ParsedDiff {
+    lines: Vec<(DiffKind, SharedString)>,
+    /// (파일, 더한 줄, 뺀 줄)
+    stat: (usize, usize, usize),
+}
+
+impl ParsedDiff {
+    fn new(text: &str) -> Self {
+        let lines = vm::diff_lines(text);
+        let stat = vm::diff_stat(&lines);
+        Self {
+            lines: lines.into_iter().map(|(k, l)| (k, l.into())).collect(),
+            stat,
+        }
+    }
 }
 
 /// 구독 스레드와 화면이 나누는 상태.
@@ -279,7 +311,14 @@ pub struct Workspace {
     selected_card: Option<String>,
     details: HashMap<String, CardDetail>,
     histories: HashMap<String, Vec<EventRow>>,
-    diffs: HashMap<String, String>,
+    /// 이력 키별로 빠짐없이 반영한 마지막 seq.
+    hist_synced: HashMap<String, u64>,
+    /// 다시 불러오는 중인 이력 키(같은 요청을 거듭 보내지 않는다).
+    hist_loading: std::collections::HashSet<String>,
+    /// 이력·카드 상세·변경사항을 최근에 쓴 순서(오래된 것부터 버린다).
+    hist_lru: vm::RecentKeys,
+    card_lru: vm::RecentKeys,
+    diffs: HashMap<String, Rc<ParsedDiff>>,
     agents: Vec<AgentInfo>,
     bots: Vec<BotInfo>,
     intake: Vec<IntakeItem>,
@@ -341,7 +380,30 @@ pub struct Workspace {
     notify_done: bool,
     /// 이미 알린 완료 이벤트 중 가장 큰 seq.
     last_done_seq: u64,
+    /// 이력이 바뀔 때마다 오른다(파생 값 캐시의 열쇠).
+    hist_gen: u64,
+    /// 같은 데이터 판에서 다시 계산하지 않는 파생 값.
+    view: std::cell::RefCell<ViewCache>,
     _subs: Vec<Subscription>,
+}
+
+/// 이력·카드 상세·변경사항을 남겨 두는 최대 개수.
+const CACHE_KEYS: usize = 20;
+
+/// 이력 키(카드 주제 또는 `orch/<프로젝트>`)를 불러오는 동작.
+fn history_request(key: &str) -> Action {
+    match key.strip_prefix("orch/") {
+        Some(p) => Action::LoadHistory {
+            key: key.to_string(),
+            topics: vm::orchestrator_topics(p),
+            limit: 1000,
+        },
+        None => Action::LoadHistory {
+            key: key.to_string(),
+            topics: vec![key.to_string()],
+            limit: 600,
+        },
+    }
 }
 
 /// 실행 진입점.
@@ -360,10 +422,11 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     );
     let conn = backend.conn.clone();
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()?;
+    // 연결은 만든 런타임에 묶이므로 이 런타임을 구독 스레드가 그대로 쓴다.
     let board = rt.block_on(conn.open())?;
-    drop(rt);
 
     let (tx, rx) = mpsc::channel::<Action>();
     let (res_tx, res_rx) = mpsc::channel::<Outcome>();
@@ -374,9 +437,20 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         version: AtomicU64::new(1),
         connected: AtomicBool::new(true),
     });
-    spawn_subscription_thread(board, conn.clone(), live.clone());
+    spawn_subscription_thread(rt, board, backend.clone(), live.clone());
 
     Application::new().run(move |cx: &mut App| {
+        // 로컬 백엔드는 앱과 함께 사라지므로 닫기 전에 에이전트를 멈춘다.
+        if backend.kind == crate::local::BackendKind::Embedded {
+            let b = backend.clone();
+            cx.on_app_quit(move |_| {
+                if let Err(e) = b.stop_instances(Duration::from_secs(5)) {
+                    eprintln!("종료 중 인스턴스 멈추기 실패: {e:#}");
+                }
+                async {}
+            })
+            .detach();
+        }
         input::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("secondary-q", Quit, None),
@@ -556,7 +630,9 @@ fn open_path(target: &str) {
     } else {
         "xdg-open"
     };
-    let _ = std::process::Command::new(cmd).arg(target).spawn();
+    let mut c = std::process::Command::new(cmd);
+    c.arg(target);
+    let _ = crate::local::spawn_detached(c);
 }
 
 /// 문제 보고 주소. 판·운영체제를 미리 채운다(개인 정보는 넣지 않는다).
@@ -608,12 +684,18 @@ fn spawn_action_thread(
             let mut board: Option<Board> = None;
             let mut ws_root: Option<std::path::PathBuf> = None;
             while let Ok(a) = rx.recv() {
+                // 바깥 명령(curl·git·업데이트)은 따로 돌려 승인·보내기가 뒤에 막히지 않게 한다.
+                if matches!(a, Action::CheckUpdate(_) | Action::RunUpdate) {
+                    spawn_local_action(None, a, out.clone());
+                    continue;
+                }
                 // 연결이 끊겼으면 다시 연다.
                 if board.as_ref().map(|b| !b.is_connected()).unwrap_or(true) {
                     let c = crate::board::Connection {
                         socket: socket.clone(),
                     };
-                    board = match rt.block_on(c.open()) {
+                    // RPC만 쓴다: 구독하면 알림이 계속 밀려와 서버 일만 늘린다.
+                    board = match rt.block_on(c.open_rpc()) {
                         Ok(b) => Some(b),
                         Err(e) => {
                             let _ = out
@@ -625,6 +707,10 @@ fn spawn_action_thread(
                 let b = board.as_mut().unwrap();
                 if ws_root.is_none() {
                     ws_root = rt.block_on(b.workspace()).ok();
+                }
+                if matches!(a, Action::LoadDiff(_) | Action::OpenFolder { .. }) {
+                    spawn_local_action(ws_root.clone(), a, out.clone());
+                    continue;
                 }
                 // 한 동작이 패닉해도 동작 스레드는 살아남아 다음 동작을 받는다.
                 // 변종 이름만 남긴다(입력값에 토큰이 들어 있을 수 있다).
@@ -721,19 +807,10 @@ fn run_action(
             Err(e) => fail("카드 읽기 실패", e),
         },
         Action::LoadHistory { key, topics, limit } => {
-            match rt.block_on(b.history(&topics, limit)) {
-                Ok(rows) => Outcome::History { key, rows },
+            match rt.block_on(b.history_upto(&topics, limit)) {
+                Ok((rows, upto)) => Outcome::History { key, rows, upto },
                 Err(e) => fail("이력 읽기 실패", e),
             }
-        }
-        Action::LoadDiff(card) => {
-            let Some(ws) = ws else {
-                return Outcome::Error(
-                    "워크스페이스 위치를 몰라 변경사항을 읽지 못했습니다".into(),
-                );
-            };
-            let text = vm::collect_diff(&ws.join(&card), 4000);
-            Outcome::Diff { card, text }
         }
         Action::AddProject { name, repo } => match rt.block_on(b.add_project(&name, Some(&repo))) {
             Ok(slug) => Outcome::ProjectAdded(slug),
@@ -855,6 +932,39 @@ fn run_action(
             }
             Err(e) => fail("단계를 옮기지 못했습니다", e),
         },
+        a @ (Action::CheckUpdate(_)
+        | Action::RunUpdate
+        | Action::LoadDiff(_)
+        | Action::OpenFolder { .. }) => run_local(ws, a),
+    }
+}
+
+/// 서버 연결 없이 하는 동작을 따로 스레드에서 돌린다.
+fn spawn_local_action(ws: Option<std::path::PathBuf>, a: Action, out: mpsc::Sender<Outcome>) {
+    let _ = std::thread::Builder::new()
+        .name("jadecode-client-local".into())
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_local(ws.as_deref(), a)
+            }))
+            .unwrap_or_else(|_| Outcome::Error("내부 오류로 동작을 끝내지 못했습니다".into()));
+            let _ = out.send(r);
+        });
+}
+
+/// 바깥 명령으로 하는 동작(업데이트·변경사항·폴더 열기).
+fn run_local(ws: Option<&std::path::Path>, a: Action) -> Outcome {
+    let fail = |what: &str, e: anyhow::Error| Outcome::Error(format!("{what}: {e:#}"));
+    match a {
+        Action::LoadDiff(card) => {
+            let Some(ws) = ws else {
+                return Outcome::Error(
+                    "워크스페이스 위치를 몰라 변경사항을 읽지 못했습니다".into(),
+                );
+            };
+            let text = vm::collect_diff(&ws.join(&card), 4000);
+            Outcome::Diff { card, text }
+        }
         Action::CheckUpdate(manual) => match latest_release_tag() {
             Ok(tag) => Outcome::Update {
                 latest: jc_core::version::is_newer(&tag, jc_core::version::VERSION).then_some(tag),
@@ -907,9 +1017,12 @@ fn run_action(
                 if terminal {
                     c.args(["-a", "Terminal"]);
                 }
-                c.arg(&dir).spawn()
+                c.arg(&dir);
+                crate::local::spawn_detached(c)
             } else {
-                std::process::Command::new("xdg-open").arg(&dir).spawn()
+                let mut c = std::process::Command::new("xdg-open");
+                c.arg(&dir);
+                crate::local::spawn_detached(c)
             };
             match r {
                 Ok(_) => {
@@ -918,6 +1031,7 @@ fn run_action(
                 Err(e) => Outcome::Error(format!("열기 실패: {e}")),
             }
         }
+        _ => Outcome::Error("지원하지 않는 동작".into()),
     }
 }
 
@@ -946,16 +1060,16 @@ fn latest_release_tag() -> anyhow::Result<String> {
 }
 
 /// 이벤트를 받아 공유 스냅숏을 갱신한다. 연결이 끊기면 2초마다 다시 붙는다.
-fn spawn_subscription_thread(board: Board, conn: crate::board::Connection, live: Arc<Live>) {
+fn spawn_subscription_thread(
+    rt: tokio::runtime::Runtime,
+    board: Board,
+    backend: crate::local::Backend,
+    live: Arc<Live>,
+) {
+    let conn = backend.conn.clone();
     std::thread::Builder::new()
         .name("jadecode-client-sub".into())
         .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
             rt.block_on(async move {
                 let mut board = board;
                 loop {
@@ -964,6 +1078,10 @@ fn spawn_subscription_thread(board: Board, conn: crate::board::Connection, live:
                         live.version.fetch_add(1, Ordering::Relaxed);
                         loop {
                             tokio::time::sleep(Duration::from_secs(2)).await;
+                            // 로컬 백엔드가 죽었으면 다시 띄운다(안 그러면 영영 못 붙는다).
+                            if let Err(e) = backend.revive() {
+                                eprintln!("로컬 백엔드 다시 띄우기 실패: {e:#}");
+                            }
                             if let Ok(b) = conn.open().await {
                                 board = b;
                                 break;
@@ -975,10 +1093,10 @@ fn spawn_subscription_thread(board: Board, conn: crate::board::Connection, live:
                         }
                         live.version.fetch_add(1, Ordering::Relaxed);
                     }
-                    if board.poll().await.is_some() {
+                    if let Some(rows) = board.poll().await {
                         if let Ok(mut s) = live.snap.lock() {
-                            // 이벤트가 왔을 때만 새 스냅숏을 만든다(프레임마다 아님).
-                            *s = Arc::new(board.snapshot().clone());
+                            // 이벤트가 왔을 때만 바꾼다. 화면이 옛 사본을 놓았으면 제자리에서.
+                            crate::board::publish(&mut s, board.snapshot(), &rows);
                         }
                         live.version.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1347,11 +1465,7 @@ impl Workspace {
             .filter(|p| snap0.projects.iter().any(|x| &x.slug == p))
             .or_else(|| snap0.projects.first().map(|p| p.slug.clone()));
         if let Some(p) = &project {
-            let _ = tx.send(Action::LoadHistory {
-                key: format!("orch/{p}"),
-                topics: vm::orchestrator_topics(p),
-                limit: 1000,
-            });
+            let _ = tx.send(history_request(&format!("orch/{p}")));
         }
         let last_done_seq = snap0.head_seq;
 
@@ -1370,6 +1484,10 @@ impl Workspace {
             selected_card: None,
             details: HashMap::new(),
             histories: HashMap::new(),
+            hist_synced: HashMap::new(),
+            hist_loading: Default::default(),
+            hist_lru: Default::default(),
+            card_lru: Default::default(),
             diffs: HashMap::new(),
             agents: vec![],
             bots: vec![],
@@ -1419,6 +1537,8 @@ impl Workspace {
             notify_inbox: prefs::get_bool("notify_inbox", true),
             notify_done: prefs::get_bool("notify_done", false),
             last_done_seq,
+            hist_gen: 0,
+            view: Default::default(),
             _subs: subs,
         }
     }
@@ -1472,11 +1592,7 @@ impl Workspace {
     }
 
     fn load_orchestrator(&self, project: &str) {
-        self.send(Action::LoadHistory {
-            key: format!("orch/{project}"),
-            topics: vm::orchestrator_topics(project),
-            limit: 1000,
-        });
+        self.send(history_request(&format!("orch/{project}")));
     }
 
     /// 백그라운드 결과를 반영하고, 바뀐 것이 있으면 다시 그린다.
@@ -1496,16 +1612,31 @@ impl Workspace {
                     if m.starts_with("업데이트") {
                         self.updating = false;
                     }
+                    if m.starts_with("이력 읽기 실패") {
+                        // 다음 빈틈에서 다시 시도한다.
+                        self.hist_loading.clear();
+                    }
                     self.toast(m, true)
                 }
                 Outcome::Card(d) => {
+                    self.card_lru.touch(&d.path);
                     self.details.insert(d.path.clone(), d);
+                    self.evict_cards();
                 }
-                Outcome::History { key, rows } => {
+                Outcome::History { key, rows, upto } => {
+                    self.hist_loading.remove(&key);
+                    self.hist_lru.touch(&key);
+                    self.hist_synced.insert(key.clone(), upto);
                     self.histories.insert(key, rows);
+                    self.hist_gen += 1;
+                    self.evict_histories();
+                    // 받는 사이에 온 실시간 이벤트를 바로 잇는다.
+                    self.sync_histories();
                 }
                 Outcome::Diff { card, text } => {
-                    self.diffs.insert(card, text);
+                    self.card_lru.touch(&card);
+                    self.diffs.insert(card, Rc::new(ParsedDiff::new(&text)));
+                    self.evict_cards();
                 }
                 Outcome::ProjectAdded(slug) => {
                     self.toast(format!("프로젝트 {slug}를 만들었습니다"), false);
@@ -1541,6 +1672,7 @@ impl Workspace {
         if v != self.seen_version {
             self.seen_version = v;
             dirty = true;
+            self.sync_histories();
             self.notify_new_inbox();
             self.notify_finished();
             // 수집함·카드 상태가 바뀌었으면 수집함을 다시 읽는다.
@@ -1582,6 +1714,64 @@ impl Workspace {
         }
         if dirty {
             cx.notify();
+        }
+    }
+
+    /// 지금 화면에 보이는 대화의 이력 키.
+    fn visible_history_keys(&self) -> Vec<String> {
+        let mut v = vec![];
+        if let Some(c) = &self.selected_card {
+            v.push(vm::card_topic(c));
+        }
+        if let Some(p) = &self.project {
+            v.push(format!("orch/{p}"));
+        }
+        v
+    }
+
+    /// 불러 둔 이력에 실시간 이벤트를 붙인다. `recent`가 이력 끝과 이어지지 않으면
+    /// (전역 상한에서 밀려났거나 다시 붙었으면) 보이는 대화는 다시 불러오고, 안 보이는 것은 버린다.
+    fn sync_histories(&mut self) {
+        self.hist_gen += 1;
+        let snap = self.snap();
+        let visible = self.visible_history_keys();
+        let keys: Vec<String> = self.histories.keys().cloned().collect();
+        for key in keys {
+            let synced = self.hist_synced.entry(key.clone()).or_insert(0);
+            let Some(hist) = self.histories.get_mut(&key) else {
+                continue;
+            };
+            if vm::sync_history(&key, hist, synced, &snap.recent) {
+                continue;
+            }
+            if visible.contains(&key) {
+                if self.hist_loading.insert(key.clone()) {
+                    self.send(history_request(&key));
+                }
+            } else {
+                self.histories.remove(&key);
+                self.hist_synced.remove(&key);
+                self.hist_lru.forget(&key);
+            }
+        }
+    }
+
+    /// 이력은 최근 것 몇 개만 둔다(보이는 것은 남긴다).
+    fn evict_histories(&mut self) {
+        let visible = self.visible_history_keys();
+        let keep: Vec<&str> = visible.iter().map(|s| s.as_str()).collect();
+        for k in self.hist_lru.evict(CACHE_KEYS, &keep) {
+            self.hist_gen += 1;
+            self.histories.remove(&k);
+            self.hist_synced.remove(&k);
+        }
+    }
+
+    fn evict_cards(&mut self) {
+        let keep: Vec<&str> = self.selected_card.iter().map(|s| s.as_str()).collect();
+        for k in self.card_lru.evict(CACHE_KEYS, &keep) {
+            self.details.remove(&k);
+            self.diffs.remove(&k);
         }
     }
 
@@ -1692,11 +1882,7 @@ impl Workspace {
     fn open_card(&mut self, path: String, cx: &mut Context<Self>) {
         let topic = vm::card_topic(&path);
         self.send(Action::LoadCard(path.clone()));
-        self.send(Action::LoadHistory {
-            key: topic.clone(),
-            topics: vec![topic],
-            limit: 600,
-        });
+        self.send(history_request(&topic));
         if self.card_tab == CardTab::Changes {
             self.send(Action::LoadDiff(path.clone()));
         }
@@ -1738,25 +1924,81 @@ impl Workspace {
         cx.notify();
     }
 
+    /// 지금 데이터 판의 캐시(판이 바뀌었으면 비운다).
+    fn cache(&self) -> std::cell::RefMut<'_, ViewCache> {
+        let key = (self.live.version.load(Ordering::Relaxed), self.hist_gen);
+        let mut c = self.view.borrow_mut();
+        if c.key != key {
+            *c = ViewCache {
+                key,
+                ..Default::default()
+            };
+        }
+        c
+    }
+
+    /// 카드별 급한 정도.
+    fn attention_map(&self) -> Rc<HashMap<String, Attention>> {
+        let hit = self.cache().attention.clone();
+        if let Some(a) = hit {
+            return a;
+        }
+        let a = Rc::new(vm::attention_map(&self.snap()));
+        self.cache().attention = Some(a.clone());
+        a
+    }
+
+    /// 받은편지함(권한 먼저, 그다음 질문).
+    fn inbox(&self) -> Rc<Vec<InboxItem>> {
+        let hit = self.cache().inbox.clone();
+        if let Some(v) = hit {
+            return v;
+        }
+        let v = Rc::new(vm::inbox(&self.snap()));
+        self.cache().inbox = Some(v.clone());
+        v
+    }
+
+    /// 답을 기다리는 질문의 seq.
+    fn open_question_seqs(&self) -> Rc<std::collections::HashSet<u64>> {
+        let hit = self.cache().open_q.clone();
+        if let Some(v) = hit {
+            return v;
+        }
+        let v: Rc<std::collections::HashSet<u64>> = Rc::new(
+            vm::open_questions(&self.snap())
+                .iter()
+                .map(|e| e.seq)
+                .collect(),
+        );
+        self.cache().open_q = Some(v.clone());
+        v
+    }
+
+    /// 이력 키의 대화(이력 + 실시간), 판마다 한 번만 만든다.
+    fn thread_of(&self, key: &str) -> Rc<Vec<EventRow>> {
+        let hit = self.cache().threads.get(key).cloned();
+        if let Some(v) = hit {
+            return v;
+        }
+        let hist = self.histories.get(key).map(|v| v.as_slice()).unwrap_or(&[]);
+        let recent = &self.snap().recent;
+        let v = Rc::new(match key.strip_prefix("orch/") {
+            Some(p) => vm::thread_topics(hist, recent, &vm::orchestrator_topics(p)),
+            None => vm::thread(hist, recent, key, false),
+        });
+        self.cache().threads.insert(key.to_string(), v.clone());
+        v
+    }
+
     /// 카드 대화 이벤트(이력 + 실시간).
-    fn card_events(&self, card: &str) -> Vec<EventRow> {
-        let topic = vm::card_topic(card);
-        let hist = self
-            .histories
-            .get(&topic)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        vm::thread(hist, &self.snap().recent, &topic, false)
+    fn card_events(&self, card: &str) -> Rc<Vec<EventRow>> {
+        self.thread_of(&vm::card_topic(card))
     }
 
     /// 오케스트레이터 대화 이벤트.
-    fn orch_events(&self, project: &str) -> Vec<EventRow> {
-        let hist = self
-            .histories
-            .get(&format!("orch/{project}"))
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        vm::thread_topics(hist, &self.snap().recent, &vm::orchestrator_topics(project))
+    fn orch_events(&self, project: &str) -> Rc<Vec<EventRow>> {
+        self.thread_of(&format!("orch/{project}"))
     }
 
     /// 카드 대화에서 말을 받을 봇과, 떠 있으면 그 인스턴스.
@@ -1873,7 +2115,7 @@ impl Workspace {
 
     /// 확인 요청 목록(오래 기다린 순).
     fn inbox_items(&self) -> Vec<InboxItem> {
-        let mut v = vm::inbox(&self.snap());
+        let mut v = (*self.inbox()).clone();
         v.sort_by_key(|i| i.event().seq);
         v
     }
@@ -2077,7 +2319,7 @@ impl Workspace {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.snap();
-        let att = vm::attention_map(&snap);
+        let att = self.attention_map();
         let needs_of = |p: Option<&str>| {
             snap.cards
                 .iter()
@@ -2086,7 +2328,7 @@ impl Workspace {
                 .count()
         };
         let connected = self.live.connected.load(Ordering::Relaxed);
-        let waiting = vm::inbox(&snap).len();
+        let waiting = self.inbox().len();
         let orch_busy = snap.instances.iter().any(|i| {
             i.role == "orchestrator"
                 && (i.state == "busy" || i.state == "starting")
@@ -2612,7 +2854,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 창 제목에 확인이 필요한 일 수를 보인다.
-        let n = vm::inbox(&self.snap()).len();
+        let n = self.inbox().len();
         let title = if n > 0 {
             format!("jadecode ({n})")
         } else {

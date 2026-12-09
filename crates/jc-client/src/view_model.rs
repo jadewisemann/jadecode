@@ -3,6 +3,7 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// 기본 단계 순서. 프로젝트가 다른 단계를 쓰면 그 뒤에 등장 순서대로 붙는다.
@@ -50,32 +51,74 @@ pub fn pending_permissions_of(s: &BoardSnapshot, card_path: &str) -> usize {
 }
 
 pub fn attention(s: &BoardSnapshot, c: &Card) -> Attention {
-    let q: Vec<String> = open_questions(s).into_iter().map(|e| e.topic).collect();
-    attention_with(s, c, &q)
+    let q = open_questions(s);
+    AttentionCtx::new(s, &q).of(c)
 }
 
-fn attention_with(s: &BoardSnapshot, c: &Card, question_topics: &[String]) -> Attention {
-    if c.status == "done" {
-        return Attention::Done;
+/// 급한 정도를 가르는 데 필요한 것을 한 번만 모은다.
+/// 카드마다 권한·질문 목록을 훑으면 카드 수 × 요청 수만큼 할당했다.
+struct AttentionCtx<'a> {
+    /// 권한 요청·열린 질문 주제의 마디 앞부분 전부.
+    need: HashSet<&'a str>,
+    /// 인스턴스가 붙은 카드 경로.
+    busy: HashSet<&'a str>,
+}
+
+impl<'a> AttentionCtx<'a> {
+    fn new(s: &'a BoardSnapshot, questions: &'a [EventRow]) -> Self {
+        let topics = s
+            .pending_permissions
+            .iter()
+            .chain(questions.iter())
+            .map(|e| e.topic.as_str());
+        Self {
+            need: topic_prefixes(topics),
+            busy: s
+                .instances
+                .iter()
+                .filter_map(|i| i.card.as_deref())
+                .collect(),
+        }
     }
-    if matches!(c.status.as_str(), "blocked" | "waiting_human" | "failed")
-        || pending_permissions_of(s, &c.path) > 0
-        || question_topics.iter().any(|t| topic_is_card(t, &c.path))
-    {
-        return Attention::NeedsYou;
+
+    fn of(&self, c: &Card) -> Attention {
+        if c.status == "done" {
+            return Attention::Done;
+        }
+        if matches!(c.status.as_str(), "blocked" | "waiting_human" | "failed")
+            || self.need.contains(card_topic(&c.path).as_str())
+        {
+            return Attention::NeedsYou;
+        }
+        if c.status == "working" || self.busy.contains(c.path.as_str()) {
+            return Attention::Running;
+        }
+        Attention::Idle
     }
-    if c.status == "working" || !s.instances_of(&c.path).is_empty() {
-        return Attention::Running;
+}
+
+/// 주제마다 `/` 마디 앞부분을 모두 모은다. `topic_matches(p, t)`는
+/// `p`가 이 집합에 있는 것과 같다.
+fn topic_prefixes<'a>(topics: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
+    let mut set = HashSet::new();
+    for t in topics {
+        set.insert(t);
+        for (i, b) in t.bytes().enumerate() {
+            if b == b'/' {
+                set.insert(&t[..i]);
+            }
+        }
     }
-    Attention::Idle
+    set
 }
 
 /// 모든 카드의 급한 정도(카드 경로 → 묶음). 질문 목록을 한 번만 계산한다.
 pub fn attention_map(s: &BoardSnapshot) -> std::collections::HashMap<String, Attention> {
-    let q: Vec<String> = open_questions(s).into_iter().map(|e| e.topic).collect();
+    let q = open_questions(s);
+    let ctx = AttentionCtx::new(s, &q);
     s.cards
         .iter()
-        .map(|c| (c.path.clone(), attention_with(s, c, &q)))
+        .map(|c| (c.path.clone(), ctx.of(c)))
         .collect()
 }
 
@@ -288,6 +331,77 @@ pub fn thread_topics(
     out.sort_by_key(|e| e.seq);
     out.dedup_by_key(|e| e.seq);
     out
+}
+
+/// 불러 둔 대화 이력 하나의 최대 길이.
+pub const HISTORY_CAP: usize = 2000;
+
+/// 이력에 `recent`의 새 이벤트를 붙인다. `synced`는 이력이 빠짐없이 반영한 마지막 seq.
+/// 키는 카드 주제 또는 `orch/<프로젝트>`. `recent`가 `synced` 바로 뒤부터 이어지지 않으면
+/// 그 사이를 모르므로 아무것도 하지 않고 false(다시 불러야 한다).
+pub fn sync_history(
+    key: &str,
+    hist: &mut Vec<EventRow>,
+    synced: &mut u64,
+    recent: &[EventRow],
+) -> bool {
+    let (Some(first), Some(last)) = (recent.first(), recent.last()) else {
+        return true;
+    };
+    if last.seq <= *synced {
+        return true;
+    }
+    if first.seq > *synced + 1 {
+        return false;
+    }
+    let orch = key.strip_prefix("orch/").map(orchestrator_topics);
+    let hit = |e: &EventRow| match &orch {
+        Some(ts) => ts.iter().any(|t| t == &e.topic),
+        None => jc_core::topic::topic_matches(key, &e.topic),
+    };
+    let start = recent.partition_point(|e| e.seq <= *synced);
+    hist.extend(
+        recent[start..]
+            .iter()
+            .filter(|e| is_thread_event(&e.kind) && hit(e))
+            .cloned(),
+    );
+    if hist.len() > HISTORY_CAP {
+        let cut = hist.len() - HISTORY_CAP;
+        hist.drain(..cut);
+    }
+    *synced = last.seq;
+    true
+}
+
+/// 최근에 쓴 키 순서(오래 안 쓴 것부터 버린다).
+#[derive(Debug, Default, Clone)]
+pub struct RecentKeys(Vec<String>);
+
+impl RecentKeys {
+    /// 맨 뒤(가장 최근)로 옮긴다.
+    pub fn touch(&mut self, key: &str) {
+        self.0.retain(|k| k != key);
+        self.0.push(key.to_string());
+    }
+
+    /// `max`개를 넘으면 가장 오래된 것부터 꺼낸다(`keep`에 든 것은 남긴다).
+    pub fn evict(&mut self, max: usize, keep: &[&str]) -> Vec<String> {
+        let mut out = vec![];
+        let mut i = 0;
+        while self.0.len() - out.len() > max && i < self.0.len() {
+            if !keep.contains(&self.0[i].as_str()) {
+                out.push(self.0[i].clone());
+            }
+            i += 1;
+        }
+        self.0.retain(|k| !out.contains(k));
+        out
+    }
+
+    pub fn forget(&mut self, key: &str) {
+        self.0.retain(|k| k != key);
+    }
 }
 
 /// 오케스트레이터 대화가 읽는 주제들.
@@ -841,9 +955,82 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// 변경사항 읽기 전체 기한.
+const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// 한 명령에서 읽을 최대 바이트(아주 긴 줄 대비).
+const DIFF_MAX_BYTES: usize = 8 << 20;
+
+/// 명령 출력을 줄 수 상한까지만 읽는다. 넘거나 기한이 지나면 자식을 죽인다.
+/// 돌려주는 값은 (출력, 잘렸는가). 실행 실패·0 아닌 종료면 None.
+pub fn read_lines_limited(
+    mut cmd: std::process::Command,
+    max_lines: usize,
+    deadline: std::time::Instant,
+) -> Option<(String, bool)> {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(stdout);
+        let mut out = String::new();
+        let mut buf = Vec::new();
+        let mut n = 0;
+        let mut more = false;
+        loop {
+            buf.clear();
+            match r.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if n == max_lines || out.len() + buf.len() > DIFF_MAX_BYTES {
+                more = true;
+                break;
+            }
+            out.push_str(&String::from_utf8_lossy(&buf));
+            n += 1;
+        }
+        let _ = tx.send((out, more));
+    });
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let (out, more) = match rx.recv_timeout(left) {
+        Ok(v) => v,
+        Err(_) => {
+            // 기한 초과: 죽이면 파이프가 닫혀 읽던 데까지 돌아온다.
+            let _ = child.kill();
+            let _ = child.wait();
+            let (o, _) = rx.recv().ok()?;
+            return Some((o, true));
+        }
+    };
+    if more {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    if !more && !status.success() {
+        return None;
+    }
+    Some((out, more))
+}
+
 /// 카드 폴더 안의 git 저장소(워크트리)를 찾아 바뀐 내용을 모은다.
 /// 카드 폴더 자체가 저장소 안에 있으면 그 폴더 범위만 본다.
+/// 출력은 `max_lines`줄까지만 읽고, 오래 걸리면 기한에서 끊는다.
 pub fn collect_diff(card_dir: &Path, max_lines: usize) -> String {
+    collect_diff_until(
+        card_dir,
+        max_lines,
+        std::time::Instant::now() + DIFF_DEADLINE,
+    )
+}
+
+fn collect_diff_until(card_dir: &Path, max_lines: usize, deadline: std::time::Instant) -> String {
     let mut repos: Vec<std::path::PathBuf> = vec![];
     if let Ok(rd) = std::fs::read_dir(card_dir) {
         let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
@@ -854,7 +1041,13 @@ pub fn collect_diff(card_dir: &Path, max_lines: usize) -> String {
             }
         }
     }
+    let git_l = |dir: &Path, args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        c.arg("-C").arg(dir).args(args);
+        read_lines_limited(c, max_lines, deadline)
+    };
     let mut out = String::new();
+    let mut cut = false;
     let mut push_repo = |label: &str, dir: &Path, scope: Option<&str>| {
         let mut args_status = vec!["status", "--porcelain"];
         let mut args_diff = vec!["diff", "HEAD", "--no-color"];
@@ -862,10 +1055,11 @@ pub fn collect_diff(card_dir: &Path, max_lines: usize) -> String {
             args_status.extend(["--", s]);
             args_diff.extend(["--", s]);
         }
-        let status = git(dir, &args_status).unwrap_or_default();
-        let diff = git(dir, &args_diff)
-            .or_else(|| git(dir, &["diff", "--no-color"]))
+        let (status, c1) = git_l(dir, &args_status).unwrap_or_default();
+        let (diff, c2) = git_l(dir, &args_diff)
+            .or_else(|| git_l(dir, &["diff", "--no-color"]))
             .unwrap_or_default();
+        cut |= c1 || c2;
         if status.trim().is_empty() && diff.trim().is_empty() {
             return;
         }
@@ -890,12 +1084,16 @@ pub fn collect_diff(card_dir: &Path, max_lines: usize) -> String {
         push_repo("카드 폴더", card_dir, Some("."));
     }
     let lines: Vec<&str> = out.lines().collect();
-    if lines.len() > max_lines {
-        let mut t = lines[..max_lines].join("\n");
-        t.push_str(&format!(
-            "\n… {}줄 더 있음 (터미널에서 git diff로 보세요)\n",
-            lines.len() - max_lines
-        ));
+    if lines.len() > max_lines || cut {
+        let mut t = lines[..lines.len().min(max_lines)].join("\n");
+        if cut {
+            t.push_str("\n… 더 있음 (터미널에서 git diff로 보세요)\n");
+        } else {
+            t.push_str(&format!(
+                "\n… {}줄 더 있음 (터미널에서 git diff로 보세요)\n",
+                lines.len() - max_lines
+            ));
+        }
         return t;
     }
     out
@@ -1546,6 +1744,96 @@ mod tests {
         );
     }
 
+    /// 집합으로 찾는 결과가 카드마다 `topic_matches`로 훑던 것과 같다.
+    #[test]
+    fn attention_map_matches_segment_prefixes() {
+        let mut s = BoardSnapshot::default();
+        for p in ["work/a/1", "work/a/11", "work/a/2", "work/a/3", "work/b/1"] {
+            s.cards.push(card(p, "idle", "implement"));
+        }
+        // 하위 주제는 그 카드에 맞고, 이름이 겹치는 다른 카드(11)에는 맞지 않는다.
+        s.pending_permissions.push(ev(
+            1,
+            "project/a/card/1/sub",
+            "permission.requested",
+            json!({}),
+        ));
+        s.messages.push(ev(
+            2,
+            "project/a/card/2",
+            "msg.ask",
+            json!({"question":"?"}),
+        ));
+        s.instances.push(Instance {
+            id: "w".into(),
+            card: Some("work/a/3".into()),
+            ..Default::default()
+        });
+        let m = attention_map(&s);
+        assert_eq!(m["work/a/1"], Attention::NeedsYou);
+        assert_eq!(m["work/a/11"], Attention::Idle);
+        assert_eq!(m["work/a/2"], Attention::NeedsYou);
+        assert_eq!(m["work/a/3"], Attention::Running);
+        assert_eq!(m["work/b/1"], Attention::Idle);
+        let q: Vec<String> = open_questions(&s).into_iter().map(|e| e.topic).collect();
+        for c in &s.cards {
+            let slow = pending_permissions_of(&s, &c.path) > 0
+                || q.iter().any(|t| topic_is_card(t, &c.path));
+            assert_eq!(m[&c.path] == Attention::NeedsYou, slow, "{}", c.path);
+            assert_eq!(attention(&s, c), m[&c.path]);
+        }
+    }
+
+    #[test]
+    fn history_follows_recent_and_detects_gaps() {
+        let key = "project/a/card/1";
+        let mut hist = vec![ev(10, key, "msg.ask", json!({}))];
+        let mut synced = 12;
+        let recent = vec![
+            ev(11, key, "msg.human", json!({})),
+            ev(13, "project/a/card/1/sub", "instance.output", json!({})),
+            ev(14, "project/a/card/2", "msg.ask", json!({})),
+            ev(15, key, "card.file_changed", json!({})),
+            ev(16, key, "msg.report", json!({})),
+        ];
+        assert!(sync_history(key, &mut hist, &mut synced, &recent));
+        assert_eq!(
+            hist.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![10, 13, 16]
+        );
+        assert_eq!(synced, 16);
+        // 다시 불러도 같은 것을 두 번 붙이지 않는다.
+        assert!(sync_history(key, &mut hist, &mut synced, &recent));
+        assert_eq!(hist.len(), 3);
+        // recent가 앞부분을 잃었다(전역 상한·재연결): 빈틈이니 다시 불러야 한다.
+        let later = vec![ev(40, key, "msg.ask", json!({}))];
+        assert!(!sync_history(key, &mut hist, &mut synced, &later));
+        assert_eq!(hist.len(), 3);
+        assert_eq!(synced, 16);
+        // 오케스트레이터는 프로젝트 주제와 정확히 같은 것만.
+        let mut oh = vec![];
+        let mut os = 0;
+        let r = vec![
+            ev(1, "project/a", "msg.report", json!({})),
+            ev(2, "project/a/card/1", "msg.report", json!({})),
+            ev(3, "project/a/intake", "msg.ask", json!({})),
+        ];
+        assert!(sync_history("orch/a", &mut oh, &mut os, &r));
+        assert_eq!(oh.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 3]);
+    }
+
+    #[test]
+    fn recent_keys_evict_oldest_but_keep_open() {
+        let mut k = RecentKeys::default();
+        for x in ["a", "b", "c", "d"] {
+            k.touch(x);
+        }
+        k.touch("a");
+        // 순서: b c d a. b는 열려 있으니 남기고 c를 버린다.
+        assert_eq!(k.evict(3, &["b"]), vec!["c".to_string()]);
+        assert_eq!(k.evict(3, &["b"]), Vec::<String>::new());
+    }
+
     #[test]
     fn stages_keep_default_order() {
         let mut s = BoardSnapshot::default();
@@ -1715,6 +2003,28 @@ mod tests {
             assert!(d.contains("?? b.txt"), "{d}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_reading_stops_at_line_cap() {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "yes x | head -n 100000"]);
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (out, more) = read_lines_limited(c, 10, far).unwrap();
+        assert!(more);
+        assert_eq!(out.lines().count(), 10);
+    }
+
+    #[test]
+    fn diff_reading_stops_at_deadline() {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "echo a; exec sleep 30"]);
+        let t0 = std::time::Instant::now();
+        let soon = t0 + std::time::Duration::from_millis(300);
+        let (out, more) = read_lines_limited(c, 100, soon).unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        assert!(more);
+        assert_eq!(out, "a\n");
     }
 
     fn row(seq: u64, kind: &str, body: serde_json::Value) -> EventRow {
