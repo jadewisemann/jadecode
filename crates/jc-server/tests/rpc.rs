@@ -1532,3 +1532,45 @@ async fn card_add_rejects_bad_git_refs() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 에이전트는 수집 항목에 답장할 곳(`connector`·`raw_id`)을 붙일 수 없다.
+/// 붙이게 두면 사람이 `intake.reply`로 에이전트가 고른 곳에 답장하게 된다.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_intake_add_cannot_set_reply_target() {
+    let (h, _cards) = setup_cfg(&["implement"], true, |_, cfg| {
+        cfg.peer_override = Some(Caller::Agent);
+    })
+    .await;
+    let mut ws = connect(&h.socket).await;
+    for (i, extra) in [
+        json!({"connector": "slack"}),
+        json!({"raw_id": "1.1"}),
+        json!({"connector": "slack", "raw_id": "1.1"}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut p = json!({"project": "p1", "title": "가짜 답장 대상"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let r = call(&mut ws, 1 + i as u64, "intake.add", p).await;
+        assert_eq!(r["error"]["code"], 4000, "{r}");
+        assert_eq!(r["error"]["data"]["reason"], "human_only", "{r}");
+    }
+    // 답장할 곳이 없는 메모는 된다
+    let r = call(
+        &mut ws,
+        10,
+        "intake.add",
+        json!({"project": "p1", "title": "메모", "connector": ""}),
+    )
+    .await;
+    assert!(r["result"]["id"].is_string(), "{r}");
+    let l = call(&mut ws, 11, "intake.list", json!({"project": "p1"})).await;
+    let items = l["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{l}");
+    assert_eq!(items[0]["connector"], "");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}

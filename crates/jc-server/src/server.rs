@@ -1344,8 +1344,9 @@ where
             | Method::ConnectorsTest => {
                 let sh2 = sh.clone();
                 let name = method.name();
+                let peer = peer.clone();
                 spawn_req(permit, async move {
-                    let resp = match ext_call(sh2, name, &params).await {
+                    let resp = match ext_call(sh2, &peer, name, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -2533,11 +2534,16 @@ async fn project_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
 }
 
 /// 외부 사이클(수집함·커넥터) RPC.
-async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, Error> {
+async fn ext_call(
+    sh: Arc<Shared>,
+    peer: &Peer,
+    name: &str,
+    params: &Value,
+) -> Result<Value, Error> {
     use crate::{connectors, intake};
     let internal = |e: anyhow::Error| Error::internal(format!("{e:#}"));
     match name {
-        "intake.add" => intake::add(sh, params).await,
+        "intake.add" => intake::add(sh, peer, params).await,
         "intake.list" => intake::list(&sh, params),
         "intake.get" => intake::get(&sh, params),
         "intake.triage" => intake::triage(sh, params).await,

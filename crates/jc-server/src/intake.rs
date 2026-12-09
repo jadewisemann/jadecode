@@ -12,6 +12,7 @@
 //! 카드에는 원문 전체가 아니라 **짧은 요약(brief)과 완료 조건, 출처 링크**만 넣는다.
 //! 내부 사이클(코드 작업 에이전트)로 넘어가는 맥락을 작게 유지하기 위해서다.
 
+use crate::caller::{Caller, Peer};
 use crate::rpc::Error;
 use crate::server::Shared;
 use jc_core::index;
@@ -257,7 +258,17 @@ pub fn get(sh: &Shared, params: &Value) -> Result<Value, Error> {
 
 /// `intake.add {project, source, title, body?, url?, from?, external_id?}`
 /// 같은 `external_id`가 이미 있으면 새로 넣지 않는다(동기화를 여러 번 해도 안전하다).
-pub async fn add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
+///
+/// `connector`·`raw_id`(답장할 곳)는 사람만 붙인다. 에이전트가 붙이면 사람이 나중에
+/// `intake.reply`로 에이전트가 고른 곳에 답장하게 된다. 커넥터 동기화는 서버 안에서 붙인다.
+pub async fn add(sh: Arc<Shared>, peer: &Peer, params: &Value) -> Result<Value, Error> {
+    let set = |k: &str| params[k].as_str().is_some_and(|s| !s.trim().is_empty());
+    if (set("connector") || set("raw_id")) && peer.kind().await == Caller::Agent {
+        return Err(Error::refused(
+            "connector/raw_id (the reply target) can be set only by a human or a connector sync",
+            Reason::HumanOnly,
+        ));
+    }
     let project = params["project"].as_str().unwrap_or("").trim().to_string();
     let mut out = add_many(&sh, &project, std::slice::from_ref(params)).await?;
     Ok(out.pop().unwrap_or(Value::Null))
