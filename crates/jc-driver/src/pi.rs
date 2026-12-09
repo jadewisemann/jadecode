@@ -228,7 +228,7 @@ impl PiDriver {
         let reader = tokio::spawn(async move {
             let tx = tx_reader;
             let mut lines = BufReader::new(stdout).lines();
-            let mut buf = String::new();
+            let mut st = PiState::default();
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.trim().is_empty() {
                     continue;
@@ -236,7 +236,7 @@ impl PiDriver {
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                for ev in map_pi_event(&v, &mut buf, &lt) {
+                for ev in map_pi_event(&v, &mut st, &lt) {
                     if tx.send(ev).await.is_err() {
                         return;
                     }
@@ -315,37 +315,62 @@ async fn tx_init(tx: &mpsc::Sender<DriverEvent>) -> Result<()> {
     Ok(())
 }
 
-/// pi RPC 이벤트 → `DriverEvent`.
+/// pi 이벤트를 옮기며 쌓는 상태.
+#[derive(Default)]
+pub struct PiState {
+    /// 지금 메시지의 글 조각(`message_end`에서 한 번에 낸다).
+    msg: String,
+    /// 이번 턴의 글 전체(Result 요약).
+    turn: String,
+}
+
+impl PiState {
+    /// 모은 메시지 글을 이벤트 하나로 낸다.
+    fn flush(&mut self) -> Option<DriverEvent> {
+        if self.msg.is_empty() {
+            return None;
+        }
+        let text = std::mem::take(&mut self.msg);
+        self.turn.push_str(&text);
+        Some(DriverEvent::Assistant {
+            raw: json!({"type":"message","text":text}),
+            blocks: vec![AssistantBlock::Text { text }],
+        })
+    }
+}
+
+/// pi RPC 이벤트 → `DriverEvent`. 글 조각은 토큰마다 내지 않고 메시지 단위로 묶는다.
 pub fn map_pi_event(
     v: &Value,
-    buf: &mut String,
+    st: &mut PiState,
     last: &Arc<std::sync::Mutex<Vec<String>>>,
 ) -> Vec<DriverEvent> {
     let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
     match ty {
         "message_update" => {
-            let delta = v
-                .get("assistantMessageEvent")
-                .and_then(|e| e.get("delta").or_else(|| e.get("text")))
-                .and_then(|x| x.as_str())
-                .map(String::from)
-                .unwrap_or_default();
-            if delta.is_empty() {
+            let e = v.get("assistantMessageEvent");
+            // 생각·도구 인자 조각(thinking_delta·toolcall_delta)은 본문이 아니다.
+            let kind = e.and_then(|e| e.get("type")).and_then(|x| x.as_str());
+            if !matches!(kind, None | Some("text_delta")) {
                 return vec![];
             }
-            buf.push_str(&delta);
-            vec![DriverEvent::Assistant {
-                blocks: vec![AssistantBlock::Text { text: delta }],
-                raw: v.clone(),
-            }]
+            if let Some(d) = e
+                .and_then(|e| e.get("delta").or_else(|| e.get("text")))
+                .and_then(|x| x.as_str())
+            {
+                st.msg.push_str(d);
+            }
+            vec![]
         }
+        "message_end" => st.flush().into_iter().collect(),
         "tool_execution_start" => {
+            let mut out: Vec<DriverEvent> = st.flush().into_iter().collect();
             let name = v
                 .get("toolName")
                 .and_then(|x| x.as_str())
                 .unwrap_or("tool")
                 .to_string();
-            vec![DriverEvent::Assistant {
+            out.push(DriverEvent::Assistant {
                 blocks: vec![AssistantBlock::ToolUse {
                     id: v
                         .get("toolCallId")
@@ -356,7 +381,8 @@ pub fn map_pi_event(
                     input: v.get("args").cloned().unwrap_or(Value::Null),
                 }],
                 raw: v.clone(),
-            }]
+            });
+            out
         }
         "tool_execution_end" => vec![DriverEvent::ToolResults {
             blocks: vec![AssistantBlock::ToolResult {
@@ -370,7 +396,8 @@ pub fn map_pi_event(
             }],
         }],
         "turn_end" => {
-            let text = std::mem::take(buf);
+            let mut out: Vec<DriverEvent> = st.flush().into_iter().collect();
+            let text = std::mem::take(&mut st.turn);
             if !text.trim().is_empty() {
                 if let Ok(mut l) = last.lock() {
                     l.push(text.clone());
@@ -381,7 +408,7 @@ pub fn map_pi_event(
                 .and_then(|m| m.get("usage"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            vec![DriverEvent::Result {
+            out.push(DriverEvent::Result {
                 subtype: "end_turn".into(),
                 is_error: false,
                 text: Some(text),
@@ -413,7 +440,8 @@ pub fn map_pi_event(
                     .and_then(|x| x.as_str())
                     .map(String::from),
                 permission_denials: vec![],
-            }]
+            });
+            out
         }
         "response" => {
             if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
@@ -446,12 +474,24 @@ mod tests {
     #[test]
     fn maps_text_and_turn_end() {
         let last = Arc::new(std::sync::Mutex::new(vec![]));
-        let mut buf = String::new();
+        let mut buf = PiState::default();
+        // 조각마다 이벤트를 내지 않고 message_end에서 한 번 낸다.
+        for d in ["h", "i"] {
+            let evs = map_pi_event(
+                &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":d}}),
+                &mut buf,
+                &last,
+            );
+            assert!(evs.is_empty());
+        }
         let evs = map_pi_event(
-            &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hi"}}),
+            &json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"hmm"}}),
             &mut buf,
             &last,
         );
+        assert!(evs.is_empty());
+        let evs = map_pi_event(&json!({"type":"message_end"}), &mut buf, &last);
+        assert_eq!(evs.len(), 1);
         assert!(matches!(&evs[0], DriverEvent::Assistant { blocks, .. }
             if matches!(&blocks[0], AssistantBlock::Text { text } if text == "hi")));
         let evs = map_pi_event(
@@ -473,7 +513,7 @@ mod tests {
     #[test]
     fn maps_tool_and_error() {
         let last = Arc::new(std::sync::Mutex::new(vec![]));
-        let mut buf = String::new();
+        let mut buf = PiState::default();
         let evs = map_pi_event(
             &json!({"type":"tool_execution_start","toolName":"bash","toolCallId":"t","args":{"command":"ls"}}),
             &mut buf,

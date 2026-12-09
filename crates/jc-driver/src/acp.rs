@@ -133,6 +133,7 @@ impl AcpDriver {
         let pend_r = pending.clone();
         let req_tx2 = req_tx.clone();
         let reader = tokio::spawn(async move {
+            let mut chunks = ChunkBuf::default();
             let mut rd = BufReader::new(stdout);
             let mut raw = Vec::new();
             loop {
@@ -152,6 +153,10 @@ impl AcpDriver {
                 let has_result = v.get("result").is_some() || v.get("error").is_some();
                 if let (Some(id), true) = (idv, has_result) {
                     if v.get("method").is_none() {
+                        // 턴 끝 응답(Result)보다 모은 글이 먼저 나가야 한다.
+                        if let Some(ev) = chunks.flush() {
+                            let _ = ev_tx2.send(ev).await;
+                        }
                         if let Some(tx) = pend_r.lock().await.map.remove(&id) {
                             let _ = tx.send(v);
                         }
@@ -165,7 +170,7 @@ impl AcpDriver {
                 let rid = v.get("id").cloned().unwrap_or(Value::Null);
                 match method {
                     "session/update" => {
-                        for ev in map_update(&params) {
+                        for ev in chunks.update(&params) {
                             let _ = ev_tx2.send(ev).await;
                         }
                     }
@@ -236,6 +241,9 @@ impl AcpDriver {
                         }
                     }
                 }
+            }
+            if let Some(ev) = chunks.flush() {
+                let _ = ev_tx2.send(ev).await;
             }
             // 프로세스가 끝났다: 대기자를 모두 깨워 턴 대기·rpc가 바로 끝나게 한다.
             let mut p = pend_r.lock().await;
@@ -468,7 +476,44 @@ pub fn prompt_response_to_result(v: &Value) -> DriverEvent {
     }
 }
 
-/// `session/update` → 이벤트.
+/// `agent_message_chunk` 조각을 모아 메시지 하나로 낸다(토큰마다 이벤트·저널 줄을 만들지 않는다).
+/// 도구 호출·턴 끝·프로세스 끝에서 내보낸다.
+#[derive(Default)]
+pub struct ChunkBuf {
+    text: String,
+}
+
+impl ChunkBuf {
+    pub fn update(&mut self, params: &Value) -> Vec<DriverEvent> {
+        let u = &params["update"];
+        if u.get("sessionUpdate").and_then(|x| x.as_str()) == Some("agent_message_chunk") {
+            if let Some(t) = u["content"].get("text").and_then(|x| x.as_str()) {
+                self.text.push_str(t);
+            }
+            return vec![];
+        }
+        let evs = map_update(params);
+        if evs.is_empty() {
+            return evs;
+        }
+        let mut out: Vec<DriverEvent> = self.flush().into_iter().collect();
+        out.extend(evs);
+        out
+    }
+
+    pub fn flush(&mut self) -> Option<DriverEvent> {
+        if self.text.is_empty() {
+            return None;
+        }
+        let text = std::mem::take(&mut self.text);
+        Some(DriverEvent::Assistant {
+            raw: json!({"sessionUpdate":"agent_message","content":{"type":"text","text":text}}),
+            blocks: vec![AssistantBlock::Text { text }],
+        })
+    }
+}
+
+/// `session/update` → 이벤트(조각 하나씩). 묶음은 [`ChunkBuf`]가 한다.
 pub fn map_update(params: &Value) -> Vec<DriverEvent> {
     let u = &params["update"];
     let kind = u
@@ -728,6 +773,64 @@ read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
             DriverEvent::Assistant { blocks, .. } => assert!(blocks[0].is_tool_use("edit:write")),
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn chunks_are_joined_until_tool_call() {
+        let mut b = ChunkBuf::default();
+        let chunk = |t: &str| json!({"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":t}}});
+        for t in ["Hel", "lo ", "world"] {
+            assert!(
+                b.update(&chunk(t)).is_empty(),
+                "조각마다 이벤트를 내면 안 된다"
+            );
+        }
+        // 무시하는 갱신은 묶음을 끊지 않는다.
+        assert!(b
+            .update(&json!({"update":{"sessionUpdate":"available_commands_update"}}))
+            .is_empty());
+        let evs = b.update(
+            &json!({"update":{"sessionUpdate":"tool_call","title":"w","kind":"edit","toolCallId":"t1"}}),
+        );
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(&evs[0], DriverEvent::Assistant { blocks, .. }
+            if matches!(&blocks[0], AssistantBlock::Text { text } if text == "Hello world")));
+        assert!(
+            matches!(&evs[1], DriverEvent::Assistant { blocks, .. } if blocks[0].is_tool_use("edit:w"))
+        );
+        assert!(b.flush().is_none());
+        b.update(&chunk("done"));
+        assert!(
+            matches!(b.flush(), Some(DriverEvent::Assistant { blocks, .. })
+            if matches!(&blocks[0], AssistantBlock::Text { text } if text == "done"))
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_text_arrives_once_before_result() {
+        let root = tmp_root();
+        let mut d = fake_agent(
+            &root,
+            r#"read l
+for t in a b c; do echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'$t'"}}}}'; done
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+read l"#,
+        )
+        .await;
+        assert!(matches!(next(&mut d).await, Some(DriverEvent::Init { .. })));
+        d.prompt("hi").await.unwrap();
+        assert!(
+            matches!(next(&mut d).await, Some(DriverEvent::Assistant { blocks, .. })
+            if matches!(&blocks[0], AssistantBlock::Text { text } if text == "abc"))
+        );
+        assert!(matches!(
+            next(&mut d).await,
+            Some(DriverEvent::Result {
+                is_error: false,
+                ..
+            })
+        ));
+        d.terminate().await.unwrap();
     }
 
     #[test]
