@@ -332,7 +332,7 @@ jadecode instance start fast --project api --card <카드> --agent omp
 - **구독**: 구독자별 버퍼가 없다. `from_seq` 뒤를 색인에서 읽어 보낸다. 주제는 마디 단위 앞부분 일치(`project/p1` ≠ `project/p10`).
 - **인스턴스**: 하나당 `claude` 프로세스 하나, 세션 id는 서버가 만든 UUID. 죽으면 같은 폴더에서 `--resume`. 시작 `init`에 MCP가 `connected`가 아니면 즉시 재시작.
 - **권한**: 정책은 `--settings`로 넣고, 규칙 밖은 `mcp__jadecode__permission` RPC로 온다. 사람 답 상한 25분(< CLI 1800초). 막힘은 `permission.*` 일지가 정본.
-- **깨우기**: 쓰기 스레드가 커밋한 뒤 올리는 head 알림을 받아 15ms 모은 다음, 오케스트레이터에게 다이제스트 사용자 턴으로 넣는다. 2초 주기 확인은 알림을 놓쳤을 때를 위한 안전망이다. 도구 없는 턴의 자동 보고는 깨우지 않는다.
+- **깨우기**: 쓰기 스레드가 커밋한 뒤 올리는 head 알림을 받아 15ms 모은 다음, 오케스트레이터에게 다이제스트 사용자 턴으로 넣는다. 2초 주기 확인은 알림을 놓쳤을 때를 위한 안전망이다. 막힘 보고(`msg.report`의 `status: blocked`)는 깨우고, 도구 없는 턴의 자동 보고(`auto: true`)는 깨우지 않는다.
 
 ## 성능
 
@@ -353,11 +353,11 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 
 ## RPC
 
-전송은 WebSocket(첫 버전은 유닉스 소켓 0600, `--port`로 루프백 TCP). `server.info`가 메서드 목록을 자기 서술한다.
+전송은 WebSocket(첫 버전은 유닉스 소켓 0600, `--port`로 루프백 TCP). `server.info`가 메서드 목록과 메서드별 인자 칸(`params`: 이름·필수·형)을 자기 서술한다.
 
 | 메서드 | 하는 일 |
 |---|---|
-| `server.info` / `server.stats` | 이름·메서드 목록 / 쓰기 묶음·seq·인스턴스·대기 권한 |
+| `server.info` / `server.stats` | 이름·메서드 목록·인자 칸 / 쓰기 묶음·seq·구독·모양이 어긋난 본문 수(`malformed_bodies`) |
 | `projects.list` / `project.add` | 프로젝트 목록 / 만들기 |
 | `cards.list` `{project?, stage?}` | 카드 투영 목록 |
 | `card.add` `{project,title,path?,repos?}` | 카드 만들기(색인 등록까지) |
@@ -365,13 +365,18 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 | `card.set_status` / `card.advance` | 상태 칸 / 다음 단계(끝이면 `4000 path_end`) |
 | `card.append_event` `{card,kind,body}` | 카드 일지에 메시지 |
 | `events.append` / `events.subscribe` / `events.head` / `events.tail` | 일지 쓰기·구독·머리·최근 |
-| `instances.list` / `instance.start` / `instance.send` / `instance.stop` | 봇 인스턴스 |
+| `instances.list` / `instance.start` / `instance.send` / `instance.stop` | 봇 인스턴스(같은 id로 다시 띄우면 `4000 exists`) |
+| `msg.post` `{msg}` | 에이전트의 말(`msg.kind`: `report`·`ask`·`propose`·`error`·`escalation`·`ack`·`reply`·`instruction`). 말한 쪽·주제는 서버가 정한다 |
 | `permission.request` / `permission.resolve` | 권한 RPC(Claude Code가 부름) / 사람 답 |
 | `permissions.pending` | 아직 답하지 않은 권한 요청 목록(인박스·`jadecode permission list`) |
 | `card.approve` `{card,note?}` / `card.exit_status` `{card}` | 지금 단계의 사람 승인 / 단계 종료 조건 점검표(`policy/stages.toml`) |
 | `bots.list` / `policy.get` | 봇 정의 / 사람이 정한 값 |
 
 `card` 인자는 카드 폴더 이름, 상대 경로(`work/p/c`), ULID(앞부분) 중 아무거나 된다.
+
+오류: JSON이 아니면 `-32700`(id `null`), 요청 모양이 틀리면(객체가 아님, `jsonrpc`가 `"2.0"`이 아님, `method`가 글이 아님) `-32600`이고 읽을 수 있는 id를 그대로 돌려준다. 인자 오류는 `-32602`이고 메시지가 칸을 가리킨다(`params.<칸> required`, `params.<칸>: <이유>`). 거절은 `4000`과 `data.reason`이다.
+
+`msg.post`는 부른 프로세스(또는 그 조상)가 서버가 띄운 살아 있는 인스턴스일 때만 받는다(아니면 `4000 instance`). 서버가 `actor {role, instance, card}`를 붙이고 주제를 정한다: 자기 말은 자기 카드 주제(카드가 없으면 프로젝트 주제), `reply`·`instruction`은 받는 인스턴스에 먼저 전하고(실패하면 `4000 instance`) 받는 쪽 주제에 남긴다. `report`는 카드 상태 칸도 바꾼다(`done` → `waiting_human`, `blocked` → `blocked`, `progress` → `working`).
 
 `permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`는 사람만 부를 수 있다.
 서버는 소켓으로 붙은 프로세스가 자기 자손(에이전트)이면 `human_only`로 거절하고 `security.refused`를 남긴다.
@@ -382,4 +387,5 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 - 서버 전용 종류(`card.approved`, `card.exit_checked`, `security.refused`)는 사람이 넣어도 `reserved`로 거절한다.
 - `instance.send`는 사람 연결이 보낼 때만(`from`이 없거나 `"human"`) `msg.human`을 남긴다. 에이전트 연결이면 `from`과 상관없이 서버는 아무것도 남기지 않는다(봇끼리의 말은 MCP 도구가 `msg.instruction`·`msg.reply`로 남긴다).
 - 에이전트 연결의 `intake.add`는 `connector`·`raw_id`(답장 대상)를 정할 수 없다(`human_only`).
+- 에이전트 연결의 `intake.get`·`intake.triage`·`intake.close`는 자기 인스턴스의 프로젝트 항목만 찾는다(다른 프로젝트 항목은 `not_found`).
 - 프로젝트 이름은 slug 규칙을 따른다. 영문·숫자로 시작하고 영문·숫자·`_`·`-`만, 128자 이내. `project.add`는 이름을 slug로 바꾼 뒤(영문·숫자는 소문자, 나머지는 `-`) 이 규칙에 안 맞으면 거절한다. `project`를 받는 메서드(`cards.list`, `card.add`, `intake.*`, `connectors.save`)도 같은 규칙으로 `-32602`를 낸다.

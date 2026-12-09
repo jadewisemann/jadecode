@@ -108,6 +108,7 @@
 - **연결**: 구독이 끊기면 2초마다 다시 붙는다. 사이드바 아래 점이 빨갛게 바뀐다. 쓰기 스레드도 끊기면 다시 연다.
 - **서버 변경**: `instance.send`가 사람 말을 `msg.human` 이벤트로 남긴다(대화 앞뒤가 이력에 이어진다).
   봇이 보낸 말(`from`)은 남기지 않고 받는 쪽 주제를 돌려준다. MCP `send`·`reply`가 그 주제(카드 대화)에 `msg.instruction`·`msg.reply`를 한 번 남긴다.
+  `msg.post`의 `reply`·`instruction`은 서버가 전하고 받는 쪽 주제에 같은 종류를 남긴다.
 - 쓰기 동작은 별도 스레드·별도 연결로 실행한다(GPUI 실행기와 tokio를 섞지 않는다). 결과는 80ms 주기로 화면에 반영한다.
 - **로컬 백엔드**(`jc-client::local`): 서버에 못 붙으면 앱 프로세스 안의 백그라운드 스레드에서 `jc_server::serve`를 돌리고 그 소켓에 붙는다. 워크스페이스가 없으면 `~/jc/work`를 만든다. macOS 앱은 PATH가 짧아 로그인 셸 PATH와 흔한 설치 위치(`/opt/homebrew/bin` 등)를 붙인다. `JADECODE_NO_EMBED=1`이면 띄우지 않는다.
 - `jadecode-client --dump`는 창 없이 스냅숏을 JSON으로 낸다(CI·헤드리스 시험용).
@@ -191,9 +192,11 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
   - 에이전트(`msg.report`·`msg.report_done`·`msg.ask` 등)와 자유 메모(`msg`, `card.note`): 누구나.
 - `instance.send`는 사람 연결이 보낼 때만(`from`이 없거나 `"human"`) `msg.human`을 남긴다. `from`은 부르는 쪽이 정하므로 에이전트 연결이면 무시하고 아무것도 남기지 않는다. 에이전트가 사람 말을 지어내 오케스트레이터를 움직이지 못하게 하려는 것이다.
 - 에이전트 연결의 `intake.add`는 `connector`·`raw_id`를 정할 수 없다(`human_only`). 이 둘이 `intake.reply`가 답을 보낼 곳을 정하기 때문이다.
+- 에이전트 연결의 `intake.get`·`intake.triage`·`intake.close`는 부른 인스턴스의 프로젝트 수집함에서만 찾는다. 다른 프로젝트 항목은 `not_found`로 거절하고, 인스턴스로 이어지지 않는 에이전트 연결은 `instance`로 거절한다. 예전에는 모든 프로젝트에서 id로 찾아 p1 워커가 p2 항목을 카드로 만들거나 닫을 수 있었다.
+- `msg.post`는 말한 인스턴스를 연결의 프로세스로 정한다. 상대 pid부터 부모를 거슬러 올라가(`Peer::ancestor_pids`) 살아 있는 인스턴스의 pid(`instances.list`의 `pid`)를 찾고, 서버가 `actor {role, instance, card}`와 주제를 붙인다. 찾지 못하면 `instance`로 거절한다.
 - 프로젝트 이름은 slug 규칙을 따른다: 영문·숫자로 시작하고 영문·숫자·`_`·`-`만, 128자 이내(`jc_core::names::check_project`). 이름이 주제·환경 변수·프롬프트로 흘러가므로 경로 칸보다 좁다. `project.add`는 이름을 `slugify`(영문·숫자는 소문자, 나머지는 `-`)한 뒤 맞지 않으면 거절하고, `project`를 받는 다른 메서드(`cards.list`, `card.add`, `intake.*`, `connectors.save`)는 바꾸지 않고 `-32602`로 거절한다.
 
-한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `report`·`review` 조건은 보고의 `actor`(인스턴스가 스스로 밝힌 값)를 믿는다. 서버가 강제하는 것은 `command`와 `human`이다. 서버가 꺼져 있을 때 CLI의 `card next`는 앞머리를 직접 고치므로 관문을 보지 않는다(그때는 에이전트도 돌지 않는다). claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
+한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `report`·`review` 조건은 보고의 `actor`를 믿는다. `msg.post`로 들어온 보고는 서버가 `actor`를 붙이지만, `events.append`·`card.append_event`로 넣은 보고의 `actor`는 아직 인스턴스가 스스로 밝힌 값이다. 서버가 강제하는 것은 `command`와 `human`이다. 서버가 꺼져 있을 때 CLI의 `card next`는 지금 단계에 종료 조건이 있으면(또는 `stages.toml`을 읽지 못하면) 옮기지 않는다. 조건을 확인할 서버가 없기 때문이다. claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
 
 ## 명세 대비 남은 것
 
