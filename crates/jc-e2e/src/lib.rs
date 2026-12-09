@@ -15,7 +15,9 @@
 //! 서버·MCP·CLI는 실제 바이너리를 띄운다. `cargo llvm-cov`로 돌리면 자식 프로세스 커버리지도 모인다.
 
 use anyhow::{anyhow, bail, Context, Result};
+use jc_rpc::{BlockingClient, Endpoint, Timeout};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -76,13 +78,40 @@ pub struct World {
     marks: BTreeMap<String, Instant>,
     pub metrics: BTreeMap<String, u128>,
     keep: bool,
+    /// 마지막으로 쓴 클라이언트. 주소가 바뀌면 새로 만든다.
+    client: RefCell<Option<BlockingClient>>,
 }
 
+/// e2e 호출 한도. 메서드 표(`JADECODE_RPC_TIMEOUT`)를 따르되 끝없이 기다리지는 않는다.
+/// 멈춘 서버는 시나리오를 걸어 두지 않고 실패시킨다.
+fn rpc_timeout(env: Option<&str>, method: &str) -> Timeout {
+    match Timeout::for_method_with(env, method) {
+        Timeout::Infinite => Timeout::for_method_with(None, method),
+        t => t,
+    }
+}
+
+/// 한 번 부른다. 한도는 `rpc_timeout`.
+fn rpc_call(c: &BlockingClient, method: &str, params: Value) -> Result<Value> {
+    let env = std::env::var(jc_rpc::TIMEOUT_ENV).ok();
+    Ok(c.call_within(method, params, rpc_timeout(env.as_deref(), method))?)
+}
+
+/// 워크스페이스 폴더 이름 꼬리. 시각(ms)과 pid로 다른 실행과 겹치지 않게 한다.
 fn now_tag() -> String {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}{:09}", t.as_secs(), t.subsec_nanos())
+    format!("{}-{}", jc_core::time::now_ms(), std::process::id())
+}
+
+/// `expect_error` 비교. 서버 거절의 이유(`data.reason`)가 같으면 맞다.
+/// 아니면 오류 글자에 `want`가 들어 있는지 본다.
+pub fn error_matches(e: &anyhow::Error, want: &str) -> bool {
+    let reason = e
+        .downcast_ref::<jc_rpc::ClientError>()
+        .and_then(|c| c.reason());
+    if reason.is_some_and(|r| r.as_str() == want) {
+        return true;
+    }
+    e.to_string().contains(want)
 }
 
 /// `want`의 모든 칸이 `have`에 같은 값으로 있는가(부분 일치). 문자열 `*`은 아무 값이나.
@@ -172,11 +201,13 @@ impl World {
             marks: BTreeMap::new(),
             metrics: BTreeMap::new(),
             keep: std::env::var("JC_E2E_KEEP").ok().as_deref() == Some("1"),
+            client: RefCell::new(None),
         })
     }
 
-    pub fn socket(&self) -> PathBuf {
-        self.root.join(".jadecode").join("jadecode.sock")
+    /// 이 워크스페이스의 서버 주소(`world_endpoint`).
+    pub fn endpoint(&self) -> Endpoint {
+        world_endpoint(&self.root)
     }
 
     pub fn start_server(&mut self) -> Result<()> {
@@ -193,15 +224,18 @@ impl World {
         if let Some(d) = self.bins.jadecode.parent() {
             path.insert(0, d.to_path_buf());
         }
-        let child = Command::new(&self.bins.jadecode)
-            .arg("server")
+        let mut cmd = Command::new(&self.bins.jadecode);
+        cmd.arg("server")
             .current_dir(&self.root)
             .env("PATH", std::env::join_paths(path)?)
             .env("JADECODE_WORKSPACE", &self.root)
             .env("JADECODE_CLAUDE", self.root.join(".e2e/claude"))
             .env("JADECODE_MCP", &self.bins.mcp)
             .env("JADECODE_BIN", &self.bins.jadecode)
-            .env_remove("CLAUDECODE")
+            // 띄운 서버와 그 자식이 밖의 서버를 가리키지 않게 한다.
+            .env_remove(jc_rpc::SOCKET_ENV);
+        // 시험을 Claude 세션 안에서 돌려도 서버가 그 세션 변수를 물려받지 않게 한다.
+        let child = jc_driver::sys::scrub_session_env(&mut cmd)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -253,7 +287,12 @@ impl World {
     }
 
     pub fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        jc_mcp::rpc_client::call(&self.socket(), method, params)
+        let ep = self.endpoint();
+        let mut slot = self.client.borrow_mut();
+        if slot.as_ref().map(|c| c.endpoint() != &ep).unwrap_or(true) {
+            *slot = Some(BlockingClient::new(ep));
+        }
+        rpc_call(slot.as_ref().expect("client"), method, params)
     }
 
     /// CLI를 실제로 실행한다(사람이 터미널에서 하는 것과 같다).
@@ -405,13 +444,13 @@ impl World {
                 self.start_server()?;
             }
             // 쓰는 스레드와 죽이는 시점을 겹친다. 죽이는 시점은 라운드마다 다르다.
-            let sock = self.socket();
+            let client = BlockingClient::new(self.endpoint());
             let t = topic.clone();
             let writer = std::thread::spawn(move || {
                 let mut got = vec![];
                 for i in 0..per {
-                    match jc_mcp::rpc_client::call(
-                        &sock,
+                    match rpc_call(
+                        &client,
                         "events.append",
                         json!({"topic": t, "kind": "test.crash", "body": {"round": round, "i": i}}),
                     ) {
@@ -492,10 +531,9 @@ impl World {
             let r = self.rpc(m, params);
             match (&r, s.get("expect_error")) {
                 (Err(e), Some(want)) => {
-                    let msg = e.to_string();
                     let want = want.as_str().unwrap_or("");
-                    if !msg.contains(want) {
-                        bail!("{m}: 오류 '{msg}'에 '{want}'가 없다");
+                    if !error_matches(e, want) {
+                        bail!("{m}: 오류 '{e}'에 '{want}'가 없다");
                     }
                     ("rpc".into(), format!("{m} → expected error"))
                 }
@@ -746,10 +784,19 @@ pub fn run_file(path: &Path) -> Result<Value> {
     result.map(|_| report)
 }
 
+/// 하니스가 띄운 서버의 주소. `JADECODE_SOCKET`은 보지 않는다.
+/// 서버는 그 변수를 읽지 않으므로, 따르면 개발자의 실제 서버에 붙는다.
+/// `server.json`, 그다음 `default_socket`(긴 경로는 해시한 짧은 경로) 차례다.
+fn world_endpoint(root: &Path) -> Endpoint {
+    Endpoint::from_server_json(&root.join(jc_rpc::SERVER_JSON))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Endpoint::unix(jc_core::workspace::default_socket(root)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::json_subset;
-    use serde_json::json;
+    use super::*;
 
     #[test]
     fn subset_matching() {
@@ -761,5 +808,90 @@ mod tests {
             &json!({"l": [{"x": 1}]}),
             &json!({"l": [{"x": 0}, {"x": 1, "y": 2}]})
         ));
+    }
+
+    #[test]
+    fn endpoint_ignores_socket_env() {
+        // 셸에 `JADECODE_SOCKET`이 있어도 하니스는 자기 서버에만 붙는다.
+        let dir = jc_core::testkit::TempRoot::new("e2e-endpoint");
+        let root = dir.path();
+        let prev = std::env::var_os(jc_rpc::SOCKET_ENV);
+        std::env::set_var(jc_rpc::SOCKET_ENV, "/nonexistent/other.sock");
+        let bare = world_endpoint(root);
+        std::fs::create_dir_all(root.join(".jadecode")).unwrap();
+        let sock = root.join(".jadecode/listed.sock");
+        std::fs::write(
+            root.join(jc_rpc::SERVER_JSON),
+            json!({"socket": sock}).to_string(),
+        )
+        .unwrap();
+        let listed = world_endpoint(root);
+        match prev {
+            Some(v) => std::env::set_var(jc_rpc::SOCKET_ENV, v),
+            None => std::env::remove_var(jc_rpc::SOCKET_ENV),
+        }
+        assert_eq!(
+            bare,
+            Endpoint::unix(jc_core::workspace::default_socket(root))
+        );
+        assert_eq!(listed, Endpoint::unix(sock));
+    }
+
+    #[test]
+    fn rpc_timeout_never_waits_forever() {
+        let thirty = Timeout::Total(Duration::from_secs(30));
+        assert_eq!(rpc_timeout(None, "events.tail"), thirty);
+        // 0(끝없이)은 메서드 표의 한도로 바꾼다.
+        assert_eq!(rpc_timeout(Some("0"), "events.tail"), thirty);
+        assert_eq!(
+            rpc_timeout(Some("0"), "permission.request"),
+            Timeout::Total(Duration::from_secs(1560))
+        );
+        // 분명히 정한 값은 따른다.
+        assert_eq!(
+            rpc_timeout(Some("5"), "events.tail"),
+            Timeout::Total(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn silent_server_fails_within_budget() {
+        // 받기만 하고 답하지 않는 서버: 시나리오가 걸리지 않고 오류가 난다.
+        let dir = jc_core::testkit::TempRoot::new("e2e-silent");
+        let sock = dir.path().join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let hold = std::thread::spawn(move || l.accept().map(|(s, _)| s));
+        let c = BlockingClient::new(Endpoint::unix(&sock));
+        let t0 = Instant::now();
+        let err = c
+            .call_within(
+                "events.tail",
+                json!({}),
+                Timeout::Total(Duration::from_millis(300)),
+            )
+            .unwrap_err();
+        assert!(matches!(err, jc_rpc::ClientError::Timeout { .. }), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        drop(hold);
+    }
+
+    #[test]
+    fn expect_error_matches_structured_reason() {
+        let refused = || {
+            jc_rpc::ClientError::Rpc(jc_rpc::RpcError::refused(
+                "stage exit not met",
+                "exit_unmet",
+            ))
+        };
+        // 앞에 문맥이 붙으면 글자에는 이유가 없다. 그래도 이유로 맞춘다.
+        let e = anyhow::Error::from(refused()).context("card.advance");
+        assert!(!e.to_string().contains("exit_unmet"));
+        assert!(error_matches(&e, "exit_unmet"));
+        assert!(!error_matches(&e, "reserved"));
+        // 이유가 아니면 글자로 맞춘다.
+        let e = anyhow::Error::from(refused());
+        assert!(error_matches(&e, "stage exit"));
+        assert!(error_matches(&anyhow!("already triaged"), "already"));
+        assert!(!error_matches(&anyhow!("already triaged"), "exit_unmet"));
     }
 }
