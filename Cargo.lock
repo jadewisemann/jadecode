@@ -2906,6 +2906,7 @@ dependencies = [
  "gpui",
  "jc-core",
  "jc-driver",
+ "jc-mcp",
  "jc-rpc",
  "jc-server",
  "libc",

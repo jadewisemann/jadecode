@@ -200,6 +200,8 @@ pub fn tool_label(tool: &str) -> String {
         "read_card" => "카드 읽기",
         "permission" => "권한 묻기",
         "ack" => "받음 알림",
+        "send" => "메시지 보내기",
+        "reply" => "답하기",
         "escalate" => "사람에게 넘기기",
         "card_add" => "카드 만들기",
         "card_advance" => "다음 단계로",
@@ -411,12 +413,39 @@ mod tests {
             ("mcp__jadecode__intake_get", "수집 항목 읽기"),
             ("mcp__jadecode__intake_triage", "수집 항목 분류"),
             ("mcp__jadecode__read_event", "일지 읽기"),
+            ("mcp__jadecode__send", "메시지 보내기"),
+            ("mcp__jadecode__reply", "답하기"),
             ("mcp__slack__post_message", "slack/post_message"),
             ("SomethingNew", "SomethingNew"),
             ("", ""),
         ] {
             assert_eq!(tool_label(tool), want, "{tool}");
         }
+    }
+
+    /// jc-mcp가 내놓는 도구는 모두 한국어 이름표가 있어야 한다(새 도구가 영어로 새지 않게).
+    #[test]
+    fn every_jadecode_tool_has_a_label() {
+        use jc_core::proto::Role;
+        use jc_mcp::tools::{Handle, Tools};
+        let mut seen = 0;
+        for role in Role::ALL {
+            let t = Tools::new(Handle {
+                role: *role,
+                instance_id: "i".into(),
+                card: None,
+                project: "p".into(),
+                socket: "/nonexistent".into(),
+            });
+            for tool in t.list() {
+                let name = tool["name"].as_str().unwrap();
+                let label = tool_label(&format!("mcp__jadecode__{name}"));
+                assert_ne!(label, name, "이름표 없음: {name}");
+                assert!(!label.is_ascii(), "{name} → {label}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 10);
     }
 
     #[test]

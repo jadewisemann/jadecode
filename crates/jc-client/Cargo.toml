@@ -31,3 +31,7 @@ unicode-segmentation = { version = "1", optional = true }
 # 화면을 쓰려면 `--features ui` (바이너리 jadecode-client).
 default = []
 ui = ["dep:gpui", "dep:unicode-segmentation"]
+
+[dev-dependencies]
+# jadecode MCP 도구 목록을 걸어 이름표가 빠진 도구를 잡는다(`format::tests`).
+jc-mcp.workspace = true
