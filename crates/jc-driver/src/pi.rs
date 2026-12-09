@@ -114,13 +114,40 @@ function rpcOptions(limitS: number) {
   };
 }
 
-// CLI 결과를 문자열로. 시간 초과·0이 아닌 종료는 "error: "로 시작한다(권한 요청이면 거절).
+// 오류 응답 한 줄: `코드: 메시지 (이유)`. jc_core::proto::error_text와 같은 모양이다.
+function errorText(e: any): string {
+  const code = e && e.code !== undefined ? JSON.stringify(e.code) : "null";
+  let s = code + ": " + (e && typeof e.message === "string" ? e.message : "error");
+  const reason = e && e.data ? e.data.reason : undefined;
+  if (typeof reason === "string") s += " (" + reason + ")";
+  return s;
+}
+
+// 응답 프레임의 오류 객체. 오류 프레임이 아니면 null.
+function frameError(out: string): any {
+  try {
+    const v = JSON.parse(out);
+    return v && typeof v === "object" && v.error ? v.error : null;
+  } catch {
+    return null;
+  }
+}
+
+// CLI 결과를 문자열로. 시간 초과·0이 아닌 종료·오류 응답은 "error: "로 시작한다(권한 요청이면 거절).
 function rpcResult(limitS: number, timedOut: boolean, failed: string, stdout: string, stderr: string): string {
   const out = (stdout || "").trim();
   const err = (stderr || "").trim();
   if (timedOut) return "error: jadecode rpc 시간 초과(" + limitS + "초)";
-  if (failed) return "error: jadecode rpc 실패(" + failed + "): " + (err || out || "출력 없음");
+  const fe = frameError(out);
+  if (failed) return "error: jadecode rpc 실패(" + failed + "): " + (fe ? errorText(fe) : err || out || "출력 없음");
+  if (fe) return "error: " + errorText(fe);
   return out || "error: " + (err || "no output from " + JADECODE_BIN);
+}
+
+// 도구 결과. CLI 호출이 실패했으면("error: ") isError로 알린다.
+function toolResult(label: string, out: string) {
+  const failed = out.startsWith("error: ");
+  return { content: [{ type: "text" as const, text: failed ? out : label + out }], details: {}, isError: failed };
 }
 
 function rpcAsync(method: string, params: unknown, limitS: number = RPC_TIMEOUT_S): Promise<string> {
@@ -237,7 +264,7 @@ async function askPermission(tool: string, input: unknown, id: string): Promise<
     const v = JSON.parse(out);
     const r = v.result || {};
     if (r.behavior === "allow") return { allow: true, reason: "" };
-    return { allow: false, reason: r.message || (v.error && v.error.message) || "denied" };
+    return { allow: false, reason: r.message || (v.error && errorText(v.error)) || "denied" };
   } catch {
     return { allow: false, reason: out };
   }
@@ -400,7 +427,7 @@ export default function (pi: ExtensionAPI) {{
         kind: rs.kind,
         body: {{ status: params.status, summary: params.summary, actor }},
       }});
-      return {{ content: [{{ type: "text", text: "reported: " + out }}], details: {{}} }};
+      return toolResult("reported: ", out);
     }},
   }});
 
@@ -416,7 +443,7 @@ export default function (pi: ExtensionAPI) {{
         kind: KIND.MSG_ASK,
         body: {{ question: params.question, actor }},
       }});
-      return {{ content: [{{ type: "text", text: "asked: " + out }}], details: {{}} }};
+      return toolResult("asked: ", out);
     }},
   }});
 
@@ -432,7 +459,7 @@ export default function (pi: ExtensionAPI) {{
         kind: KIND.MSG_PROPOSE,
         body: {{ summary: params.summary, detail: params.detail || "", kind: "human_procedure", actor }},
       }});
-      return {{ content: [{{ type: "text", text: "proposed: " + out }}], details: {{}} }};
+      return toolResult("proposed: ", out);
     }},
   }});
 
@@ -443,7 +470,7 @@ export default function (pi: ExtensionAPI) {{
     parameters: Type.Object({{}}),
     async execute() {{
       const out = rpc(METHOD.CARD_GET, {{ card: CARD }});
-      return {{ content: [{{ type: "text", text: out }}], details: {{}} }};
+      return toolResult("", out);
     }},
   }});
 
@@ -1055,11 +1082,17 @@ const RPC_GRACE_MS = 5000;
             &bin,
             r#"#!/bin/sh
 case "$2" in
-  card.get) echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"no card"}}'; exit 1 ;;
-  events.append) exec sleep 30 ;;
+  card.get) echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"no card","data":{"reason":"not_found"}}}'; exit 1 ;;
+  events.append)
+    case "$3" in
+      *'"msg.ask"'*) exec sleep 30 ;;
+      *) echo '{"jsonrpc":"2.0","id":1,"result":{"seq":7}}'; exit 0 ;;
+    esac ;;
 esac
 case "$3" in
   *'"tool_name":"Write"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"behavior":"allow","updatedInput":{}}}' ;;
+  *'"command":"refused"'*) echo '{"jsonrpc":"2.0","id":1,"error":{"code":4000,"message":"no way","data":{"reason":"human_only"}}}'; exit 1 ;;
+  *'"command":"refused0"'*) echo '{"jsonrpc":"2.0","id":1,"error":{"code":4000,"message":"no way","data":{"reason":"limit"}}}' ;;
   *'"command":"slow"'*) exec sleep 30 ;;
   *'"command":"broken"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"behavior":"allow","updatedInput":{}}}'; exit 1 ;;
   *'"command":"envcheck"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"behavior":"deny","message":"t='"$JADECODE_RPC_TIMEOUT"'"}}' ;;
@@ -1139,15 +1172,21 @@ for (const [n, i] of [
   ["bash", { command: "slow" }],
   ["bash", { command: "broken" }],
   ["bash", { command: "envcheck" }],
+  ["bash", { command: "refused" }],
+  ["bash", { command: "refused0" }],
 ]) {
   gated.push(await handler({ toolName: n, input: i, toolCallId: "t" }) ?? null);
 }
 const text = (r: any) => r.content[0].text;
 const t0 = Date.now();
-const asked = text(await tools.jadecode_ask.execute("t", { question: "q" }));
+const askR = await tools.jadecode_ask.execute("t", { question: "q" });
+const asked = text(askR);
 const askMs = Date.now() - t0;
-const card = text(await tools.jadecode_read_card.execute());
-console.log(JSON.stringify({ local, gated, asked, askMs, card }));
+const cardR = await tools.jadecode_read_card.execute();
+const card = text(cardR);
+const proposeR = await tools.jadecode_propose.execute("t", { summary: "merge" });
+const failed = { ask: askR.isError === true, card: cardR.isError === true, propose: proposeR.isError === true };
+console.log(JSON.stringify({ local, gated, asked, askMs, card, failed, proposed: text(proposeR) }));
 "#;
         let src = src.replace(
             "export default function",
@@ -1198,8 +1237,25 @@ console.log(JSON.stringify({ local, gated, asked, askMs, card }));
         assert!(v["askMs"].as_u64().unwrap() < 10_000);
         let card = v["card"].as_str().unwrap();
         assert!(
-            card.starts_with("error: ") && card.contains("종료 코드 1") && card.contains("no card"),
+            card.starts_with("error: ")
+                && card.contains("종료 코드 1")
+                && card.contains("-32602: no card (not_found)"),
             "{card}"
         );
+        // 실패한 CLI 호출은 도구 결과에 isError로 드러난다. 성공한 호출은 아니다.
+        assert_eq!(
+            v["failed"],
+            json!({"ask": true, "card": true, "propose": false})
+        );
+        assert!(v["proposed"].as_str().unwrap().contains("\"seq\":7"));
+        // 서버 거절의 이유(data.reason)가 거절 사유에 남는다(error_text와 같은 모양).
+        for (i, reason) in [
+            (6, "4000: no way (human_only)"),
+            (7, "4000: no way (limit)"),
+        ] {
+            assert_eq!(v["gated"][i]["block"], true, "{}", v["gated"][i]);
+            let r = v["gated"][i]["reason"].as_str().unwrap();
+            assert!(r.contains(reason), "{r}");
+        }
     }
 }
