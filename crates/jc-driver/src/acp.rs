@@ -176,15 +176,15 @@ impl AcpDriver {
                     }
                     "fs/read_text_file" => {
                         let p = params["path"].as_str().unwrap_or("").to_string();
-                        let content =
-                            read_allowed(&host_r.root, &host_r.add_dirs, &p).unwrap_or_default();
+                        let content = read_allowed(&host_r.root, &host_r.add_dirs, &p, None, None)
+                            .unwrap_or_default();
                         let resp = json!({"jsonrpc":"2.0","id":rid,"result":{"content":content}});
                         let _ = req_tx2.send(resp.to_string()).await;
                     }
                     "fs/write_text_file" => {
                         let p = params["path"].as_str().unwrap_or("").to_string();
                         let content = params["content"].as_str().unwrap_or("");
-                        let ok = write_allowed(&host_r.root, &host_r.add_dirs, &p, content);
+                        let ok = write_allowed(&host_r.root, &host_r.add_dirs, &p, content).is_ok();
                         (host_r.on_file)(&p, ok);
                         let resp = json!({"jsonrpc":"2.0","id":rid,"result":null});
                         let _ = req_tx2.send(resp.to_string()).await;
@@ -572,44 +572,115 @@ pub fn map_update(params: &Value) -> Vec<DriverEvent> {
     out
 }
 
-fn in_scope(root: &Path, add: &[PathBuf], p: &Path) -> bool {
-    let cand = if p.exists() {
-        std::fs::canonicalize(p).ok()
-    } else {
-        p.parent()
-            .and_then(|d| std::fs::canonicalize(d).ok())
-            .map(|d| d.join(p.file_name().unwrap_or_default()))
-    };
-    let Some(pc) = cand else { return false };
-    if let Ok(r) = std::fs::canonicalize(root) {
-        if pc.starts_with(&r) {
-            return true;
+/// 읽기 상한. 이보다 큰 파일은 거절한다.
+const READ_CAP: u64 = 10 * 1024 * 1024;
+
+/// 허용 범위(카드 폴더·add_dirs)의 실제 경로.
+fn scope_roots(root: &Path, add: &[PathBuf]) -> Vec<PathBuf> {
+    std::iter::once(root)
+        .chain(add.iter().map(|a| a.as_path()))
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect()
+}
+
+fn within(roots: &[PathBuf], p: &Path) -> bool {
+    roots.iter().any(|r| p.starts_with(r))
+}
+
+/// 절대 경로이고 `..`가 없어야 한다(ACP는 절대 경로만 쓴다).
+fn plain_abs(p: &str) -> Result<&Path, String> {
+    let path = Path::new(p);
+    if !path.is_absolute() {
+        return Err(format!("절대 경로가 아니다: {p}"));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("`..`가 든 경로는 받지 않는다: {p}"));
+    }
+    Ok(path)
+}
+
+/// 가장 가까운 있는 조상을 실제 경로로 풀어 범위 안인지 본다.
+fn ancestor_in_scope(roots: &[PathBuf], p: &Path) -> Result<(), String> {
+    let mut a = p.parent();
+    while let Some(d) = a {
+        if let Ok(c) = std::fs::canonicalize(d) {
+            return if within(roots, &c) {
+                Ok(())
+            } else {
+                Err(format!("범위 밖 경로: {}", p.display()))
+            };
+        }
+        a = d.parent();
+    }
+    Err(format!("범위 밖 경로: {}", p.display()))
+}
+
+/// 읽기: 실제 경로가 범위 안의 보통 파일이어야 한다. `line`(1부터)·`limit`(줄 수)를 따른다.
+fn read_allowed(
+    root: &Path,
+    add: &[PathBuf],
+    p: &str,
+    line: Option<u64>,
+    limit: Option<u64>,
+) -> Result<String, String> {
+    let path = plain_abs(p)?;
+    let roots = scope_roots(root, add);
+    let real = std::fs::canonicalize(path).map_err(|e| format!("{p}: {e}"))?;
+    if !within(&roots, &real) {
+        return Err(format!("범위 밖 경로: {p}"));
+    }
+    let meta = std::fs::metadata(&real).map_err(|e| format!("{p}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("보통 파일이 아니다: {p}"));
+    }
+    if meta.len() > READ_CAP {
+        return Err(format!("파일이 너무 크다({} bytes): {p}", meta.len()));
+    }
+    let text = std::fs::read_to_string(&real).map_err(|e| format!("{p}: {e}"))?;
+    if line.is_none() && limit.is_none() {
+        return Ok(text);
+    }
+    let skip = line.unwrap_or(1).saturating_sub(1) as usize;
+    let take = limit.map(|n| n as usize).unwrap_or(usize::MAX);
+    Ok(text.split_inclusive('\n').skip(skip).take(take).collect())
+}
+
+/// 쓰기: 조상은 실제 경로로 범위를 확인하고, 마지막 이름은 심볼릭 링크를 따라가지 않는다.
+fn write_allowed(root: &Path, add: &[PathBuf], p: &str, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = plain_abs(p)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("파일 이름이 없다: {p}"))?;
+    let parent = path.parent().ok_or_else(|| format!("부모가 없다: {p}"))?;
+    let roots = scope_roots(root, add);
+    ancestor_in_scope(&roots, path)?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    // 만든 뒤 다시 푼다(중간 링크로 밖에 나가지 않았는지).
+    let real_parent =
+        std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    if !within(&roots, &real_parent) {
+        return Err(format!("범위 밖 경로: {p}"));
+    }
+    let target = real_parent.join(name);
+    if let Ok(m) = std::fs::symlink_metadata(&target) {
+        if !m.file_type().is_file() {
+            return Err(format!("보통 파일이 아니다(링크·폴더·FIFO 등): {p}"));
         }
     }
-    add.iter().any(|a| {
-        std::fs::canonicalize(a)
-            .map(|ac| pc.starts_with(&ac))
-            .unwrap_or(false)
-    })
-}
-
-fn read_allowed(root: &Path, add: &[PathBuf], p: &str) -> Option<String> {
-    let path = Path::new(p);
-    if !in_scope(root, add, path) {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
-}
-
-fn write_allowed(root: &Path, add: &[PathBuf], p: &str, content: &str) -> bool {
-    let path = Path::new(p);
-    if !in_scope(root, add, path) {
-        return false;
-    }
-    if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    std::fs::write(path, content).is_ok()
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target)
+        .map_err(|e| format!("{p}: {e}"))?;
+    f.write_all(content.as_bytes())
+        .map_err(|e| format!("{p}: {e}"))
 }
 
 #[cfg(test)]
@@ -746,13 +817,80 @@ read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
         let root = std::env::temp_dir().join(format!("jc-acp-{}", jc_core::ulid::new_id()));
         std::fs::create_dir_all(&root).unwrap();
         let inside = root.join("a.txt");
-        assert!(write_allowed(&root, &[], inside.to_str().unwrap(), "x"));
+        assert!(write_allowed(&root, &[], inside.to_str().unwrap(), "x").is_ok());
         assert_eq!(std::fs::read_to_string(&inside).unwrap(), "x");
         let outside = std::path::Path::new("/tmp/jc-should-not-write.txt");
         let _ = std::fs::remove_file(outside);
-        assert!(!write_allowed(&root, &[], outside.to_str().unwrap(), "x"));
+        assert!(write_allowed(&root, &[], outside.to_str().unwrap(), "x").is_err());
         assert!(!outside.exists());
-        assert!(read_allowed(&root, &[], "/etc/passwd").is_none());
+        assert!(read_allowed(&root, &[], "/etc/passwd", None, None).is_err());
+    }
+
+    #[test]
+    fn dangling_symlink_cannot_escape() {
+        let base = tmp_root();
+        let root = base.join("card");
+        let out = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        // 아직 없는 밖 파일을 가리키는 링크
+        std::os::unix::fs::symlink(out.join("pwned.txt"), root.join("link")).unwrap();
+        let r = write_allowed(&root, &[], root.join("link").to_str().unwrap(), "x");
+        assert!(r.is_err(), "{r:?}");
+        assert!(!out.join("pwned.txt").exists());
+        // 아직 없는 밖 폴더를 가리키는 링크 아래
+        std::os::unix::fs::symlink(out.join("newdir"), root.join("dl")).unwrap();
+        let r = write_allowed(&root, &[], root.join("dl/f.txt").to_str().unwrap(), "x");
+        assert!(r.is_err(), "{r:?}");
+        assert!(!out.join("newdir").exists());
+        // 있는 밖 폴더를 가리키는 링크 아래 새 폴더
+        std::os::unix::fs::symlink(&out, root.join("ol")).unwrap();
+        let r = write_allowed(&root, &[], root.join("ol/sub/f.txt").to_str().unwrap(), "x");
+        assert!(r.is_err(), "{r:?}");
+        assert!(!out.join("sub").exists());
+        // 상대 경로·`..`
+        assert!(write_allowed(&root, &[], "rel.txt", "x").is_err());
+        let dotdot = format!("{}/../outside/x.txt", root.display());
+        assert!(write_allowed(&root, &[], &dotdot, "x").is_err());
+        assert!(!out.join("x.txt").exists());
+    }
+
+    #[test]
+    fn writes_into_new_nested_folders() {
+        let root = tmp_root();
+        let p = root.join("src/new/mod.rs");
+        write_allowed(&root, &[], p.to_str().unwrap(), "pub fn a() {}").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "pub fn a() {}");
+    }
+
+    #[test]
+    fn read_applies_line_and_limit_and_rejects_fifo() {
+        let root = tmp_root();
+        let p = root.join("a.txt");
+        std::fs::write(&p, "1\n2\n3\n4\n").unwrap();
+        let ps = p.to_str().unwrap();
+        assert_eq!(
+            read_allowed(&root, &[], ps, None, None).unwrap(),
+            "1\n2\n3\n4\n"
+        );
+        assert_eq!(
+            read_allowed(&root, &[], ps, Some(2), Some(2)).unwrap(),
+            "2\n3\n"
+        );
+        assert_eq!(read_allowed(&root, &[], ps, Some(4), None).unwrap(), "4\n");
+        assert!(read_allowed(
+            &root,
+            &[],
+            root.join("missing").to_str().unwrap(),
+            None,
+            None
+        )
+        .is_err());
+        let fifo = root.join("p");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(read_allowed(&root, &[], fifo.to_str().unwrap(), None, None).is_err());
+        assert!(write_allowed(&root, &[], fifo.to_str().unwrap(), "x").is_err());
     }
 
     #[test]
