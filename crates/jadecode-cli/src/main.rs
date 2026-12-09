@@ -1383,7 +1383,8 @@ mod tests {
     /// 오프라인 `card add`도 기준을 비워 둔다.
     #[test]
     fn offline_card_add_writes_empty_base() {
-        let dir = test_dir("add-base");
+        let tmp = test_dir("add-base");
+        let dir = tmp.path();
         let (mut ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
         ws.add_project("p1", None).unwrap();
         let a = argv(&["card", "add", "t", "--project", "p1", "--repo", "api=feat"]);
@@ -1394,13 +1395,13 @@ mod tests {
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0].branch, "feat");
         assert_eq!(repos[0].base, "");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 오프라인 `card next`는 종료 조건이 있는 단계를 건너뛰지 않는다(예전에는 그냥 옮겼다).
     #[test]
     fn offline_next_refuses_gated_stage() {
-        let dir = test_dir("next-gate");
+        let tmp = test_dir("next-gate");
+        let dir = tmp.path();
         let (mut ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
         ws.add_project("p1", None).unwrap();
         let a = argv(&[
@@ -1444,7 +1445,6 @@ mod tests {
         let c2 = ws.find_card(&c.rel).unwrap();
         assert_eq!(c2.state.front.stage, "implement");
         assert_eq!(c2.state.front.status, "idle");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `--socket`이 인자 JSON 자리에 와도 JSON으로 읽지 않는다(예전에는 `rpc m --socket x`가 깨졌다).
@@ -1491,7 +1491,8 @@ mod tests {
     /// 응답을 안 주는 서버에 붙어도 한도 안에 끝난다.
     #[test]
     fn rpc_times_out_on_silent_server() {
-        let dir = test_dir("rpc-timeout");
+        let tmp = test_dir("rpc-timeout");
+        let dir = tmp.path();
         let sock = dir.join("s.sock");
         let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         // 연결은 받지만 아무 말도 하지 않는다(웹소켓 핸드셰이크도 하지 않는다).
@@ -1514,12 +1515,12 @@ mod tests {
         assert!(r.is_err());
         assert!(t0.elapsed() < Duration::from_millis(900));
         h.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn stale_socket_falls_back_to_offline() {
-        let dir = test_dir("stale-sock");
+        let tmp = test_dir("stale-sock");
+        let dir = tmp.path();
         let (ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
         let sock = dir.join("s.sock");
         let args: Vec<String> = vec!["--socket".into(), sock.display().to_string()];
@@ -1533,14 +1534,14 @@ mod tests {
         assert!(sock.exists());
         assert_eq!(server_up(&ws, &args), None);
         assert!(!sock.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn pending_permission_survives_busy_journal() {
         use jc_core::proto::kind;
         use jc_core::NewEvent;
-        let dir = test_dir("perm");
+        let tmp = test_dir("perm");
+        let dir = tmp.path();
         let (ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
         let mut store = ws.store().unwrap();
         let topic = "project/p1/card/c1";
@@ -1592,7 +1593,6 @@ mod tests {
             .collect();
         assert!(!plan.iter().any(|l| l.contains("CORRELATED")), "{plan:?}");
         drop(conn);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1610,20 +1610,21 @@ mod tests {
     #[test]
     fn private_dir_is_fresh_and_0700() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = test_dir("private");
-        let a = make_private_dir(&dir, "jc-update").unwrap();
-        let b = make_private_dir(&dir, "jc-update").unwrap();
+        let tmp = test_dir("private");
+        let dir = tmp.path();
+        let a = make_private_dir(dir, "jc-update").unwrap();
+        let b = make_private_dir(dir, "jc-update").unwrap();
         assert_ne!(a, b);
         let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 실행 중인 파일도 갈아 끼운다(덮어쓰기는 리눅스에서 ETXTBSY).
     #[test]
     fn install_replaces_running_binary() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = test_dir("install");
+        let tmp = test_dir("install");
+        let dir = tmp.path();
         let (src, bin) = (dir.join("src"), dir.join("bin"));
         std::fs::create_dir_all(&src).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
@@ -1651,25 +1652,25 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
             .collect();
         assert!(left.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn install_fails_loudly_and_changes_nothing() {
-        let dir = test_dir("install-fail");
+        let tmp = test_dir("install-fail");
+        let dir = tmp.path();
         let src = dir.join("src");
         std::fs::create_dir_all(&src).unwrap();
         // 빈 아카이브
-        assert!(install_binaries(&src, &dir, UPDATE_BINARIES).is_err());
+        assert!(install_binaries(&src, dir, UPDATE_BINARIES).is_err());
         // 쓸 수 없는 대상 폴더(없는 폴더)
         std::fs::write(src.join("jadecode"), b"x").unwrap();
         assert!(install_binaries(&src, &dir.join("missing"), UPDATE_BINARIES).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn swap_dir_replaces_and_rolls_back() {
-        let dir = test_dir("swap");
+        let tmp = test_dir("swap");
+        let dir = tmp.path();
         let (app, new) = (dir.join("x.app"), dir.join("x.app.new"));
         std::fs::create_dir_all(&app).unwrap();
         std::fs::write(app.join("v"), "old").unwrap();
@@ -1682,17 +1683,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(app.join("v")).unwrap(), "new");
         assert!(!new.exists());
         assert!(!dir.join("x.app.old").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    pub(super) fn test_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "jc-cli-test-{tag}-{}-{}",
-            std::process::id(),
-            jc_core::event::now_ms()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    /// 시험마다 새 임시 폴더. 버려질 때 자기 폴더만 지운다(같은 이름을 지우고 다시 쓰지 않는다).
+    pub(super) fn test_dir(tag: &str) -> jc_core::testkit::TempRoot {
+        jc_core::testkit::TempRoot::new(&format!("jcc-{tag}-"))
+    }
+
+    /// 같은 꼬리표로 불러도 폴더가 겹치지 않고, 하나를 버려도 다른 것은 남는다
+    /// (예전에는 같은 이름이면 다른 시험이 쓰는 폴더를 지웠다).
+    #[test]
+    fn test_dirs_do_not_clobber_each_other() {
+        let a = test_dir("same");
+        std::fs::write(a.path().join("x"), "1").unwrap();
+        let b = test_dir("same");
+        assert_ne!(a.path(), b.path());
+        assert!(a.path().join("x").exists(), "남의 폴더를 지우지 않는다");
+        let pb = b.to_path_buf();
+        drop(b);
+        assert!(!pb.exists());
+        assert!(a.path().join("x").exists());
     }
 }
