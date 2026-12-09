@@ -40,6 +40,15 @@ pub(super) fn head_title(title: impl Into<SharedString>, sub: Option<String>) ->
         .children(sub.map(|s| txt(FS_SUB, FAINT).truncate().child(s)))
 }
 
+/// 도움말 여러 줄. 긴 문단은 감싸기가 어긋나 상자 밖으로 나가므로 문장마다 줄을 나눈다.
+fn help_lines(color: u32, lines: &[&'static str]) -> Div {
+    div().flex().flex_col().gap(px(2.)).min_w(px(0.)).children(
+        lines
+            .iter()
+            .map(|l| txt(FS_SUB, color).w_full().min_w(px(0.)).child(*l)),
+    )
+}
+
 impl Workspace {
     // ---------- 오케스트레이터 ----------
 
@@ -1347,8 +1356,12 @@ impl Workspace {
             .py(px(24.))
             .max_w(px(860.))
             .child(txt(FS_BODY, TEXT).font_weight(W_SEMI).child("연결된 출처"))
-            .child(txt(FS_SUB, FAINT).child(
-                "Slack 같은 바깥 출처의 새 메시지를 보드의 들어온 일 열로 가져옵니다. 회신은 사람이 승인한 것만 보냅니다. 토큰은 이 컴퓨터에만 저장합니다(.jadecode/connectors.toml, 권한 0600).",
+            .child(help_lines(
+                FAINT,
+                &[
+                    "Slack 같은 바깥 출처의 새 메시지를 보드의 들어온 일 열로 가져옵니다. 회신은 사람이 승인한 것만 보냅니다.",
+                    "토큰은 이 컴퓨터에만 저장합니다(.jadecode/connectors.toml, 권한 0600).",
+                ],
             ));
         if self.connectors.is_empty() {
             col = col.child(
@@ -1476,8 +1489,12 @@ impl Workspace {
                     .bg(rgb(SURF))
                     .border_1()
                     .border_color(rgb(LINE))
-                    .child(txt(FS_SUB, MUTED).child(
-                        "Slack에서 앱을 만들어 봇 권한(channels:history, chat:write, users:read)을 주고, 연결할 채널에 봇을 초대하세요. 이 컴퓨터에 Node.js(npx)가 있어야 합니다.",
+                    .child(help_lines(
+                        MUTED,
+                        &[
+                            "Slack에서 앱을 만들어 봇 권한(channels:history, chat:write, users:read)을 주고, 연결할 채널에 봇을 초대하세요.",
+                            "이 컴퓨터에 Node.js(npx)가 있어야 합니다.",
+                        ],
                     ))
                     .child(
                         div()
@@ -1511,8 +1528,13 @@ impl Workspace {
                     .pt(px(16.))
                     .child("다른 MCP 서버"),
             )
-            .child(txt(FS_SUB, FAINT).child(
-                "이메일·Linear·Notion 같은 다른 출처도 MCP 서버로 연결합니다. .jadecode/connectors.toml에 preset = \"custom\"과 실행 명령(command·args), 가져오기 도구와 필드 경로(fetch)를 적으세요. 자세한 형식은 docs/implementation.md의 커넥터 절에 있습니다.",
+            .child(help_lines(
+                FAINT,
+                &[
+                    "이메일·Linear·Notion 같은 다른 출처도 MCP 서버로 연결합니다.",
+                    ".jadecode/connectors.toml에 preset = \"custom\", 실행 명령(command·args), 가져오기 도구와 필드 경로(fetch)를 적으세요.",
+                    "자세한 형식은 docs/implementation.md의 커넥터 절에 있습니다.",
+                ],
             ));
         div()
             .id("connectors")
