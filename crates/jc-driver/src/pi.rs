@@ -320,8 +320,14 @@ async fn tx_init(tx: &mpsc::Sender<DriverEvent>) -> Result<()> {
 pub struct PiState {
     /// 지금 메시지의 글 조각(`message_end`에서 한 번에 낸다).
     msg: String,
-    /// 이번 턴의 글 전체(Result 요약).
+    /// 이번 바퀴(turn_end 하나)의 글.
     turn: String,
+    /// 글이 있던 마지막 바퀴의 글(프롬프트 끝 Result 요약).
+    last_msg: String,
+    /// 바퀴마다 더한 사용량.
+    usage: Usage,
+    rounds: u64,
+    session_id: Option<String>,
 }
 
 impl PiState {
@@ -395,50 +401,58 @@ pub fn map_pi_event(
                 is_error: v.get("isError").and_then(|x| x.as_bool()).unwrap_or(false),
             }],
         }],
+        // turn_end는 도구 한 바퀴(어시스턴트 메시지 + 도구 결과)마다 온다. 모으기만 한다.
         "turn_end" => {
-            let mut out: Vec<DriverEvent> = st.flush().into_iter().collect();
+            let out: Vec<DriverEvent> = st.flush().into_iter().collect();
             let text = std::mem::take(&mut st.turn);
+            if !text.trim().is_empty() {
+                st.last_msg = text;
+            }
+            let m = v.get("message");
+            let usage = m
+                .and_then(|m| m.get("usage"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let n = |k: &str| usage.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+            let u = &mut st.usage;
+            u.input_tokens += n("input");
+            u.output_tokens += n("output");
+            u.cache_read_input_tokens += n("cacheRead");
+            u.cache_creation_input_tokens += n("cacheWrite");
+            u.cost_usd += usage
+                .get("cost")
+                .and_then(|c| c.get("total"))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0);
+            if let Some(model) = m.and_then(|m| m.get("model")).and_then(|x| x.as_str()) {
+                u.model = Some(model.to_string());
+            }
+            if let Some(sid) = v.get("sessionId").and_then(|x| x.as_str()) {
+                st.session_id = Some(sid.to_string());
+            }
+            st.rounds += 1;
+            out
+        }
+        // 프롬프트 하나가 끝났다: 여기서만 Result를 낸다.
+        "agent_end" => {
+            let mut out: Vec<DriverEvent> = st.flush().into_iter().collect();
+            let rest = std::mem::take(&mut st.turn);
+            if !rest.trim().is_empty() {
+                st.last_msg = rest;
+            }
+            let text = std::mem::take(&mut st.last_msg);
             if !text.trim().is_empty() {
                 if let Ok(mut l) = last.lock() {
                     l.push(text.clone());
                 }
             }
-            let usage = v
-                .get("message")
-                .and_then(|m| m.get("usage"))
-                .cloned()
-                .unwrap_or(Value::Null);
             out.push(DriverEvent::Result {
                 subtype: "end_turn".into(),
                 is_error: false,
                 text: Some(text),
-                usage: Usage {
-                    input_tokens: usage.get("input").and_then(|x| x.as_u64()).unwrap_or(0),
-                    output_tokens: usage.get("output").and_then(|x| x.as_u64()).unwrap_or(0),
-                    cache_read_input_tokens: usage
-                        .get("cacheRead")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(0),
-                    cache_creation_input_tokens: usage
-                        .get("cacheWrite")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(0),
-                    cost_usd: usage
-                        .get("cost")
-                        .and_then(|c| c.get("total"))
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(0.0),
-                    model: v
-                        .get("message")
-                        .and_then(|m| m.get("model"))
-                        .and_then(|x| x.as_str())
-                        .map(String::from),
-                },
-                num_turns: 1,
-                session_id: v
-                    .get("sessionId")
-                    .and_then(|x| x.as_str())
-                    .map(String::from),
+                usage: std::mem::take(&mut st.usage),
+                num_turns: std::mem::take(&mut st.rounds).max(1),
+                session_id: st.session_id.take(),
                 permission_denials: vec![],
             });
             out
@@ -494,20 +508,62 @@ mod tests {
         assert_eq!(evs.len(), 1);
         assert!(matches!(&evs[0], DriverEvent::Assistant { blocks, .. }
             if matches!(&blocks[0], AssistantBlock::Text { text } if text == "hi")));
+        // 도구 바퀴가 여럿이어도 Result는 agent_end에서 한 번만 나온다.
         let evs = map_pi_event(
             &json!({"type":"turn_end","message":{"usage":{"input":7,"output":3,"cost":{"total":0.01}}}}),
             &mut buf,
             &last,
         );
-        match &evs[0] {
-            DriverEvent::Result { text, usage, .. } => {
-                assert_eq!(text.as_deref(), Some("hi"));
-                assert_eq!(usage.input_tokens, 7);
-                assert!((usage.cost_usd - 0.01).abs() < 1e-9);
+        assert!(evs.is_empty(), "turn_end는 Result가 아니다: {evs:?}");
+        let evs = map_pi_event(
+            &json!({"type":"tool_execution_start","toolName":"bash","toolCallId":"t","args":{}}),
+            &mut buf,
+            &last,
+        );
+        assert!(!evs.iter().any(|e| matches!(e, DriverEvent::Result { .. })));
+        for d in ["do", "ne"] {
+            map_pi_event(
+                &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":d}}),
+                &mut buf,
+                &last,
+            );
+        }
+        let evs = map_pi_event(
+            &json!({"type":"turn_end","message":{"model":"m1","usage":{"input":5,"output":2,"cost":{"total":0.02}}}}),
+            &mut buf,
+            &last,
+        );
+        assert!(!evs.iter().any(|e| matches!(e, DriverEvent::Result { .. })));
+        assert!(last.lock().unwrap().is_empty());
+        let evs = map_pi_event(&json!({"type":"agent_end"}), &mut buf, &last);
+        let results: Vec<_> = evs
+            .iter()
+            .filter(|e| matches!(e, DriverEvent::Result { .. }))
+            .collect();
+        assert_eq!(results.len(), 1);
+        match results[0] {
+            DriverEvent::Result {
+                text,
+                usage,
+                num_turns,
+                ..
+            } => {
+                assert_eq!(text.as_deref(), Some("done"));
+                assert_eq!(usage.input_tokens, 12);
+                assert_eq!(usage.output_tokens, 5);
+                assert_eq!(usage.model.as_deref(), Some("m1"));
+                assert!((usage.cost_usd - 0.03).abs() < 1e-9);
+                assert_eq!(*num_turns, 2);
             }
             _ => panic!(),
         }
         assert_eq!(last.lock().unwrap().len(), 1);
+        // 다음 프롬프트는 새로 센다.
+        let evs = map_pi_event(&json!({"type":"agent_end"}), &mut buf, &last);
+        assert!(
+            matches!(&evs[0], DriverEvent::Result { usage, num_turns: 1, .. }
+            if usage.input_tokens == 0)
+        );
     }
 
     #[test]
