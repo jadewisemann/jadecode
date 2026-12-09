@@ -1926,7 +1926,7 @@ fn pr_badge(pr: &jc_core::proto::params::PrInfo, id: String) -> AnyElement {
         vm::PrPill::Pending => Tone::Wait,
         vm::PrPill::Closed => Tone::Idle,
     };
-    let url = pr.url.clone();
+    let url = vm::pr_link(pr).map(str::to_string);
     div()
         .id(ElementId::Name(id.into()))
         .flex()
@@ -1942,8 +1942,8 @@ fn pr_badge(pr: &jc_core::proto::params::PrInfo, id: String) -> AnyElement {
         .child(pill(kind.label(), tone))
         .on_click(move |_: &ClickEvent, _w, cx| {
             cx.stop_propagation();
-            if !url.is_empty() {
-                open_path(&url);
+            if let Some(u) = &url {
+                open_path(u);
             }
         })
         .into_any_element()

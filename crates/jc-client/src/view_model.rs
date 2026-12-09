@@ -568,6 +568,13 @@ pub fn pr_number(p: &PrInfo) -> String {
     format!("#{}", p.number)
 }
 
+/// 브라우저로 열 PR 주소. http(s)만 열고(여는 명령에 옵션이나 다른 스킴이 가지 않게) 나머지는 `None`.
+pub fn pr_link(p: &PrInfo) -> Option<&str> {
+    let u = p.url.trim();
+    ((u.starts_with("https://") || u.starts_with("http://")) && !u.chars().any(char::is_whitespace))
+        .then_some(u)
+}
+
 /// 패널에 보일 설명: 체크 수, 초안, 리뷰.
 pub fn pr_hint(p: &PrInfo) -> String {
     let mut parts: Vec<String> = vec![];
@@ -3429,6 +3436,25 @@ mod tests {
         .collect();
         assert_eq!(labels, ["통과", "실패", "진행 중", "병합됨", "닫힘"]);
         assert_eq!(pr_number(&pr(PrState::Open, None)), "#123");
+    }
+
+    #[test]
+    fn pr_link_opens_only_web_urls() {
+        let mut p = pr(PrState::Open, None);
+        assert_eq!(pr_link(&p), Some("https://github.com/o/r/pull/123"));
+        p.url = "http://ghe.local/o/r/pull/1".into();
+        assert_eq!(pr_link(&p), Some("http://ghe.local/o/r/pull/1"));
+        for bad in [
+            "",
+            "--help",
+            "-a /bin/sh",
+            "file:///etc/passwd",
+            "javascript:x",
+            "https://x/a b",
+        ] {
+            p.url = bad.into();
+            assert_eq!(pr_link(&p), None, "{bad}");
+        }
     }
 
     #[test]

@@ -304,13 +304,27 @@ pub fn summarize_checks(rollup: &Value) -> PrChecks {
 pub fn status_from_gh(v: &Value) -> Option<CardPrStatus> {
     Some(CardPrStatus {
         number: v["number"].as_u64()?,
-        url: v["url"].as_str().unwrap_or("").to_string(),
+        url: web_url(&v["url"]),
         state: PrState::from_gh(v["state"].as_str()?)?,
         draft: v["isDraft"].as_bool().unwrap_or(false),
         checks: summarize_checks(&v["statusCheckRollup"]),
         review: v["reviewDecision"].as_str().unwrap_or("").to_string(),
         mergeable: v["mergeable"].as_str().unwrap_or("").to_string(),
     })
+}
+
+/// gh가 준 주소. 브라우저로 열 것이라 http(s)만 받고 나머지는 비운다.
+pub fn web_url(v: &Value) -> String {
+    let u = v.as_str().unwrap_or("").trim();
+    if is_web_url(u) {
+        u.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn is_web_url(u: &str) -> bool {
+    (u.starts_with("https://") || u.starts_with("http://")) && !u.chars().any(char::is_whitespace)
 }
 
 /// `gh pr create`가 찍은 주소에서 번호를 읽는다(`.../pull/12`).
@@ -324,7 +338,7 @@ fn last_url(s: &str) -> Option<String> {
     s.lines()
         .rev()
         .map(str::trim)
-        .find(|l| l.starts_with("https://") || l.starts_with("http://"))
+        .find(|l| is_web_url(l))
         .map(str::to_string)
 }
 
@@ -670,7 +684,7 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
         {
             let ev = CardPrOpened {
                 number,
-                url: v["url"].as_str().unwrap_or("").to_string(),
+                url: web_url(&v["url"]),
                 branch: v["headRefName"].as_str().unwrap_or(&branch).to_string(),
                 base: v["baseRefName"].as_str().unwrap_or(&base).to_string(),
                 repo: repo.repo.clone(),
@@ -756,10 +770,7 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
         Some(x) => x,
         // 주소를 못 읽으면 브랜치로 다시 찾는다.
         None => match find_open(&sh.prs, &wt, &branch, &auth).await? {
-            Some(v) => (
-                v["number"].as_u64().unwrap_or(0),
-                v["url"].as_str().unwrap_or("").to_string(),
-            ),
+            Some(v) => (v["number"].as_u64().unwrap_or(0), web_url(&v["url"])),
             None => return Err(gh_failed("gh pr create(주소 없음)", &o)),
         },
     };
@@ -1090,6 +1101,31 @@ mod tests {
         assert_eq!(m["GIT_CONFIG_KEY_0"], "core.hooksPath");
         assert_eq!(m["GIT_CONFIG_VALUE_0"], "/dev/null");
         assert_eq!(m.len(), 1 + 2 * GIT_HARDEN.len());
+    }
+
+    #[test]
+    fn only_web_urls_are_kept() {
+        assert_eq!(
+            web_url(&json!("https://github.com/o/r/pull/1")),
+            "https://github.com/o/r/pull/1"
+        );
+        assert_eq!(
+            web_url(&json!("http://ghe.local/o/r/pull/1")),
+            "http://ghe.local/o/r/pull/1"
+        );
+        for bad in [
+            "--help",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://x/a b",
+            "",
+        ] {
+            assert_eq!(web_url(&json!(bad)), "", "{bad}");
+        }
+        assert_eq!(web_url(&Value::Null), "");
+        let v = json!({"number": 2, "url": "-oProxyCommand=x", "state": "OPEN"});
+        assert_eq!(status_from_gh(&v).unwrap().url, "");
+        assert_eq!(last_url("--x\nfile:///a\n"), None);
     }
 
     #[test]
