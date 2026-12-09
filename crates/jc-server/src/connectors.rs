@@ -153,14 +153,13 @@ impl Connector {
 }
 
 /// 비밀 값을 가린다. 글자 단위로 자른다(여러 바이트 글자에서 터지지 않게).
+/// 공백을 뗀 길이로 센다(`ellipsize`는 공백을 뗀 뒤 자르므로, 짧은 값이 그대로 보이지 않게).
 fn mask(s: &str) -> String {
-    if s.chars().count() > 8 {
-        let p: String = s.chars().take(4).collect();
-        format!("{p}…")
-    } else if s.is_empty() {
-        String::new()
-    } else {
-        "…".to_string()
+    let t = s.trim();
+    match t.chars().count() {
+        0 if s.is_empty() => String::new(),
+        0..=8 => "…".to_string(),
+        _ => jc_core::text::ellipsize(t, 4),
     }
 }
 
@@ -475,14 +474,7 @@ pub fn map_items(c: &Connector, data: &Value) -> Vec<Fetched> {
         if title.is_empty() {
             title = body.clone();
         }
-        let title: String = {
-            let one = title.lines().next().unwrap_or("").trim().to_string();
-            if one.chars().count() > 80 {
-                one.chars().take(80).collect::<String>() + "…"
-            } else {
-                one
-            }
-        };
+        let title = jc_core::text::ellipsize(title.lines().next().unwrap_or(""), 80);
         if title.is_empty() {
             continue;
         }
@@ -710,6 +702,9 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].raw_id, "1700000000.000100");
         assert_eq!(items[0].title, "결제 페이지가 500을 냅니다");
+        // 제목은 첫 줄을 80글자에서 자른다
+        let long = json!({"messages": [{"ts": "1", "user": "U", "text": "가".repeat(100)}]});
+        assert_eq!(map_items(&c, &long)[0].title, "가".repeat(80) + "…");
         assert_eq!(items[0].from, "U1");
         assert_eq!(
             items[0].url,
@@ -749,6 +744,9 @@ mod tests {
             .insert("access_token".into(), json!("secret-value-123"));
         let red = c.redacted();
         assert_eq!(red["env"]["X"], "토큰을여…");
+        // 공백으로 길이를 채운 짧은 값도 드러나지 않는다
+        assert_eq!(mask("      abc"), "…");
+        assert_eq!(mask(""), "");
         let args: Vec<&str> = red["args"]
             .as_array()
             .unwrap()
