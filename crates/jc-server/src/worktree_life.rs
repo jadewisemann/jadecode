@@ -541,14 +541,14 @@ pub fn remove(wt: &Path, shared: &[String], force: bool) -> Result<(), String> {
 
 // ---------- 서버 쪽(이벤트·잠금) ----------
 
-/// 카드마다 하나씩: 셋업과 정리가 겹치지 않게.
-fn card_lock(rel: &str) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+/// 카드마다 하나씩: 셋업과 정리가 겹치지 않게. 키는 카드 폴더의 절대 경로다(한 프로세스에 서버가 여럿일 수 있다).
+fn card_lock(root: &Path, rel: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let mut m = LOCKS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    m.entry(rel.to_string()).or_default().clone()
+    m.entry(root.join(rel)).or_default().clone()
 }
 
 /// 이 레포의 마지막 셋업이 실패했나(색인).
@@ -573,7 +573,7 @@ fn last_setup_failed(root: &Path, rel: &str, repo: &str) -> bool {
 /// 워크트리)면 셋업 명령을 돌리고 `card.worktree_setup`을 남긴다. 공유 링크는 매번 확인한다.
 /// `setup_required`인데 셋업이 실패하면 `setup_failed`로 거절한다(워크트리는 남긴다).
 pub async fn prepare_card(sh: &Shared, rel: &str) -> Result<(), Error> {
-    let lock = card_lock(rel);
+    let lock = card_lock(&sh.root, rel);
     let _g = lock.lock().await;
     let project = jc_core::topic::project_of_rel(rel).to_string();
     let cfg = load_config(&sh.root, &project).map_err(|e| Error::refused(e, Reason::ExitConfig))?;
@@ -666,7 +666,7 @@ pub async fn cleanup_card(
     force: bool,
     trigger: CleanupTrigger,
 ) -> Result<Vec<WorktreeCleanupRow>, Error> {
-    let lock = card_lock(rel);
+    let lock = card_lock(&sh.root, rel);
     let _g = lock.lock().await;
     let project = jc_core::topic::project_of_rel(rel).to_string();
     let cfg = load_config(&sh.root, &project).map_err(|e| Error::refused(e, Reason::ExitConfig))?;
