@@ -97,23 +97,27 @@ pub fn load_config(root: &Path, project: &str) -> Result<Config, String> {
     match std::fs::read_to_string(root.join(CONFIG_FILE)) {
         Ok(text) => parse_config(&text, project),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(e) => Err(format!("{CONFIG_FILE}: {e}")),
+        Err(e) => Err(format!("{CONFIG_FILE}을 읽지 못했습니다: {e}")),
     }
 }
 
 /// `[worktree]`와 `[project.<p>.worktree]`를 읽는다. 프로젝트 쪽에 있는 칸만 전역 값을 바꾼다.
 pub fn parse_config(text: &str, project: &str) -> Result<Config, String> {
-    let t: toml::Table = text.parse().map_err(|e| format!("{CONFIG_FILE}: {e}"))?;
+    // 설정 오류 글은 사람이 읽는다. 파서 글은 그대로 붙인다.
+    let t: toml::Table = text
+        .parse()
+        .map_err(|e| format!("{CONFIG_FILE} TOML 오류: {e}"))?;
     let mut cfg = Config::default();
     let global = t.get("worktree");
     let local = t
         .get("project")
         .and_then(|p| p.get(project))
         .and_then(|p| p.get("worktree"));
-    for (where_, v) in [("worktree", global), ("project worktree", local)] {
+    let local_name = format!("project.{project}.worktree");
+    for (where_, v) in [("worktree", global), (local_name.as_str(), local)] {
         let Some(v) = v else { continue };
-        let bad = |what: String| format!("{CONFIG_FILE}: [{where_}] {what}");
-        let tb = v.as_table().ok_or_else(|| bad("must be a table".into()))?;
+        let bad = |what: String| format!("{CONFIG_FILE} · [{where_}] · {what}");
+        let tb = v.as_table().ok_or_else(|| bad("표여야 합니다".into()))?;
         for (key, val) in tb {
             match key.as_str() {
                 "setup" => cfg.setup = parse_setup(val).map_err(bad)?,
@@ -121,24 +125,24 @@ pub fn parse_config(text: &str, project: &str) -> Result<Config, String> {
                     cfg.timeout_sec = val
                         .as_integer()
                         .filter(|n| *n > 0)
-                        .ok_or_else(|| bad("timeout_sec must be a positive integer".into()))?
+                        .ok_or_else(|| bad("timeout_sec: 1 이상의 정수여야 합니다".into()))?
                         as u64
                 }
                 "setup_required" => {
                     cfg.setup_required = val
                         .as_bool()
-                        .ok_or_else(|| bad("setup_required must be true or false".into()))?
+                        .ok_or_else(|| bad("setup_required: true나 false여야 합니다".into()))?
                 }
                 "shared" => {
                     let items = val
                         .as_array()
-                        .ok_or_else(|| bad("shared must be an array of paths".into()))?;
+                        .ok_or_else(|| bad("shared: 경로의 배열이어야 합니다".into()))?;
                     cfg.shared = items
                         .iter()
                         .map(|it| {
                             it.as_str()
                                 .map(str::to_string)
-                                .ok_or_else(|| bad(format!("shared item must be a string: {it}")))
+                                .ok_or_else(|| bad(format!("shared 항목은 글이어야 합니다: {it}")))
                         })
                         .collect::<Result<_, _>>()?;
                 }
@@ -146,12 +150,12 @@ pub fn parse_config(text: &str, project: &str) -> Result<Config, String> {
                     cfg.cleanup = match val.as_str() {
                         Some("on_done") => Cleanup::OnDone,
                         Some("never") => Cleanup::Never,
-                        _ => return Err(bad("cleanup must be \"on_done\" or \"never\"".into())),
+                        _ => return Err(bad("cleanup: \"on_done\"이나 \"never\"여야 합니다".into())),
                     }
                 }
                 other => {
                     return Err(bad(format!(
-                        "unknown key {other} (setup|timeout_sec|setup_required|shared|cleanup)"
+                        "모르는 칸입니다: {other} (setup·timeout_sec·setup_required·shared·cleanup 중 하나)"
                     )))
                 }
             }
@@ -164,25 +168,25 @@ pub fn parse_config(text: &str, project: &str) -> Result<Config, String> {
 fn parse_setup(v: &toml::Value) -> Result<Vec<Vec<String>>, String> {
     let items = v
         .as_array()
-        .ok_or_else(|| "setup must be an array of commands".to_string())?;
+        .ok_or_else(|| "setup: 명령의 배열이어야 합니다".to_string())?;
     items
         .iter()
         .map(|it| {
             let argv = match it {
                 toml::Value::String(s) => shlex::split(s)
-                    .ok_or_else(|| format!("setup command has unbalanced quotes: {s:?}"))?,
+                    .ok_or_else(|| format!("setup 명령의 따옴표 짝이 맞지 않습니다: {s:?}"))?,
                 toml::Value::Array(a) => a
                     .iter()
                     .map(|x| {
                         x.as_str()
                             .map(str::to_string)
-                            .ok_or_else(|| format!("setup argument must be a string: {x}"))
+                            .ok_or_else(|| format!("setup 인자는 글이어야 합니다: {x}"))
                     })
                     .collect::<Result<Vec<_>, _>>()?,
-                _ => return Err(format!("setup item must be a string or an array: {it}")),
+                _ => return Err(format!("setup 항목은 글이나 배열이어야 합니다: {it}")),
             };
             if argv.first().is_none_or(|a| a.is_empty()) || argv.iter().any(|a| a.contains('\0')) {
-                return Err(format!("setup command is empty or has a NUL byte: {it}"));
+                return Err(format!("setup 명령이 비었거나 NUL 바이트가 있습니다: {it}"));
             }
             Ok(argv)
         })
@@ -1123,6 +1127,14 @@ setup_required = true
         ] {
             assert!(parse_config(bad, "p").is_err(), "{bad}");
         }
+        assert_eq!(
+            parse_config("[project.p.worktree]\ncleanup = 3\n", "p").unwrap_err(),
+            format!("{CONFIG_FILE} · [project.p.worktree] · cleanup: \"on_done\"이나 \"never\"여야 합니다")
+        );
+        assert_eq!(
+            parse_config("[worktree]\nsetup = [\"echo 'open\"]\n", "p").unwrap_err(),
+            format!("{CONFIG_FILE} · [worktree] · setup 명령의 따옴표 짝이 맞지 않습니다: \"echo 'open\"")
+        );
     }
 
     #[test]

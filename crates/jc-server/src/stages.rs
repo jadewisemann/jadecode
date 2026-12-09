@@ -129,14 +129,17 @@ pub fn load(root: &Path, project: &str, stage: &str) -> Result<Vec<Cond>, String
     match std::fs::read_to_string(root.join(STAGES_FILE)) {
         Ok(text) => parse(&text, project, stage),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(format!("{STAGES_FILE}: {e}")),
+        Err(e) => Err(format!("{STAGES_FILE}을 읽지 못했습니다: {e}")),
     }
 }
 
 /// 프로젝트 항목(`project.<p>.stage.<s>.exit`)이 있으면 그것만, 없으면 `stage.<s>.exit`.
 /// 프로젝트 항목의 `exit = []`는 "이 프로젝트에서는 조건 없음"이다.
 pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String> {
-    let t: toml::Table = text.parse().map_err(|e| format!("{STAGES_FILE}: {e}"))?;
+    // 설정 오류 글은 사람이 읽는다(앱의 조건 칸·거절 알림). 파서 글은 그대로 붙인다.
+    let t: toml::Table = text
+        .parse()
+        .map_err(|e| format!("{STAGES_FILE} TOML 오류: {e}"))?;
     // `exit`이 있는 단계 항목. `env`도 같은 항목에서 읽는다.
     let entry_of = |v: Option<&toml::Value>| -> Option<toml::Value> {
         let e = v?.get("stage")?.get(stage)?;
@@ -148,27 +151,27 @@ pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String
         return Ok(vec![]);
     };
     let exit = &entry["exit"];
-    let bad = |what: String| format!("{STAGES_FILE}: stage {stage}: {what}");
+    let bad = |what: String| format!("{STAGES_FILE} · {stage} 단계 · {what}");
     let env = parse_env(entry.get("env")).map_err(bad)?;
     let items = exit
         .as_array()
-        .ok_or_else(|| bad("exit must be an array of tables".into()))?;
+        .ok_or_else(|| bad("exit: 표의 배열이어야 합니다".into()))?;
     let mut out = vec![];
     for it in items {
         let tb = it
             .as_table()
-            .ok_or_else(|| bad(format!("exit item must be a table: {it}")))?;
+            .ok_or_else(|| bad(format!("exit 항목은 표여야 합니다: {it}")))?;
         if let Some(c) = tb.get("command") {
             let command = c
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| bad("command must be a non-empty string".into()))?;
+                .ok_or_else(|| bad("command: 비어 있지 않은 글이어야 합니다".into()))?;
             let timeout_sec = match tb.get("timeout_sec") {
                 None => DEFAULT_TIMEOUT_SEC,
                 Some(v) => v
                     .as_integer()
                     .filter(|n| *n > 0)
-                    .ok_or_else(|| bad("timeout_sec must be a positive integer".into()))?
+                    .ok_or_else(|| bad("timeout_sec: 1 이상의 정수여야 합니다".into()))?
                     as u64,
             };
             out.push(Cond::Command {
@@ -180,7 +183,7 @@ pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String
             let status = r
                 .as_str()
                 .filter(|s| ReportStatus::parse(s).is_some())
-                .ok_or_else(|| bad("report must be done|progress|blocked".into()))?;
+                .ok_or_else(|| bad("report: done·progress·blocked 중 하나여야 합니다".into()))?;
             out.push(Cond::Report {
                 status: status.to_string(),
             });
@@ -188,7 +191,7 @@ pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String
             let bot = r
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| bad("review must be a bot name".into()))?;
+                .ok_or_else(|| bad("review: 봇 이름이어야 합니다".into()))?;
             out.push(Cond::Review {
                 bot: bot.to_string(),
             });
@@ -196,11 +199,11 @@ pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String
             match h.as_bool() {
                 Some(true) => out.push(Cond::Human),
                 Some(false) => {}
-                None => return Err(bad("human must be true or false".into())),
+                None => return Err(bad("human: true나 false여야 합니다".into())),
             }
         } else {
             return Err(bad(format!(
-                "unknown exit condition {it} (command|report|review|human)"
+                "모르는 종료 조건입니다: {it} (command·report·review·human 중 하나)"
             )));
         }
     }
@@ -214,15 +217,15 @@ fn parse_env(v: Option<&toml::Value>) -> Result<Vec<String>, String> {
     };
     let items = v
         .as_array()
-        .ok_or_else(|| "env must be an array of variable names".to_string())?;
+        .ok_or_else(|| "env: 변수 이름의 배열이어야 합니다".to_string())?;
     let mut out = vec![];
     for it in items {
         let name = it
             .as_str()
             .filter(|n| !n.is_empty() && !n.contains('=') && !n.contains('\0'))
-            .ok_or_else(|| format!("env item must be a variable name: {it}"))?;
+            .ok_or_else(|| format!("env 항목은 변수 이름이어야 합니다: {it}"))?;
         if sys::is_session_var(name) {
-            return Err(format!("env cannot pass the session variable {name}"));
+            return Err(format!("env: 세션 변수 {name}는 넘길 수 없습니다"));
         }
         out.push(name.to_string());
     }
@@ -627,6 +630,14 @@ exit = []
         ] {
             assert!(parse(bad, "p", "a").is_err(), "{bad}");
         }
+        // 사람이 읽는 글: 파일 · 단계 · 칸.
+        assert_eq!(
+            parse("[stage.verify]\nexit = [{ review = \"\" }]", "p", "verify").unwrap_err(),
+            "policy/stages.toml · verify 단계 · review: 봇 이름이어야 합니다"
+        );
+        assert!(parse("not toml [", "p", "a")
+            .unwrap_err()
+            .starts_with("policy/stages.toml TOML 오류: "));
     }
 
     #[test]
