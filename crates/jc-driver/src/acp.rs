@@ -409,11 +409,13 @@ impl AcpDriver {
         }
     }
 
+    /// 현재 턴을 끊는다. ACP에서 `session/cancel`은 알림이다(id 없음, 응답 없음).
+    /// 턴은 `session/prompt` 응답(stopReason=cancelled)으로 끝난다.
     pub async fn cancel(&mut self) -> Result<()> {
-        let sid = self.session_id.clone();
-        self.rpc("session/cancel", json!({"sessionId": sid}))
+        self.req_tx
+            .send(cancel_notification(&self.session_id))
             .await
-            .map(|_| ())
+            .context("acp writer gone")
     }
 
     pub async fn terminate(mut self) -> Result<()> {
@@ -426,6 +428,10 @@ impl AcpDriver {
         }
         Ok(())
     }
+}
+
+fn cancel_notification(sid: &str) -> String {
+    json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}).to_string()
 }
 
 /// `session/prompt` 응답 → `DriverEvent::Result`.
@@ -659,6 +665,27 @@ read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
         }
         assert_eq!(st, DriverState::Exited);
         assert!(d.prompt("again").await.is_err());
+    }
+
+    #[test]
+    fn cancel_is_a_notification() {
+        let v: Value = serde_json::from_str(&cancel_notification("s1")).unwrap();
+        assert_eq!(v["method"], "session/cancel");
+        assert_eq!(v["params"]["sessionId"], "s1");
+        assert!(v.get("id").is_none(), "알림에는 id가 없어야 한다");
+    }
+
+    #[tokio::test]
+    async fn cancel_returns_without_waiting_for_reply() {
+        let root = tmp_root();
+        // 가짜 에이전트는 cancel에 답하지 않는다.
+        let mut d = fake_agent(&root, "read l; read l").await;
+        assert!(matches!(next(&mut d).await, Some(DriverEvent::Init { .. })));
+        tokio::time::timeout(std::time::Duration::from_secs(2), d.cancel())
+            .await
+            .expect("cancel이 응답을 기다린다")
+            .unwrap();
+        d.terminate().await.unwrap();
     }
 
     #[tokio::test]
