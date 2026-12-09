@@ -506,14 +506,15 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     // 떠 있는 서버가 있으면 붙고, 없으면 이 프로세스 안에서 로컬 백엔드를 띄운다.
     let backend = crate::local::ensure_backend(workspace.as_deref())?;
     let backend_kind = backend.kind;
+    // 어디서(작업 폴더·주소) 무엇에 붙었나.
     let backend_label = format!(
         "{} · {}",
-        backend.label(),
         backend
             .workspace
             .as_ref()
-            .map(|w| tilde(&w.display().to_string()))
-            .unwrap_or_else(|| backend.conn.endpoint.to_string())
+            .map(|w| format!("작업 폴더 {}", tilde(&w.display().to_string())))
+            .unwrap_or_else(|| format!("주소 {}", backend.conn.endpoint)),
+        backend.label(),
     );
     let conn = backend.conn.clone();
     let rt = tokio::runtime::Builder::new_multi_thread()

@@ -148,9 +148,9 @@ impl Backend {
     /// 화면에 보일 짧은 설명.
     pub fn label(&self) -> String {
         match self.kind {
-            BackendKind::Service => "서비스 연결".to_string(),
-            BackendKind::External => "서버 연결".to_string(),
-            BackendKind::Embedded => "로컬 백엔드".to_string(),
+            BackendKind::Service => "백그라운드 서비스에 연결".to_string(),
+            BackendKind::External => "따로 띄운 서버에 연결".to_string(),
+            BackendKind::Embedded => "앱 안에서 로컬 백엔드 실행".to_string(),
         }
     }
 

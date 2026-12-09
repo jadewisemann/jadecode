@@ -153,7 +153,7 @@ fn embedded_hands_over_to_service_and_back() {
     // 3) 앱을 다시 열면 서비스에 붙고, 닫을 때 인스턴스를 멈추지 않는다.
     let again = ensure_backend(Some(&ws)).unwrap();
     assert_eq!(again.kind, BackendKind::Service);
-    assert_eq!(again.label(), "서비스 연결");
+    assert_eq!(again.label(), "백그라운드 서비스에 연결");
     assert_eq!(again.stop_instances(Duration::from_secs(5)).unwrap(), 0);
     assert!(!again.revive(0).unwrap());
 
