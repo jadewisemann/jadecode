@@ -18,6 +18,8 @@ use jc_core::index;
 use jc_core::NewEvent;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// 수집 주제.
@@ -50,6 +52,8 @@ pub struct IntakeItem {
 /// 이벤트(오래된 것부터)를 접어 항목 목록을 만든다. 카드 상태는 `card_done`으로 묻는다.
 pub fn fold(events: &[Value], card_done: impl Fn(&str) -> bool) -> Vec<IntakeItem> {
     let mut items: Vec<IntakeItem> = vec![];
+    // id → 자리(항목이 많아도 선형으로 접는다)
+    let mut idx: HashMap<String, usize> = HashMap::new();
     for e in events {
         let b = &e["body"];
         let id = b["id"].as_str().unwrap_or("").to_string();
@@ -59,9 +63,10 @@ pub fn fold(events: &[Value], card_done: impl Fn(&str) -> bool) -> Vec<IntakeIte
         let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
         match e["kind"].as_str().unwrap_or("") {
             "intake.received" => {
-                if items.iter().any(|i| i.id == id) {
+                if idx.contains_key(&id) {
                     continue;
                 }
+                idx.insert(id.clone(), items.len());
                 let topic = e["topic"].as_str().unwrap_or("");
                 let project = topic.split('/').nth(1).unwrap_or("").to_string();
                 items.push(IntakeItem {
@@ -83,7 +88,7 @@ pub fn fold(events: &[Value], card_done: impl Fn(&str) -> bool) -> Vec<IntakeIte
                 });
             }
             "intake.triaged" => {
-                if let Some(i) = items.iter_mut().find(|i| i.id == id) {
+                if let Some(i) = idx.get(&id).map(|&k| &mut items[k]) {
                     match b["decision"].as_str() {
                         Some("card") => {
                             i.state = "carded".into();
@@ -96,7 +101,7 @@ pub fn fold(events: &[Value], card_done: impl Fn(&str) -> bool) -> Vec<IntakeIte
                 }
             }
             "intake.closed" => {
-                if let Some(i) = items.iter_mut().find(|i| i.id == id) {
+                if let Some(i) = idx.get(&id).map(|&k| &mut items[k]) {
                     i.state = "closed".into();
                 }
             }
@@ -148,8 +153,8 @@ pub fn card_body(item: &IntakeItem, brief: &str, done_when: &str) -> String {
     s
 }
 
-fn read_items(sh: &Shared, project: Option<&str>) -> Result<Vec<IntakeItem>, Error> {
-    let conn = index::open_index_ro(&sh.root).map_err(|e| Error::internal(e.to_string()))?;
+fn read_items(root: &Path, project: Option<&str>) -> Result<Vec<IntakeItem>, Error> {
+    let conn = index::open_index_ro(root).map_err(|e| Error::internal(e.to_string()))?;
     let (sql, arg) = match project {
         Some(p) => (
             "SELECT line FROM events WHERE topic = ?1 ORDER BY seq",
@@ -170,23 +175,41 @@ fn read_items(sh: &Shared, project: Option<&str>) -> Result<Vec<IntakeItem>, Err
         .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
         .collect();
     let cards = index::card_rows(&conn).map_err(|e| Error::internal(e.to_string()))?;
-    Ok(fold(&rows, |c| {
-        cards.iter().any(|r| r.path == c && r.status == "done")
-    }))
+    let done: HashSet<String> = cards
+        .into_iter()
+        .filter(|r| r.status == "done")
+        .map(|r| r.path)
+        .collect();
+    Ok(fold(&rows, |c| done.contains(c)))
 }
 
-fn find(sh: &Shared, id: &str) -> Result<IntakeItem, Error> {
-    read_items(sh, None)?
+/// 비동기 쪽에서는 색인 읽기·접기를 블로킹 스레드로 넘긴다.
+async fn read_items_bg(root: PathBuf, project: Option<String>) -> Result<Vec<IntakeItem>, Error> {
+    tokio::task::spawn_blocking(move || read_items(&root, project.as_deref()))
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?
+}
+
+fn pick(items: Vec<IntakeItem>, id: &str) -> Result<IntakeItem, Error> {
+    items
         .into_iter()
         .find(|i| i.id == id)
         .ok_or_else(|| Error::invalid_params(format!("no intake item {id}")))
+}
+
+fn find(sh: &Shared, id: &str) -> Result<IntakeItem, Error> {
+    pick(read_items(&sh.root, None)?, id)
+}
+
+async fn find_bg(sh: &Shared, id: &str) -> Result<IntakeItem, Error> {
+    pick(read_items_bg(sh.root.clone(), None).await?, id)
 }
 
 /// `intake.list {project?, state?}`
 pub fn list(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let project = params.get("project").and_then(|v| v.as_str());
     let state = params.get("state").and_then(|v| v.as_str());
-    let items: Vec<IntakeItem> = read_items(sh, project)?
+    let items: Vec<IntakeItem> = read_items(&sh.root, project)?
         .into_iter()
         .filter(|i| state.map(|s| i.state == s).unwrap_or(true))
         .collect();
@@ -204,42 +227,70 @@ pub fn get(sh: &Shared, params: &Value) -> Result<Value, Error> {
 /// `intake.add {project, source, title, body?, url?, from?, external_id?}`
 /// 같은 `external_id`가 이미 있으면 새로 넣지 않는다(동기화를 여러 번 해도 안전하다).
 pub async fn add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
-    let s = |k: &str| params[k].as_str().unwrap_or("").trim().to_string();
-    let project = s("project");
-    let title = s("title");
-    if project.is_empty() || title.is_empty() {
+    let project = params["project"].as_str().unwrap_or("").trim().to_string();
+    let mut out = add_many(&sh, &project, std::slice::from_ref(params)).await?;
+    Ok(out.pop().unwrap_or(Value::Null))
+}
+
+/// 한 프로젝트에 항목 여럿을 한 번에 넣는다. 색인은 한 번만 읽고 일지에는 한 묶음으로 쓴다.
+/// 결과는 입력 순서대로 `{id, duplicate: true}` 또는 `{id, seqs}`.
+pub async fn add_many(
+    sh: &Arc<Shared>,
+    project: &str,
+    params: &[Value],
+) -> Result<Vec<Value>, Error> {
+    let s = |p: &Value, k: &str| p[k].as_str().unwrap_or("").trim().to_string();
+    if project.is_empty() || params.iter().any(|p| s(p, "title").is_empty()) {
         return Err(Error::invalid_params(
             "params.project and params.title required",
         ));
     }
-    if !sh.root.join("work").join(&project).is_dir() {
+    if !sh.root.join("work").join(project).is_dir() {
         return Err(Error::invalid_params(format!("no project {project}")));
     }
-    let external_id = s("external_id");
-    if !external_id.is_empty() {
-        if let Some(i) = read_items(&sh, Some(&project))?
-            .into_iter()
-            .find(|i| i.external_id == external_id)
-        {
-            return Ok(json!({"id": i.id, "duplicate": true}));
+    // external_id → 이미 있는 항목 id
+    let mut seen: HashMap<String, String> = HashMap::new();
+    if params.iter().any(|p| !s(p, "external_id").is_empty()) {
+        for i in read_items_bg(sh.root.clone(), Some(project.to_string())).await? {
+            if !i.external_id.is_empty() {
+                seen.insert(i.external_id, i.id);
+            }
         }
     }
-    let id = format!("in-{}", jc_core::ulid::new_id().to_lowercase());
-    let source = if s("source").is_empty() {
-        "memo".to_string()
-    } else {
-        s("source")
-    };
-    let seqs = sh
-        .append(vec![NewEvent::new(
-            intake_topic(&project),
+    let mut out = Vec::with_capacity(params.len());
+    let mut events = vec![];
+    let mut fresh = vec![];
+    for p in params {
+        let external_id = s(p, "external_id");
+        if let Some(id) = seen.get(&external_id).filter(|_| !external_id.is_empty()) {
+            out.push(json!({"id": id, "duplicate": true}));
+            continue;
+        }
+        let id = format!("in-{}", jc_core::ulid::new_id().to_lowercase());
+        if !external_id.is_empty() {
+            seen.insert(external_id.clone(), id.clone());
+        }
+        let source = match s(p, "source") {
+            x if x.is_empty() => "memo".to_string(),
+            x => x,
+        };
+        events.push(NewEvent::new(
+            intake_topic(project),
             "intake.received",
-            json!({"id": id, "source": source, "title": title, "body": params["body"].as_str().unwrap_or(""),
-                   "url": s("url"), "from": s("from"), "external_id": external_id,
-                   "connector": s("connector"), "raw_id": s("raw_id")}),
-        )])
-        .await?;
-    Ok(json!({"id": id, "seqs": seqs}))
+            json!({"id": id, "source": source, "title": s(p, "title"), "body": p["body"].as_str().unwrap_or(""),
+                   "url": s(p, "url"), "from": s(p, "from"), "external_id": external_id,
+                   "connector": s(p, "connector"), "raw_id": s(p, "raw_id")}),
+        ));
+        fresh.push(out.len());
+        out.push(json!({"id": id}));
+    }
+    if !events.is_empty() {
+        let seqs = sh.append(events).await?;
+        for (k, &i) in fresh.iter().enumerate() {
+            out[i]["seqs"] = json!(seqs.get(k).map(|x| vec![*x]).unwrap_or_default());
+        }
+    }
+    Ok(out)
 }
 
 /// `intake.triage {id, decision: "card"|"archive", title?, brief?, done_when?, start?}`
@@ -248,7 +299,7 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         .as_str()
         .ok_or_else(|| Error::invalid_params("params.id required"))?
         .to_string();
-    let item = find(&sh, &id)?;
+    let item = find_bg(&sh, &id).await?;
     if item.state != "new" {
         return Err(Error::refused(
             format!("intake {id} is already {}", item.state),
@@ -312,7 +363,7 @@ pub async fn close(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         .as_str()
         .ok_or_else(|| Error::invalid_params("params.id required"))?
         .to_string();
-    let item = find(&sh, &id)?;
+    let item = find_bg(&sh, &id).await?;
     let seqs = sh
         .append(vec![NewEvent::new(
             intake_topic(&item.project),
@@ -333,7 +384,7 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     if text.is_empty() {
         return Err(Error::invalid_params("params.text required"));
     }
-    let item = find(&sh, &id)?;
+    let item = find_bg(&sh, &id).await?;
     if item.connector.is_empty() {
         return Err(Error::refused(
             "직접 넣은 항목이라 보낼 곳이 없다",
@@ -368,12 +419,10 @@ pub async fn sync_connector(
     let fetched = crate::connectors::fetch(c)
         .await
         .map_err(|e| Error::refused(format!("{e:#}"), "fetch_failed"))?;
-    let mut added = 0;
-    for f in fetched {
-        let r = add(
-            sh.clone(),
-            &json!({
-                "project": c.project,
+    let params: Vec<Value> = fetched
+        .into_iter()
+        .map(|f| {
+            json!({
                 "source": c.name,
                 "title": f.title,
                 "body": f.body,
@@ -382,14 +431,17 @@ pub async fn sync_connector(
                 "external_id": format!("{}:{}", c.name, f.raw_id),
                 "connector": c.name,
                 "raw_id": f.raw_id,
-            }),
-        )
-        .await?;
-        if r["duplicate"].as_bool() != Some(true) {
-            added += 1;
-        }
+            })
+        })
+        .collect();
+    if params.is_empty() {
+        return Ok(0);
     }
-    Ok(added)
+    let out = add_many(&sh, &c.project, &params).await?;
+    Ok(out
+        .iter()
+        .filter(|r| r["duplicate"].as_bool() != Some(true))
+        .count())
 }
 
 /// `intake.sync_github {project, repo, limit?}` — 열린 이슈를 수집한다(`gh` CLI 사용).
@@ -437,25 +489,28 @@ pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error
         ));
     }
     let issues: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    let mut added = 0;
-    for i in &issues {
-        let r = add(
-            sh.clone(),
-            &json!({
-                "project": project,
+    let params: Vec<Value> = issues
+        .iter()
+        .map(|i| {
+            json!({
                 "source": "github",
                 "title": format!("#{} {}", i["number"], i["title"].as_str().unwrap_or("")),
                 "body": i["body"].as_str().unwrap_or(""),
                 "url": i["url"].as_str().unwrap_or(""),
                 "from": i["author"]["login"].as_str().unwrap_or(""),
                 "external_id": format!("github:{repo}#{}", i["number"]),
-            }),
-        )
-        .await?;
-        if r["duplicate"].as_bool() != Some(true) {
-            added += 1;
-        }
-    }
+            })
+        })
+        .collect();
+    let added = if params.is_empty() {
+        0
+    } else {
+        add_many(&sh, &project, &params)
+            .await?
+            .iter()
+            .filter(|r| r["duplicate"].as_bool() != Some(true))
+            .count()
+    };
     Ok(json!({"seen": issues.len(), "added": added}))
 }
 
@@ -530,6 +585,52 @@ mod tests {
         );
         assert_eq!(items[0].project, "p");
         assert_eq!(items[0].brief, "짧게");
+    }
+
+    #[test]
+    fn fold_is_linear_in_items() {
+        // 항목마다 받기·분류·닫기 세 건. 제곱 시간이면 수십 초가 걸린다.
+        let n = 50_000u64;
+        let mut evs = Vec::with_capacity(3 * n as usize + 1);
+        for i in 0..n {
+            evs.push(ev(
+                i,
+                "intake.received",
+                json!({"id": format!("i{i}"), "title": "t"}),
+            ));
+        }
+        // 같은 id가 다시 와도 하나로 본다
+        evs.push(ev(
+            n,
+            "intake.received",
+            json!({"id": "i0", "title": "dup"}),
+        ));
+        for i in 0..n {
+            evs.push(ev(
+                n + 1 + i,
+                "intake.triaged",
+                json!({"id": format!("i{i}"), "decision": "card", "card": format!("work/p/c{i}")}),
+            ));
+        }
+        for i in (0..n).step_by(2) {
+            evs.push(ev(
+                2 * n + 1 + i,
+                "intake.closed",
+                json!({"id": format!("i{i}")}),
+            ));
+        }
+        let done: HashSet<String> = (0..n).map(|i| format!("work/p/c{i}")).collect();
+        let t0 = std::time::Instant::now();
+        let items = fold(&evs, |c| done.contains(c));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!(items.len(), n as usize);
+        assert_eq!(items[0].title, "t");
+        assert_eq!(items[0].state, "closed");
+        assert_eq!(items[1].state, "reply_pending");
     }
 
     #[test]
