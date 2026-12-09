@@ -80,9 +80,10 @@ pub fn materialize(ws_root: &std::path::Path, c: &NewCard) -> Result<(String, St
     Ok((rel, id, front))
 }
 
-/// 프로젝트 이름은 `work/` 바로 아래 폴더 하나여야 한다(`..`·`/`로 워크스페이스 밖에 쓰지 못하게).
+/// 프로젝트 이름은 slug(`names::is_project`)여야 한다. instance.start와 같은 규칙이라
+/// `..`·`/`로 워크스페이스 밖에 쓰지 못하고, 손으로 만든 `my.proj` 같은 폴더도 받지 않는다.
 pub fn valid_project_name(p: &str) -> bool {
-    !p.is_empty() && p != "." && p != ".." && !p.starts_with('.') && !p.contains(['/', '\\', '\0'])
+    crate::names::is_project(p)
 }
 
 /// 프로젝트 이름을 검사하고 `work/<p>`를 돌려준다.
@@ -90,9 +91,7 @@ fn project_dir(ws_root: &std::path::Path, project: &str) -> Result<String> {
     if project.is_empty() {
         bail!("project required");
     }
-    if !valid_project_name(project) {
-        bail!("bad project name: {project:?}");
-    }
+    crate::names::check_project(project)?;
     let project_rel = format!("work/{project}");
     let abs = ws_root.join(&project_rel);
     if !abs.is_dir() {
@@ -259,5 +258,28 @@ mod tests {
             body_text(&ws.root.join("work/p1/events.jsonl"), "card.added"),
             serde_json::json!({"card":rel,"id":id,"title":title}).to_string()
         );
+    }
+
+    /// 손으로 만든 `work/my.proj`도 카드 프로젝트로 받지 않는다(instance.start와 같은 slug 규칙).
+    #[test]
+    fn hand_made_dotted_project_is_refused() {
+        let tmp = crate::testkit::TempRoot::new("jcpd");
+        let (mut ws, _) = Workspace::init(tmp.path(), "t").unwrap();
+        std::fs::create_dir_all(ws.root.join("work/my.proj")).unwrap();
+        let nc = NewCard {
+            project: "my.proj".into(),
+            title: "x".into(),
+            ..Default::default()
+        };
+        let e = materialize(&ws.root, &nc).unwrap_err().to_string();
+        assert!(e.contains("my.proj"), "{e}");
+        assert!(ws.add_card(nc).is_err());
+        assert!(!valid_project_name("my.proj"));
+        assert!(valid_project_name("rate-limit"));
+        // 아무 카드 폴더도 생기지 않았다.
+        let n = std::fs::read_dir(ws.root.join("work/my.proj"))
+            .unwrap()
+            .count();
+        assert_eq!(n, 0);
     }
 }
