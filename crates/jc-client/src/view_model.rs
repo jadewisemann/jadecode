@@ -686,6 +686,90 @@ pub fn connector_error_text(kind: Option<&str>, command: Option<&str>, raw: &str
     }
 }
 
+/// 앱 안 동작(서비스·업데이트·폴더 열기) 실패 → `{무엇} · {까닭}`. `chain`은 오류 사슬
+/// (바깥부터). 맨 바깥과 맨 안쪽 원인의 마지막 줄만 쓴다(사슬 전체는 로그로).
+pub fn local_error_text(what: &str, chain: &[String]) -> String {
+    let mut parts: Vec<String> = vec![];
+    for c in [chain.first(), chain.last().filter(|_| chain.len() > 1)]
+        .into_iter()
+        .flatten()
+    {
+        // 머리(`… 실패`)는 두고, 도구 출력은 마지막 줄만.
+        let p = polite(c);
+        let t = match p.split_once(" · ") {
+            Some((h, r)) => with_tail(h, &last_line(r)),
+            None => last_line(&p),
+        };
+        if !t.is_empty() && !parts.contains(&t) {
+            parts.push(t);
+        }
+    }
+    with_tail(what, &parts.join(" · "))
+}
+
+/// 바깥 명령을 띄우지 못한 io 오류의 한국어 까닭.
+pub fn spawn_io_text(cmd: &str, e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::NotFound => format!("{cmd} 명령을 찾지 못했습니다"),
+        K::PermissionDenied => format!("{cmd} 실행 권한이 없습니다"),
+        _ => format!("{cmd} 명령을 실행하지 못했습니다 · {e}"),
+    }
+}
+
+/// 서비스 코드(CLI와 같이 씀)의 `-다` 말끝을 앱 말투(`-습니다`)로, `실패: `·`없다: ` 같은
+/// 쌍점은 ` · `로 바꾼다. 도구 출력은 건드리지 않는다.
+pub fn polite(s: &str) -> String {
+    const ENDS: &[(&str, &str)] = &[
+        ("지원하지 않는다", "지원하지 않습니다"),
+        ("수 없다", "수 없습니다"),
+        ("아니다", "아닙니다"),
+        ("남겨 두었다", "남겨 두었습니다"),
+        ("확인하라", "확인하세요"),
+        ("여야 한다", "여야 합니다"),
+        ("멈춘다", "멈춥니다"),
+        ("이 없다", "이 없습니다"),
+        ("가 없다", "가 없습니다"),
+    ];
+    let s = s.trim();
+    // 파일 일(`만들 수 없다: <경로>`)은 무엇을 못 했는지 앞에.
+    for (verb, obj) in [
+        ("만들", "폴더를"),
+        ("쓸", "파일을"),
+        ("읽을", "파일을"),
+        ("지울", "파일을"),
+        ("옮길", "파일을"),
+        ("비울", "파일을"),
+    ] {
+        if let Some(path) = s.strip_prefix(&format!("{verb} 수 없다: ")) {
+            return format!("{obj} {verb} 수 없습니다 · {path}");
+        }
+    }
+    let mut out = s.to_string();
+    for (from, to) in ENDS {
+        // 말끝 자리(글 끝, 쌍점, 괄호, 마침표 앞)에서만 바꾼다.
+        for tail in ["", ":", " (", "(", ")", "."] {
+            let pat = format!("{from}{tail}");
+            if tail.is_empty() {
+                if let Some(head) = out.strip_suffix(from) {
+                    out = format!("{head}{to}");
+                }
+            } else {
+                out = out.replace(&pat, &format!("{to}{tail}"));
+            }
+        }
+    }
+    // 앞의 한국어 머리와 뒤 까닭을 잇는 첫 쌍점만 바꾼다.
+    for head in ["실패: ", "습니다: ", "): "] {
+        if let Some(i) = out.find(head) {
+            let cut = i + head.len() - 2;
+            out = format!("{} · {}", &out[..cut], &out[cut + 2..]);
+            break;
+        }
+    }
+    out
+}
+
 /// 업데이트 확인(`curl -f`)이 실패한 까닭. `code`는 curl 종료 코드(신호로 끝나면 `None`).
 pub fn update_check_error_text(code: Option<i32>, stderr: &str) -> String {
     const NET: &str = "인터넷 연결을 확인하세요";
@@ -2944,7 +3028,7 @@ pub fn service_installed_text(r: &jc_server::service::Installed) -> String {
         (Change::Unchanged, false) => "이미 서비스로 설치돼 있습니다",
     };
     match r.notes.first() {
-        Some(n) => format!("{head} · {n}"),
+        Some(n) => format!("{head} · {}", polite(n)),
         None => head.to_string(),
     }
 }
@@ -3044,7 +3128,96 @@ mod tests {
         r.notes = vec!["로그아웃하면 멈춘다".into()];
         assert_eq!(
             service_installed_text(&r),
-            "이미 서비스로 설치돼 있습니다 · 로그아웃하면 멈춘다"
+            "이미 서비스로 설치돼 있습니다 · 로그아웃하면 멈춥니다"
+        );
+    }
+
+    #[test]
+    fn local_errors_are_korean_with_a_dot() {
+        let t = |what: &str, chain: &[&str]| {
+            let c: Vec<String> = chain.iter().map(|s| s.to_string()).collect();
+            local_error_text(what, &c)
+        };
+        // 서비스 명령 실패: 머리는 두고 도구 출력은 마지막 줄만.
+        assert_eq!(
+            t(
+                "서비스를 설치하지 못했습니다",
+                &["systemctl --user enable --now 실패: 종료 코드 1"]
+            ),
+            "서비스를 설치하지 못했습니다 · systemctl --user enable --now 실패 · 종료 코드 1"
+        );
+        assert_eq!(
+            t(
+                "서비스를 설치하지 못했습니다",
+                &["systemctl --user daemon-reload 실패: Failed to connect\nbus down (사용자 systemd가 도는지 확인하라)"]
+            ),
+            "서비스를 설치하지 못했습니다 · systemctl --user daemon-reload 실패 · bus down (사용자 systemd가 도는지 확인하세요)"
+        );
+        assert_eq!(
+            t(
+                "서비스를 지우지 못했습니다",
+                &["launchctl bootout 실패: 종료 코드 5 (유닛은 남겨 두었다: /u.plist)"]
+            ),
+            "서비스를 지우지 못했습니다 · launchctl bootout 실패 · 종료 코드 5 (유닛은 남겨 두었습니다: /u.plist)"
+        );
+        // 파일 일: 바깥 맥락과 맨 안쪽 io 까닭.
+        assert_eq!(
+            t(
+                "서비스를 설치하지 못했습니다",
+                &["만들 수 없다: /h/.config/systemd/user", "Permission denied (os error 13)"]
+            ),
+            "서비스를 설치하지 못했습니다 · 폴더를 만들 수 없습니다 · /h/.config/systemd/user · Permission denied (os error 13)"
+        );
+        // `-다` 말끝.
+        for (raw, want) in [
+            (
+                "이 운영체제에는 서비스 설치를 지원하지 않는다",
+                "이 운영체제에는 서비스 설치를 지원하지 않습니다",
+            ),
+            (
+                "jadecode 워크스페이스가 아니다(jadecode.toml 없음): /w",
+                "jadecode 워크스페이스가 아닙니다(jadecode.toml 없음) · /w",
+            ),
+            (
+                "jadecode 실행 파일을 찾을 수 없다(절대 경로여야 한다): x",
+                "jadecode 실행 파일을 찾을 수 없습니다(절대 경로여야 합니다) · x",
+            ),
+            (
+                "환경 변수 \"A\"에 제어 문자가 있어 서비스로 설치할 수 없다",
+                "환경 변수 \"A\"에 제어 문자가 있어 서비스로 설치할 수 없습니다",
+            ),
+            (
+                "워크스페이스 경로에 제어 문자가 있어 서비스로 설치할 수 없다: \"/a\\nb\"",
+                "워크스페이스 경로에 제어 문자가 있어 서비스로 설치할 수 없습니다 · \"/a\\nb\"",
+            ),
+            ("HOME이 없다", "HOME이 없습니다"),
+            ("쓸 수 없다: /u.tmp", "파일을 쓸 수 없습니다 · /u.tmp"),
+            ("지울 수 없다: /u", "파일을 지울 수 없습니다 · /u"),
+            // 도구 출력(영어)은 그대로.
+            (
+                "curl: (6) Could not resolve host",
+                "curl: (6) Could not resolve host",
+            ),
+        ] {
+            assert_eq!(polite(raw), want, "{raw}");
+        }
+        // 까닭이 없으면 머리만, 같은 줄은 한 번만.
+        assert_eq!(t("업데이트하지 못했습니다", &[]), "업데이트하지 못했습니다");
+        assert_eq!(
+            t("업데이트하지 못했습니다", &["종료 코드 1", "종료 코드 1"]),
+            "업데이트하지 못했습니다 · 종료 코드 1"
+        );
+        let nf = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(
+            spawn_io_text("xdg-open", &nf),
+            "xdg-open 명령을 찾지 못했습니다"
+        );
+        let pd = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(spawn_io_text("open", &pd), "open 실행 권한이 없습니다");
+        let other = std::io::Error::other("boom");
+        assert_eq!(
+            spawn_io_text("open", &other),
+            "open 명령을 실행하지 못했습니다 · boom"
         );
     }
 

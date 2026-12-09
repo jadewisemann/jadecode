@@ -1026,7 +1026,7 @@ impl Workspace {
             );
         tile = match &self.service {
             None => tile.child(txt(FS_SUB, FAINT).child("서비스 상태를 읽는 중…")),
-            Some(Err(e)) => tile.child(txt(FS_SUB, MUTED).child(format!("서비스: {e}"))),
+            Some(Err(e)) => tile.child(txt(FS_SUB, MUTED).child(e.clone())),
             Some(Ok(v)) => {
                 let installed = v.status.installed;
                 let button = if self.service_busy {

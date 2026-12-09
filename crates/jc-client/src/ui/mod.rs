@@ -767,7 +767,10 @@ fn spawn_action_thread(
             {
                 Ok(r) => r,
                 Err(e) => {
-                    let _ = out.send(Outcome::Error(format!("런타임 오류: {e}")));
+                    let _ = out.send(Outcome::Error(vm::local_error_text(
+                        "동작 스레드를 띄우지 못했습니다",
+                        &[e.to_string()],
+                    )));
                     return;
                 }
             };
@@ -1124,14 +1127,14 @@ fn spawn_service_action(backend: crate::local::Backend, a: Action, out: mpsc::Se
                     Action::InstallService => Some(
                         match crate::local::install_service(&backend, runner.as_mut()) {
                             Ok(r) => (vm::service_installed_text(&r), false),
-                            Err(e) => (format!("서비스를 설치하지 못했습니다: {e:#}"), true),
+                            Err(e) => (local_fail("서비스를 설치하지 못했습니다", &e), true),
                         },
                     ),
                     Action::UninstallService => Some(
                         match crate::local::uninstall_service(&backend, runner.as_mut()) {
                             Ok(true) => ("서비스를 내리고 지웠습니다".to_string(), false),
                             Ok(false) => ("설치된 서비스가 없습니다".to_string(), false),
-                            Err(e) => (format!("서비스를 지우지 못했습니다: {e:#}"), true),
+                            Err(e) => (local_fail("서비스를 지우지 못했습니다", &e), true),
                         },
                     ),
                     _ => None,
@@ -1141,7 +1144,7 @@ fn spawn_service_action(backend: crate::local::Backend, a: Action, out: mpsc::Se
                 }
                 let view = crate::local::service_view(&backend, runner.as_mut())
                     .map(Box::new)
-                    .map_err(|e| format!("{e:#}"));
+                    .map_err(|e| local_fail("서비스 상태를 읽지 못했습니다", &e));
                 let _ = out.send(Outcome::Service(view));
             }));
             if r.is_err() {
@@ -1151,6 +1154,13 @@ fn spawn_service_action(backend: crate::local::Backend, a: Action, out: mpsc::Se
                 ));
             }
         });
+}
+
+/// 앱 안 동작 실패 알림(`{무엇} · {까닭}`). 오류 사슬 전체는 로그로.
+fn local_fail(what: &str, e: &anyhow::Error) -> String {
+    eprintln!("{what}: {e:#}");
+    let chain: Vec<String> = e.chain().map(|c| c.to_string()).collect();
+    vm::local_error_text(what, &chain)
 }
 
 /// 서버 연결 없이 하는 동작을 따로 스레드에서 돌린다.
@@ -1168,7 +1178,7 @@ fn spawn_local_action(ws: Option<std::path::PathBuf>, a: Action, out: mpsc::Send
 
 /// 바깥 명령으로 하는 동작(업데이트·변경사항·폴더 열기).
 fn run_local(ws: Option<&std::path::Path>, a: Action) -> Outcome {
-    let fail = |what: &str, e: anyhow::Error| Outcome::Error(format!("{what}: {e:#}"));
+    let fail = |what: &str, e: anyhow::Error| Outcome::Error(local_fail(what, &e));
     match a {
         Action::LoadDiff(card) => {
             let Some(ws) = ws else {
@@ -1209,11 +1219,19 @@ fn run_local(ws: Option<&std::path::Path>, a: Action) -> Outcome {
                 Ok(o) if o.status.success() => {
                     Outcome::Info("업데이트를 설치했습니다. 앱을 다시 시작하면 적용됩니다".into())
                 }
-                Ok(o) => Outcome::Error(format!(
-                    "업데이트 실패: {}",
-                    String::from_utf8_lossy(&o.stderr).trim()
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    eprintln!("업데이트 실패: {}", err.trim());
+                    let why = match err.trim() {
+                        "" => format!("종료 코드 {}", o.status.code().unwrap_or(-1)),
+                        e => e.to_string(),
+                    };
+                    Outcome::Error(vm::local_error_text("업데이트하지 못했습니다", &[why]))
+                }
+                Err(e) => Outcome::Error(vm::local_error_text(
+                    "업데이트하지 못했습니다",
+                    &[vm::spawn_io_text("jadecode", &e)],
                 )),
-                Err(e) => Outcome::Error(format!("업데이트 실패: {e}")),
             }
         }
         Action::OpenFolder { card, terminal } => {
@@ -1224,15 +1242,20 @@ fn run_local(ws: Option<&std::path::Path>, a: Action) -> Outcome {
                 Some(c) => ws.join(c),
                 None => ws.to_path_buf(),
             };
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
             let r = if cfg!(target_os = "macos") {
-                let mut c = std::process::Command::new("open");
+                let mut c = std::process::Command::new(opener);
                 if terminal {
                     c.args(["-a", "Terminal"]);
                 }
                 c.arg(&dir);
                 crate::local::spawn_detached(c)
             } else {
-                let mut c = std::process::Command::new("xdg-open");
+                let mut c = std::process::Command::new(opener);
                 c.arg(&dir);
                 crate::local::spawn_detached(c)
             };
@@ -1240,7 +1263,10 @@ fn run_local(ws: Option<&std::path::Path>, a: Action) -> Outcome {
                 Ok(_) => {
                     Outcome::Info(format!("열었습니다: {}", tilde(&dir.display().to_string())))
                 }
-                Err(e) => Outcome::Error(format!("열기 실패: {e}")),
+                Err(e) => Outcome::Error(vm::local_error_text(
+                    "폴더를 열지 못했습니다",
+                    &[vm::spawn_io_text(opener, &e)],
+                )),
             }
         }
         _ => Outcome::Error("지원하지 않는 동작".into()),
