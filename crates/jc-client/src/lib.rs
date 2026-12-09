@@ -5,9 +5,11 @@
 //! UI를 못 띄우는 환경(헤드리스)에서도 데이터 계층은 테스트할 수 있다.
 
 pub mod board;
+pub mod diff;
 pub mod format;
 pub mod local;
 pub mod logging;
+pub mod syntax;
 #[cfg(feature = "ui")]
 pub mod ui;
 pub mod view_model;
