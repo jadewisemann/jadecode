@@ -12,6 +12,8 @@ jc-rpc.workspace = true
 
 # 시험용 가짜 서버만 쓴다(서버 호출은 jc-rpc가 한다).
 [dev-dependencies]
+# 진짜 서버로 말한 쪽·주제를 서버가 정하는지 본다.
+jc-server.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
