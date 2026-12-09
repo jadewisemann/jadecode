@@ -9,12 +9,12 @@ use jc_core::proto::body::{
 };
 use jc_core::proto::method::m;
 use jc_core::proto::params::{
-    CardAddParams, CardAdvanceParams, CardApproveParams, CardExitStatusResult, CardRefParams,
-    CardSetStatusParams, CardsListParams, ConnectorNameParams, ConnectorsSaveParams,
-    ConnectorsSyncParams, EventsSubscribeParams, EventsTailParams, ExitCondition,
-    InstanceSendParams, InstanceStartParams, InstanceStopParams, IntakeAddParams,
+    CardAddParams, CardAdvanceParams, CardApproveParams, CardExitStatusResult, CardPrOpenParams,
+    CardPrResult, CardRefParams, CardSetStatusParams, CardsListParams, ConnectorNameParams,
+    ConnectorsSaveParams, ConnectorsSyncParams, EventsSubscribeParams, EventsTailParams,
+    ExitCondition, InstanceSendParams, InstanceStartParams, InstanceStopParams, IntakeAddParams,
     IntakeCloseParams, IntakeListParams, IntakeReplyParams, IntakeTriageParams, NoParams,
-    PermissionResolveParams, ProjectAddParams,
+    PermissionResolveParams, PrInfo, ProjectAddParams,
 };
 use jc_core::proto::{kind, CardStatus, InstanceState, Role, Rpc};
 use jc_rpc::{ClientError, Timeout};
@@ -33,6 +33,9 @@ pub struct Card {
     /// 카드 대화의 마지막 말(목록 미리보기).
     #[serde(default)]
     pub last: Option<EventRow>,
+    /// 카드의 PR(`card.pr_opened`·`card.pr_status`를 접은 것). 없으면 None.
+    #[serde(default)]
+    pub pr: Option<PrInfo>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,6 +97,7 @@ impl TryFrom<&Value> for Card {
                 .unwrap_or(CardStatus::Idle.as_str())
                 .to_string(),
             last: serde_json::from_value(v["last"].clone()).ok(),
+            pr: serde_json::from_value(v["pr"].clone()).ok(),
         })
     }
 }
@@ -392,7 +396,16 @@ impl BoardSnapshot {
                         .to_string(),
                     status: CardStatus::Idle.as_str().into(),
                     last: None,
+                    pr: None,
                 });
+            }
+            // 목록이 이미 반영한 것보다 새 이벤트만 접는다(스냅숏 꼬리와 겹친 줄이 상태를 되돌리지 않게).
+            kind::CARD_PR_OPENED | kind::CARD_PR_STATUS => {
+                if let Some(c) = self.card_mut(&ev.topic) {
+                    if c.pr.as_ref().is_none_or(|p| ev.seq > p.seq) {
+                        c.pr = PrInfo::apply(c.pr.take(), ev);
+                    }
+                }
             }
             kind::CARD_STAGE_CHANGED => {
                 if let (Some(b), Some(c)) =
@@ -891,6 +904,19 @@ impl Board {
         Ok(r.stage)
     }
 
+    /// 카드 브랜치로 PR을 연다(`card.pr_open`). 이미 열려 있으면 그것을 돌려준다.
+    pub async fn pr_open(&mut self, card: &str, title: Option<&str>) -> Result<CardPrResult> {
+        self.rpc::<m::CardPrOpen>(CardPrOpenParams {
+            card: card.into(),
+            title: title
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(String::from),
+            ..Default::default()
+        })
+        .await
+    }
+
     /// 프로젝트의 오케스트레이터에게 보낸다. 떠 있지 않으면 먼저 띄운다.
     pub async fn send_to_orchestrator(&mut self, project: &str, text: &str) -> Result<()> {
         let inst = self.orchestrator_of(project).await?;
@@ -1330,6 +1356,15 @@ pub fn connection_lost(e: &anyhow::Error) -> bool {
     })
 }
 
+/// 서버 거절이면 (이유, 메시지). 연결 오류 등 다른 오류면 `None`.
+pub fn refusal(e: &anyhow::Error) -> Option<(Option<String>, String)> {
+    let rpc = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<ClientError>())
+        .and_then(ClientError::rpc)?;
+    Some((rpc.reason().map(|r| r.to_string()), rpc.message.clone()))
+}
+
 /// 종료 조건 때문에 단계를 옮기지 못한 거절(`exit_unmet`)이면 (단계, 확인한 조건 줄).
 /// 다른 오류면 `None`. 줄은 거절의 `data.results`다(모양이 어긋난 줄은 건너뛴다).
 pub fn exit_unmet(e: &anyhow::Error) -> Option<(String, Vec<ExitCondition>)> {
@@ -1465,6 +1500,47 @@ mod tests {
         assert_eq!(b.snapshot.cards[0].status, "working");
     }
 
+    /// PR 이벤트가 카드의 PR을 고친다. 목록이 이미 반영한 것보다 오래된 줄은 되돌리지 않는다.
+    #[test]
+    fn applies_pr_events_in_order() {
+        let mut b = board();
+        let t = "project/api/card/c1";
+        b.apply(&ev(
+            1,
+            t,
+            "card.created",
+            json!({"id":"01A","title":"로그인","project":"api","path":["pr"]}),
+        ));
+        let opened = json!({"number":7,"url":"https://github.com/o/r/pull/7","branch":"jc/c1",
+            "base":"main","repo":"app","draft":false});
+        b.apply(&ev(2, t, "card.pr_opened", opened.clone()));
+        let pr = b.snapshot.cards[0].pr.clone().unwrap();
+        assert_eq!((pr.number, pr.checks), (7, None));
+        let st = json!({"number":7,"url":"https://github.com/o/r/pull/7","state":"open",
+            "draft":false,"checks":{"passing":2,"failing":0,"pending":0},"review":"","mergeable":""});
+        b.apply(&ev(3, t, "card.pr_status", st));
+        assert_eq!(
+            b.snapshot.cards[0]
+                .pr
+                .as_ref()
+                .unwrap()
+                .checks
+                .unwrap()
+                .passing,
+            2
+        );
+        // 다시 온 옛 줄(구독 재전송)은 상태를 지우지 않는다.
+        b.apply(&ev(2, t, "card.pr_opened", opened));
+        let pr = b.snapshot.cards[0].pr.clone().unwrap();
+        assert_eq!((pr.seq, pr.checks.unwrap().passing), (3, 2));
+        // 목록 줄의 `pr`을 읽는다.
+        let row = json!({"path":"work/api/c2","id":"02","pr":{"number":3,"url":"u","state":"merged","seq":9}});
+        let c = Card::try_from(&row).unwrap();
+        assert_eq!(c.pr.unwrap().state, jc_core::proto::PrState::Merged);
+        let c = Card::try_from(&json!({"path":"work/api/c3","pr":null})).unwrap();
+        assert!(c.pr.is_none());
+    }
+
     #[test]
     fn stages_and_columns() {
         let mut s = BoardSnapshot::default();
@@ -1481,6 +1557,7 @@ mod tests {
                 stage: stage.into(),
                 status: "idle".into(),
                 last: None,
+                pr: None,
             });
         }
         assert_eq!(s.stages(Some("api")), vec!["refine", "implement"]);
@@ -1776,6 +1853,7 @@ mod tests {
             stage: "implement".into(),
             status: "working".into(),
             last: None,
+            pr: None,
         };
         let ct = "project/p/card/c1";
         let rows = vec![
@@ -2386,6 +2464,7 @@ mod handle_tests {
                 stage: "구현".into(),
                 status: "idle".into(),
                 last: None,
+                pr: None,
             });
         }
         let h = SnapshotHandle::new(s);

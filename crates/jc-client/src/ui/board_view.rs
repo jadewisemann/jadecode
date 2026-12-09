@@ -500,6 +500,9 @@ impl Workspace {
         } else {
             status_pill(&c.status, needs)
         });
+        if let Some(pr) = &c.pr {
+            foot = foot.child(pr_badge(pr, format!("tile-pr-{}", c.path)));
+        }
         foot = foot.child(div().flex_1()).children(
             c.last
                 .as_ref()
@@ -1086,7 +1089,7 @@ impl Workspace {
             .collect();
 
         // 행동 줄
-        let (c1, c2, c3, c4) = (path.clone(), path.clone(), path.clone(), path.clone());
+        let (c1, c2, c3) = (path.clone(), path.clone(), path.clone());
         let mut acts = div()
             .flex()
             .flex_row()
@@ -1143,16 +1146,24 @@ impl Workspace {
                 })),
             );
         }
-        acts = acts
-            .child(div().flex_1())
-            .child(btn_sm("make-pr", "PR", Btn::Ghost).on_click(cx.listener(
-                move |this, _: &ClickEvent, _w, cx| {
-                    this.card_tab = CardTab::Thread;
-                    this.say_to_card(&c4, None, PR_PROMPT.to_string());
-                    this.toast("PR을 만들어 달라고 전했습니다", false);
-                    cx.notify();
+        acts = acts.child(div().flex_1());
+        let pr_busy = self.pr_busy.as_deref() == Some(path.as_str());
+        if pr_busy {
+            acts = acts.child(btn_sm("make-pr", "PR 여는 중…", Btn::Ghost));
+        } else if vm::can_open_pr(card.pr.as_ref()) {
+            let (c4, title) = (path.clone(), card.title.clone());
+            acts = acts.child(btn_sm("make-pr", "PR", Btn::Ghost).on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
+                    if this.pr_confirm.as_deref() == Some(c4.as_str()) {
+                        this.pr_confirm = None;
+                        cx.notify();
+                    } else {
+                        this.ask_pr(c4.clone(), &title, window, cx);
+                    }
                 },
-            )))
+            )));
+        }
+        acts = acts
             .child(
                 btn_sm("open-folder", "폴더", Btn::Ghost).on_click(cx.listener(
                     move |this, _: &ClickEvent, _w, cx| {
@@ -1189,6 +1200,42 @@ impl Workspace {
                 )),
             );
         }
+
+        // PR 확인 줄: 미리 채운 제목을 고치고 한 번 더 누르면 연다.
+        let pr_confirm =
+            (self.pr_confirm.as_deref() == Some(path.as_str()) && !pr_busy).then(|| {
+                let c = path.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .rounded(px(10.))
+                    .bg(rgb(SURF))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(txt(FS_XS, MUTED).flex_none().child("PR 제목"))
+                    .child(div().flex_1().min_w(px(120.)).child(self.pr_title.clone()))
+                    .child(
+                        btn_sm("pr-confirm", "PR 열기", Btn::Primary).on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                let t = this.pr_title.read(cx).text();
+                                this.open_pr(c.clone(), t, cx);
+                                window.focus(&this.focus);
+                            },
+                        )),
+                    )
+                    .child(
+                        btn_sm("pr-cancel", "취소", Btn::Ghost).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                this.pr_confirm = None;
+                                window.focus(&this.focus);
+                                cx.notify();
+                            },
+                        )),
+                    )
+            });
 
         // 참여 봇: 누르면 그 봇에게 말한다.
         let (target_bot, _) = self.talk_target(&path);
@@ -1333,11 +1380,22 @@ impl Workspace {
                             .font_family(MONO)
                             .text_size(px(12.))
                             .child(format!("jc/{slug}")),
-                    ),
+                    )
+                    .children(card.pr.as_ref().map(|pr| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child("·")
+                            .child(pr_badge(pr, "panel-pr".to_string()))
+                            .child(vm::pr_hint(pr))
+                    })),
             )
             .child(parts::stage_path(&stages, &card.stage, format::stage_label))
             .children(gate_box)
             .child(acts)
+            .children(pr_confirm)
             .when(!members.is_empty(), |d| d.child(members_row))
             .children(invite_row);
 
@@ -1845,4 +1903,36 @@ impl Workspace {
             .child(parts::rise_in(right, "welcome-right"))
             .into_any_element()
     }
+}
+
+/// PR 번호와 체크 알약. 누르면 브라우저로 PR을 연다(카드 칸을 여는 클릭은 막는다).
+fn pr_badge(pr: &jc_core::proto::params::PrInfo, id: String) -> AnyElement {
+    let kind = vm::pr_pill(pr);
+    let tone = match kind {
+        vm::PrPill::Passing | vm::PrPill::Merged => Tone::Done,
+        vm::PrPill::Failing => Tone::Err,
+        vm::PrPill::Pending => Tone::Wait,
+        vm::PrPill::Closed => Tone::Idle,
+    };
+    let url = pr.url.clone();
+    div()
+        .id(ElementId::Name(id.into()))
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .text_color(rgb(MUTED))
+        .cursor_pointer()
+        .hover(|s| s.text_color(rgb(TEXT)))
+        .child(div().font_family(MONO).child(vm::pr_number(pr)))
+        .child(pill(kind.label(), tone))
+        .on_click(move |_: &ClickEvent, _w, cx| {
+            cx.stop_propagation();
+            if !url.is_empty() {
+                open_path(&url);
+            }
+        })
+        .into_any_element()
 }

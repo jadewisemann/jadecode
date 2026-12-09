@@ -300,6 +300,7 @@ fn client_cost(root: &Path, iterations: usize) -> Result<Value> {
             stage: "구현".into(),
             status: "idle".into(),
             last: None,
+            pr: None,
         });
     }
     snap.projects.push(jc_client::board::Project {
