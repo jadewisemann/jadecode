@@ -856,18 +856,20 @@ fn has_flag(args: &[String], name: &str) -> bool {
 
 /// 사람 답을 기다리는 권한 요청: `permission.requested` 중 짝 `permission.resolved`가 없는 것.
 /// 최근 N개만 보면 바쁜 워커 출력에 밀려 사라지므로 색인 전체를 묻는다.
+/// 상관 서브쿼리는 요청마다 events 전체를 훑으므로, 해결된 seq 집합을 한 번만 만든다.
+/// NOT IN 안에 NULL 이 섞이면 결과가 비므로 request_seq 없는 행은 거른다.
+const PENDING_PERMS_SQL: &str = "SELECT r.line FROM events r
+     WHERE r.kind = 'permission.requested'
+       AND r.seq <= COALESCE((SELECT v FROM meta WHERE k = 'last_seq'), r.seq)
+       AND r.seq NOT IN (
+         SELECT json_extract(x.line, '$.body.request_seq') FROM events x
+         WHERE x.kind = 'permission.resolved'
+           AND json_extract(x.line, '$.body.request_seq') IS NOT NULL)
+     ORDER BY r.seq";
+
 fn pending_permissions(root: &Path) -> Result<Vec<Value>> {
     let conn = jc_core::index::open_index_ro(root)?;
-    let mut st = conn.prepare(
-        "SELECT r.line FROM events r
-         WHERE r.kind = 'permission.requested'
-           AND r.seq <= COALESCE((SELECT v FROM meta WHERE k = 'last_seq'), r.seq)
-           AND NOT EXISTS (
-             SELECT 1 FROM events x
-             WHERE x.kind = 'permission.resolved'
-               AND json_extract(x.line, '$.body.request_seq') = r.seq)
-         ORDER BY r.seq",
-    )?;
+    let mut st = conn.prepare(PENDING_PERMS_SQL)?;
     let out = st
         .query_map([], |r| r.get::<_, String>(0))?
         .filter_map(|x| x.ok())
@@ -1343,6 +1345,14 @@ mod tests {
                 json!({"decision": "allow", "request_seq": b}),
             )])
             .unwrap();
+        // request_seq 없는 해결 이벤트가 있어도 대기 목록이 비면 안 된다(NOT IN 의 NULL).
+        store
+            .append(vec![NewEvent::new(
+                topic,
+                "permission.resolved",
+                json!({"decision": "deny"}),
+            )])
+            .unwrap();
         // 다른 카드의 출력이 잔뜩 쌓여도 대기 요청은 남아 있어야 한다.
         let noise: Vec<NewEvent> = (0..600)
             .map(|i| NewEvent::new("project/p1/card/c2", "instance.output", json!({"i": i})))
@@ -1353,6 +1363,17 @@ mod tests {
         let seqs: Vec<u64> = open.iter().filter_map(|e| e["seq"].as_u64()).collect();
         assert_eq!(seqs, vec![a]);
         assert_eq!(open[0]["body"]["instance"], "w-a");
+        // 요청마다 events 를 다시 훑는 상관 서브쿼리가 아니어야 한다.
+        let conn = jc_core::index::open_index_ro(&ws.root).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {PENDING_PERMS_SQL}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        assert!(!plan.iter().any(|l| l.contains("CORRELATED")), "{plan:?}");
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
