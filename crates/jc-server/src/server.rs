@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use jc_core::index::{self, CardRow};
 use jc_core::proto::body::{
     Actor, CardAdded, CardApproved, CardCreated, CardExitChecked, CardStageChanged,
-    CardStatusChanged, MsgAsk, MsgHuman, ProjectCreated, SecurityRefused,
+    CardStatusChanged, MsgAsk, MsgHuman, PermissionRequested, ProjectCreated, SecurityRefused,
 };
 use jc_core::proto::kind::{self as k, Writer};
 use jc_core::proto::{CardStatus, Reason, Role, Source};
@@ -2257,10 +2257,22 @@ async fn permissions_pending(sh: Arc<Shared>) -> Result<Value, Error> {
     let head = *sh.head.borrow();
     blocking(move || {
         let conn = index::open_index_ro(&root).map_err(|e| Error::internal(e.to_string()))?;
-        let rows = index::pending_permissions(&conn).map_err(|e| Error::internal(e.to_string()))?;
+        let rows: Vec<Value> = index::pending_permissions(&conn)
+            .map_err(|e| Error::internal(e.to_string()))?
+            .into_iter()
+            .filter(needs_human)
+            .collect();
         Ok(json!({"events": rows, "head_seq": head}))
     })
     .await
+}
+
+/// 사람 답을 기다리는 요청 줄인가. 정책이 이미 허용한 요청(`mode: auto_allow`)은 빼서
+/// 어떤 클라이언트도 이미 답이 난 요청을 대기로 보이지 않게 한다. 모양을 못 읽으면 남긴다.
+fn needs_human(line: &Value) -> bool {
+    serde_json::from_value::<PermissionRequested>(line["body"].clone())
+        .map(|b| b.needs_human())
+        .unwrap_or(true)
 }
 
 /// AskUserQuestion → `msg.ask` 이벤트 → 사람/오케스트레이터가 `permission.resolve`로 답하면

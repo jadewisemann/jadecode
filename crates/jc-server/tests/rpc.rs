@@ -1657,3 +1657,30 @@ async fn card_lookup_failures_carry_reasons() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 정책이 이미 허용한 요청(`mode: auto_allow`)은 대기 목록에 없다.
+/// (허용 줄은 요청 줄 seq를 알아야 해서 바로 뒤에 따로 쓰인다. 그 사이에 목록을 읽어도 보이지 않아야 한다.)
+#[tokio::test(flavor = "multi_thread")]
+async fn permissions_pending_skips_policy_allowed_requests() {
+    let (h, cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    let topic = jc_core::topic::card_topic(&cards[0].rel);
+    let req = |mode: &str, tool: &str| {
+        json!({"topic": topic, "kind": "permission.requested",
+               "body": {"instance": "w-1", "tool": tool, "tool_use_id": "t", "input": {}, "mode": mode}})
+    };
+    let auto = call(&mut ws, 1, "events.append", req("auto_allow", "Read")).await;
+    assert!(auto["result"]["seq"].is_u64(), "{auto}");
+    let ask = call(&mut ws, 2, "events.append", req("ask_human", "Bash")).await;
+    let ask_seq = ask["result"]["seq"].as_u64().unwrap();
+    let r = call(&mut ws, 3, "permissions.pending", json!({})).await;
+    let seqs: Vec<u64> = r["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, [ask_seq], "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
