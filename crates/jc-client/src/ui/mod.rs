@@ -235,6 +235,8 @@ enum Outcome {
     History {
         key: String,
         rows: Vec<EventRow>,
+        /// 이력이 빠짐없이 반영한 마지막 seq.
+        upto: u64,
     },
     Diff {
         card: String,
@@ -279,6 +281,13 @@ pub struct Workspace {
     selected_card: Option<String>,
     details: HashMap<String, CardDetail>,
     histories: HashMap<String, Vec<EventRow>>,
+    /// 이력 키별로 빠짐없이 반영한 마지막 seq.
+    hist_synced: HashMap<String, u64>,
+    /// 다시 불러오는 중인 이력 키(같은 요청을 거듭 보내지 않는다).
+    hist_loading: std::collections::HashSet<String>,
+    /// 이력·카드 상세·변경사항을 최근에 쓴 순서(오래된 것부터 버린다).
+    hist_lru: vm::RecentKeys,
+    card_lru: vm::RecentKeys,
     diffs: HashMap<String, String>,
     agents: Vec<AgentInfo>,
     bots: Vec<BotInfo>,
@@ -342,6 +351,25 @@ pub struct Workspace {
     /// 이미 알린 완료 이벤트 중 가장 큰 seq.
     last_done_seq: u64,
     _subs: Vec<Subscription>,
+}
+
+/// 이력·카드 상세·변경사항을 남겨 두는 최대 개수.
+const CACHE_KEYS: usize = 20;
+
+/// 이력 키(카드 주제 또는 `orch/<프로젝트>`)를 불러오는 동작.
+fn history_request(key: &str) -> Action {
+    match key.strip_prefix("orch/") {
+        Some(p) => Action::LoadHistory {
+            key: key.to_string(),
+            topics: vm::orchestrator_topics(p),
+            limit: 1000,
+        },
+        None => Action::LoadHistory {
+            key: key.to_string(),
+            topics: vec![key.to_string()],
+            limit: 600,
+        },
+    }
 }
 
 /// 실행 진입점.
@@ -726,8 +754,8 @@ fn run_action(
             Err(e) => fail("카드 읽기 실패", e),
         },
         Action::LoadHistory { key, topics, limit } => {
-            match rt.block_on(b.history(&topics, limit)) {
-                Ok(rows) => Outcome::History { key, rows },
+            match rt.block_on(b.history_upto(&topics, limit)) {
+                Ok((rows, upto)) => Outcome::History { key, rows, upto },
                 Err(e) => fail("이력 읽기 실패", e),
             }
         }
@@ -1379,11 +1407,7 @@ impl Workspace {
             .filter(|p| snap0.projects.iter().any(|x| &x.slug == p))
             .or_else(|| snap0.projects.first().map(|p| p.slug.clone()));
         if let Some(p) = &project {
-            let _ = tx.send(Action::LoadHistory {
-                key: format!("orch/{p}"),
-                topics: vm::orchestrator_topics(p),
-                limit: 1000,
-            });
+            let _ = tx.send(history_request(&format!("orch/{p}")));
         }
         let last_done_seq = snap0.head_seq;
 
@@ -1402,6 +1426,10 @@ impl Workspace {
             selected_card: None,
             details: HashMap::new(),
             histories: HashMap::new(),
+            hist_synced: HashMap::new(),
+            hist_loading: Default::default(),
+            hist_lru: Default::default(),
+            card_lru: Default::default(),
             diffs: HashMap::new(),
             agents: vec![],
             bots: vec![],
@@ -1504,11 +1532,7 @@ impl Workspace {
     }
 
     fn load_orchestrator(&self, project: &str) {
-        self.send(Action::LoadHistory {
-            key: format!("orch/{project}"),
-            topics: vm::orchestrator_topics(project),
-            limit: 1000,
-        });
+        self.send(history_request(&format!("orch/{project}")));
     }
 
     /// 백그라운드 결과를 반영하고, 바뀐 것이 있으면 다시 그린다.
@@ -1528,16 +1552,30 @@ impl Workspace {
                     if m.starts_with("업데이트") {
                         self.updating = false;
                     }
+                    if m.starts_with("이력 읽기 실패") {
+                        // 다음 빈틈에서 다시 시도한다.
+                        self.hist_loading.clear();
+                    }
                     self.toast(m, true)
                 }
                 Outcome::Card(d) => {
+                    self.card_lru.touch(&d.path);
                     self.details.insert(d.path.clone(), d);
+                    self.evict_cards();
                 }
-                Outcome::History { key, rows } => {
+                Outcome::History { key, rows, upto } => {
+                    self.hist_loading.remove(&key);
+                    self.hist_lru.touch(&key);
+                    self.hist_synced.insert(key.clone(), upto);
                     self.histories.insert(key, rows);
+                    self.evict_histories();
+                    // 받는 사이에 온 실시간 이벤트를 바로 잇는다.
+                    self.sync_histories();
                 }
                 Outcome::Diff { card, text } => {
+                    self.card_lru.touch(&card);
                     self.diffs.insert(card, text);
+                    self.evict_cards();
                 }
                 Outcome::ProjectAdded(slug) => {
                     self.toast(format!("프로젝트 {slug}를 만들었습니다"), false);
@@ -1573,6 +1611,7 @@ impl Workspace {
         if v != self.seen_version {
             self.seen_version = v;
             dirty = true;
+            self.sync_histories();
             self.notify_new_inbox();
             self.notify_finished();
             // 수집함·카드 상태가 바뀌었으면 수집함을 다시 읽는다.
@@ -1614,6 +1653,62 @@ impl Workspace {
         }
         if dirty {
             cx.notify();
+        }
+    }
+
+    /// 지금 화면에 보이는 대화의 이력 키.
+    fn visible_history_keys(&self) -> Vec<String> {
+        let mut v = vec![];
+        if let Some(c) = &self.selected_card {
+            v.push(vm::card_topic(c));
+        }
+        if let Some(p) = &self.project {
+            v.push(format!("orch/{p}"));
+        }
+        v
+    }
+
+    /// 불러 둔 이력에 실시간 이벤트를 붙인다. `recent`가 이력 끝과 이어지지 않으면
+    /// (전역 상한에서 밀려났거나 다시 붙었으면) 보이는 대화는 다시 불러오고, 안 보이는 것은 버린다.
+    fn sync_histories(&mut self) {
+        let snap = self.snap();
+        let visible = self.visible_history_keys();
+        let keys: Vec<String> = self.histories.keys().cloned().collect();
+        for key in keys {
+            let synced = self.hist_synced.entry(key.clone()).or_insert(0);
+            let Some(hist) = self.histories.get_mut(&key) else {
+                continue;
+            };
+            if vm::sync_history(&key, hist, synced, &snap.recent) {
+                continue;
+            }
+            if visible.contains(&key) {
+                if self.hist_loading.insert(key.clone()) {
+                    self.send(history_request(&key));
+                }
+            } else {
+                self.histories.remove(&key);
+                self.hist_synced.remove(&key);
+                self.hist_lru.forget(&key);
+            }
+        }
+    }
+
+    /// 이력은 최근 것 몇 개만 둔다(보이는 것은 남긴다).
+    fn evict_histories(&mut self) {
+        let visible = self.visible_history_keys();
+        let keep: Vec<&str> = visible.iter().map(|s| s.as_str()).collect();
+        for k in self.hist_lru.evict(CACHE_KEYS, &keep) {
+            self.histories.remove(&k);
+            self.hist_synced.remove(&k);
+        }
+    }
+
+    fn evict_cards(&mut self) {
+        let keep: Vec<&str> = self.selected_card.iter().map(|s| s.as_str()).collect();
+        for k in self.card_lru.evict(CACHE_KEYS, &keep) {
+            self.details.remove(&k);
+            self.diffs.remove(&k);
         }
     }
 
@@ -1724,11 +1819,7 @@ impl Workspace {
     fn open_card(&mut self, path: String, cx: &mut Context<Self>) {
         let topic = vm::card_topic(&path);
         self.send(Action::LoadCard(path.clone()));
-        self.send(Action::LoadHistory {
-            key: topic.clone(),
-            topics: vec![topic],
-            limit: 600,
-        });
+        self.send(history_request(&topic));
         if self.card_tab == CardTab::Changes {
             self.send(Action::LoadDiff(path.clone()));
         }

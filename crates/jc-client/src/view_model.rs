@@ -333,6 +333,77 @@ pub fn thread_topics(
     out
 }
 
+/// 불러 둔 대화 이력 하나의 최대 길이.
+pub const HISTORY_CAP: usize = 2000;
+
+/// 이력에 `recent`의 새 이벤트를 붙인다. `synced`는 이력이 빠짐없이 반영한 마지막 seq.
+/// 키는 카드 주제 또는 `orch/<프로젝트>`. `recent`가 `synced` 바로 뒤부터 이어지지 않으면
+/// 그 사이를 모르므로 아무것도 하지 않고 false(다시 불러야 한다).
+pub fn sync_history(
+    key: &str,
+    hist: &mut Vec<EventRow>,
+    synced: &mut u64,
+    recent: &[EventRow],
+) -> bool {
+    let (Some(first), Some(last)) = (recent.first(), recent.last()) else {
+        return true;
+    };
+    if last.seq <= *synced {
+        return true;
+    }
+    if first.seq > *synced + 1 {
+        return false;
+    }
+    let orch = key.strip_prefix("orch/").map(orchestrator_topics);
+    let hit = |e: &EventRow| match &orch {
+        Some(ts) => ts.iter().any(|t| t == &e.topic),
+        None => jc_core::topic::topic_matches(key, &e.topic),
+    };
+    let start = recent.partition_point(|e| e.seq <= *synced);
+    hist.extend(
+        recent[start..]
+            .iter()
+            .filter(|e| is_thread_event(&e.kind) && hit(e))
+            .cloned(),
+    );
+    if hist.len() > HISTORY_CAP {
+        let cut = hist.len() - HISTORY_CAP;
+        hist.drain(..cut);
+    }
+    *synced = last.seq;
+    true
+}
+
+/// 최근에 쓴 키 순서(오래 안 쓴 것부터 버린다).
+#[derive(Debug, Default, Clone)]
+pub struct RecentKeys(Vec<String>);
+
+impl RecentKeys {
+    /// 맨 뒤(가장 최근)로 옮긴다.
+    pub fn touch(&mut self, key: &str) {
+        self.0.retain(|k| k != key);
+        self.0.push(key.to_string());
+    }
+
+    /// `max`개를 넘으면 가장 오래된 것부터 꺼낸다(`keep`에 든 것은 남긴다).
+    pub fn evict(&mut self, max: usize, keep: &[&str]) -> Vec<String> {
+        let mut out = vec![];
+        let mut i = 0;
+        while self.0.len() - out.len() > max && i < self.0.len() {
+            if !keep.contains(&self.0[i].as_str()) {
+                out.push(self.0[i].clone());
+            }
+            i += 1;
+        }
+        self.0.retain(|k| !out.contains(k));
+        out
+    }
+
+    pub fn forget(&mut self, key: &str) {
+        self.0.retain(|k| k != key);
+    }
+}
+
 /// 오케스트레이터 대화가 읽는 주제들.
 pub fn orchestrator_topics(project: &str) -> Vec<String> {
     vec![
@@ -1711,6 +1782,56 @@ mod tests {
             assert_eq!(m[&c.path] == Attention::NeedsYou, slow, "{}", c.path);
             assert_eq!(attention(&s, c), m[&c.path]);
         }
+    }
+
+    #[test]
+    fn history_follows_recent_and_detects_gaps() {
+        let key = "project/a/card/1";
+        let mut hist = vec![ev(10, key, "msg.ask", json!({}))];
+        let mut synced = 12;
+        let recent = vec![
+            ev(11, key, "msg.human", json!({})),
+            ev(13, "project/a/card/1/sub", "instance.output", json!({})),
+            ev(14, "project/a/card/2", "msg.ask", json!({})),
+            ev(15, key, "card.file_changed", json!({})),
+            ev(16, key, "msg.report", json!({})),
+        ];
+        assert!(sync_history(key, &mut hist, &mut synced, &recent));
+        assert_eq!(
+            hist.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![10, 13, 16]
+        );
+        assert_eq!(synced, 16);
+        // 다시 불러도 같은 것을 두 번 붙이지 않는다.
+        assert!(sync_history(key, &mut hist, &mut synced, &recent));
+        assert_eq!(hist.len(), 3);
+        // recent가 앞부분을 잃었다(전역 상한·재연결): 빈틈이니 다시 불러야 한다.
+        let later = vec![ev(40, key, "msg.ask", json!({}))];
+        assert!(!sync_history(key, &mut hist, &mut synced, &later));
+        assert_eq!(hist.len(), 3);
+        assert_eq!(synced, 16);
+        // 오케스트레이터는 프로젝트 주제와 정확히 같은 것만.
+        let mut oh = vec![];
+        let mut os = 0;
+        let r = vec![
+            ev(1, "project/a", "msg.report", json!({})),
+            ev(2, "project/a/card/1", "msg.report", json!({})),
+            ev(3, "project/a/intake", "msg.ask", json!({})),
+        ];
+        assert!(sync_history("orch/a", &mut oh, &mut os, &r));
+        assert_eq!(oh.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 3]);
+    }
+
+    #[test]
+    fn recent_keys_evict_oldest_but_keep_open() {
+        let mut k = RecentKeys::default();
+        for x in ["a", "b", "c", "d"] {
+            k.touch(x);
+        }
+        k.touch("a");
+        // 순서: b c d a. b는 열려 있으니 남기고 c를 버린다.
+        assert_eq!(k.evict(3, &["b"]), vec!["c".to_string()]);
+        assert_eq!(k.evict(3, &["b"]), Vec::<String>::new());
     }
 
     #[test]

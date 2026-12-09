@@ -853,18 +853,24 @@ impl Board {
 
     /// 주제의 지난 이벤트(오래된 것부터).
     pub async fn history(&mut self, topics: &[String], limit: u64) -> Result<Vec<EventRow>> {
+        Ok(self.history_upto(topics, limit).await?.0)
+    }
+
+    /// 주제의 지난 이벤트와, 그것을 읽을 때 서버가 아는 마지막 seq.
+    /// 이력은 그 seq까지 빠짐없다(그 뒤는 실시간 이벤트로 잇는다).
+    pub async fn history_upto(
+        &mut self,
+        topics: &[String],
+        limit: u64,
+    ) -> Result<(Vec<EventRow>, u64)> {
         let v = self
             .call("events.tail", json!({"topics": topics, "limit": limit}))
             .await?;
-        let mut rows: Vec<EventRow> = v["events"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| serde_json::from_value(v).ok())
-            .collect();
+        let mut rows = event_rows(&v);
         rows.sort_by_key(|r| r.seq);
-        Ok(rows)
+        let last = rows.last().map(|r| r.seq).unwrap_or(0);
+        let head = v["head_seq"].as_u64().unwrap_or(last).max(last);
+        Ok((rows, head))
     }
 
     /// 에이전트 백엔드 설치 상태.
