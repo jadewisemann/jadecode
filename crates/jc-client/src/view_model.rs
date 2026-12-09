@@ -841,9 +841,82 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// 변경사항 읽기 전체 기한.
+const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// 한 명령에서 읽을 최대 바이트(아주 긴 줄 대비).
+const DIFF_MAX_BYTES: usize = 8 << 20;
+
+/// 명령 출력을 줄 수 상한까지만 읽는다. 넘거나 기한이 지나면 자식을 죽인다.
+/// 돌려주는 값은 (출력, 잘렸는가). 실행 실패·0 아닌 종료면 None.
+pub fn read_lines_limited(
+    mut cmd: std::process::Command,
+    max_lines: usize,
+    deadline: std::time::Instant,
+) -> Option<(String, bool)> {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(stdout);
+        let mut out = String::new();
+        let mut buf = Vec::new();
+        let mut n = 0;
+        let mut more = false;
+        loop {
+            buf.clear();
+            match r.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if n == max_lines || out.len() + buf.len() > DIFF_MAX_BYTES {
+                more = true;
+                break;
+            }
+            out.push_str(&String::from_utf8_lossy(&buf));
+            n += 1;
+        }
+        let _ = tx.send((out, more));
+    });
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let (out, more) = match rx.recv_timeout(left) {
+        Ok(v) => v,
+        Err(_) => {
+            // 기한 초과: 죽이면 파이프가 닫혀 읽던 데까지 돌아온다.
+            let _ = child.kill();
+            let _ = child.wait();
+            let (o, _) = rx.recv().ok()?;
+            return Some((o, true));
+        }
+    };
+    if more {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    if !more && !status.success() {
+        return None;
+    }
+    Some((out, more))
+}
+
 /// 카드 폴더 안의 git 저장소(워크트리)를 찾아 바뀐 내용을 모은다.
 /// 카드 폴더 자체가 저장소 안에 있으면 그 폴더 범위만 본다.
+/// 출력은 `max_lines`줄까지만 읽고, 오래 걸리면 기한에서 끊는다.
 pub fn collect_diff(card_dir: &Path, max_lines: usize) -> String {
+    collect_diff_until(
+        card_dir,
+        max_lines,
+        std::time::Instant::now() + DIFF_DEADLINE,
+    )
+}
+
+fn collect_diff_until(card_dir: &Path, max_lines: usize, deadline: std::time::Instant) -> String {
     let mut repos: Vec<std::path::PathBuf> = vec![];
     if let Ok(rd) = std::fs::read_dir(card_dir) {
         let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
@@ -854,7 +927,13 @@ pub fn collect_diff(card_dir: &Path, max_lines: usize) -> String {
             }
         }
     }
+    let git_l = |dir: &Path, args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        c.arg("-C").arg(dir).args(args);
+        read_lines_limited(c, max_lines, deadline)
+    };
     let mut out = String::new();
+    let mut cut = false;
     let mut push_repo = |label: &str, dir: &Path, scope: Option<&str>| {
         let mut args_status = vec!["status", "--porcelain"];
         let mut args_diff = vec!["diff", "HEAD", "--no-color"];
@@ -862,10 +941,11 @@ pub fn collect_diff(card_dir: &Path, max_lines: usize) -> String {
             args_status.extend(["--", s]);
             args_diff.extend(["--", s]);
         }
-        let status = git(dir, &args_status).unwrap_or_default();
-        let diff = git(dir, &args_diff)
-            .or_else(|| git(dir, &["diff", "--no-color"]))
+        let (status, c1) = git_l(dir, &args_status).unwrap_or_default();
+        let (diff, c2) = git_l(dir, &args_diff)
+            .or_else(|| git_l(dir, &["diff", "--no-color"]))
             .unwrap_or_default();
+        cut |= c1 || c2;
         if status.trim().is_empty() && diff.trim().is_empty() {
             return;
         }
@@ -890,12 +970,16 @@ pub fn collect_diff(card_dir: &Path, max_lines: usize) -> String {
         push_repo("카드 폴더", card_dir, Some("."));
     }
     let lines: Vec<&str> = out.lines().collect();
-    if lines.len() > max_lines {
-        let mut t = lines[..max_lines].join("\n");
-        t.push_str(&format!(
-            "\n… {}줄 더 있음 (터미널에서 git diff로 보세요)\n",
-            lines.len() - max_lines
-        ));
+    if lines.len() > max_lines || cut {
+        let mut t = lines[..lines.len().min(max_lines)].join("\n");
+        if cut {
+            t.push_str("\n… 더 있음 (터미널에서 git diff로 보세요)\n");
+        } else {
+            t.push_str(&format!(
+                "\n… {}줄 더 있음 (터미널에서 git diff로 보세요)\n",
+                lines.len() - max_lines
+            ));
+        }
         return t;
     }
     out
@@ -1715,6 +1799,28 @@ mod tests {
             assert!(d.contains("?? b.txt"), "{d}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_reading_stops_at_line_cap() {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "yes x | head -n 100000"]);
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (out, more) = read_lines_limited(c, 10, far).unwrap();
+        assert!(more);
+        assert_eq!(out.lines().count(), 10);
+    }
+
+    #[test]
+    fn diff_reading_stops_at_deadline() {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "echo a; exec sleep 30"]);
+        let t0 = std::time::Instant::now();
+        let soon = t0 + std::time::Duration::from_millis(300);
+        let (out, more) = read_lines_limited(c, 100, soon).unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        assert!(more);
+        assert_eq!(out, "a\n");
     }
 
     fn row(seq: u64, kind: &str, body: serde_json::Value) -> EventRow {

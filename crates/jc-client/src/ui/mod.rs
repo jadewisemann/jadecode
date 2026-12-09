@@ -603,6 +603,11 @@ fn spawn_action_thread(
             let mut board: Option<Board> = None;
             let mut ws_root: Option<std::path::PathBuf> = None;
             while let Ok(a) = rx.recv() {
+                // 바깥 명령(curl·git·업데이트)은 따로 돌려 승인·보내기가 뒤에 막히지 않게 한다.
+                if matches!(a, Action::CheckUpdate(_) | Action::RunUpdate) {
+                    spawn_local_action(None, a, out.clone());
+                    continue;
+                }
                 // 연결이 끊겼으면 다시 연다.
                 if board.as_ref().map(|b| !b.is_connected()).unwrap_or(true) {
                     let c = crate::board::Connection {
@@ -621,6 +626,10 @@ fn spawn_action_thread(
                 let b = board.as_mut().unwrap();
                 if ws_root.is_none() {
                     ws_root = rt.block_on(b.workspace()).ok();
+                }
+                if matches!(a, Action::LoadDiff(_) | Action::OpenFolder { .. }) {
+                    spawn_local_action(ws_root.clone(), a, out.clone());
+                    continue;
                 }
                 // 한 동작이 패닉해도 동작 스레드는 살아남아 다음 동작을 받는다.
                 // 변종 이름만 남긴다(입력값에 토큰이 들어 있을 수 있다).
@@ -721,15 +730,6 @@ fn run_action(
                 Ok(rows) => Outcome::History { key, rows },
                 Err(e) => fail("이력 읽기 실패", e),
             }
-        }
-        Action::LoadDiff(card) => {
-            let Some(ws) = ws else {
-                return Outcome::Error(
-                    "워크스페이스 위치를 몰라 변경사항을 읽지 못했습니다".into(),
-                );
-            };
-            let text = vm::collect_diff(&ws.join(&card), 4000);
-            Outcome::Diff { card, text }
         }
         Action::AddProject { name, repo } => match rt.block_on(b.add_project(&name, Some(&repo))) {
             Ok(slug) => Outcome::ProjectAdded(slug),
@@ -851,6 +851,39 @@ fn run_action(
             }
             Err(e) => fail("단계를 옮기지 못했습니다", e),
         },
+        a @ (Action::CheckUpdate(_)
+        | Action::RunUpdate
+        | Action::LoadDiff(_)
+        | Action::OpenFolder { .. }) => run_local(ws, a),
+    }
+}
+
+/// 서버 연결 없이 하는 동작을 따로 스레드에서 돌린다.
+fn spawn_local_action(ws: Option<std::path::PathBuf>, a: Action, out: mpsc::Sender<Outcome>) {
+    let _ = std::thread::Builder::new()
+        .name("jadecode-client-local".into())
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_local(ws.as_deref(), a)
+            }))
+            .unwrap_or_else(|_| Outcome::Error("내부 오류로 동작을 끝내지 못했습니다".into()));
+            let _ = out.send(r);
+        });
+}
+
+/// 바깥 명령으로 하는 동작(업데이트·변경사항·폴더 열기).
+fn run_local(ws: Option<&std::path::Path>, a: Action) -> Outcome {
+    let fail = |what: &str, e: anyhow::Error| Outcome::Error(format!("{what}: {e:#}"));
+    match a {
+        Action::LoadDiff(card) => {
+            let Some(ws) = ws else {
+                return Outcome::Error(
+                    "워크스페이스 위치를 몰라 변경사항을 읽지 못했습니다".into(),
+                );
+            };
+            let text = vm::collect_diff(&ws.join(&card), 4000);
+            Outcome::Diff { card, text }
+        }
         Action::CheckUpdate(manual) => match latest_release_tag() {
             Ok(tag) => Outcome::Update {
                 latest: jc_core::version::is_newer(&tag, jc_core::version::VERSION).then_some(tag),
@@ -917,6 +950,7 @@ fn run_action(
                 Err(e) => Outcome::Error(format!("열기 실패: {e}")),
             }
         }
+        _ => Outcome::Error("지원하지 않는 동작".into()),
     }
 }
 
