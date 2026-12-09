@@ -284,96 +284,56 @@ fn main() -> Result<()> {
                 let dir = format!("jadecode-{tag}-{plat}");
                 let base =
                     format!("https://github.com/jadewisemann/jadecode/releases/download/{tag}");
-                let tmp = std::env::temp_dir().join(format!("jc-update-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&tmp);
-                std::fs::create_dir_all(&tmp)?;
+                // 다른 사용자가 미리 만들어 둘 수 없게 새 폴더를 0700 으로 배타 생성한다.
+                let guard = TempDir(make_private_dir(&std::env::temp_dir(), "jc-update")?);
+                let tmp = guard.0.as_path();
                 println!("내려받는 중: {dir}.tar.gz");
                 rt_download(&format!("{base}/{dir}.tar.gz"), &tmp.join("a.tgz")).await?;
-                // 체크섬이 있으면 검증한다(깨진 파일로 갈아 끼우지 않게).
+                // 체크섬은 반드시 검증한다(없거나 깨졌으면 갈아 끼우지 않는다).
                 let sha_url = format!("{base}/{dir}.tar.gz.sha256");
-                if rt_download(&sha_url, &tmp.join("a.sha")).await.is_ok() {
-                    let expected = std::fs::read_to_string(tmp.join("a.sha"))?
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
-                    let actual = jc_core::index::sha_file(&tmp.join("a.tgz"))?;
-                    if !expected.is_empty() && !actual.eq_ignore_ascii_case(&expected) {
-                        anyhow::bail!("체크섬 불일치: 받은 파일이 손상됐다");
-                    }
-                    println!("체크섬 OK");
+                rt_download(&sha_url, &tmp.join("a.sha"))
+                    .await
+                    .context("체크섬 파일을 받을 수 없다")?;
+                let expected = parse_sha256(&std::fs::read_to_string(tmp.join("a.sha"))?)?;
+                let actual = jc_core::index::sha_file(&tmp.join("a.tgz"))?;
+                if !actual.eq_ignore_ascii_case(&expected) {
+                    anyhow::bail!("체크섬 불일치: 받은 파일이 손상됐다");
                 }
+                println!("체크섬 OK");
                 // 풀기
                 let st = std::process::Command::new("tar")
                     .arg("-xzf")
                     .arg(tmp.join("a.tgz"))
                     .arg("-C")
-                    .arg(&tmp)
+                    .arg(tmp)
                     .status()?;
                 if !st.success() {
                     anyhow::bail!("압축 해제 실패");
                 }
                 let src = tmp.join(&dir);
-                // 갈아 끼우기: 현재 실행 파일이 있는 폴더에 복사한다.
+                // 갈아 끼우기: 현재 실행 파일이 있는 폴더에 둔다.
                 let exe = std::env::current_exe()?;
                 let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
                 let bindir = exe
                     .parent()
                     .unwrap_or(std::path::Path::new("/usr/local/bin"))
                     .to_path_buf();
-                let mut replaced = 0;
-                for b in ["jadecode", "jadecode-mcp", "jadecode-client", "jc-bench"] {
-                    let s = src.join(b);
-                    if !s.exists() {
-                        continue;
-                    }
-                    let d = bindir.join(b);
-                    // 실행 중인 자기 자신은 나중에(맥은 실행 중 파일 교체가 가능하다).
-                    match std::fs::copy(&s, &d) {
-                        Ok(_) => {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ = std::fs::set_permissions(
-                                    &d,
-                                    std::fs::Permissions::from_mode(0o755),
-                                );
-                            }
-                            replaced += 1;
-                            println!("갱신: {}", d.display());
-                        }
-                        Err(e) => {
-                            println!("경고: {} 갱신 실패({e}) — 권한을 확인하라", d.display())
-                        }
-                    }
+                let replaced = install_binaries(&src, &bindir, UPDATE_BINARIES)?;
+                for d in &replaced {
+                    println!("갱신: {}", d.display());
                 }
-                let _ = std::fs::remove_dir_all(&tmp);
-                println!("{replaced}개 갱신 완료. 다음 실행부터 새 버전이다.");
+                println!("{}개 갱신 완료. 다음 실행부터 새 버전이다.", replaced.len());
 
-                // 맥 앱이 있으면 번들도 교체하고 ad-hoc 서명을 다시 붙인다.
+                // 맥 앱이 있으면 번들도 교체하고 ad-hoc 서명을 다시 붙인다(tmp 를 지우기 전에).
                 #[cfg(target_os = "macos")]
                 {
                     let app = std::env::var("JADECODE_APP")
                         .unwrap_or_else(|_| "/Applications/jadecode.app".into());
+                    let app = PathBuf::from(app);
                     let new_app = src.join("jadecode.app");
-                    if new_app.is_dir() && std::path::Path::new(&app).is_dir() {
-                        let _ = std::process::Command::new("rm")
-                            .arg("-rf")
-                            .arg(&app)
-                            .status();
-                        let _ = std::process::Command::new("ditto")
-                            .arg(&new_app)
-                            .arg(&app)
-                            .status();
-                        let _ = std::process::Command::new("xattr")
-                            .args(["-dr", "com.apple.quarantine"])
-                            .arg(&app)
-                            .status();
-                        let _ = std::process::Command::new("codesign")
-                            .args(["--force", "--deep", "--timestamp=none", "--sign", "-"])
-                            .arg(&app)
-                            .status();
-                        println!("앱 갱신: {app}");
+                    if new_app.is_dir() && app.is_dir() {
+                        update_mac_app(&new_app, &app)?;
+                        println!("앱 갱신: {}", app.display());
                     }
                 }
                 Ok(())
@@ -974,6 +934,163 @@ async fn rpc_call(socket: &Path, method: &str, params: Value) -> Result<Value> {
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
+/// `update`가 갈아 끼우는 실행 파일.
+const UPDATE_BINARIES: &[&str] = &["jadecode", "jadecode-mcp", "jadecode-client", "jc-bench"];
+
+/// 지우면서 끝나는 임시 폴더.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `parent` 아래에 이름을 예측할 수 없는 0700 폴더를 배타적으로 만든다.
+fn make_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    for _ in 0..64 {
+        // ULID 뒤 80비트는 난수다.
+        let p = parent.join(format!(
+            "{prefix}-{}",
+            jc_core::ulid::new_id().to_ascii_lowercase()
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("임시 폴더 생성: {}", p.display())),
+        }
+    }
+    bail!("임시 폴더를 만들 수 없다: {}", parent.display())
+}
+
+/// `.sha256` 파일의 첫 낱말이 64자리 16진수여야 한다.
+fn parse_sha256(text: &str) -> Result<String> {
+    let h = text.split_whitespace().next().unwrap_or("");
+    if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("체크섬 파일 형식이 이상하다");
+    }
+    Ok(h.to_ascii_lowercase())
+}
+
+/// 새 실행 파일을 모두 `bindir/.<name>.new-<pid>`로 옮겨 둔 뒤 rename 으로 바꾼다.
+/// 덮어쓰기(O_TRUNC)는 실행 중인 파일에서 ETXTBSY 로 실패하고, 맥에서는 서명 캐시가 어긋난다.
+/// rename 은 새 inode 라 둘 다 피한다. 하나라도 못 옮기면 아무것도 바꾸지 않는다.
+fn install_binaries(src: &Path, bindir: &Path, names: &[&str]) -> Result<Vec<PathBuf>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf)> = vec![];
+    let mut errors: Vec<String> = vec![];
+    for b in names {
+        let s = src.join(b);
+        if !s.exists() {
+            continue;
+        }
+        let tmp = bindir.join(format!(".{b}.new-{pid}"));
+        let _ = std::fs::remove_file(&tmp);
+        let r = (|| -> std::io::Result<()> {
+            let mut from = std::fs::File::open(&s)?;
+            let mut to = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .open(&tmp)?;
+            std::io::copy(&mut from, &mut to)?;
+            to.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            to.sync_all()
+        })();
+        match r {
+            Ok(()) => staged.push((tmp, bindir.join(b))),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                errors.push(format!("{}: {e}", bindir.join(b).display()));
+            }
+        }
+    }
+    if staged.is_empty() && errors.is_empty() {
+        bail!("아카이브에 실행 파일이 없다: {}", src.display());
+    }
+    if !errors.is_empty() {
+        for (t, _) in &staged {
+            let _ = std::fs::remove_file(t);
+        }
+        bail!(
+            "갱신 실패(아무것도 바꾸지 않았다. 권한을 확인하라): {}",
+            errors.join("; ")
+        );
+    }
+    let mut done = vec![];
+    for (t, d) in &staged {
+        match std::fs::rename(t, d) {
+            Ok(()) => done.push(d.clone()),
+            Err(e) => {
+                let _ = std::fs::remove_file(t);
+                errors.push(format!("{}: {e}", d.display()));
+            }
+        }
+    }
+    if let Ok(f) = std::fs::File::open(bindir) {
+        let _ = f.sync_all();
+    }
+    if !errors.is_empty() {
+        bail!(
+            "일부만 갱신됐다({}개). 실패: {}",
+            done.len(),
+            errors.join("; ")
+        );
+    }
+    Ok(done)
+}
+
+/// 준비된 `staged` 폴더를 `target` 자리로 바꾼다. 실패하면 원래 것을 되돌린다.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn swap_dir(staged: &Path, target: &Path) -> Result<()> {
+    let mut old = target.as_os_str().to_owned();
+    old.push(".old");
+    let old = PathBuf::from(old);
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::rename(target, &old)
+        .with_context(|| format!("{} 를 옮길 수 없다", target.display()))?;
+    if let Err(e) = std::fs::rename(staged, target) {
+        let _ = std::fs::rename(&old, target);
+        return Err(e).with_context(|| format!("{} 교체 실패", target.display()));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// 맥 앱 번들 교체: 옆에 복사·서명까지 끝낸 뒤 바꾼다(중간에 실패해도 앱이 사라지지 않게).
+#[cfg(target_os = "macos")]
+fn update_mac_app(new_app: &Path, app: &Path) -> Result<()> {
+    let mut staged = app.as_os_str().to_owned();
+    staged.push(".new");
+    let staged = PathBuf::from(staged);
+    let _ = std::fs::remove_dir_all(&staged);
+    let ok =
+        |st: std::io::Result<std::process::ExitStatus>| st.map(|s| s.success()).unwrap_or(false);
+    if !ok(std::process::Command::new("ditto")
+        .arg(new_app)
+        .arg(&staged)
+        .status())
+    {
+        let _ = std::fs::remove_dir_all(&staged);
+        bail!("앱 복사 실패(ditto): {}", staged.display());
+    }
+    let _ = std::process::Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&staged)
+        .status();
+    if !ok(std::process::Command::new("codesign")
+        .args(["--force", "--deep", "--timestamp=none", "--sign", "-"])
+        .arg(&staged)
+        .status())
+    {
+        let _ = std::fs::remove_dir_all(&staged);
+        bail!("앱 서명 실패(codesign): {}", staged.display());
+    }
+    swap_dir(&staged, app)
+}
+
 /// 서버가 살아 있으면 RPC를 쓴다(쓰기 프로세스는 하나여야 한다).
 /// 소켓 파일만 보지 않고 실제로 붙어 본다(SIGTERM·크래시 뒤 남은 소켓이면 오프라인으로).
 fn server_up(ws: &Workspace, args: &[String]) -> Option<PathBuf> {
@@ -1206,6 +1323,96 @@ mod tests {
         let seqs: Vec<u64> = open.iter().filter_map(|e| e["seq"].as_u64()).collect();
         assert_eq!(seqs, vec![a]);
         assert_eq!(open[0]["body"]["instance"], "w-a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_file_must_be_well_formed() {
+        let h = "AB".repeat(32);
+        assert_eq!(
+            parse_sha256(&format!("{h}  jadecode.tar.gz\n")).unwrap(),
+            h.to_ascii_lowercase()
+        );
+        assert!(parse_sha256("").is_err());
+        assert!(parse_sha256("<html>Not Found</html>").is_err());
+        assert!(parse_sha256(&"z".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn private_dir_is_fresh_and_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("private");
+        let a = make_private_dir(&dir, "jc-update").unwrap();
+        let b = make_private_dir(&dir, "jc-update").unwrap();
+        assert_ne!(a, b);
+        let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 실행 중인 파일도 갈아 끼운다(덮어쓰기는 리눅스에서 ETXTBSY).
+    #[test]
+    fn install_replaces_running_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("install");
+        let (src, bin) = (dir.join("src"), dir.join("bin"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let target = bin.join("jadecode");
+        std::fs::copy("/bin/sleep", &target).unwrap();
+        let mut child = std::process::Command::new(&target)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::fs::write(src.join("jadecode"), b"new-jadecode").unwrap();
+        std::fs::write(src.join("jadecode-mcp"), b"new-mcp").unwrap();
+        let r = install_binaries(&src, &bin, UPDATE_BINARIES);
+        let _ = child.kill();
+        let _ = child.wait();
+        let done = r.unwrap();
+        assert_eq!(done.len(), 2);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-jadecode");
+        assert_eq!(std::fs::read(bin.join("jadecode-mcp")).unwrap(), b"new-mcp");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        // 임시 파일이 남지 않는다.
+        let left: Vec<_> = std::fs::read_dir(&bin)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(left.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_fails_loudly_and_changes_nothing() {
+        let dir = test_dir("install-fail");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // 빈 아카이브
+        assert!(install_binaries(&src, &dir, UPDATE_BINARIES).is_err());
+        // 쓸 수 없는 대상 폴더(없는 폴더)
+        std::fs::write(src.join("jadecode"), b"x").unwrap();
+        assert!(install_binaries(&src, &dir.join("missing"), UPDATE_BINARIES).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_dir_replaces_and_rolls_back() {
+        let dir = test_dir("swap");
+        let (app, new) = (dir.join("x.app"), dir.join("x.app.new"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("v"), "old").unwrap();
+        // 준비된 폴더가 없으면 원래 앱을 되돌린다.
+        assert!(swap_dir(&new, &app).is_err());
+        assert_eq!(std::fs::read_to_string(app.join("v")).unwrap(), "old");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("v"), "new").unwrap();
+        swap_dir(&new, &app).unwrap();
+        assert_eq!(std::fs::read_to_string(app.join("v")).unwrap(), "new");
+        assert!(!new.exists());
+        assert!(!dir.join("x.app.old").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
