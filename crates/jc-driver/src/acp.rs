@@ -8,7 +8,7 @@
 //!
 //! 쓰기는 쓰기 태스크 하나가 소유하고, 요청은 채널로 보낸다.
 
-use crate::proc::{terminate_group, PgGuard};
+use crate::proc::{spawn_stderr_drain, terminate_group, PgGuard};
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -222,19 +222,7 @@ impl AcpDriver {
             }
         });
 
-        let sp = stderr_path.clone();
-        let stderr_task = stderr.map(|s| {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(s).lines();
-                let mut f = tokio::fs::File::create(&sp).await.ok();
-                while let Ok(Some(l)) = lines.next_line().await {
-                    if let Some(f) = f.as_mut() {
-                        let _ = f.write_all(l.as_bytes()).await;
-                        let _ = f.write_all(b"\n").await;
-                    }
-                }
-            })
-        });
+        let stderr_task = stderr.map(|s| spawn_stderr_drain(s, stderr_path.clone()));
 
         let pending: Arc<
             tokio::sync::Mutex<std::collections::HashMap<u64, oneshot::Sender<Value>>>,

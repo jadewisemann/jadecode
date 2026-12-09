@@ -10,7 +10,7 @@
 //! - 이벤트: `agent_start`, `turn_start`, `message_start/update/end`, `tool_execution_start/end`,
 //!   `turn_end`, `agent_end`
 
-use crate::proc::{terminate_group, PgGuard};
+use crate::proc::{spawn_stderr_drain, terminate_group, PgGuard};
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -244,19 +244,7 @@ impl PiDriver {
             }
         });
 
-        let sp = stderr_path.clone();
-        let stderr_task = stderr.map(|s| {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(s).lines();
-                let mut f = tokio::fs::File::create(&sp).await.ok();
-                while let Ok(Some(l)) = lines.next_line().await {
-                    if let Some(f) = f.as_mut() {
-                        let _ = f.write_all(l.as_bytes()).await;
-                        let _ = f.write_all(b"\n").await;
-                    }
-                }
-            })
-        });
+        let stderr_task = stderr.map(|s| spawn_stderr_drain(s, stderr_path.clone()));
 
         let _ = tx_init(&tx).await;
         Ok(Self {

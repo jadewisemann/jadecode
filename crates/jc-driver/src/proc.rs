@@ -308,19 +308,7 @@ impl Driver {
 
         // stderr는 파일로 남긴다(디버그·계약 위반 추적).
         let stderr_path = files.dir.join("stderr.log");
-        let sp = stderr_path.clone();
-        let stderr_task = stderr.map(|s| {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(s).lines();
-                let mut f = tokio::fs::File::create(&sp).await.ok();
-                while let Ok(Some(l)) = lines.next_line().await {
-                    if let Some(f) = f.as_mut() {
-                        let _ = f.write_all(l.as_bytes()).await;
-                        let _ = f.write_all(b"\n").await;
-                    }
-                }
-            })
-        });
+        let stderr_task = stderr.map(|s| spawn_stderr_drain(s, stderr_path.clone()));
 
         Ok(Self {
             config,
@@ -467,6 +455,48 @@ impl Drop for PgGuard {
     fn drop(&mut self) {
         self.kill(libc::SIGKILL);
     }
+}
+
+/// stderr 로그 상한(띄울 때마다). 넘으면 쓰기만 멈추고 읽기는 계속한다(파이프를 닫지 않는다).
+const STDERR_CAP: usize = 10 * 1024 * 1024;
+
+/// stderr를 바이트 그대로 파일 끝에 붙인다. 재시작 앞 로그를 지우지 않고, UTF-8이 아니어도 멈추지 않는다.
+pub(crate) fn spawn_stderr_drain<R>(mut src: R, path: PathBuf) -> tokio::task::JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncReadExt;
+    tokio::spawn(async move {
+        let mut f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await
+            .ok();
+        if let Some(f) = f.as_mut() {
+            let _ = f.write_all(b"\n--- jadecode: process start ---\n").await;
+        }
+        let mut buf = vec![0u8; 8192];
+        let mut written = 0usize;
+        loop {
+            let n = match src.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if written < STDERR_CAP {
+                let take = n.min(STDERR_CAP - written);
+                if let Some(f) = f.as_mut() {
+                    let _ = f.write_all(&buf[..take]).await;
+                }
+                written += take;
+            }
+        }
+        if let Some(f) = f.as_mut() {
+            let _ = f.flush().await;
+        }
+    })
 }
 
 /// SIGTERM → 리더를 5초 기다림 → 그룹에 SIGKILL. 리더가 먼저 끝났어도 자손까지 치운다.
@@ -654,5 +684,40 @@ mod tests {
         assert!(wait_dead(bg).await, "자손 {bg}이 남았다");
         assert!(wait_dead(pid as i32).await || !alive(pid as i32));
         drop(child);
+    }
+
+    #[tokio::test]
+    async fn stderr_drain_appends_raw_bytes() {
+        let dir = std::env::temp_dir().join(format!("jc-err-{}", jc_core::ulid::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("stderr.log");
+        std::fs::write(&p, b"old crash trace\n").unwrap();
+        // UTF-8이 아닌 바이트 뒤에도 계속 읽어야 한다.
+        let data: Vec<u8> = b"a\xff\xfeb\rspin\rspin\nafter\n".to_vec();
+        spawn_stderr_drain(std::io::Cursor::new(data), p.clone())
+            .await
+            .unwrap();
+        let got = std::fs::read(&p).unwrap();
+        assert!(got.starts_with(b"old crash trace\n"), "앞 로그가 지워졌다");
+        assert!(got.ends_with(b"a\xff\xfeb\rspin\rspin\nafter\n"));
+    }
+
+    #[tokio::test]
+    async fn stderr_drain_caps_but_reads_to_eof() {
+        let dir = std::env::temp_dir().join(format!("jc-err-{}", jc_core::ulid::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("stderr.log");
+        let total = STDERR_CAP + 100_000;
+        let (tx, rx) = tokio::io::duplex(64 * 1024);
+        // 상한을 넘겨도 끝까지 받아 줘야 보내는 쪽이 막히지 않는다.
+        let feed = tokio::spawn(async move {
+            let mut tx = tx;
+            let mut cur = std::io::Cursor::new(vec![b'x'; total]);
+            tokio::io::copy(&mut cur, &mut tx).await.unwrap()
+        });
+        spawn_stderr_drain(rx, p.clone()).await.unwrap();
+        assert_eq!(feed.await.unwrap() as usize, total);
+        let len = std::fs::metadata(&p).unwrap().len() as usize;
+        assert!(len <= STDERR_CAP + 64, "{len}");
     }
 }
