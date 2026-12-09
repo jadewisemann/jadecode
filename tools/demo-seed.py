@@ -36,6 +36,10 @@ def git(d, *a):
     subprocess.run(["git", "-C", d, *a], check=True, env=env, capture_output=True)
 
 
+def project_of(rel):
+    return rel.split("/")[1]
+
+
 def card_topic(rel):
     p = rel.split("/")
     return f"project/{p[1]}/card/{p[2]}"
@@ -211,10 +215,14 @@ def main():
                                  "actor": actor(wdeps)}),
         ],
     }
+    starts = {t429: w429, tshot: wshot, tsort: wsort, tdeps: wdeps}
     for title, evs in others.items():
         rel = rels.get(title)
         if not rel:
             continue
+        # 실제 서버처럼 말하기 전에 instance.started를 남긴다(화면이 봇 이름을 여기서 읽는다).
+        w = starts[title]
+        evs = [("instance.started", started(w["instance"], "worker", w["bot"], card=rel, project=project_of(rel)))] + evs
         for kind, body in evs:
             rpc("events.append", {"topic": card_topic(rel), "kind": kind, "body": body})
 

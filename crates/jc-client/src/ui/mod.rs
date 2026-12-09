@@ -2170,7 +2170,7 @@ impl Workspace {
                 card,
                 instance: None,
             }) => {
-                let bot = vm::bot_of(e, &vm::bot_map(&[], &snap.instances));
+                let bot = vm::bot_of(e, &vm::bot_map(&snap.recent, &snap.instances));
                 let bot = if bot.is_empty() || bot == "orchestrator" {
                     None
                 } else {

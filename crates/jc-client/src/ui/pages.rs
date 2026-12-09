@@ -381,6 +381,8 @@ impl Workspace {
             .gap(px(12.))
             .p(px(24.))
             .overflow_y_scroll();
+        // 끝난 인스턴스의 봇 이름도 최근 일지에서 찾는다(떠 있는 인스턴스만 보면 모두 워커로 보인다).
+        let bots = vm::bot_map(&snap.recent, &snap.instances);
         for (n, it) in items.iter().enumerate() {
             let e = it.event().clone();
             let on = n == sel;
@@ -393,7 +395,7 @@ impl Workspace {
                 .map(|c| c.project.clone())
                 .or_else(|| vm::project_of_topic(&e.topic))
                 .unwrap_or_default();
-            let who = vm::bot_look(&vm::bot_of(&e, &vm::bot_map(&[], &snap.instances))).name;
+            let who = vm::bot_look(&vm::bot_of(&e, &bots)).name;
             let (kind_label, text) = match it {
                 InboxItem::Permission(_) => ("권한 요청".to_string(), format::permission_line(&e)),
                 InboxItem::Question(_) => {
