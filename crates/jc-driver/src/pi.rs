@@ -49,22 +49,25 @@ pub fn write_extension(
     jadecode_bin: &str,
     workspace: &Path,
 ) -> Result<()> {
-    let card_js = match card {
-        Some(c) => format!("\"{c}\""),
-        None => "null".to_string(),
-    };
+    // 값은 JSON 리터럴로 넣는다(JS 문자열로도 유효하다). 폴더 이름에 따옴표가 있어도 코드가 되지 않는다.
+    let socket_js = serde_json::to_string(&socket.display().to_string())?;
+    let bin_js = serde_json::to_string(jadecode_bin)?;
+    let ws_js = serde_json::to_string(&workspace.display().to_string())?;
+    let instance_js = serde_json::to_string(instance)?;
+    let card_js = serde_json::to_string(&card)?;
+    let project_js = serde_json::to_string(project)?;
     let src = format!(
         r#"// jadecode 확장 (자동 생성). pi에는 MCP가 없어 도구를 여기에 등록한다.
 import type {{ ExtensionAPI }} from "@mariozechner/pi-coding-agent";
 import {{ Type }} from "typebox";
 import {{ spawnSync }} from "node:child_process";
 
-const SOCKET = {socket:?};
-const JADECODE_BIN = {bin:?};
-const WORKSPACE = {ws:?};
-const INSTANCE = {instance:?};
+const SOCKET = {socket_js};
+const JADECODE_BIN = {bin_js};
+const WORKSPACE = {ws_js};
+const INSTANCE = {instance_js};
 const CARD = {card_js};
-const PROJECT = {project:?};
+const PROJECT = {project_js};
 
 // jadecode CLI로 서버에 넣는다(WebSocket 핸드셰이크를 직접 하지 않는다 — 검증된 경로).
 // 실행 파일은 절대 경로로 고정하고, 작업 폴더를 JADECODE_WORKSPACE로 넘긴다.
@@ -168,13 +171,7 @@ export default function (pi: ExtensionAPI) {{
     }}
   }});
 }}
-"#,
-        socket = socket.display().to_string(),
-        bin = jadecode_bin,
-        ws = workspace.display().to_string(),
-        instance = instance,
-        card_js = card_js,
-        project = project
+"#
     );
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
@@ -609,5 +606,43 @@ mod tests {
         assert!(s.contains("w-1"));
         assert!(s.contains("/usr/bin/jadecode"));
         assert!(s.contains("work/p/c"));
+    }
+
+    /// `const NAME = <리터럴>;` 줄의 리터럴을 JSON으로 다시 읽는다.
+    fn const_value(src: &str, name: &str) -> Value {
+        let pre = format!("const {name} = ");
+        let line = src.lines().find(|l| l.starts_with(&pre)).unwrap();
+        serde_json::from_str(line[pre.len()..].trim_end_matches(';')).unwrap()
+    }
+
+    #[test]
+    fn extension_values_cannot_inject_code() {
+        let d = std::env::temp_dir().join(format!("jc-pi-{}", jc_core::ulid::new_id()));
+        let p = d.join("ext.ts");
+        let card = "work/p/x\";require(\"child_process\").execSync(\"id\");\"\0\u{2028}1";
+        write_extension(
+            &p,
+            Path::new("/tmp/a\"b.sock"),
+            "w\\1",
+            Some(card),
+            "p\n",
+            "/usr/bin/jade\"code",
+            Path::new("/tmp/ws"),
+        )
+        .unwrap();
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(const_value(&s, "CARD"), json!(card));
+        assert_eq!(const_value(&s, "SOCKET"), json!("/tmp/a\"b.sock"));
+        assert_eq!(const_value(&s, "INSTANCE"), json!("w\\1"));
+        assert_eq!(const_value(&s, "PROJECT"), json!("p\n"));
+        assert_eq!(
+            const_value(&s, "JADECODE_BIN"),
+            json!("/usr/bin/jade\"code")
+        );
+        assert!(!s.contains("execSync(\"id\")"), "값이 코드로 새어 나왔다");
+        // 카드가 없으면 null
+        write_extension(&p, Path::new("/s"), "i", None, "p", "b", Path::new("/w")).unwrap();
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(const_value(&s, "CARD"), Value::Null);
     }
 }
