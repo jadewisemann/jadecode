@@ -1,12 +1,79 @@
 # jadecode
 
-오케스트레이터 봇이 카드를 발행·이동하고, 봇 인스턴스가 카드에서 일하는 task 기반 칸반.
+**말 한마디로 일을 맡기는 에이전트 작업 보드.** 오케스트레이터 봇이 카드를 만들고 워커를 붙입니다.
+워커는 카드마다 자기 git 워크트리에서 일하고, 사람은 승인과 질문에만 답합니다.
+Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(GPUI) 데스크톱 앱입니다.
+
+<p align="center">
+  <img src="docs/screenshots/latest/05-card-thread.png" alt="보드와 카드 스레드" width="100%">
+</p>
 
 - 무엇을 하는가: [`SPEC.md`](SPEC.md)
 - 무엇으로 만드는가: [`docs/architecture/`](docs/architecture/) (후보 비교, 스파이크 결과, 질문 목록)
 - 지금 어디까지: [`docs/implementation.md`](docs/implementation.md)
+- 랜딩 페이지(배포 전): [`site/index.html`](site/index.html). 실제 스크린샷 위에서 사이드바·카드·탭·버튼을 눌러 볼 수 있습니다.
 
 서버 · 네 에이전트 백엔드(Claude Code·OpenCode·omp·pi) · MCP 메시지 도구 · CLI · **GPUI 데스크톱 클라이언트**까지 들어 있다.
+
+## 한눈에 보기
+
+아래 그림은 모두 실제 앱(`jadecode-client`)을 데모 데이터로 띄워 **2배 픽셀**로 찍은 화면에서 요소를 잘라 낸 것입니다.
+위의 전체 화면보다 약 1.6배 크게 보입니다. 다시 찍는 방법은 [스크린샷](#스크린샷)에 있습니다.
+
+### 말하면 카드가 생깁니다
+
+오케스트레이터에게 부탁하면 카드를 만들고, 단계를 정하고, 워커를 붙인 뒤 무엇을 했는지 요약합니다. 턴마다 토큰과 비용이 남습니다.
+
+<img src="docs/screenshots/zoom/orchestrator.png" alt="오케스트레이터가 만든 카드와 요약" width="880">
+
+### 들어온 일부터 PR까지 한 보드에
+
+왼쪽 "들어온 일"은 Slack·메모에서 온 바깥 일이고, 오른쪽 열들은 코드 단계입니다. 상태는 열이 아니라 배지(확인 필요 · 대기)로 보입니다.
+
+<img src="docs/screenshots/zoom/kanban.png" alt="칸반: 들어온 일과 단계 열" width="100%">
+
+### 사람을 기다리는 일은 한곳에
+
+규칙 밖 권한 요청과 질문이 오래 기다린 순으로 모입니다. <kbd>J</kbd>/<kbd>K</kbd>로 옮기고 <kbd>A</kbd> 승인, <kbd>D</kbd> 거절.
+
+<img src="docs/screenshots/zoom/inbox.png" alt="확인 요청: 권한 요청과 승인·거절 단추" width="880">
+
+### 카드 하나에 진행 · 대화 · 변경사항
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/zoom/card.png" alt="카드 머리: 상태 배지, 단계 진행, 붙은 봇"><br><sub>상태 배지 · 경로의 단계 진행 · 붙어 있는 봇(워커·리뷰어) · PR/폴더/터미널</sub></td>
+<td width="50%"><img src="docs/screenshots/zoom/approval.png" alt="대화 안의 권한 요청과 질문"><br><sub>워커의 대화 안에서 바로 승인하거나 질문에 답합니다</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/zoom/diff.png" alt="카드 워크트리의 diff"><br><sub>카드마다 열린 <code>git worktree</code>의 변경사항</sub></td>
+<td width="50%"><img src="docs/screenshots/zoom/palette.png" alt="명령 팔레트"><br><sub><kbd>⌘K</kbd> 명령 팔레트: 화면·카드·명령을 한 칸에서</sub></td>
+</tr>
+</table>
+
+### 어디서든 <kbd>⌘J</kbd>로 맡기기
+
+<img src="docs/screenshots/zoom/quick-ask.png" alt="오케스트레이터에게 바로 맡기기" width="880">
+
+### 역할은 봇, 일은 인스턴스
+
+<img src="docs/screenshots/zoom/bots.png" alt="봇 목록: 오케스트레이터, 리서처, 리뷰어, 워커" width="880">
+
+<details>
+<summary><b>모든 화면 보기 (16장)</b></summary>
+
+| | |
+|---|---|
+| <img src="docs/screenshots/latest/00-welcome.png" alt="첫 실행"><br><sub>첫 실행</sub> | <img src="docs/screenshots/latest/01-orchestrator.png" alt="오케스트레이터"><br><sub>오케스트레이터</sub> |
+| <img src="docs/screenshots/latest/02-quick-ask.png" alt="빠른 맡기기"><br><sub>⌘J 빠른 맡기기</sub> | <img src="docs/screenshots/latest/03-inbox.png" alt="확인 요청"><br><sub>확인 요청</sub> |
+| <img src="docs/screenshots/latest/04-board.png" alt="보드"><br><sub>보드</sub> | <img src="docs/screenshots/latest/05-card-thread.png" alt="카드 대화"><br><sub>카드 · 대화</sub> |
+| <img src="docs/screenshots/latest/06-card-changes.png" alt="카드 변경사항"><br><sub>카드 · 변경사항</sub> | <img src="docs/screenshots/latest/07-card-goal.png" alt="카드 목표"><br><sub>카드 · 목표</sub> |
+| <img src="docs/screenshots/latest/08-intake-item.png" alt="들어온 일"><br><sub>들어온 일</sub> | <img src="docs/screenshots/latest/09-palette.png" alt="명령 팔레트"><br><sub>⌘K 명령 팔레트</sub> |
+| <img src="docs/screenshots/latest/10-settings-general.png" alt="설정 일반"><br><sub>설정 · 일반</sub> | <img src="docs/screenshots/latest/11-settings-connectors.png" alt="설정 연결"><br><sub>설정 · 연결</sub> |
+| <img src="docs/screenshots/latest/12-settings-agents.png" alt="설정 에이전트"><br><sub>설정 · 에이전트와 봇</sub> | <img src="docs/screenshots/latest/13-new-card.png" alt="새 카드"><br><sub>새 카드</sub> |
+| <img src="docs/screenshots/latest/14-new-project.png" alt="새 프로젝트"><br><sub>새 프로젝트</sub> | <img src="docs/screenshots/latest/15-narrow.png" alt="좁은 창"><br><sub>좁은 창</sub> |
+
+</details>
 
 ## 설치
 
@@ -157,6 +224,25 @@ jadecode-client --dump               # 창 없이 보드 스냅숏 JSON
 ./tools/crash-test.sh 12 100  # kill -9 반복 복구
 JADECODE_LIVE=1 cargo test -p jc-driver --test live -- --test-threads=1   # 드라이버 계약
 ```
+
+## 스크린샷
+
+README와 랜딩 페이지의 그림은 스크립트 세 개로 다시 만든다. GPU가 없는 리눅스에서도 된다.
+
+```sh
+sudo apt-get install -y xvfb openbox imagemagick mesa-vulkan-drivers fonts-noto-cjk python3-pil
+cargo build --release --workspace --features jc-client/ui --bins
+tools/screenshots.sh docs/screenshots/latest 2 1440x900   # 데모 데이터로 화면 16장(2880x1800)
+tools/crops.py docs/screenshots/latest docs/screenshots/zoom   # 요소 확대 조각
+tools/site-assets.py                                       # site/assets/ (WebP)
+```
+
+- lavapipe(소프트웨어 Vulkan)가 GPUI를 그린다. `GPUI_X11_SCALE_FACTOR=2`로 Retina와 같은 2배 픽셀이 나온다.
+- **창 관리자(openbox)가 꼭 있어야 한다.** 없으면 GPUI X11 백엔드가 창이 보인다는 알림을 받지 못해 프레임
+  루프를 시작하지 않고, 창이 검게 남는다(이전에 "이 컨테이너에서는 창이 검게 나온다"던 원인).
+- 클라이언트의 `JADECODE_SHOTS=<폴더>` 순회가 화면을 차례로 띄우며 창 영역만 잘라 찍는다.
+  `JADECODE_WINDOW=1440x900`으로 창 크기를 고정한다. 조각 좌표는 `tools/crops.py`의 표(논리 픽셀)에 있다.
+- 리눅스에서 찍었으므로 글꼴은 Noto Sans CJK이고, macOS의 신호등 단추는 없다(랜딩 페이지는 그 자리에 단추를 그려 넣는다).
 
 ## 구조
 

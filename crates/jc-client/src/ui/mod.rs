@@ -466,6 +466,14 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             w = w.min(ds.width * 0.94).max(px(960.));
             h = h.min(ds.height * 0.86).max(px(600.));
         }
+        // `JADECODE_WINDOW=1440x900`: 창 크기를 고정한다(스크린샷을 같은 크기로 찍으려고).
+        if let Some((fw, fh)) = std::env::var("JADECODE_WINDOW").ok().and_then(|v| {
+            let (a, b) = v.split_once('x')?;
+            Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))
+        }) {
+            w = px(fw.max(960.));
+            h = px(fh.max(600.));
+        }
         let bounds = Bounds::centered(None, size(w, h), cx);
         let window = cx
             .open_window(
@@ -2553,32 +2561,45 @@ impl Workspace {
                 }
                 wait(1800).await;
                 let path = dir.join(format!("{name}.png"));
-                // 창 영역만 찍는다(화면 좌표, 포인트).
-                let rect = this
+                // 창 영역만 찍는다. 화면 좌표(포인트)와 배율.
+                let geom = this
                     .update_in(cx, |_, window, _| {
                         let b = window.bounds();
-                        format!(
-                            "{},{},{},{}",
-                            f32::from(b.origin.x) as i32,
-                            f32::from(b.origin.y) as i32,
-                            f32::from(b.size.width) as i32,
-                            f32::from(b.size.height) as i32
+                        (
+                            f32::from(b.origin.x),
+                            f32::from(b.origin.y),
+                            f32::from(b.size.width),
+                            f32::from(b.size.height),
+                            window.scale_factor(),
                         )
                     })
-                    .unwrap_or_default();
+                    .ok();
                 if cfg!(target_os = "macos") {
                     let mut cmd = std::process::Command::new("screencapture");
                     cmd.args(["-x", "-o"]);
-                    if !rect.is_empty() {
-                        cmd.arg(format!("-R{rect}"));
+                    if let Some((x, y, w, h, _)) = geom {
+                        cmd.arg(format!(
+                            "-R{},{},{},{}",
+                            x as i32, y as i32, w as i32, h as i32
+                        ));
                     }
                     let _ = cmd.arg(&path).status();
                 } else {
-                    // 리눅스(Xvfb): 화면 전체를 찍는다(ImageMagick).
-                    let _ = std::process::Command::new("import")
-                        .args(["-window", "root"])
-                        .arg(&path)
-                        .status();
+                    // 리눅스(Xvfb, tools/screenshots.sh): 화면 전체에서 창 영역만 잘라 낸다
+                    // (ImageMagick). X11 좌표는 픽셀이라 배율을 곱한다.
+                    let mut cmd = std::process::Command::new("import");
+                    cmd.args(["-window", "root"]);
+                    if let Some((x, y, w, h, s)) = geom {
+                        cmd.arg("-crop").arg(format!(
+                            "{}x{}+{}+{}",
+                            (w * s).round() as i32,
+                            (h * s).round() as i32,
+                            (x * s).round() as i32,
+                            (y * s).round() as i32
+                        ));
+                        cmd.arg("+repage");
+                    }
+                    let _ = cmd.arg(&path).status();
                 }
                 eprintln!("shot {}", path.display());
             }

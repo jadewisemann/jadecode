@@ -1,0 +1,986 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jadecode: 말 한마디로 일을 맡기는 에이전트 작업 보드</title>
+<meta name="description" content="오케스트레이터 봇이 카드를 만들고 워커를 붙입니다. 사람은 승인과 질문에만 답합니다. Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브 데스크톱 앱.">
+<meta property="og:title" content="jadecode">
+<meta property="og:description" content="말 한마디로 일을 맡기세요. 오케스트레이터가 카드를 만들고 워커를 붙입니다.">
+<meta property="og:image" content="assets/screens/05-card-thread.webp">
+<link rel="preconnect" href="https://cdn.jsdelivr.net">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<style>
+:root {
+  --bg: #0b0c0e;
+  --bg-2: #101114;
+  --panel: #15171b;
+  --panel-2: #1b1d23;
+  --line: #24262d;
+  --line-2: #30333b;
+  --text: #eceef2;
+  --muted: #9a9ea8;
+  --dim: #6b6f79;
+  --accent: #8c7bff;
+  --accent-2: #b5a9ff;
+  --green: #3fcf8e;
+  --amber: #f5b544;
+  --red: #f0716f;
+  --radius: 14px;
+  --ease: cubic-bezier(.2, .7, .2, 1);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", system-ui, sans-serif;
+  font-size: 16px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+a { color: inherit; text-decoration: none; }
+img { display: block; max-width: 100%; }
+code, kbd, .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+.wrap { width: min(1200px, calc(100% - 48px)); margin: 0 auto; }
+
+/* ---------- 배경 ---------- */
+.glow {
+  position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background:
+    radial-gradient(800px 500px at var(--mx, 50%) var(--my, 0%), rgba(140,123,255,.10), transparent 60%),
+    radial-gradient(900px 600px at 85% -10%, rgba(140,123,255,.08), transparent 60%);
+  transition: background .2s linear;
+}
+.grid-bg {
+  position: absolute; inset: 0 0 auto 0; height: 900px; pointer-events: none; z-index: 0;
+  background-image:
+    linear-gradient(to right, rgba(255,255,255,.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255,255,255,.035) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(ellipse at 50% 0%, #000 30%, transparent 75%);
+}
+main, header, footer { position: relative; z-index: 1; }
+
+/* ---------- 머리 ---------- */
+.nav {
+  position: sticky; top: 0; z-index: 50;
+  backdrop-filter: saturate(140%) blur(14px);
+  -webkit-backdrop-filter: saturate(140%) blur(14px);
+  background: rgba(11,12,14,.72);
+  border-bottom: 1px solid transparent;
+  transition: border-color .3s;
+}
+.nav.scrolled { border-bottom-color: var(--line); }
+.nav .wrap { display: flex; align-items: center; gap: 28px; height: 60px; }
+.logo { display: flex; align-items: center; gap: 10px; font-weight: 650; letter-spacing: -.01em; }
+.logo i {
+  width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center;
+  background: var(--accent); color: #fff; font-style: normal; font-size: 14px; font-weight: 700;
+}
+.nav nav { display: flex; gap: 22px; color: var(--muted); font-size: 14.5px; }
+.nav nav a:hover { color: var(--text); }
+.nav .spacer { flex: 1; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 16px;
+  border-radius: 10px; font-size: 14.5px; font-weight: 600; cursor: pointer;
+  border: 1px solid var(--line-2); background: var(--panel); color: var(--text);
+  transition: transform .15s var(--ease), background .2s, border-color .2s, box-shadow .2s;
+}
+.btn:hover { background: var(--panel-2); border-color: #3b3e48; }
+.btn:active { transform: scale(.97); }
+.btn.primary {
+  background: var(--accent); border-color: transparent; color: #fff;
+  box-shadow: 0 6px 24px -6px rgba(140,123,255,.6), inset 0 1px 0 rgba(255,255,255,.2);
+}
+.btn.primary:hover { background: #9a8bff; }
+
+/* ---------- 첫 화면 ---------- */
+.hero { padding: 84px 0 40px; text-align: center; }
+.pill {
+  display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px 6px 8px;
+  border-radius: 999px; border: 1px solid var(--line-2); background: rgba(21,23,27,.7);
+  font-size: 13px; color: var(--muted);
+}
+.pill b {
+  background: rgba(140,123,255,.16); color: var(--accent-2); font-weight: 600;
+  padding: 2px 8px; border-radius: 999px; font-size: 12px;
+}
+h1 {
+  font-size: clamp(40px, 6.2vw, 76px); line-height: 1.08; letter-spacing: -.035em;
+  margin: 22px auto 18px; font-weight: 750; max-width: 14em;
+}
+h1 .grad {
+  background: linear-gradient(100deg, #fff 10%, var(--accent-2) 45%, var(--accent) 70%, #fff 95%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  animation: shine 7s linear infinite;
+}
+@keyframes shine { to { background-position: -200% 0; } }
+.lead { color: var(--muted); font-size: clamp(16px, 2vw, 19px); max-width: 38em; margin: 0 auto; }
+.cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin-top: 30px; }
+.copy {
+  display: inline-flex; align-items: center; gap: 12px; height: 46px; padding: 0 8px 0 16px;
+  border-radius: 12px; border: 1px solid var(--line-2); background: var(--bg-2);
+  font-size: 13.5px; color: var(--muted); cursor: pointer; max-width: 100%;
+  transition: border-color .2s;
+}
+.copy:hover { border-color: #444857; }
+.copy code { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.copy code::before { content: "$ "; color: var(--dim); }
+.copy span {
+  font-size: 12px; padding: 5px 10px; border-radius: 8px; background: var(--panel-2);
+  color: var(--muted); min-width: 52px; text-align: center; transition: all .2s;
+}
+.copy.done span { background: rgba(63,207,142,.15); color: var(--green); }
+.cta .btn { height: 46px; padding: 0 20px; border-radius: 12px; font-size: 15px; }
+
+/* ---------- 앱 창(살아 있는 스크린샷) ---------- */
+.stage { position: relative; margin: 56px auto 0; perspective: 2000px; }
+.window {
+  position: relative; border-radius: 16px; overflow: hidden;
+  border: 1px solid #2b2e36;
+  background: var(--bg);
+  box-shadow:
+    0 0 0 1px rgba(0,0,0,.6),
+    0 40px 120px -30px rgba(0,0,0,.9),
+    0 30px 80px -40px rgba(140,123,255,.45);
+  transform: rotateX(var(--tilt, 14deg)) scale(var(--sc, .96));
+  transform-origin: 50% 0%;
+  transition: transform .9s var(--ease);
+  user-select: none;
+}
+.window.flat { --tilt: 0deg; --sc: 1; }
+.screen { position: relative; aspect-ratio: 1440 / 900; background: var(--bg); }
+.screen img {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+  opacity: 0; transition: opacity .35s ease, transform .5s var(--ease), filter .35s;
+  transform: scale(1.006); filter: blur(2px);
+}
+.screen img.on { opacity: 1; transform: none; filter: none; }
+.lights { position: absolute; left: .97%; top: 1.56%; display: flex; justify-content: space-between; width: 3.6%; z-index: 4; pointer-events: none; }
+.lights i { width: 23%; aspect-ratio: 1; border-radius: 50%; display: block; }
+.lights i:nth-child(1) { background: #ff5f57; }
+.lights i:nth-child(2) { background: #febc2e; }
+.lights i:nth-child(3) { background: #28c840; }
+.hot {
+  position: absolute; z-index: 3; border-radius: 9px; cursor: pointer;
+  outline: 1.5px solid transparent; outline-offset: 1px;
+  transition: outline-color .2s, background .2s, box-shadow .2s;
+  background: transparent; border: 0; padding: 0;
+}
+.window.hints .hot { outline-color: rgba(140,123,255,.35); }
+.hot:hover, .hot:focus-visible {
+  outline-color: rgba(181,169,255,.9);
+  background: rgba(140,123,255,.08);
+  box-shadow: 0 0 0 6px rgba(140,123,255,.12);
+}
+.hot.pulse::after {
+  content: ""; position: absolute; right: -5px; top: -5px; width: 10px; height: 10px;
+  border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 0 rgba(140,123,255,.7);
+  animation: ping 1.8s infinite;
+}
+@keyframes ping {
+  0% { box-shadow: 0 0 0 0 rgba(140,123,255,.7); }
+  70% { box-shadow: 0 0 0 12px rgba(140,123,255,0); }
+  100% { box-shadow: 0 0 0 0 rgba(140,123,255,0); }
+}
+.backdrop { position: absolute; inset: 0; z-index: 2; cursor: zoom-out; }
+.cursor {
+  position: absolute; z-index: 6; width: 22px; height: 22px; left: 50%; top: 50%;
+  pointer-events: none; transition: left .9s var(--ease), top .9s var(--ease), opacity .3s;
+  filter: drop-shadow(0 3px 6px rgba(0,0,0,.6));
+}
+.cursor.hide { opacity: 0; }
+.ripple {
+  position: absolute; z-index: 5; width: 46px; height: 46px; margin: -23px 0 0 -23px;
+  border-radius: 50%; pointer-events: none; border: 2px solid rgba(181,169,255,.9);
+  animation: rip .6s ease-out forwards;
+}
+@keyframes rip { from { transform: scale(.2); opacity: 1; } to { transform: scale(1.4); opacity: 0; } }
+.toast {
+  position: absolute; z-index: 7; left: 50%; top: 7.5%; transform: translate(-50%, -12px);
+  display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-radius: 12px;
+  background: #1d1f25; border: 1px solid #343743; color: var(--text);
+  font-size: clamp(11px, 1.1vw, 14px); opacity: 0; pointer-events: none; white-space: nowrap;
+  box-shadow: 0 12px 30px -10px rgba(0,0,0,.8);
+  transition: opacity .25s, transform .35s var(--ease);
+}
+.toast.on { opacity: 1; transform: translate(-50%, 0); }
+.toast i {
+  width: 18px; height: 18px; border-radius: 50%; background: var(--green); display: grid; place-items: center;
+  color: #0b0c0e; font-style: normal; font-size: 11px; font-weight: 800;
+}
+.toast.no i { background: var(--red); }
+.under {
+  display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;
+  margin-top: 18px; color: var(--dim); font-size: 13.5px;
+}
+.under .where { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip {
+  padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-2);
+  color: var(--muted); font-size: 12.5px; cursor: pointer; transition: all .2s;
+}
+.chip:hover { color: var(--text); border-color: var(--line-2); }
+.chip.on { color: #fff; border-color: rgba(140,123,255,.6); background: rgba(140,123,255,.15); }
+.under .ctrl { display: flex; gap: 10px; align-items: center; }
+.under label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+kbd {
+  display: inline-block; min-width: 20px; padding: 1px 6px; border-radius: 6px; font-size: 11.5px;
+  border: 1px solid var(--line-2); border-bottom-width: 2px; background: var(--panel); color: var(--muted);
+  text-align: center;
+}
+.caption {
+  text-align: center; margin-top: 14px; color: var(--muted); font-size: 15px; min-height: 1.6em;
+  transition: opacity .25s;
+}
+
+/* ---------- 에이전트 띠 ---------- */
+.agents { padding: 70px 0 10px; text-align: center; color: var(--dim); font-size: 13.5px; }
+.agents .row { display: flex; justify-content: center; gap: 12px 40px; flex-wrap: wrap; margin-top: 18px; }
+.agents .row span { font-size: 19px; font-weight: 650; color: #c9ccd4; letter-spacing: -.01em; opacity: .85; }
+
+/* ---------- 기능 ---------- */
+section { padding: 110px 0 0; }
+.eyebrow { color: var(--accent-2); font-size: 13.5px; font-weight: 600; letter-spacing: .02em; }
+h2 { font-size: clamp(30px, 4vw, 46px); letter-spacing: -.03em; line-height: 1.15; margin: 12px 0 16px; font-weight: 720; }
+.sub { color: var(--muted); font-size: 17px; max-width: 34em; }
+.feature {
+  display: grid; grid-template-columns: 1fr 1.25fr; gap: 64px; align-items: center; margin-top: 90px;
+}
+.feature.rev { grid-template-columns: 1.25fr 1fr; }
+.feature.rev .txt { order: 2; }
+.feature h3 { font-size: clamp(24px, 2.8vw, 32px); letter-spacing: -.025em; line-height: 1.25; margin: 10px 0 14px; font-weight: 700; }
+.feature p { color: var(--muted); margin: 0 0 18px; }
+.feature ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+.feature li { display: flex; gap: 10px; color: #c8cbd3; font-size: 15px; }
+.feature li::before {
+  content: ""; flex: none; width: 18px; height: 18px; margin-top: 3px; border-radius: 6px;
+  background: rgba(140,123,255,.15) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5' fill='none' stroke='%23b5a9ff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/12px no-repeat;
+}
+.shot {
+  position: relative; border-radius: 18px; padding: 1px;
+  background: linear-gradient(140deg, rgba(140,123,255,.55), rgba(255,255,255,.06) 40%, rgba(255,255,255,.04) 70%, rgba(140,123,255,.3));
+  transform-style: preserve-3d; transition: transform .25s var(--ease), box-shadow .3s;
+  box-shadow: 0 30px 80px -40px rgba(0,0,0,.9);
+}
+.shot .inner {
+  position: relative; border-radius: 17px; overflow: hidden; background: var(--bg-2);
+  padding: 46px clamp(14px, 2.4vw, 28px) clamp(14px, 2.4vw, 28px);
+}
+.shot .inner::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(500px circle at var(--gx, 50%) var(--gy, 50%), rgba(140,123,255,.14), transparent 45%);
+  opacity: 0; transition: opacity .3s;
+}
+.shot:hover .inner::before { opacity: 1; }
+.shot img { border-radius: 12px; position: relative; box-shadow: 0 18px 50px -20px rgba(0,0,0,.9); }
+.shot .map {
+  position: absolute; right: -16px; bottom: -16px; width: 132px; z-index: 3; aspect-ratio: 1440/900; border-radius: 6px;
+  overflow: hidden; border: 1px solid var(--line-2); background-size: cover; opacity: .9;
+  box-shadow: 0 8px 24px -8px rgba(0,0,0,.9);
+}
+.shot .map:hover { transform: scale(1.6); transform-origin: 100% 100%; }
+.shot .map { transition: transform .3s var(--ease); }
+.shot .map i { position: absolute; border: 1.5px solid var(--accent-2); border-radius: 2px; background: rgba(140,123,255,.18); }
+.shot .tag {
+  position: absolute; left: 16px; top: 12px; font-size: 12px; color: var(--muted);
+  padding: 3px 9px; border-radius: 999px; background: rgba(11,12,14,.7); border: 1px solid var(--line);
+  z-index: 2;
+}
+.feature.full { grid-template-columns: 1fr; gap: 36px; }
+.feature.full .txt { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 64px; align-items: end; }
+.feature.full .txt p { margin: 0; }
+.feature.full .txt ul { grid-column: 2; }
+
+/* ---------- 흐름 ---------- */
+.flow { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; margin-top: 46px; position: relative; }
+.step {
+  position: relative; padding: 20px 18px; border-radius: var(--radius); border: 1px solid var(--line);
+  background: linear-gradient(180deg, var(--panel), var(--bg-2));
+  transition: border-color .4s, transform .4s var(--ease);
+}
+.step.lit { border-color: rgba(140,123,255,.6); transform: translateY(-4px); }
+.step .n { font-size: 12px; color: var(--dim); }
+.step b { display: block; font-size: 17px; margin: 6px 0 6px; letter-spacing: -.01em; }
+.step p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.5; }
+.step .who { margin-top: 12px; font-size: 12px; color: var(--accent-2); }
+.step.human .who { color: var(--amber); }
+.bar { height: 2px; background: var(--line); border-radius: 2px; margin-top: 22px; overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .6s var(--ease); }
+
+/* ---------- 숫자 ---------- */
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 46px; }
+.stat { padding: 24px 22px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--bg-2); }
+.stat .v { font-size: clamp(28px, 3.4vw, 40px); font-weight: 720; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.stat .v small { font-size: .5em; color: var(--muted); font-weight: 600; margin-left: 4px; }
+.stat .k { color: var(--muted); font-size: 14px; margin-top: 4px; }
+.note { color: var(--dim); font-size: 13px; margin-top: 16px; }
+
+/* ---------- 원칙 ---------- */
+.cards3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 46px; }
+.card3 {
+  padding: 24px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--bg-2);
+  transition: border-color .3s, transform .3s var(--ease);
+}
+.card3:hover { border-color: var(--line-2); transform: translateY(-3px); }
+.card3 b { display: block; font-size: 17px; margin-bottom: 8px; }
+.card3 p { margin: 0; color: var(--muted); font-size: 14.5px; }
+.card3 code { font-size: 12.5px; color: var(--accent-2); }
+
+/* ---------- 설치 ---------- */
+.install {
+  margin-top: 46px; border-radius: 18px; border: 1px solid var(--line); background: var(--bg-2); overflow: hidden;
+}
+.tabs { display: flex; gap: 4px; padding: 8px; border-bottom: 1px solid var(--line); }
+.tab {
+  padding: 8px 14px; border-radius: 9px; font-size: 14px; color: var(--muted); cursor: pointer;
+  background: none; border: 0; font-family: inherit; transition: all .2s;
+}
+.tab:hover { color: var(--text); }
+.tab.on { background: var(--panel-2); color: var(--text); }
+.pane { display: none; padding: 22px 24px 26px; }
+.pane.on { display: block; animation: fade .3s; }
+@keyframes fade { from { opacity: 0; transform: translateY(4px); } }
+.term {
+  position: relative; background: #08090b; border: 1px solid var(--line); border-radius: 12px;
+  padding: 16px 18px; font-size: 13.5px; line-height: 1.7; overflow-x: auto; color: #d6d9e0;
+}
+.term .c { color: var(--dim); }
+.term .p { color: var(--accent-2); }
+.term button {
+  position: absolute; right: 10px; top: 10px; font-size: 12px; padding: 5px 10px; border-radius: 8px;
+  background: var(--panel-2); color: var(--muted); border: 1px solid var(--line-2); cursor: pointer; font-family: inherit;
+}
+.pane p { color: var(--muted); font-size: 14.5px; margin: 14px 0 0; }
+
+/* ---------- 마무리 ---------- */
+.final { text-align: center; padding: 130px 0 110px; }
+.final h2 { margin-left: auto; margin-right: auto; max-width: 16em; }
+footer { border-top: 1px solid var(--line); padding: 28px 0 40px; color: var(--dim); font-size: 13.5px; }
+footer .wrap { display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
+
+/* ---------- 나타나기 ---------- */
+.rv { opacity: 0; transform: translateY(26px); transition: opacity .8s var(--ease), transform .8s var(--ease); }
+.rv.in { opacity: 1; transform: none; }
+.rv.d1 { transition-delay: .08s; } .rv.d2 { transition-delay: .16s; } .rv.d3 { transition-delay: .24s; }
+
+@media (max-width: 900px) {
+  .nav nav, .nav .btn:not(.primary) { display: none; }
+  .btn { white-space: nowrap; }
+  .feature.full .txt { grid-template-columns: 1fr; }
+  .feature.full .txt ul { grid-column: auto; }
+  .feature, .feature.rev { grid-template-columns: 1fr; gap: 30px; margin-top: 70px; }
+  .feature.rev .txt { order: 0; }
+  .flow { grid-template-columns: 1fr 1fr; }
+  .stats { grid-template-columns: 1fr 1fr; }
+  .cards3 { grid-template-columns: 1fr; }
+  .shot .map { display: none; }
+  .under .ctrl { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .rv { opacity: 1; transform: none; }
+}
+</style>
+</head>
+<body>
+<div class="glow" aria-hidden="true"></div>
+<div class="grid-bg" aria-hidden="true"></div>
+
+<header class="nav" id="nav">
+  <div class="wrap">
+    <a class="logo" href="#"><i>j</i>jadecode</a>
+    <nav>
+      <a href="#features">기능</a>
+      <a href="#flow">작동 방식</a>
+      <a href="#numbers">성능</a>
+      <a href="#install">설치</a>
+    </nav>
+    <div class="spacer"></div>
+    <a class="btn" href="https://github.com/jadewisemann/jadecode">GitHub</a>
+    <a class="btn primary" href="#install">내려받기</a>
+  </div>
+</header>
+
+<main>
+  <!-- 첫 화면 -->
+  <div class="hero wrap">
+    <span class="pill rv"><b>alpha</b> macOS · Linux 네이티브 앱 · 웹뷰 없음</span>
+    <h1 class="rv d1">말 한마디로 <span class="grad">일을 맡기세요</span></h1>
+    <p class="lead rv d2">오케스트레이터 봇이 카드를 만들고 워커를 붙입니다. 워커는 카드마다 자기 git 워크트리에서 일하고,
+      사람은 승인과 질문에만 답하면 됩니다. Claude Code · OpenCode · omp · pi를 한 보드에서 굴립니다.</p>
+    <div class="cta rv d3">
+      <button class="copy" data-copy="curl -fsSL https://raw.githubusercontent.com/jadewisemann/jadecode/main/install.sh | sh">
+        <code>curl -fsSL …/install.sh | sh</code><span>복사</span>
+      </button>
+      <a class="btn primary" href="#install">설치 방법 보기</a>
+    </div>
+
+    <!-- 살아 있는 스크린샷 -->
+    <div class="stage rv">
+      <div class="window" id="win" tabindex="0" aria-label="jadecode 앱 화면. 사이드바·카드·탭을 눌러 볼 수 있습니다">
+        <div class="screen" id="screen">
+          <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+          <svg class="cursor hide" id="cursor" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 3l14 8-6.2 1.6L10 19z" fill="#fff" stroke="#111" stroke-width="1.4" stroke-linejoin="round"/>
+          </svg>
+          <div class="toast" id="toast"><i>✓</i><span></span></div>
+        </div>
+      </div>
+      <p class="caption" id="caption"></p>
+      <div class="under">
+        <div class="where" id="chips"></div>
+        <div class="ctrl">
+          <label><input type="checkbox" id="hintsBox"> 누를 수 있는 곳 보기</label>
+          <button class="chip" id="tourBtn">▶ 둘러보기</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="agents wrap rv">
+    봇마다 쓰는 에이전트를 고릅니다
+    <div class="row"><span>Claude Code</span><span>OpenCode</span><span>omp</span><span>pi</span></div>
+  </div>
+
+  <!-- 기능 -->
+  <section id="features">
+    <div class="wrap">
+      <div class="eyebrow rv">기능</div>
+      <h2 class="rv d1">사람은 의도를 말하고,<br>보드는 스스로 움직입니다</h2>
+      <p class="sub rv d2">아래 그림은 모두 실제 앱 화면을 2배 픽셀로 찍어 확대한 것입니다. 오른쪽 아래 작은 지도는 그 조각이 화면 어디인지 보여 줍니다.</p>
+
+      <div class="feature">
+        <div class="txt rv">
+          <div class="eyebrow">오케스트레이터</div>
+          <h3>대화 한 번이면 카드가 생기고 워커가 붙습니다</h3>
+          <p>프로젝트마다 오케스트레이터 봇이 하나씩 있습니다. 들어온 일을 분류해 카드로 만들고, 단계를 정하고, 알맞은 봇을 불러 일을 시킵니다.</p>
+          <ul>
+            <li>무엇을 했는지 카드 링크와 함께 요약합니다</li>
+            <li>턴마다 토큰과 비용이 남습니다</li>
+            <li>쉬고 있어도 말을 보내면 깨어납니다</li>
+          </ul>
+        </div>
+        <div class="shot rv d1" data-zoom="orchestrator" data-from="01-orchestrator" data-rect="520,140,670,355"></div>
+      </div>
+
+      <div class="feature full">
+        <div class="txt rv">
+          <div><div class="eyebrow">칸반</div>
+          <h3>들어온 일부터 PR까지, 두 사이클을 한 화면에</h3>
+          <p>왼쪽 "들어온 일"은 Slack·메모에서 온 바깥 일, 가운데 열은 코드 단계입니다. 카드를 끌어 경로 안의 다른 단계로 옮길 수 있습니다.</p></div>
+          <ul>
+            <li>카드마다 거칠 단계만 고른 경로</li>
+            <li>상태는 열이 아니라 배지로: 확인 필요 · 대기 · 일하는 중</li>
+            <li>맡기기 한 번으로 오케스트레이터가 분류</li>
+          </ul>
+        </div>
+        <div class="shot wide rv d1" data-zoom="kanban" data-from="04-board" data-rect="245,72,1000,225"></div>
+      </div>
+
+      <div class="feature">
+        <div class="txt rv">
+          <div class="eyebrow">확인 요청</div>
+          <h3>몇 시간 멈춘 세션은 이제 없습니다</h3>
+          <p>규칙 밖 권한 요청과 질문은 한곳에 모입니다. 오래 기다린 순으로 보이고, 키보드만으로 처리합니다.</p>
+          <ul>
+            <li><kbd>J</kbd> <kbd>K</kbd> 이동 · <kbd>A</kbd> 승인 · <kbd>D</kbd> 거절</li>
+            <li>오른쪽에 그 카드의 최근 대화가 같이 뜹니다</li>
+            <li>모든 요청과 답이 일지에 남습니다</li>
+          </ul>
+        </div>
+        <div class="shot rv d1" data-zoom="inbox" data-from="03-inbox" data-rect="250,80,790,380"></div>
+      </div>
+
+      <div class="feature rev">
+        <div class="txt rv">
+          <div class="eyebrow">카드 스레드</div>
+          <h3>워커와의 대화, 승인, 질문이 카드 하나에</h3>
+          <p>카드를 열면 단계 진행과 붙어 있는 봇이 보이고, 대화 안에서 바로 승인하거나 답합니다. 리뷰어가 끼어들어 피드백 루프를 돌기도 합니다.</p>
+          <ul>
+            <li>도구 호출은 접혀서 흐름을 가리지 않습니다</li>
+            <li>쉬고 있는 워커에게 말하면 깨워서 전달합니다</li>
+            <li>PR · 폴더 · 터미널 · 끝내기가 한 줄에</li>
+          </ul>
+        </div>
+        <div class="shot rv d1" data-zoom="approval" data-from="05-card-thread" data-rect="1010,480,430,345"></div>
+      </div>
+
+      <div class="feature">
+        <div class="txt rv">
+          <div class="eyebrow">워크트리</div>
+          <h3>카드마다 자기 브랜치, 사람의 작업 폴더는 그대로</h3>
+          <p>워커를 시작하면 카드 폴더에 <code>git worktree</code>를 엽니다. 변경사항 탭에서 diff를 보고, PR 버튼은 워커에게 Draft PR을 맡깁니다.</p>
+          <ul>
+            <li>브랜치 이름은 <code>jc/&lt;카드&gt;</code></li>
+            <li>보호 브랜치 병합은 사람 절차로 남습니다</li>
+          </ul>
+        </div>
+        <div class="shot rv d1" data-zoom="diff" data-from="06-card-changes" data-rect="1005,320,435,355"></div>
+      </div>
+
+      <div class="feature rev">
+        <div class="txt rv">
+          <div class="eyebrow">어디서든</div>
+          <h3><kbd>⌘J</kbd> 로 맡기고 <kbd>⌘K</kbd> 로 찾습니다</h3>
+          <p>어느 화면에 있든 오케스트레이터에게 바로 일을 맡깁니다. 명령 팔레트는 화면·카드·명령을 한 칸에서 찾습니다.</p>
+          <ul>
+            <li>프로젝트를 고르고 Enter 한 번</li>
+            <li>모든 동작에 단축키가 있습니다</li>
+          </ul>
+        </div>
+        <div class="shot rv d1" data-zoom="quick-ask" data-from="02-quick-ask" data-rect="401,111,638,173"></div>
+      </div>
+
+      <div class="feature">
+        <div class="txt rv">
+          <div class="eyebrow">봇</div>
+          <h3>역할은 봇, 일은 인스턴스</h3>
+          <p>봇은 폴더 하나로 정의됩니다: 에이전트·모델, 역할 지침, 기억, 권한 정책. 인스턴스는 시작할 때의 봇 정의 사본으로 뜨고, 끊겨도 같은 세션으로 이어집니다.</p>
+          <ul>
+            <li>기본 봇: 오케스트레이터 · 워커 · 리뷰어 · 리서처</li>
+            <li>권한 정책과 사람 절차는 사람만 바꿉니다</li>
+          </ul>
+        </div>
+        <div class="shot rv d1" data-zoom="bots" data-from="12-settings-agents" data-rect="255,485,815,385"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 흐름 -->
+  <section id="flow">
+    <div class="wrap">
+      <div class="eyebrow rv">작동 방식</div>
+      <h2 class="rv d1">사람 → 오케스트레이터 → 보드</h2>
+      <p class="sub rv d2">사람이 개입하는 곳은 두 군데뿐입니다: 의도를 말할 때, 그리고 정해 둔 사람 절차를 승인할 때.</p>
+      <div class="flow" id="flowSteps">
+        <div class="step human rv"><div class="n">01</div><b>말하기</b><p>"쿠폰 두 번 적용되는 버그, 카드 만들어서 워커 붙여줘"</p><div class="who">사람</div></div>
+        <div class="step rv d1"><div class="n">02</div><b>카드 발행</b><p>오케스트레이터가 카드와 경로를 만들고 워커를 부릅니다</p><div class="who">오케스트레이터</div></div>
+        <div class="step rv d2"><div class="n">03</div><b>워크트리에서 일</b><p>워커가 카드 폴더의 자기 브랜치에서 고치고 테스트합니다</p><div class="who">워커 · 리뷰어</div></div>
+        <div class="step human rv d3"><div class="n">04</div><b>승인</b><p>규칙 밖 명령, 병합·배포 같은 사람 절차만 묻습니다</p><div class="who">사람</div></div>
+        <div class="step rv d3"><div class="n">05</div><b>보고 · 다음 단계</b><p>report(done)이 오면 오케스트레이터가 깨어나 다음 단계로 옮깁니다</p><div class="who">오케스트레이터</div></div>
+      </div>
+      <div class="bar"><i id="flowBar"></i></div>
+    </div>
+  </section>
+
+  <!-- 숫자 -->
+  <section id="numbers">
+    <div class="wrap">
+      <div class="eyebrow rv">성능</div>
+      <h2 class="rv d1">파일이 정본이고, 색인은 빠른 투영입니다</h2>
+      <p class="sub rv d2">모든 이벤트는 카드별 JSONL 일지에 fsync된 뒤에야 승인됩니다. SQLite 색인은 지워도 일지에서 다시 만듭니다.</p>
+      <div class="stats" id="stats">
+        <div class="stat rv"><div class="v" data-to="733">0<small>ms</small></div><div class="k">이벤트 10만 건 색인 재생성</div></div>
+        <div class="stat rv d1"><div class="v" data-to="4433">0<small>/s</small></div><div class="k">단건 덧붙이기(fsync 포함)</div></div>
+        <div class="stat rv d2"><div class="v" data-to="101">0<small>ms</small></div><div class="k">카드 1,000장 재시작 복구</div></div>
+        <div class="stat rv d3"><div class="v" data-to="0" data-text="0.03">0<small>µs</small></div><div class="k">화면이 프레임마다 쓰는 스냅숏 비용</div></div>
+      </div>
+      <p class="note rv">jc-bench로 잰 값: 카드 1,000장 · 프로젝트 12개 · 이벤트 10만 건, 4코어 리눅스 컨테이너. 측정 방법은 docs/performance.md에 있습니다.</p>
+    </div>
+  </section>
+
+  <!-- 원칙 -->
+  <section>
+    <div class="wrap">
+      <div class="eyebrow rv">지키는 것</div>
+      <h2 class="rv d1">밤새 돌려도 놓치는 것이 없게</h2>
+      <div class="cards3">
+        <div class="card3 rv"><b>응답받은 이벤트는 이미 디스크에</b><p>단일 쓰기 스레드가 seq를 매기고, 일지에 덧붙이고, fsync한 뒤 색인을 커밋합니다. 그다음에야 응답합니다.</p></div>
+        <div class="card3 rv d1"><b><code>kill -9</code>에도 복구</b><p>찢긴 마지막 줄은 잘라서 기록으로 남기고, seq 빈틈 뒤 줄은 따로 격리합니다. 색인은 일지에서 다시 만듭니다.</p></div>
+        <div class="card3 rv d2"><b>권한은 미리, 막힘은 이벤트로</b><p>봇 정책으로 미리 허용하고, 규칙 밖 요청은 25분 안에 사람에게 묻습니다. 막힘은 일지에 남아 늦게 봐도 보입니다.</p></div>
+        <div class="card3 rv"><b>task.md 는 사람도 편집</b><p>서버는 비교 후 맞바꾸기로 씁니다. 바깥 편집이 서버 칸을 바꾸면 되돌리고, 본문 변경은 받아들입니다.</p></div>
+        <div class="card3 rv d1"><b>에이전트 격리</b><p>사용자 전역 설정·훅·커넥터를 빼고, 인증 환경변수만 넘깁니다. ACP 에이전트의 파일 쓰기는 카드 폴더 밖이면 거부합니다.</p></div>
+        <div class="card3 rv d2"><b>네이티브, 웹뷰 없음</b><p>GPUI로 그린 데스크톱 앱입니다. 서버가 없으면 앱 안에서 같은 백엔드를 띄워 그대로 동작합니다.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 설치 -->
+  <section id="install">
+    <div class="wrap">
+      <div class="eyebrow rv">설치</div>
+      <h2 class="rv d1">1분이면 첫 카드를 맡깁니다</h2>
+      <div class="install rv d2">
+        <div class="tabs" role="tablist">
+          <button class="tab on" data-pane="p-brew">Homebrew</button>
+          <button class="tab" data-pane="p-curl">한 줄 설치</button>
+          <button class="tab" data-pane="p-src">소스에서</button>
+        </div>
+        <div class="pane on" id="p-brew">
+          <div class="term"><button data-copy="brew install --cask jadewisemann/jadecode/jadecode">복사</button><span class="p">$</span> brew install --cask jadewisemann/jadecode/jadecode
+<span class="c"># Gatekeeper 경고 없이 설치되고, 이후 brew upgrade 로 갱신합니다</span></div>
+          <p>macOS(Apple Silicon). 앱을 열면 떠 있는 서버에 붙고, 없으면 앱 안에서 로컬 백엔드를 띄웁니다.</p>
+        </div>
+        <div class="pane" id="p-curl">
+          <div class="term"><button data-copy="curl -fsSL https://raw.githubusercontent.com/jadewisemann/jadecode/main/install.sh | sh">복사</button><span class="p">$</span> curl -fsSL https://raw.githubusercontent.com/jadewisemann/jadecode/main/install.sh | sh
+<span class="c"># 최신 릴리즈 → 체크섬 검증 → ~/.local/bin → ~/jc/work 워크스페이스</span></div>
+          <p>macOS(Apple Silicon)와 Linux x86_64. 그 뒤로는 <code>jadecode update</code>로 갱신합니다.</p>
+        </div>
+        <div class="pane" id="p-src">
+          <div class="term"><button data-copy="cargo build --release --workspace --features jc-client/ui --bins">복사</button><span class="p">$</span> git clone https://github.com/jadewisemann/jadecode && cd jadecode
+<span class="p">$</span> cargo build --release --workspace --features jc-client/ui --bins
+<span class="p">$</span> ./target/release/jadecode-client</div>
+          <p>에이전트는 각자 설치·로그인이 필요합니다. <code>jadecode agents</code>가 설치 상태를 보여 줍니다.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="final wrap">
+    <h2 class="rv">오늘 밤엔 보드에 맡기고 주무세요</h2>
+    <p class="lead rv d1">아침에 확인 요청 몇 개에 답하면 됩니다.</p>
+    <div class="cta rv d2">
+      <a class="btn primary" href="#install">내려받기</a>
+      <a class="btn" href="https://github.com/jadewisemann/jadecode">GitHub에서 보기</a>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>jadecode · MIT</span>
+    <span>화면은 모두 실제 앱(jadecode-client)을 데모 데이터로 띄워 찍은 것입니다.</span>
+  </div>
+</footer>
+
+<script>
+(() => {
+  const W = 1440, H = 900;
+  const A = 'assets/screens/';
+
+  // ---------- 화면과 누를 수 있는 곳(논리 픽셀, 1440x900 창 기준) ----------
+  const SIDEBAR = [
+    { r: [12, 79, 207, 33], go: 'quickask', tip: '새 일 맡기기' },
+    { r: [12, 124, 207, 33], go: 'palette', tip: '찾기 또는 명령' },
+    { r: [12, 171, 207, 33], go: 'orchestrator', tip: '오케스트레이터' },
+    { r: [12, 208, 207, 33], go: 'inbox', tip: '확인 요청' },
+    { r: [12, 245, 207, 33], go: 'board', tip: '보드' },
+    { r: [12, 325, 207, 105], go: 'board', tip: '프로젝트' },
+    { r: [12, 819, 207, 33], go: 'general', tip: '설정' },
+  ];
+  const BOARD = [
+    { r: [770, 122, 217, 137], go: 'thread', tip: 'Safari 카드 열기', pulse: true },
+    { r: [262, 172, 228, 125], go: 'intake', tip: '들어온 일 보기' },
+    { r: [1354, 15, 62, 29], go: 'newcard', tip: '새 카드' },
+  ];
+  const CARD_TABS = [
+    { r: [1020, 280, 46, 32], go: 'thread', tip: '대화' },
+    { r: [1068, 280, 112, 32], go: 'changes', tip: '변경사항' },
+    { r: [1184, 280, 48, 32], go: 'goal', tip: '목표' },
+    { r: [1390, 74, 32, 32], go: 'board', tip: '닫기' },
+  ];
+  const SETTINGS = [
+    { r: [1222, 15, 52, 29], go: 'general', tip: '일반' },
+    { r: [1274, 15, 48, 29], go: 'connectors', tip: '연결' },
+    { r: [1324, 15, 88, 29], go: 'agents', tip: '에이전트·봇' },
+  ];
+  const paletteRow = (i) => [427, 168 + i * 30.8, 586, 30];
+  const SCREENS = {
+    welcome: { img: '00-welcome', label: '첫 실행', hots: [] },
+    orchestrator: {
+      img: '01-orchestrator', label: '오케스트레이터와 대화', hots: [
+        ...SIDEBAR,
+        { r: [532, 286, 540, 62], go: 'thread', tip: '워커를 붙인 카드 열기', pulse: true },
+        { r: [466, 801, 740, 52], go: 'quickask', tip: '할 일 말하기' },
+        { r: [1336, 16, 76, 28], go: 'orchestrator', tip: 'webapp' },
+      ],
+    },
+    quickask: {
+      img: '02-quick-ask', label: '⌘J 어디서든 일 맡기기', modal: [401, 111, 638, 173], hots: [
+        { r: [401, 111, 638, 173], act: 'send', tip: 'Enter로 보내기', pulse: true },
+      ],
+    },
+    inbox: {
+      img: '03-inbox', label: '확인 요청 · A 승인 · D 거절', hots: [
+        ...SIDEBAR,
+        { r: [274, 216, 74, 30], act: 'approve', tip: '승인 (A)', pulse: true },
+        { r: [357, 216, 74, 30], act: 'deny', tip: '거절 (D)' },
+        { r: [274, 407, 74, 30], act: 'approve', tip: '승인 (A)' },
+        { r: [357, 407, 74, 30], act: 'deny', tip: '거절 (D)' },
+        { r: [1081, 600, 339, 30], go: 'thread', tip: '카드 열기' },
+      ],
+    },
+    board: { img: '04-board', label: '칸반 · 들어온 일과 단계 열', hots: [...SIDEBAR, ...BOARD] },
+    thread: {
+      img: '05-card-thread', label: '카드 스레드 · 대화 안에서 승인', hots: [
+        ...SIDEBAR, ...BOARD.slice(1), ...CARD_TABS,
+        { r: [1078, 637, 48, 30], act: 'approve', tip: '승인' },
+        { r: [1133, 637, 48, 30], act: 'deny', tip: '거절' },
+      ],
+    },
+    changes: { img: '06-card-changes', label: '변경사항 · 카드 워크트리의 diff', hots: [...SIDEBAR, ...BOARD.slice(1), ...CARD_TABS] },
+    goal: { img: '07-card-goal', label: '목표 · task.md', hots: [...SIDEBAR, ...BOARD.slice(1), ...CARD_TABS] },
+    intake: { img: '08-intake-item', label: '들어온 일 · 오케스트레이터에게 맡기기', hots: [...SIDEBAR, BOARD[0], { r: [1390, 74, 32, 32], go: 'board', tip: '닫기' }] },
+    palette: {
+      img: '09-palette', label: '⌘K 명령 팔레트', modal: [421, 111, 598, 468], hots: [
+        ['orchestrator', '오케스트레이터와 대화'], ['inbox', '확인 요청'], ['board', '보드'],
+        ['quickask', '일 맡기기'], ['newcard', '새 카드'], ['newproject', '새 프로젝트'],
+        ['board', '나를 기다리는 카드'], ['general', '설정 · 일반'], ['connectors', '설정 · 연결'],
+        ['agents', '설정 · 에이전트와 봇'], ['board', '프로젝트 docs-site'], ['board', '프로젝트 webapp'],
+      ].map(([go, tip], i) => ({ r: paletteRow(i), go, tip })),
+    },
+    general: { img: '10-settings-general', label: '설정 · 일반', hots: [...SIDEBAR, ...SETTINGS] },
+    connectors: { img: '11-settings-connectors', label: '설정 · 연결(Slack · MCP)', hots: [...SIDEBAR, ...SETTINGS] },
+    agents: { img: '12-settings-agents', label: '설정 · 에이전트와 봇', hots: [...SIDEBAR, ...SETTINGS] },
+    newcard: { img: '13-new-card', label: '새 카드', modal: [527, 310, 386, 280], hots: [] },
+    newproject: { img: '14-new-project', label: '새 프로젝트', modal: [470, 250, 500, 400], hots: [] },
+  };
+  const CHIPS = [
+    ['orchestrator', '오케스트레이터'], ['inbox', '확인 요청'], ['board', '보드'],
+    ['thread', '카드'], ['changes', '변경사항'], ['palette', '⌘K'], ['agents', '봇'], ['welcome', '첫 실행'],
+  ];
+
+  const screen = document.getElementById('screen');
+  const win = document.getElementById('win');
+  const caption = document.getElementById('caption');
+  const toastEl = document.getElementById('toast');
+  const cursor = document.getElementById('cursor');
+  const chipsEl = document.getElementById('chips');
+  const pct = (v, of) => (v / of * 100) + '%';
+
+  // 이미지는 미리 다 올려 두고 opacity로 바꾼다(깜박임 없이).
+  const imgs = {};
+  for (const [id, s] of Object.entries(SCREENS)) {
+    if (imgs[s.img]) continue;
+    const im = new Image();
+    im.src = A + s.img + '.webp';
+    im.alt = s.label;
+    im.decoding = 'async';
+    im.draggable = false;
+    screen.insertBefore(im, screen.firstChild);
+    imgs[s.img] = im;
+  }
+
+  let cur = null, prev = 'orchestrator', layer = [];
+  function show(id, opts = {}) {
+    const s = SCREENS[id];
+    if (!s) return;
+    if (cur && !SCREENS[cur].modal) prev = cur;
+    cur = id;
+    for (const im of Object.values(imgs)) im.classList.toggle('on', im === imgs[s.img]);
+    layer.forEach(el => el.remove());
+    layer = [];
+    if (s.modal) {
+      const bd = document.createElement('div');
+      bd.className = 'backdrop';
+      bd.title = '닫기 (Esc)';
+      bd.addEventListener('click', () => { userTouched(); show(prev); });
+      screen.appendChild(bd);
+      layer.push(bd);
+    }
+    s.hots.forEach((h, i) => {
+      const b = document.createElement('button');
+      b.className = 'hot' + (h.pulse && !opts.quiet ? ' pulse' : '');
+      b.style.left = pct(h.r[0], W); b.style.top = pct(h.r[1], H);
+      b.style.width = pct(h.r[2], W); b.style.height = pct(h.r[3], H);
+      b.title = h.tip; b.setAttribute('aria-label', h.tip);
+      b.dataset.i = i;
+      b.addEventListener('click', (e) => { e.stopPropagation(); userTouched(); press(h, e); });
+      screen.appendChild(b);
+      layer.push(b);
+    });
+    caption.textContent = s.label;
+    chipsEl.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c.dataset.go === id));
+  }
+
+  function ripple(x, y) {
+    const r = document.createElement('div');
+    r.className = 'ripple';
+    r.style.left = x + 'px'; r.style.top = y + 'px';
+    screen.appendChild(r);
+    setTimeout(() => r.remove(), 650);
+  }
+  let toastTimer;
+  function toast(text, bad) {
+    toastEl.querySelector('span').textContent = text;
+    toastEl.querySelector('i').textContent = bad ? '✕' : '✓';
+    toastEl.classList.toggle('no', !!bad);
+    toastEl.classList.add('on');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('on'), 2200);
+  }
+  function press(h, e) {
+    const box = screen.getBoundingClientRect();
+    const x = e && e.clientX ? e.clientX - box.left : (h.r[0] + h.r[2] / 2) / W * box.width;
+    const y = e && e.clientY ? e.clientY - box.top : (h.r[1] + h.r[3] / 2) / H * box.height;
+    ripple(x, y);
+    if (h.act === 'approve') toast('승인했습니다 · 워커가 이어서 일합니다');
+    else if (h.act === 'deny') toast('거절했습니다 · 이유를 덧붙여 다르게 하라고 말할 수 있습니다', true);
+    else if (h.act === 'send') { toast('오케스트레이터에게 맡겼습니다 · 카드를 만들고 워커를 붙입니다'); setTimeout(() => show('board'), 700); }
+    else if (h.go) show(h.go);
+  }
+
+  // 칩
+  CHIPS.forEach(([go, label]) => {
+    const c = document.createElement('button');
+    c.className = 'chip'; c.textContent = label; c.dataset.go = go;
+    c.addEventListener('click', () => { userTouched(); show(go); });
+    chipsEl.appendChild(c);
+  });
+
+  // ---------- 자동 둘러보기: 가짜 커서가 움직이며 누른다 ----------
+  const TOUR = [
+    ['orchestrator', null, '오케스트레이터에게 말하면 카드가 생기고 워커가 붙습니다'],
+    ['orchestrator', 3, null],                 // 확인 요청
+    ['inbox', 7, null],                         // 승인
+    ['inbox', 4, null],                         // 보드
+    ['board', 7, null],                         // Safari 카드
+    ['thread', 10, null],                       // 변경사항
+    ['changes', 1, null],                       // 찾기 또는 명령
+    ['palette', 0, null],                       // 오케스트레이터와 대화
+  ];
+  let touring = false, tourTimer = null, step = 0;
+  const tourBtn = document.getElementById('tourBtn');
+  function moveCursor(h) {
+    cursor.style.left = pct(h.r[0] + h.r[2] * .55, W);
+    cursor.style.top = pct(h.r[1] + h.r[3] * .6, H);
+  }
+  function tick() {
+    if (!touring) return;
+    const [id, hi] = TOUR[step % TOUR.length];
+    if (cur !== id) show(id, { quiet: true });
+    if (hi == null) { step++; tourTimer = setTimeout(tick, 1600); return; }
+    const h = SCREENS[id].hots[hi];
+    cursor.classList.remove('hide');
+    moveCursor(h);
+    tourTimer = setTimeout(() => {
+      if (!touring) return;
+      press(h);
+      step++;
+      tourTimer = setTimeout(tick, h.act ? 1700 : 1500);
+    }, 1050);
+  }
+  function startTour() {
+    touring = true; step = 0; win.classList.add('tour');
+    tourBtn.textContent = '■ 멈추기';
+    cursor.style.left = '60%'; cursor.style.top = '70%';
+    tick();
+  }
+  function stopTour() {
+    touring = false; clearTimeout(tourTimer); cursor.classList.add('hide');
+    tourBtn.textContent = '▶ 둘러보기';
+  }
+  function userTouched() { if (touring) { stopTour(); caption.textContent = '직접 눌러 보세요. 사이드바 · 카드 · 탭 · 버튼이 동작합니다'; } }
+  tourBtn.addEventListener('click', () => touring ? stopTour() : startTour());
+  document.getElementById('hintsBox').addEventListener('change', (e) => win.classList.toggle('hints', e.target.checked));
+
+  // 키보드: 앱과 같은 단축키
+  document.addEventListener('keydown', (e) => {
+    const r = win.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > innerHeight) return;
+    if (e.target.closest && e.target.closest('input[type=text], input:not([type]), textarea, [contenteditable]')) return;
+    const meta = e.metaKey || e.ctrlKey;
+    let go = null;
+    if (meta && e.key.toLowerCase() === 'k') go = 'palette';
+    else if (meta && e.key.toLowerCase() === 'j') go = 'quickask';
+    else if (meta && e.key.toLowerCase() === 'n') go = 'newcard';
+    else if (meta && e.key === ',') go = 'general';
+    else if (meta && ['1', '2', '3'].includes(e.key)) go = ['orchestrator', 'inbox', 'board'][+e.key - 1];
+    else if (e.key === 'Escape' && SCREENS[cur].modal) go = prev;
+    else if (e.key === 'Escape' && ['thread', 'changes', 'goal', 'intake'].includes(cur)) go = 'board';
+    else if (!meta && cur === 'inbox' && (e.key === 'a' || e.key === 'd')) {
+      userTouched(); press(SCREENS.inbox.hots[e.key === 'a' ? 7 : 8]); e.preventDefault(); return;
+    } else if (!meta && cur === 'quickask' && e.key === 'Enter') {
+      userTouched(); press(SCREENS.quickask.hots[0]); e.preventDefault(); return;
+    }
+    if (go) { e.preventDefault(); userTouched(); show(go); }
+  });
+
+  show('orchestrator', { quiet: true });
+
+  // 창이 화면에 들어오면 평평해지고 둘러보기를 시작한다.
+  const io = new IntersectionObserver((ents) => {
+    for (const en of ents) {
+      if (en.target === win && en.isIntersecting) {
+        win.classList.add('flat');
+        if (!win.dataset.started) { win.dataset.started = 1; setTimeout(startTour, 900); }
+      }
+    }
+  }, { threshold: .35 });
+  io.observe(win);
+
+  // ---------- 확대 조각 카드 ----------
+  document.querySelectorAll('.shot').forEach(el => {
+    const name = el.dataset.zoom, from = el.dataset.from;
+    const [x, y, w, h] = el.dataset.rect.split(',').map(Number);
+    el.innerHTML = `<div class="inner"><span class="tag">실제 화면 · 확대</span>
+      <img loading="lazy" src="assets/zoom/${name}.webp" alt="${name}"></div>
+      <div class="map" style="background-image:url(${A + from}.webp)" title="화면 속 위치">
+        <i style="left:${x / W * 100}%;top:${y / H * 100}%;width:${w / W * 100}%;height:${h / H * 100}%"></i></div>`;
+    el.addEventListener('pointermove', (e) => {
+      const b = el.getBoundingClientRect();
+      const px = (e.clientX - b.left) / b.width, py = (e.clientY - b.top) / b.height;
+      el.style.transform = `perspective(1100px) rotateY(${(px - .5) * 6}deg) rotateX(${(.5 - py) * 6}deg)`;
+      el.querySelector('.inner').style.setProperty('--gx', px * 100 + '%');
+      el.querySelector('.inner').style.setProperty('--gy', py * 100 + '%');
+    });
+    el.addEventListener('pointerleave', () => { el.style.transform = ''; });
+  });
+
+  // ---------- 나타나기 · 흐름 · 숫자 ----------
+  const rio = new IntersectionObserver((ents) => {
+    for (const en of ents) if (en.isIntersecting) { en.target.classList.add('in'); rio.unobserve(en.target); }
+  }, { threshold: .15 });
+  document.querySelectorAll('.rv').forEach(el => rio.observe(el));
+
+  const steps = [...document.querySelectorAll('#flowSteps .step')];
+  const bar = document.getElementById('flowBar');
+  let flowRun = false;
+  new IntersectionObserver((ents) => {
+    if (!ents[0].isIntersecting || flowRun) return;
+    flowRun = true;
+    let i = 0;
+    const lit = () => {
+      steps.forEach((s, j) => s.classList.toggle('lit', j === i % steps.length));
+      bar.style.width = ((i % steps.length) + 1) / steps.length * 100 + '%';
+      i++;
+      setTimeout(lit, 1400);
+    };
+    lit();
+  }, { threshold: .4 }).observe(document.getElementById('flowSteps'));
+
+  new IntersectionObserver((ents, obs) => {
+    if (!ents[0].isIntersecting) return;
+    obs.disconnect();
+    document.querySelectorAll('.stat .v').forEach(v => {
+      const to = +v.dataset.to, unit = v.querySelector('small').outerHTML;
+      if (v.dataset.text) { v.innerHTML = v.dataset.text + unit; return; }
+      const t0 = performance.now(), dur = 1200;
+      const f = (t) => {
+        const k = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+        v.innerHTML = Math.round(to * e).toLocaleString('ko-KR') + unit;
+        if (k < 1) requestAnimationFrame(f);
+      };
+      requestAnimationFrame(f);
+    });
+  }, { threshold: .4 }).observe(document.getElementById('stats'));
+
+  // ---------- 복사 · 탭 · 머리 · 배경 ----------
+  document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(b.dataset.copy); } catch (_) {}
+    const span = b.querySelector('span') || b;
+    const old = span.textContent;
+    b.classList.add('done'); span.textContent = '복사됨';
+    setTimeout(() => { b.classList.remove('done'); span.textContent = old; }, 1400);
+  }));
+  document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === t));
+    document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === t.dataset.pane));
+  }));
+  const nav = document.getElementById('nav');
+  addEventListener('scroll', () => nav.classList.toggle('scrolled', scrollY > 8), { passive: true });
+  const glow = document.querySelector('.glow');
+  addEventListener('pointermove', (e) => {
+    glow.style.setProperty('--mx', e.clientX / innerWidth * 100 + '%');
+    glow.style.setProperty('--my', e.clientY / innerHeight * 100 + '%');
+  }, { passive: true });
+})();
+</script>
+</body>
+</html>
