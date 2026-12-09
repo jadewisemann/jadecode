@@ -184,6 +184,17 @@ setup = [["sh", "-c", "echo hi > setup.txt; echo to-log"], "echo a && echo b"]
 
 #[tokio::test(flavor = "multi_thread")]
 async fn setup_runs_without_api_keys_in_the_tool_env() {
+    // 서버(같은 프로세스)의 환경에 인증 변수를 넣어 둔다. 셋업 명령에 새면 env.txt에 보인다.
+    let planted = [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+    ];
+    for k in planted {
+        assert!(jc_driver::sys::AUTH_ENV.contains(&k), "{k}");
+        std::env::set_var(k, "planted-secret");
+    }
+    std::env::set_var("CLAUDECODE", "1");
     let mut h = setup(
         r#"[worktree]
 setup = [["sh", "-c", "env > env.txt"]]
@@ -206,6 +217,7 @@ setup = [["sh", "-c", "env > env.txt"]]
         );
     }
     assert!(!env.contains("CLAUDECODE"), "{env}");
+    assert!(!env.contains("planted-secret"), "{env}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
