@@ -332,15 +332,16 @@ jadecode instance start fast --project api --card <카드> --agent omp
 - **구독**: 구독자별 버퍼가 없다. `from_seq` 뒤를 색인에서 읽어 보낸다. 주제는 마디 단위 앞부분 일치(`project/p1` ≠ `project/p10`).
 - **인스턴스**: 하나당 `claude` 프로세스 하나, 세션 id는 서버가 만든 UUID. 죽으면 같은 폴더에서 `--resume`. 시작 `init`에 MCP가 `connected`가 아니면 즉시 재시작.
 - **권한**: 정책은 `--settings`로 넣고, 규칙 밖은 `mcp__jadecode__permission` RPC로 온다. 사람 답 상한 25분(< CLI 1800초). 막힘은 `permission.*` 일지가 정본.
-- **깨우기**: 오케스트레이터에게 0.3초 모아 다이제스트 사용자 턴으로 넣는다. 도구 없는 턴의 자동 보고는 깨우지 않는다.
+- **깨우기**: 쓰기 스레드가 커밋한 뒤 올리는 head 알림을 받아 15ms 모은 다음, 오케스트레이터에게 다이제스트 사용자 턴으로 넣는다. 2초 주기 확인은 알림을 놓쳤을 때를 위한 안전망이다. 도구 없는 턴의 자동 보고는 깨우지 않는다.
 
 ## 성능
 
 `docs/performance.md`에 측정값과 병목을 적었다. 요약(카드 1,000·이벤트 10만, 이 컨테이너):
 
-- 색인 재생성 1.0초, 전수 검사 0.5초, 재시작 RSS 89MB
-- 덧붙이기 233/s(기본 fsync) → **507/s**(`--fsync batch-group`)
-- 클라이언트 스냅숏 복제 869us → **0.025us**(`SnapshotHandle`)
+- 색인 재생성 0.67~0.71초, 전수 검사 0.54~0.90초, 재시작 복구 38~69ms, RSS 96MB
+- 단건 덧붙이기 4,675~5,602건/s(기본 fsync), **10,274건/s**(`--fsync batch-group`)
+- 클라이언트 스냅숏 복제 350~410us → **0.025us**(`SnapshotHandle`)
+- 사람 말 → 오케스트레이터 응답(e2e, 가짜 에이전트) 중앙값 296ms → **99ms**(이벤트 방식 깨우기)
 
 ```sh
 cargo build --release -p jc-bench

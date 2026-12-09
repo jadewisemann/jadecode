@@ -576,12 +576,12 @@ footer .wrap { display: flex; justify-content: space-between; gap: 20px; flex-wr
       <h2 class="rv d1">파일이 정본이고, 색인은 빠른 투영입니다</h2>
       <p class="sub rv d2">모든 이벤트는 카드별 JSONL 일지에 fsync된 뒤에야 승인됩니다. SQLite 색인은 지워도 일지에서 다시 만듭니다.</p>
       <div class="stats" id="stats">
-        <div class="stat rv"><div class="v" data-to="733">0<small>ms</small></div><div class="k">이벤트 10만 건 색인 재생성</div></div>
-        <div class="stat rv d1"><div class="v" data-to="4433">0<small>/s</small></div><div class="k">단건 덧붙이기(fsync 포함)</div></div>
-        <div class="stat rv d2"><div class="v" data-to="101">0<small>ms</small></div><div class="k">카드 1,000장 재시작 복구</div></div>
+        <div class="stat rv"><div class="v" data-to="689">0<small>ms</small></div><div class="k">이벤트 10만 건 색인 재생성</div></div>
+        <div class="stat rv d1"><div class="v" data-to="4675">0<small>/s</small></div><div class="k">단건 덧붙이기(fsync 포함)</div></div>
+        <div class="stat rv d2"><div class="v" data-to="69">0<small>ms</small></div><div class="k">카드 1,000장 재시작 복구</div></div>
         <div class="stat rv d3"><div class="v" data-to="0" data-text="0.03">0<small>µs</small></div><div class="k">화면이 프레임마다 쓰는 스냅숏 비용</div></div>
       </div>
-      <p class="note rv">jc-bench로 잰 값: 카드 1,000장 · 프로젝트 12개 · 이벤트 10만 건, 4코어 리눅스 컨테이너. 측정 방법은 docs/performance.md에 있습니다.</p>
+      <p class="note rv">jc-bench로 잰 값: 카드 1,000장 · 프로젝트 12개 · 이벤트 10만 건, 4코어 리눅스 컨테이너, 세 번 잰 값 중 가장 느린 값. 측정 방법은 docs/performance.md에 있습니다.</p>
     </div>
   </section>
 
