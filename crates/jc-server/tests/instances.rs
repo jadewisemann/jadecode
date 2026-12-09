@@ -666,3 +666,80 @@ async fn permission_is_resolved_and_stop_cancels_pending() {
     assert_eq!(card_status(&mut ws, &path).await, "waiting_human");
     t.abort();
 }
+
+fn pid_alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_missing_restart_kills_old_process_and_rebriefs() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "mm", "failed")).await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w2"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    // 이어 붙인 프로세스가 지시(브리프)를 받는다.
+    wait_for_file(&dir.join("mm.log.resume"), "[jadecode]", 15).await;
+    let first = std::fs::read_to_string(dir.join("mm.log.pids")).unwrap();
+    let first = first.lines().next().unwrap().trim().to_string();
+    let second = std::fs::read_to_string(dir.join("mm.log.resume.pids")).unwrap();
+    let second = second.lines().next().unwrap().trim().to_string();
+    // 옛 프로세스는 끝났고 새 프로세스만 산다(한 폴더에 둘이 일하지 않는다).
+    assert!(!pid_alive(&first), "old pid {first} still alive");
+    assert!(pid_alive(&second), "new pid {second} not alive");
+    let l = call(&mut ws, 2, "instances.list", json!({})).await;
+    assert_eq!(
+        l["result"]["instances"][0]["pid"].to_string(),
+        second,
+        "{l}"
+    );
+    let r = call(&mut ws, 3, "instance.stop", json!({"instance":"w2"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(!pid_alive(&second));
+    t.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_that_gives_up_is_removed_and_id_reusable() {
+    // 한 번 뜨면 스스로를 지우고 끝나는 실행 파일: 재시작이 실패해 인스턴스 루프가 끝난다.
+    let (dir, socket, t, card) = setup_with(|d| {
+        let p = d.join("gone.sh");
+        std::fs::write(&p, "#!/bin/sh\nrm -f \"$0\"\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.display().to_string()
+    })
+    .await;
+    let mut ws = connect(&socket).await;
+    let start = json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w3"});
+    let r = call(&mut ws, 1, "instance.start", start.clone()).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let t0 = std::time::Instant::now();
+    loop {
+        let l = call(&mut ws, 2, "instances.list", json!({})).await;
+        if l["result"]["instances"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(15), "never removed: {l}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // 같은 id로 다시 띄울 수 있다.
+    std::fs::write(dir.join("gone.sh"), "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.join("gone.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = call(&mut ws, 3, "instance.start", start).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let r = call(&mut ws, 4, "instance.stop", json!({"instance":"w3"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    t.abort();
+}

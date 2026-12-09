@@ -151,6 +151,11 @@ pub enum ManagerMsg {
     Stats {
         reply: oneshot::Sender<Value>,
     },
+    /// 인스턴스 루프가 스스로 끝났다(재시작 한도·실패). 목록에서 뺀다.
+    Exited {
+        instance: String,
+        info: Arc<Mutex<InstanceInfo>>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,6 +195,7 @@ impl InstanceManager {
             mcp_bin,
             socket,
             wake_cursor: HashMap::new(),
+            self_tx: tx.downgrade(),
             started: jc_core::event::now_ms(),
         };
         tokio::spawn(mgr.run(rx, wake_interval));
@@ -379,6 +385,8 @@ struct Manager {
     socket: PathBuf,
     /// 오케스트레이터별 마지막으로 다이제스트한 seq
     wake_cursor: HashMap<String, u64>,
+    /// 인스턴스 태스크가 끝났음을 알릴 때 쓴다(약한 참조: 채널 수명을 늘리지 않는다).
+    self_tx: mpsc::WeakSender<ManagerMsg>,
     started: u64,
 }
 
@@ -518,6 +526,18 @@ impl Manager {
                     let _ = reply.send(r);
                 });
             }
+            ManagerMsg::Exited { instance, info } => {
+                // 같은 id로 새로 띄운 인스턴스는 건드리지 않는다.
+                if self
+                    .live
+                    .get(&instance)
+                    .is_some_and(|l| Arc::ptr_eq(&l.info, &info))
+                {
+                    self.live.remove(&instance);
+                    self.wake_cursor.remove(&instance);
+                    self.pending_perms.cancel_instance(&instance);
+                }
+            }
             ManagerMsg::Stats { reply } => {
                 let (tx, rx) = oneshot::channel();
                 let _ = self
@@ -653,15 +673,23 @@ impl Manager {
         let root = self.root.clone();
         let store_cmd = self.store_cmd.clone();
         let spec2 = spec.clone();
-        tokio::spawn(run_instance(
-            spec2,
-            driver,
-            rx,
-            info,
-            store_cmd,
-            root,
-            started_seq,
-        ));
+        let mgr = self.self_tx.clone();
+        let id = spec.id.clone();
+        tokio::spawn(async move {
+            run_instance(
+                spec2,
+                driver,
+                rx,
+                info.clone(),
+                store_cmd,
+                root,
+                started_seq,
+            )
+            .await;
+            if let Some(tx) = mgr.upgrade() {
+                let _ = tx.send(ManagerMsg::Exited { instance: id, info }).await;
+            }
+        });
         Ok(self
             .live
             .get(&spec.id)
@@ -1005,6 +1033,44 @@ fn set_info(info: &Mutex<InstanceInfo>, f: impl FnOnce(&mut InstanceInfo)) {
     f(&mut info.lock().unwrap());
 }
 
+/// 재시작 한도(건강한 턴이 끝나면 다시 센다).
+const MAX_RESTARTS: u32 = 5;
+
+/// 재시작 전 쉬는 시간: 0.5초부터 두 배씩, 30초 상한.
+fn restart_delay(attempt: u32) -> Duration {
+    Duration::from_millis((500u64 << attempt.saturating_sub(1).min(6)).min(30_000))
+}
+
+/// 프로세스 그룹에 남은 자손(빌드·개발 서버 등)까지 끝낸다. 리더가 이미 죽었어도 그룹은 남을 수 있다.
+fn kill_group(pid: u32) {
+    if pid > 1 {
+        // SAFETY: 음수 pid는 프로세스 그룹에 신호를 보낸다. 실패(ESRCH)는 무시한다.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+/// 옛 프로세스를 그룹째 끝내고, 잠깐 쉬었다가 같은 세션(`--resume`)으로 다시 띄운다.
+/// 두 프로세스가 같은 폴더를 동시에 만지지 않게 옛 것을 먼저 끝낸다.
+async fn respawn(spec: &InstanceSpec, old: AgentDriver, attempt: u32) -> Result<AgentDriver> {
+    let pid = old.pid();
+    let _ = old.terminate().await;
+    kill_group(pid);
+    tokio::time::sleep(restart_delay(attempt)).await;
+    let mut cfg = spec.driver_config.clone();
+    cfg.resume = true;
+    AgentDriver::spawn(cfg, spec.hooks.clone()).await
+}
+
+/// 이어 붙인 뒤 넣는 지시.
+fn continue_prompt(spec: &InstanceSpec) -> String {
+    format!(
+        "[jadecode] 이전 프로세스가 끝나 같은 세션으로 다시 이어 붙였다. 카드 `{}` 작업을 이어서 하라. 진행 상황을 `report`로 남겨라.",
+        spec.card.clone().unwrap_or_default()
+    )
+}
+
 /// 인스턴스 하나의 실행 루프. 프로세스가 죽으면 같은 폴더에서 `--resume`으로 이어 붙인다.
 async fn run_instance(
     spec: InstanceSpec,
@@ -1066,6 +1132,9 @@ async fn run_instance(
                     )],
                 )
                 .await;
+                let pid = driver.pid();
+                let _ = driver.terminate().await;
+                kill_group(pid);
                 return;
             }
         }
@@ -1088,11 +1157,20 @@ async fn run_instance(
                     }
                     Some(InstMsg::Stop { reply }) => {
                         stopping = true;
+                        let pid = driver.pid();
                         let r = driver.terminate().await;
+                        kill_group(pid);
                         let _ = reply.send(r);
                         break;
                     }
-                    None => { stopping = true; break; }
+                    None => {
+                        // 관리자가 사라졌다: 프로세스를 남기지 않는다.
+                        stopping = true;
+                        let pid = driver.pid();
+                        let _ = driver.terminate().await;
+                        kill_group(pid);
+                        break;
+                    }
                 }
             }
             ev = driver.next_event() => {
@@ -1105,10 +1183,13 @@ async fn run_instance(
                             json!({"instance":spec.id,"turns":turns,"restarts":restarts,"reason":"process_end"}))]).await;
                         // claude가 한가할 때 stdin이 닫히면 정상 종료다. 아니면 다시 띄운다.
                         restarts += 1;
-                        if restarts > 5 { break; }
-                        let mut cfg_driver = spec.driver_config.clone();
-                        cfg_driver.resume = true;
-                        match AgentDriver::spawn(cfg_driver, spec.hooks.clone()).await {
+                        if restarts > MAX_RESTARTS {
+                            let pid = driver.pid();
+                            let _ = driver.terminate().await;
+                            kill_group(pid);
+                            break;
+                        }
+                        match respawn(&spec, driver, restarts).await {
                             Ok(d) => {
                                 driver = d;
                                 set_info(&info, |i| {
@@ -1118,11 +1199,7 @@ async fn run_instance(
                                 emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
                                     json!({"instance":spec.id,"resume":true,"attempt":restarts,"pid":driver.pid()}))]).await;
                                 // 재시작 전에 밀린 지시가 있으면 한 번 넣는다.
-                                let pending = format!(
-                                    "[jadecode] 이전 프로세스가 끝나 같은 세션으로 다시 이어 붙였다. 카드 `{}` 작업을 이어서 하라. 진행 상황을 `report`로 남겨라.",
-                                    spec.card.clone().unwrap_or_default()
-                                );
-                                if driver.prompt(&pending).await.is_ok() {
+                                if driver.prompt(&continue_prompt(&spec)).await.is_ok() {
                                     set_info(&info, |i| i.state = "busy".into());
                                 }
                             }
@@ -1158,17 +1235,36 @@ async fn run_instance(
                                 if !connected {
                                     emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.mcp_missing",
                                         json!({"instance":spec.id,"servers":mcp_servers}))]).await;
-                                    stopping = false;
-                                    let mut cfg_driver = spec.driver_config.clone();
-                                    cfg_driver.resume = true;
                                     restarts += 1;
-                                    if restarts <= 5 {
-                                        if let Ok(d) = AgentDriver::spawn(cfg_driver, spec.hooks.clone()).await {
+                                    if restarts > MAX_RESTARTS {
+                                        let pid = driver.pid();
+                                        let _ = driver.terminate().await;
+                                        kill_group(pid);
+                                        break;
+                                    }
+                                    // 옛 프로세스는 브리프를 이미 받아 일하고 있다. 먼저 끝내고 이어 붙인 뒤 다시 지시한다.
+                                    match respawn(&spec, driver, restarts).await {
+                                        Ok(d) => {
                                             driver = d;
                                             let pid = driver.pid();
-                                            set_info(&info, |i| i.pid = pid);
-                                        } else { break; }
-                                    } else { break; }
+                                            set_info(&info, |i| {
+                                                i.state = "starting".into();
+                                                i.pid = pid;
+                                            });
+                                            emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
+                                                json!({"instance":spec.id,"resume":true,"attempt":restarts,"pid":pid,"reason":"mcp_missing"}))]).await;
+                                            let text = if turns == 0 { build_brief(&spec) } else { continue_prompt(&spec) };
+                                            if !text.is_empty() && driver.prompt(&text).await.is_ok() {
+                                                set_info(&info, |i| i.state = "busy".into());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
+                                                json!({"instance":spec.id,"error":e.to_string()}))]).await;
+                                            break;
+                                        }
+                                    }
+                                    continue;
                                 }
                             }
                             DriverEvent::Assistant { blocks, .. } => {
@@ -1194,6 +1290,10 @@ async fn run_instance(
                             }
                             DriverEvent::Result { is_error, text, usage, num_turns, .. } => {
                                 turns += 1;
+                                // 건강한 턴이 끝나면 재시작 횟수를 다시 센다(며칠에 걸친 드문 죽음으로 멈추지 않게).
+                                if !*is_error {
+                                    restarts = 0;
+                                }
                                 set_info(&info, |i| {
                                     i.state = "idle".into();
                                     i.turns = turns;
