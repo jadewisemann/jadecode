@@ -593,15 +593,8 @@ impl Connection {
 
 /// 위로 올라가며 `jadecode.toml`이 있는 폴더를 찾는다.
 pub fn find_workspace(start: &Path) -> Result<PathBuf> {
-    let mut d = start.to_path_buf();
-    loop {
-        if d.join("jadecode.toml").exists() {
-            return Ok(d);
-        }
-        if !d.pop() {
-            anyhow::bail!("jadecode 워크스페이스를 찾을 수 없다(위로 올라가도 jadecode.toml 없음)");
-        }
-    }
+    jc_core::workspace::find_root(start)
+        .context("jadecode 워크스페이스를 찾을 수 없다(위로 올라가도 jadecode.toml 없음)")
 }
 
 pub struct Board {

@@ -15,7 +15,7 @@
 //!
 //! `JADECODE_NO_EMBED=1`이면 4번을 하지 않고 연결 오류를 낸다(외부 서버만 쓰고 싶을 때).
 
-use crate::board::{find_workspace, Connection, Endpoint};
+use crate::board::{Connection, Endpoint};
 use anyhow::{anyhow, Context, Result};
 use jc_rpc::probe_alive;
 use std::path::{Path, PathBuf};
@@ -122,7 +122,7 @@ pub fn resolve_workspace(arg: Option<&Path>) -> Result<PathBuf> {
     }
     // Finder에서 연 앱은 현재 폴더가 `/`라 여기서는 보통 못 찾는다.
     if let Ok(cwd) = std::env::current_dir() {
-        if let Ok(w) = find_workspace(&cwd) {
+        if let Some(w) = jc_core::workspace::find_root(&cwd) {
             return Ok(w);
         }
     }
