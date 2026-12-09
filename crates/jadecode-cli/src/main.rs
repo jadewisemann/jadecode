@@ -200,6 +200,7 @@ fn main() -> Result<()> {
                 Some("status") => {
                     let needle = args.get(2).context("card status <card> <status>")?;
                     let status = args.get(3).context("card status <card> <status>")?;
+                    check_status(status)?;
                     let c = ws.find_card(needle)?;
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
@@ -833,8 +834,26 @@ fn main() -> Result<()> {
     }
 }
 
+/// 서버 `card.set_status`가 받는 값과 같아야 한다(오프라인 쓰기도 같은 규칙).
+const VALID_STATUSES: &[&str] = &[
+    "idle",
+    "working",
+    "blocked",
+    "waiting_human",
+    "done",
+    "failed",
+];
+
+fn check_status(status: &str) -> Result<()> {
+    if !VALID_STATUSES.contains(&status) {
+        bail!("status must be one of {VALID_STATUSES:?}");
+    }
+    Ok(())
+}
+
+/// 서버 `card.add` 기본 경로와 같아야 한다(보드 칸이 갈라지지 않게).
 fn default_path() -> Vec<String> {
-    ["구체화", "구현", "검증", "PR", "보고"]
+    ["refine", "implement", "verify", "pr", "report"]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -988,4 +1007,26 @@ fn all_values(args: &[String], name: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_whitelist_matches_server() {
+        for s in VALID_STATUSES {
+            check_status(s).unwrap();
+        }
+        assert!(check_status("bogus_zzz").is_err());
+        assert!(check_status("").is_err());
+    }
+
+    #[test]
+    fn default_path_matches_server() {
+        assert_eq!(
+            default_path(),
+            vec!["refine", "implement", "verify", "pr", "report"]
+        );
+    }
 }
