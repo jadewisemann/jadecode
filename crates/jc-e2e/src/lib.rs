@@ -152,8 +152,12 @@ impl World {
             now_tag()
         ));
         std::fs::create_dir_all(&root)?;
+        // 사용자 설정 폴더(워크스페이스 목록)는 시험 폴더 안의 것을 쓴다.
+        let home = root.join(".jadecode/e2e-home");
         let out = Command::new(&bins.jadecode)
             .args(["init", &root.display().to_string(), "--name", "e2e"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
             .output()?;
         if !out.status.success() {
             bail!("init: {}", String::from_utf8_lossy(&out.stderr));

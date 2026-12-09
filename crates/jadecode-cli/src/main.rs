@@ -37,6 +37,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod remote;
 mod service;
 use service::already_running;
 
@@ -61,6 +62,13 @@ fn usage() -> &'static str {
   service uninstall --id <id>            이름으로 내리기(service list에서 본 이름)
   service list                           설치된 jadecode 서비스(워크스페이스가 없는 것도)
   service logs [--root <ws>] [-n 50]     서비스 로그 끝(.jadecode/logs/server.log)
+  remote enable [--addr <host:port>] [--url <https://…>] [--root <dir>]… [--no-service]
+                                         원격 접속 켜기(이 컴퓨터에 하나, 기본 127.0.0.1:7391, 서비스로)
+  remote disable | status                원격 접속 끄기 / 상태
+  remote pair                            휴대폰 연결 코드와 QR(10분, 한 번만)
+  remote devices | revoke <기기>          연결한 기기 / 지우기
+  remote roots [add|remove <dir>]        원격으로 워크스페이스를 만들 수 있는 폴더
+  remote serve                           게이트웨이를 이 터미널에서 띄우기
   tail [--topics a,b] [--limit n]        최근 이벤트
   check                                  일지·색인 전수 검사
   rpc <method> [json]                    서버에 JSON-RPC 한 번
@@ -104,6 +112,8 @@ fn main() -> Result<()> {
                     .to_string()
             });
             let (ws, created) = Workspace::init(dir, &name)?;
+            // 이 컴퓨터의 워크스페이스 목록에 넣는다(원격 접속이 보여 준다).
+            jc_server::gateway::store::register_quiet(&ws.root);
             println!(
                 "{} {}",
                 if created {
@@ -470,6 +480,7 @@ fn main() -> Result<()> {
             r
         }
         Some("service") => service::run(&args),
+        Some("remote") => remote::run(&args),
         Some("tail") => {
             let ws = open_ws()?;
             let topics: Vec<String> = flag(&args, "--topics")
