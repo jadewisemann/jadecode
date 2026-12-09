@@ -357,7 +357,7 @@ fn client_cost(root: &Path, iterations: usize) -> Result<Value> {
     let apply_us = t.elapsed().as_micros() as f64 / iterations as f64;
     let _ = sink;
     let _ = Connection {
-        socket: PathBuf::from(""),
+        endpoint: jc_client::board::Endpoint::Unix(PathBuf::from("")),
     };
     Ok(json!({
         "bench": "client",

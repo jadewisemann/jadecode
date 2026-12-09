@@ -29,11 +29,7 @@ fn main() -> anyhow::Result<()> {
     if dump {
         // 창을 못 여는 환경(CI·헤드리스)에서 데이터 계층만 확인한다.
         let backend = jc_client::ensure_backend(ws.as_deref())?;
-        eprintln!(
-            "backend: {} ({})",
-            backend.label(),
-            backend.conn.socket.display()
-        );
+        eprintln!("backend: {} ({})", backend.label(), backend.conn.endpoint);
         let conn = backend.conn;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

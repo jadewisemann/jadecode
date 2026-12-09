@@ -22,7 +22,7 @@ pub mod theme;
 
 use crate::board::{
     AgentInfo, Board, BoardSnapshot, BotInfo, Card as CardData, CardDetail, ConnectorInfo,
-    EventRow, IntakeItem,
+    EventRow, IntakeItem, PresetInfo,
 };
 use crate::format;
 use crate::view_model::{self as vm, Attention, DiffKind, InboxItem, MdBlock};
@@ -137,7 +137,11 @@ enum Modal {
 /// 백그라운드에서 실행할 쓰기·읽기 동작.
 #[derive(Debug, Clone)]
 enum Action {
-    Advance(String),
+    /// `from`은 누를 때 화면에 보인 단계(`expect_stage`로 보낸다).
+    Advance {
+        card: String,
+        from: String,
+    },
     SetStatus {
         card: String,
         status: String,
@@ -219,9 +223,10 @@ enum Action {
     RemoveConnector(String),
     SyncConnectors(Option<String>),
     TestConnector(String),
-    /// 칸반에서 끌어 놓아 단계를 옮긴다.
+    /// 칸반에서 끌어 놓아 단계를 옮긴다. `from`은 끌기 시작할 때 본 단계.
     MoveStage {
         card: String,
+        from: String,
         stage: String,
     },
     /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
@@ -229,6 +234,9 @@ enum Action {
     /// 함께 설치된 `jadecode update`로 갈아 끼운다.
     RunUpdate,
 }
+
+/// 설정 화면이 바로 입력 칸을 그리는 커넥터 프리셋.
+const SLACK_PRESET: &str = "slack";
 
 /// 백그라운드 동작의 결과.
 enum Outcome {
@@ -249,7 +257,8 @@ enum Outcome {
     CardAdded(String),
     Agents(Vec<AgentInfo>, Vec<BotInfo>),
     Intake(Vec<IntakeItem>),
-    Connectors(Vec<ConnectorInfo>),
+    /// 커넥터 목록과 프리셋(프리셋을 못 읽었으면 빈 목록).
+    Connectors(Vec<ConnectorInfo>, Vec<PresetInfo>),
     /// 새 판(태그). 없으면 None.
     Update {
         latest: Option<String>,
@@ -354,6 +363,8 @@ pub struct Workspace {
     bots: Vec<BotInfo>,
     intake: Vec<IntakeItem>,
     connectors: Vec<ConnectorInfo>,
+    /// 커넥터 프리셋(입력 칸 이름). 커넥터 목록과 함께 읽는다.
+    presets: Vec<PresetInfo>,
     last_intake_seq: u64,
     conn_project: Option<String>,
     /// 새 판이 있으면 그 태그.
@@ -449,7 +460,7 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             .workspace
             .as_ref()
             .map(|w| tilde(&w.display().to_string()))
-            .unwrap_or_else(|| backend.conn.socket.display().to_string())
+            .unwrap_or_else(|| backend.conn.endpoint.to_string())
     );
     let conn = backend.conn.clone();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -461,7 +472,7 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
 
     let (tx, rx) = mpsc::channel::<Action>();
     let (res_tx, res_rx) = mpsc::channel::<Outcome>();
-    spawn_action_thread(conn.socket.clone(), rx, res_tx);
+    spawn_action_thread(conn.clone(), rx, res_tx);
 
     let live = Arc::new(Live {
         snap: Mutex::new(Arc::new(board.snapshot().clone())),
@@ -693,7 +704,7 @@ fn tilde(p: &str) -> String {
 }
 
 fn spawn_action_thread(
-    socket: std::path::PathBuf,
+    conn: crate::board::Connection,
     rx: mpsc::Receiver<Action>,
     out: mpsc::Sender<Outcome>,
 ) {
@@ -720,11 +731,8 @@ fn spawn_action_thread(
                 }
                 // 연결이 끊겼으면 다시 연다.
                 if board.as_ref().map(|b| !b.is_connected()).unwrap_or(true) {
-                    let c = crate::board::Connection {
-                        socket: socket.clone(),
-                    };
                     // RPC만 쓴다: 구독하면 알림이 계속 밀려와 서버 일만 늘린다.
-                    board = match rt.block_on(c.open_rpc()) {
+                    board = match rt.block_on(conn.open_rpc()) {
                         Ok(b) => Some(b),
                         Err(e) => {
                             let _ = out
@@ -748,8 +756,9 @@ fn spawn_action_thread(
                     .next()
                     .unwrap_or("")
                     .to_string();
+                let lost = std::cell::Cell::new(false);
                 let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_action(&rt, b, ws_root.as_deref(), a)
+                    run_action(&rt, b, ws_root.as_deref(), a, &lost)
                 })) {
                     Ok(r) => r,
                     Err(_) => {
@@ -760,11 +769,10 @@ fn spawn_action_thread(
                         )
                     }
                 };
-                // RPC가 실패했으면 다음 동작 전에 다시 붙도록 연결을 버린다.
-                if let Outcome::Error(e) = &r {
-                    if e.contains("연결") || e.contains("closed") {
-                        board = None;
-                    }
+                // 연결이 끊겨 실패했으면 다음 동작 전에 다시 붙도록 버린다.
+                // 서버 거절은 연결 문제가 아니다(오류 글에 무엇이 들었든).
+                if lost.get() {
+                    board = None;
                 }
                 let _ = out.send(r);
             }
@@ -777,10 +785,16 @@ fn run_action(
     b: &mut Board,
     ws: Option<&std::path::Path>,
     a: Action,
+    lost: &std::cell::Cell<bool>,
 ) -> Outcome {
-    let fail = |what: &str, e: anyhow::Error| Outcome::Error(format!("{what}: {e:#}"));
+    let fail = |what: &str, e: anyhow::Error| {
+        if crate::board::connection_lost(&e) {
+            lost.set(true);
+        }
+        Outcome::Error(format!("{what}: {e:#}"))
+    };
     match a {
-        Action::Advance(card) => match rt.block_on(b.advance(&card)) {
+        Action::Advance { card, from } => match rt.block_on(b.advance(&card, &from)) {
             Ok(stage) => Outcome::Info(format!("다음 단계로: {}", format::stage_label(&stage))),
             Err(e) => fail("단계 이동 실패", e),
         },
@@ -922,7 +936,7 @@ fn run_action(
             }
         }
         Action::LoadConnectors => match rt.block_on(b.connectors()) {
-            Ok(v) => Outcome::Connectors(v),
+            Ok(v) => Outcome::Connectors(v, rt.block_on(b.connector_presets()).unwrap_or_default()),
             Err(e) => fail("커넥터 읽기 실패", e),
         },
         Action::SaveConnector {
@@ -955,12 +969,14 @@ fn run_action(
             Ok(tools) => Outcome::Info(format!("{name} 정상 · 도구 {}개", tools.len())),
             Err(e) => fail("연결 시험 실패", e),
         },
-        Action::MoveStage { card, stage } => match rt.block_on(b.move_to_stage(&card, &stage)) {
-            Ok(stage) => {
-                Outcome::Info(format!("{} 단계로 옮겼습니다", format::stage_label(&stage)))
+        Action::MoveStage { card, from, stage } => {
+            match rt.block_on(b.move_to_stage(&card, &from, &stage)) {
+                Ok(stage) => {
+                    Outcome::Info(format!("{} 단계로 옮겼습니다", format::stage_label(&stage)))
+                }
+                Err(e) => fail("단계를 옮기지 못했습니다", e),
             }
-            Err(e) => fail("단계를 옮기지 못했습니다", e),
-        },
+        }
         a @ (Action::CheckUpdate(_)
         | Action::RunUpdate
         | Action::LoadDiff(_)
@@ -1007,13 +1023,7 @@ fn run_local(ws: Option<&std::path::Path>, a: Action) -> Outcome {
         },
         Action::RunUpdate => {
             let exe = std::env::current_exe().ok();
-            let cli = exe
-                .as_ref()
-                .and_then(|e| e.parent())
-                .map(|d| d.join("jadecode"))
-                .filter(|p| p.exists())
-                .unwrap_or_else(|| std::path::PathBuf::from("jadecode"));
-            let mut cmd = std::process::Command::new(&cli);
+            let mut cmd = std::process::Command::new(crate::local::jadecode_cli());
             cmd.arg("update");
             // 지금 실행 중인 앱 번들을 갈아 끼우게 한다(/Applications 밖에 둔 경우 포함).
             if let Some(app) = exe.as_ref().and_then(|e| {
@@ -1539,6 +1549,7 @@ impl Workspace {
             card_body,
             intake: vec![],
             connectors: vec![],
+            presets: vec![],
             last_intake_seq: 0,
             conn_project: None,
             update_available: None,
@@ -1681,7 +1692,12 @@ impl Workspace {
                     self.bots = b;
                 }
                 Outcome::Intake(v) => self.intake = v,
-                Outcome::Connectors(v) => self.connectors = v,
+                Outcome::Connectors(v, presets) => {
+                    self.connectors = v;
+                    if !presets.is_empty() {
+                        self.presets = presets;
+                    }
+                }
                 Outcome::Update { latest, manual } => {
                     if manual {
                         match &latest {
@@ -1899,12 +1915,23 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // 칸 이름은 서버 프리셋에서 온다. 입력 칸(토큰·팀·채널)은 프리셋 칸 차례와 같다.
+        let Some(preset) = self.presets.iter().find(|p| p.preset == SLACK_PRESET) else {
+            self.toast(
+                "커넥터 설정을 아직 읽지 못했습니다. 잠시 뒤 다시 저장하세요",
+                true,
+            );
+            self.send(Action::LoadConnectors);
+            cx.notify();
+            return;
+        };
+        let fields = preset.fill(&[&token, &team, &channel]);
         let name = format!("slack-{}", channel.trim().to_lowercase());
         self.send(Action::SaveConnector {
             name,
             project,
-            preset: "slack".into(),
-            fields: serde_json::json!({"token": token.trim(), "team_id": team.trim(), "channel_id": channel.trim()}),
+            preset: SLACK_PRESET.into(),
+            fields,
         });
         self.send(Action::LoadConnectors);
         self.conn_token.update(cx, |i, cx| i.clear(cx));
