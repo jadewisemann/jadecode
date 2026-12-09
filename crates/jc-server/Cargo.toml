@@ -18,6 +18,10 @@ jc-core.workspace = true
 jc-driver.workspace = true
 libc.workspace = true
 shlex.workspace = true
+sha2.workspace = true
+rand.workspace = true
+httparse.workspace = true
+qrcodegen.workspace = true
+jc-rpc.workspace = true
 
 [dev-dependencies]
-jc-rpc.workspace = true
