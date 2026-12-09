@@ -969,3 +969,101 @@ async fn bot_sends_are_not_journaled_as_human() {
     assert!(r.get("result").is_some(), "{r}");
     t.abort();
 }
+
+async fn pending_seqs(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    id: u64,
+) -> Vec<(u64, String)> {
+    let r = call(ws, id, "permissions.pending", json!({})).await;
+    let evs = r["result"]["events"].as_array().expect("events");
+    assert!(
+        evs.iter().all(|e| e["kind"] == "permission.requested"),
+        "{r}"
+    );
+    evs.iter()
+        .map(|e| {
+            (
+                e["seq"].as_u64().unwrap(),
+                e["body"]["tool_use_id"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// `permissions.pending`은 답이 없는 요청만 돌려준다(답한 것·멈춘 인스턴스의 것은 빠진다).
+#[tokio::test(flavor = "multi_thread")]
+async fn permissions_pending_lists_only_unresolved_requests() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "pp", "connected")).await;
+    let mut ws = connect(&socket).await;
+    assert!(pending_seqs(&mut ws, 1).await.is_empty());
+    let r = call(
+        &mut ws,
+        2,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w8"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    wait_for_file(&dir.join("pp.log"), "[jadecode]", 10).await;
+    let ask = |tuid: &'static str| {
+        let s = socket.clone();
+        tokio::spawn(async move {
+            let mut c = connect(&s).await;
+            call(
+                &mut c,
+                1,
+                "permission.request",
+                json!({"instance":"w8","tool_name":"Bash","input":{"command":tuid},"tool_use_id":tuid}),
+            )
+            .await
+        })
+    };
+    let a1 = ask("t1");
+    let a2 = ask("t2");
+    let t0 = std::time::Instant::now();
+    let seqs = loop {
+        let s = pending_seqs(&mut ws, 3).await;
+        if s.len() == 2 {
+            break s;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "requests not pending: {s:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let t1 = seqs.iter().find(|(_, u)| u == "t1").unwrap().0;
+    let t2 = seqs.iter().find(|(_, u)| u == "t2").unwrap().clone();
+    let r = call(
+        &mut ws,
+        4,
+        "permission.resolve",
+        json!({"request_seq": t1, "allow": true, "message": "ok"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), a1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "allow", "{d}");
+    // 답한 요청은 `permission.resolved`가 일지에 들어간 뒤로 목록에서 빠진다.
+    let t0 = std::time::Instant::now();
+    while pending_seqs(&mut ws, 5).await != [t2.clone()] {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "resolved request still pending"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // 인스턴스를 멈추면 남은 요청도 빠진다.
+    let r = call(&mut ws, 6, "instance.stop", json!({"instance":"w8"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), a2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "deny", "{d}");
+    assert!(pending_seqs(&mut ws, 7).await.is_empty());
+    t.abort();
+}

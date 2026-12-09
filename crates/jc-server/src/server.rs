@@ -1353,6 +1353,16 @@ where
                     let _ = out.send(resp).await;
                 });
             }
+            Method::PermissionsPending => {
+                let sh2 = sh.clone();
+                spawn_req(permit, async move {
+                    let resp = match permissions_pending(sh2).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
+            }
             Method::BotsList => {
                 let sh2 = sh.clone();
                 spawn_req(permit, async move {
@@ -2149,6 +2159,20 @@ async fn permission_request(sh: Arc<Shared>, params: &Value) -> Result<Value, Er
     } else {
         json!({"behavior": "deny", "message": d.message})
     })
+}
+
+/// `permissions.pending` — 답이 없는 `permission.requested` 줄(색인, seq 순).
+/// 멈춤·재시작·시간 초과·서버 재시작(sweep_orphans)이 모두 `permission.resolved`를 남기므로
+/// 색인만으로 살아 있는 대기와 맞는다.
+async fn permissions_pending(sh: Arc<Shared>) -> Result<Value, Error> {
+    let root = sh.root.clone();
+    let head = *sh.head.borrow();
+    blocking(move || {
+        let conn = index::open_index_ro(&root).map_err(|e| Error::internal(e.to_string()))?;
+        let rows = index::pending_permissions(&conn).map_err(|e| Error::internal(e.to_string()))?;
+        Ok(json!({"events": rows, "head_seq": head}))
+    })
+    .await
 }
 
 /// AskUserQuestion → `msg.ask` 이벤트 → 사람/오케스트레이터가 `permission.resolve`로 답하면
