@@ -14,6 +14,10 @@ use crate::proc::{kill_group_now, spawn_stderr_drain, terminate_group, DriverSta
 use crate::spec::PermissionPolicy;
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use anyhow::{Context, Result};
+use jc_core::proto::body::Actor;
+use jc_core::proto::kind as k;
+use jc_core::proto::{Method, ReportStatus, Role, Wait};
+use jc_core::topic::instance_topic;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -99,12 +103,6 @@ const HARD_DENY = ["git push", "rm -rf /", "sudo "];
 const CLAUDE_NAME: Record<string, string> = {
   read: "Read", write: "Write", edit: "Edit", bash: "Bash", grep: "Grep", find: "Glob", ls: "Glob",
 };
-
-// jadecode CLI 응답 한도(초). CLI에도 넘기고, node는 조금 더 기다린 뒤 죽인다.
-const RPC_TIMEOUT_S = 30;
-// 권한 답은 사람을 기다린다: 서버 상한(25분)보다 조금 길게.
-const PERM_TIMEOUT_S = 1560;
-const RPC_GRACE_MS = 5000;
 
 function rpcOptions(limitS: number) {
   return {
@@ -230,7 +228,7 @@ function localDecision(name: string, input: any): "allow" | "deny" | "ask" {
 
 // Claude의 --permission-prompt-tool과 같은 계약: {behavior:"allow"|"deny", message}.
 async function askPermission(tool: string, input: unknown, id: string): Promise<{ allow: boolean; reason: string }> {
-  const out = await rpcAsync("permission.request", {
+  const out = await rpcAsync(METHOD.PERMISSION_REQUEST, {
     tool_name: tool, input, tool_use_id: id, instance: INSTANCE, card: CARD,
   }, PERM_TIMEOUT_S);
   // 시간 초과·실패 종료는 응답이 JSON이어도 거절로 본다.
@@ -257,6 +255,77 @@ function installGate(pi: ExtensionAPI) {
   });
 }
 "#;
+
+/// jadecode CLI 응답 한도(초). 권한 요청이 아닌 호출에 쓴다.
+const RPC_TIMEOUT_S: u64 = 30;
+
+/// `{"키": 값, ...}` 한 줄. 키와 값은 이미 JS 소스다.
+fn js_object(entries: &[(String, String)]) -> String {
+    let body: Vec<String> = entries.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+    format!("{{{}}}", body.join(", "))
+}
+
+/// JSON 문자열 리터럴(JS 문자열로도 유효하다).
+fn js_str(s: &str) -> String {
+    serde_json::to_string(s).expect("string serializes")
+}
+
+/// 확장 머리: 이벤트 종류·RPC 메서드·보고 상태 표·주제·말한 쪽·한도.
+/// 모두 `jc_core::proto`에서 만든다(JS에 손으로 옮겨 적지 않는다).
+pub fn extension_header(instance: &str, card: Option<&str>, project: &str) -> Result<String> {
+    let kinds = [("MSG_ASK", k::MSG_ASK), ("MSG_PROPOSE", k::MSG_PROPOSE)];
+    let kind_js = js_object(
+        &kinds
+            .iter()
+            .map(|(n, v)| (js_str(n), js_str(v)))
+            .collect::<Vec<_>>(),
+    );
+    let methods = [
+        ("EVENTS_APPEND", Method::EventsAppend),
+        ("CARD_GET", Method::CardGet),
+        ("CARD_SET_STATUS", Method::CardSetStatus),
+        ("PERMISSION_REQUEST", Method::PermissionRequest),
+    ];
+    let method_js = js_object(
+        &methods
+            .iter()
+            .map(|(n, m)| (js_str(n), js_str(m.name())))
+            .collect::<Vec<_>>(),
+    );
+    let status_js = js_object(
+        &ReportStatus::ALL
+            .iter()
+            .map(|s| {
+                let v = js_object(&[
+                    (js_str("card"), js_str(s.card_status().as_str())),
+                    (js_str("kind"), js_str(s.kind())),
+                ]);
+                (js_str(s.as_str()), v)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let topic_js = js_str(&instance_topic(card, project));
+    let actor_js =
+        serde_json::to_string(&Actor::new(Role::Worker, instance, card.map(String::from)))?;
+    let perm = Wait::HUMAN_SECS;
+    Ok(format!(
+        r#"// 이벤트 종류·RPC 메서드(jc_core::proto에서 만든다).
+const KIND = {kind_js};
+const METHOD = {method_js};
+// 보고 상태 → 카드 상태 칸·이벤트 종류.
+const REPORT_STATUS = {status_js};
+// 내가 말을 남기는 주제(카드 주제, 카드가 없으면 프로젝트 주제).
+const TOPIC = {topic_js};
+const actor = {actor_js};
+
+// jadecode CLI 응답 한도(초). CLI에도 넘기고, node는 조금 더 기다린 뒤 죽인다.
+const RPC_TIMEOUT_S = {RPC_TIMEOUT_S};
+// 권한 답은 사람을 기다린다: 서버 상한(25분)보다 조금 길게.
+const PERM_TIMEOUT_S = {perm};
+const RPC_GRACE_MS = 5000;
+"#
+    ))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn write_extension(
@@ -289,6 +358,7 @@ pub fn write_extension(
     let tools_js = serde_json::to_string(&rules.tools)?;
     let bash_allow_js = serde_json::to_string(&rules.bash_allow)?;
     let bash_deny_js = serde_json::to_string(&rules.bash_deny)?;
+    let header = extension_header(instance, card, project)?;
     let src = format!(
         r#"// jadecode 확장 (자동 생성). pi에는 MCP가 없어 도구를 여기에 등록한다.
 import type {{ ExtensionAPI }} from "@mariozechner/pi-coding-agent";
@@ -308,8 +378,7 @@ const ROOTS: string[] = {roots_js};
 const ALLOW_TOOLS: string[] = {tools_js};
 const BASH_ALLOW: string[] = {bash_allow_js};
 const BASH_DENY: string[] = {bash_deny_js};
-{GATE_JS}
-const actor = {{ role: "worker", instance: INSTANCE, card: CARD }};
+{header}{GATE_JS}
 
 export default function (pi: ExtensionAPI) {{
   pi.registerTool({{
@@ -318,18 +387,17 @@ export default function (pi: ExtensionAPI) {{
     description: "카드 작업 상황을 오케스트레이터에게 보고한다. 단계를 끝냈으면 status=done, 계속이면 progress, 막혔으면 blocked.",
     promptGuidelines: ["Use jadecode_report when you finish the card stage (status=done), are blocked (blocked), or have progress worth reporting."],
     parameters: Type.Object({{
-      status: Type.Union([Type.Literal("done"), Type.Literal("progress"), Type.Literal("blocked")]),
+      status: Type.Union(Object.keys(REPORT_STATUS).map((s) => Type.Literal(s))),
       summary: Type.String({{ description: "한두 문장 요약" }}),
     }}),
     async execute(_id, params) {{
+      const rs = REPORT_STATUS[params.status] || REPORT_STATUS["progress"];
       if (CARD) {{
-        const st = params.status === "done" ? "waiting_human" : params.status === "blocked" ? "blocked" : "working";
-        rpc("card.set_status", {{ card: CARD, status: st }});
+        rpc(METHOD.CARD_SET_STATUS, {{ card: CARD, status: rs.card }});
       }}
-      const kind = params.status === "done" ? "msg.report_done" : "msg.report";
-      const out = rpc("events.append", {{
-        topic: CARD ? "project/" + PROJECT + "/card/" + CARD.split("/").slice(-1)[0] : "project/" + PROJECT,
-        kind,
+      const out = rpc(METHOD.EVENTS_APPEND, {{
+        topic: TOPIC,
+        kind: rs.kind,
         body: {{ status: params.status, summary: params.summary, actor }},
       }});
       return {{ content: [{{ type: "text", text: "reported: " + out }}], details: {{}} }};
@@ -343,9 +411,9 @@ export default function (pi: ExtensionAPI) {{
     promptGuidelines: ["Use jadecode_ask when you need a decision you cannot make yourself."],
     parameters: Type.Object({{ question: Type.String() }}),
     async execute(_id, params) {{
-      const out = rpc("events.append", {{
-        topic: CARD ? "project/" + PROJECT + "/card/" + CARD.split("/").slice(-1)[0] : "project/" + PROJECT,
-        kind: "msg.ask",
+      const out = rpc(METHOD.EVENTS_APPEND, {{
+        topic: TOPIC,
+        kind: KIND.MSG_ASK,
         body: {{ question: params.question, actor }},
       }});
       return {{ content: [{{ type: "text", text: "asked: " + out }}], details: {{}} }};
@@ -359,9 +427,9 @@ export default function (pi: ExtensionAPI) {{
     promptGuidelines: ["Use jadecode_propose instead of merging to a protected branch, deploying, or sending anything outside."],
     parameters: Type.Object({{ summary: Type.String(), detail: Type.Optional(Type.String()) }}),
     async execute(_id, params) {{
-      const out = rpc("events.append", {{
-        topic: CARD ? "project/" + PROJECT + "/card/" + CARD.split("/").slice(-1)[0] : "project/" + PROJECT,
-        kind: "msg.propose",
+      const out = rpc(METHOD.EVENTS_APPEND, {{
+        topic: TOPIC,
+        kind: KIND.MSG_PROPOSE,
         body: {{ summary: params.summary, detail: params.detail || "", kind: "human_procedure", actor }},
       }});
       return {{ content: [{{ type: "text", text: "proposed: " + out }}], details: {{}} }};
@@ -374,7 +442,7 @@ export default function (pi: ExtensionAPI) {{
     description: "이 카드의 task.md 전문을 읽는다.",
     parameters: Type.Object({{}}),
     async execute() {{
-      const out = rpc("card.get", {{ card: CARD }});
+      const out = rpc(METHOD.CARD_GET, {{ card: CARD }});
       return {{ content: [{{ type: "text", text: out }}], details: {{}} }};
     }},
   }});
@@ -695,6 +763,7 @@ pub fn touch() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jc_core::testkit::TempRoot;
 
     #[test]
     fn maps_text_and_turn_end() {
@@ -801,9 +870,8 @@ mod tests {
 
     #[test]
     fn extension_file_is_written() {
-        let d = std::env::temp_dir().join(format!("jc-pi-{}", jc_core::ulid::new_id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let p = d.join("jc-extension.ts");
+        let tmp = TempRoot::new("jcpi");
+        let p = tmp.path().join("jc-extension.ts");
         write_extension(
             &p,
             Path::new("/tmp/x.sock"),
@@ -867,8 +935,8 @@ mod tests {
 
     #[test]
     fn extension_values_cannot_inject_code() {
-        let d = std::env::temp_dir().join(format!("jc-pi-{}", jc_core::ulid::new_id()));
-        let p = d.join("ext.ts");
+        let tmp = TempRoot::new("jcpi");
+        let p = tmp.path().join("ext.ts");
         let card = "work/p/x\";require(\"child_process\").execSync(\"id\");\"\0\u{2028}1";
         write_extension(
             &p,
@@ -907,6 +975,65 @@ mod tests {
         assert_eq!(const_value(&s, "CARD"), Value::Null);
     }
 
+    /// 확장 머리는 Rust 표에서 만든다. 종류·메서드·보고 상태·주제가 바뀌면 여기서 드러난다.
+    #[test]
+    fn extension_header_snapshot() {
+        let h = extension_header("w-1", Some("work/p/c"), "p").unwrap();
+        let want = r#"// 이벤트 종류·RPC 메서드(jc_core::proto에서 만든다).
+const KIND = {"MSG_ASK": "msg.ask", "MSG_PROPOSE": "msg.propose"};
+const METHOD = {"EVENTS_APPEND": "events.append", "CARD_GET": "card.get", "CARD_SET_STATUS": "card.set_status", "PERMISSION_REQUEST": "permission.request"};
+// 보고 상태 → 카드 상태 칸·이벤트 종류.
+const REPORT_STATUS = {"done": {"card": "waiting_human", "kind": "msg.report_done"}, "progress": {"card": "working", "kind": "msg.report"}, "blocked": {"card": "blocked", "kind": "msg.report"}};
+// 내가 말을 남기는 주제(카드 주제, 카드가 없으면 프로젝트 주제).
+const TOPIC = "project/p/card/c";
+const actor = {"role":"worker","instance":"w-1","card":"work/p/c"};
+
+// jadecode CLI 응답 한도(초). CLI에도 넘기고, node는 조금 더 기다린 뒤 죽인다.
+const RPC_TIMEOUT_S = 30;
+// 권한 답은 사람을 기다린다: 서버 상한(25분)보다 조금 길게.
+const PERM_TIMEOUT_S = 1560;
+const RPC_GRACE_MS = 5000;
+"#;
+        assert_eq!(h, want);
+        // 표는 JSON으로도 읽힌다(값은 모두 serde_json이 썼다).
+        assert_eq!(
+            const_value(&h, "REPORT_STATUS")["blocked"]["card"],
+            json!("blocked")
+        );
+        // 카드가 없으면 프로젝트 주제, 말한 쪽의 카드는 null.
+        let h = extension_header("w-1", None, "p").unwrap();
+        assert_eq!(const_value(&h, "TOPIC"), json!("project/p"));
+        assert_eq!(const_value(&h, "actor")["card"], Value::Null);
+    }
+
+    /// 프로젝트 이름의 따옴표는 주제 문자열 안에서 이스케이프된다(코드가 되지 않는다).
+    #[test]
+    fn quoted_project_is_escaped_in_topic() {
+        let tmp = TempRoot::new("jcpi");
+        let p = tmp.path().join("ext.ts");
+        let project = "a\";require(\"child_process\");\"";
+        write_extension(
+            &p,
+            Path::new("/s"),
+            "i",
+            None,
+            project,
+            "b",
+            Path::new("/w"),
+            &gate(),
+        )
+        .unwrap();
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            const_value(&s, "TOPIC"),
+            json!(format!("project/{project}"))
+        );
+        assert!(
+            !s.contains("require(\"child_process\")"),
+            "값이 코드로 새어 나왔다"
+        );
+    }
+
     /// 만든 확장의 게이트를 node로 직접 돌려 본다(node가 없으면 건너뛴다).
     #[test]
     fn gate_blocks_unapproved_tools_in_node() {
@@ -919,8 +1046,8 @@ mod tests {
             eprintln!("node(타입 제거 지원) 없음: 건너뜀");
             return;
         }
-        let d = std::env::temp_dir().join(format!("jc-pi-{}", jc_core::ulid::new_id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let tmp = TempRoot::new("jcpi");
+        let d = tmp.path();
         // 가짜 jadecode CLI: Write만 허용하고 나머지는 거절한다.
         // 멈춤·실패 종료·넘겨받은 한도를 보는 경우도 흉내 낸다.
         let bin = d.join("fake-jadecode");
