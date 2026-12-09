@@ -168,6 +168,10 @@ pub fn human_only() -> Vec<&'static str> {
         .collect()
 }
 
+/// 구독 알림 이름. `events.subscribe` 뒤 서버가 이 이름으로 이벤트를 밀어 준다.
+/// 부를 수 있는 메서드가 아니라서 표(`names()`)에는 없다.
+pub const EVENTS_EVENT: &str = "events.event";
+
 /// 모든 이름(표 순서).
 pub fn names() -> Vec<&'static str> {
     Method::ALL.iter().map(|m| m.name()).collect()

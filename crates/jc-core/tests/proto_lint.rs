@@ -321,6 +321,7 @@ fn registered() -> BTreeSet<&'static str> {
         .iter()
         .map(|k| k.name)
         .chain(method::names())
+        .chain([method::EVENTS_EVENT])
         .collect()
 }
 
@@ -436,4 +437,11 @@ fn after() -> &'static str {
     let lines: Vec<usize> = got.iter().map(|(l, _)| *l).collect();
     assert_eq!(lines, vec![9, 10, 11, 29, 12], "{got:?}");
     assert!(got[4].1.contains("msg.asks"), "{got:?}");
+    // 구독 알림 이름도 등록부 이름이다.
+    let note = check_source(
+        r#"fn n() -> &'static str { "events.event" }"#,
+        &names,
+        &kinds,
+    );
+    assert_eq!(note.len(), 1, "{note:?}");
 }

@@ -1926,7 +1926,7 @@ mod tests {
                     };
                     reqs.push(serde_json::from_str(&t).unwrap());
                 }
-                let note = json!({"jsonrpc": "2.0", "method": "events.event",
+                let note = json!({"jsonrpc": "2.0", "method": jc_core::proto::method::EVENTS_EVENT,
                     "params": {"event": {"seq": 1}}});
                 ws.send(Message::text(note.to_string())).await.unwrap();
                 for r in &reqs {
@@ -1955,7 +1955,11 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(frames.len(), 4, "{frames:?}");
-        assert_eq!(frames[0]["method"], "events.event", "알림도 찍는다");
+        assert_eq!(
+            frames[0]["method"],
+            jc_core::proto::method::EVENTS_EVENT,
+            "알림도 찍는다"
+        );
         let ids: Vec<Value> = frames[1..].iter().map(|f| f["id"].clone()).collect();
         assert_eq!(ids, vec![json!(1), json!(2), json!(3)]);
         assert!(frames[1..].iter().all(|f| f["result"]["n"] == 3));

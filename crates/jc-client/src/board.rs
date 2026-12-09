@@ -653,9 +653,6 @@ pub struct Board {
     timeout: Option<jc_rpc::Timeout>,
 }
 
-/// 구독 알림의 메서드 이름.
-const EVENT_NOTE: &str = "events.event";
-
 /// 알림을 기다리는 시간(`poll` 한 번).
 const POLL_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
 
@@ -1273,7 +1270,7 @@ pub fn connection_lost(e: &anyhow::Error) -> bool {
 
 /// 구독 알림에서 이벤트를 꺼낸다. 다른 알림이면 `None`.
 fn event_of_note(n: &Value) -> Option<EventRow> {
-    if n["method"].as_str() != Some(EVENT_NOTE) {
+    if n["method"].as_str() != Some(jc_core::proto::method::EVENTS_EVENT) {
         return None;
     }
     serde_json::from_value(n["params"]["event"].clone()).ok()
@@ -1850,7 +1847,7 @@ mod tests {
                 let ev = json!({"seq":7,"ts":1,"topic":"project/p","kind":"msg.ask",
                     "body":{"question":"?"}});
                 vec![
-                    json!({"jsonrpc":"2.0","method":"events.event","params":{"event":ev}}),
+                    json!({"jsonrpc":"2.0","method":jc_core::proto::method::EVENTS_EVENT,"params":{"event":ev}}),
                     json!({"jsonrpc":"2.0","id":req["id"],
                         "result":{"path":"work/p/c1","status":"working","seqs":[8]}}),
                 ]
@@ -2015,7 +2012,7 @@ mod tests {
                 let (st, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(st).await.unwrap();
                 loop {
-                    let n = json!({"jsonrpc":"2.0","method":"events.event","params":{"event":{}}});
+                    let n = json!({"jsonrpc":"2.0","method":jc_core::proto::method::EVENTS_EVENT,"params":{"event":{}}});
                     if ws.send(Message::text(n.to_string())).await.is_err() {
                         break;
                     }

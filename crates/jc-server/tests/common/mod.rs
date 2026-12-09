@@ -410,7 +410,7 @@ impl Client {
                     serde_json::from_str(&text).expect("json frame")
                 }
             };
-            if v["method"] == "events.event" {
+            if v["method"] == jc_core::proto::method::EVENTS_EVENT {
                 return v;
             }
         }
