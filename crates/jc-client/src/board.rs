@@ -113,6 +113,34 @@ pub struct BoardSnapshot {
 
 /// `recent`에 남기는 최대 이벤트 수.
 pub const RECENT_CAP: usize = 1000;
+/// `messages`에 남기는 최대 이벤트 수.
+pub const MESSAGES_CAP: usize = 500;
+
+/// 최근 목록에 넣나(본문 변경 알림은 많고 화면이 쓰지 않는다).
+fn keeps_recent(ev: &EventRow) -> bool {
+    ev.kind != kind::CARD_FILE_CHANGED
+}
+
+/// 목록 끝 `cap`개만 남긴다.
+fn keep_last<T>(v: &mut Vec<T>, cap: usize) {
+    if v.len() > cap {
+        let cut = v.len() - cap;
+        v.drain(0..cut);
+    }
+}
+
+/// 카드 미리보기(마지막 말)를 이 이벤트로 바꾼다. 미리보기 종류이고 더 새것일 때만.
+fn note_last(cards: &mut [Card], ev: &EventRow) {
+    if !kind::chat_preview(&ev.kind, &ev.body) {
+        return;
+    }
+    let path = card_path_from_topic(&ev.topic);
+    if let Some(c) = cards.iter_mut().find(|c| c.path == path) {
+        if c.last.as_ref().is_none_or(|l| l.seq < ev.seq) {
+            c.last = Some(ev.clone());
+        }
+    }
+}
 
 /// 스냅숏 사본을 값싸게 만든다.
 ///
@@ -143,6 +171,52 @@ impl std::ops::Deref for SnapshotHandle {
 }
 
 impl BoardSnapshot {
+    /// 서버 목록과 head까지의 이벤트 꼬리로 만든 스냅숏(`Board::refresh`).
+    ///
+    /// 대화(`messages`)·카드 미리보기(`last`)·최근 목록은 실시간 `apply`와 같은 규칙으로 고른다:
+    /// 대화는 `kind::is_conversation`, 미리보기는 `kind::chat_preview`(자동 보고는 둘 다 뺀다).
+    pub fn from_tail(
+        projects: Vec<Project>,
+        mut cards: Vec<Card>,
+        instances: Vec<Instance>,
+        head_seq: u64,
+        mut rows: Vec<EventRow>,
+        older_pending: Vec<EventRow>,
+    ) -> Self {
+        rows.sort_by_key(|r| r.seq);
+        rows.dedup_by_key(|r| r.seq);
+        // 서버 미리보기도 같은 규칙으로 거른다. 꼬리에 더 새 말이 있으면 그것으로 바꾼다.
+        for c in &mut cards {
+            if c.last
+                .as_ref()
+                .is_some_and(|l| !kind::chat_preview(&l.kind, &l.body))
+            {
+                c.last = None;
+            }
+        }
+        for r in &rows {
+            note_last(&mut cards, r);
+        }
+        let pending = merge_pending(pending_from_rows(&rows), older_pending);
+        let mut messages: Vec<EventRow> = rows
+            .iter()
+            .filter(|r| kind::is_conversation(&r.kind, &r.body))
+            .cloned()
+            .collect();
+        keep_last(&mut messages, MESSAGES_CAP);
+        let mut recent: Vec<EventRow> = rows.into_iter().filter(keeps_recent).collect();
+        keep_last(&mut recent, RECENT_CAP);
+        Self {
+            projects,
+            cards,
+            instances,
+            head_seq,
+            messages,
+            pending_permissions: pending,
+            recent,
+        }
+    }
+
     /// 단계 목록(보드 열). 프로젝트별로 다를 수 있으므로 등장 순서를 보존한다.
     pub fn stages(&self, project: Option<&str>) -> Vec<String> {
         let mut out: Vec<String> = vec![];
@@ -187,21 +261,16 @@ impl BoardSnapshot {
         // 스냅숏 꼬리와 구독 재전송이 겹친 이벤트는 목록에 다시 넣지 않는다.
         let dup = self.recent.last().is_some_and(|r| ev.seq <= r.seq);
         self.head_seq = self.head_seq.max(ev.seq);
-        if !dup && ev.kind != kind::CARD_FILE_CHANGED {
+        if !dup && keeps_recent(ev) {
             self.recent.push(ev.clone());
-            if self.recent.len() > RECENT_CAP {
-                let cut = self.recent.len() - RECENT_CAP;
-                self.recent.drain(0..cut);
-            }
+            keep_last(&mut self.recent, RECENT_CAP);
         }
-        if kind::chat_preview(&ev.kind, &ev.body) {
-            let path = card_path_from_topic(&ev.topic);
-            if let Some(c) = self.cards.iter_mut().find(|c| c.path == path) {
-                if c.last.as_ref().map(|l| l.seq < ev.seq).unwrap_or(true) {
-                    c.last = Some(ev.clone());
-                }
-            }
+        // 대화·미리보기는 `from_tail`과 같은 규칙이다.
+        if !dup && kind::is_conversation(&ev.kind, &ev.body) {
+            self.messages.push(ev.clone());
+            keep_last(&mut self.messages, MESSAGES_CAP);
         }
+        note_last(&mut self.cards, ev);
         if ev.kind == kind::INSTANCE_OUTPUT || ev.kind == kind::INSTANCE_TOOL_USE {
             if let Some(id) = ev.body["instance"].as_str() {
                 if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
@@ -321,16 +390,6 @@ impl BoardSnapshot {
                         slug,
                         cards: 0,
                     });
-                }
-            }
-            k if k.starts_with("msg.") || k == kind::INSTANCE_OUTPUT => {
-                if dup || kind::is_auto_report(k, &ev.body) {
-                    return;
-                }
-                self.messages.push(ev.clone());
-                if self.messages.len() > 500 {
-                    let cut = self.messages.len() - 500;
-                    self.messages.drain(0..cut);
                 }
             }
             _ => {}
@@ -659,31 +718,9 @@ impl Board {
             .await
             .unwrap_or(json!({"events":[]}));
         let rows = event_rows(&tail);
-        let mut pending = pending_from_rows(&rows);
         // 꼬리 밖으로 밀려난 권한 요청도 되살린다(재시작·재연결 뒤 받은함이 비지 않게).
         let older = self.older_pending(&cards, head).await;
-        pending = merge_pending(pending, older);
-        let mut recent: Vec<EventRow> = rows.clone();
-        recent.sort_by_key(|r| r.seq);
-        let messages: Vec<EventRow> = rows
-            .into_iter()
-            .filter(|r| {
-                r.kind.starts_with("msg.")
-                    || r.kind.starts_with(kind::INSTANCE_OUTPUT)
-                    || r.kind == kind::INSTANCE_WAKE_DIGEST
-            })
-            .filter(|r| !kind::is_auto_report(&r.kind, &r.body))
-            .collect();
-
-        self.snapshot = BoardSnapshot {
-            projects,
-            cards,
-            instances,
-            head_seq: head,
-            messages,
-            pending_permissions: pending,
-            recent,
-        };
+        self.snapshot = BoardSnapshot::from_tail(projects, cards, instances, head, rows, older);
         Ok(())
     }
 
@@ -1554,6 +1591,85 @@ mod tests {
             json!({"status":"done","summary":"ok"}),
         ));
         assert_eq!(b.snapshot.messages.len(), 2);
+    }
+
+    /// 같은 이벤트를 스냅숏(`from_tail`)으로 받든 실시간(`apply`)으로 받든 대화·미리보기가 같다.
+    #[test]
+    fn snapshot_and_live_agree() {
+        let card = Card {
+            path: "work/p/c1".into(),
+            id: "c1".into(),
+            title: "t".into(),
+            project: "p".into(),
+            stage: "implement".into(),
+            status: "working".into(),
+            last: None,
+        };
+        let ct = "project/p/card/c1";
+        let rows = vec![
+            ev(
+                1,
+                ct,
+                "msg.ask",
+                json!({"question":"?","actor":{"instance":"w-1"}}),
+            ),
+            ev(
+                2,
+                "project/p",
+                "instance.wake_digest",
+                json!({"events":1,"upto":1}),
+            ),
+            ev(
+                3,
+                ct,
+                "instance.output",
+                json!({"instance":"w-1","bot":"worker","kind":"text","text":"하는 중"}),
+            ),
+            ev(
+                4,
+                ct,
+                "msg.report",
+                json!({"summary":"턴 끝","auto":true,"actor":{"instance":"w-1"}}),
+            ),
+            ev(
+                5,
+                ct,
+                "card.file_changed",
+                json!({"prev_hash":null,"hash":"h","source":"watch"}),
+            ),
+            ev(
+                6,
+                "project/p",
+                "msg.human",
+                json!({"instance":"o-1","text":"봐 줘","from":"human"}),
+            ),
+        ];
+        let snap = BoardSnapshot::from_tail(
+            vec![],
+            vec![card.clone()],
+            vec![],
+            6,
+            rows.iter().rev().cloned().collect(),
+            vec![],
+        );
+        let mut live = BoardSnapshot {
+            cards: vec![card],
+            ..Default::default()
+        };
+        for r in &rows {
+            live.apply(r);
+        }
+        let seqs = |v: &[EventRow]| v.iter().map(|r| r.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&snap.messages), vec![1, 2, 3, 6]);
+        assert_eq!(snap.messages, live.messages);
+        assert_eq!(snap.cards[0].last.as_ref().map(|l| l.seq), Some(3));
+        assert_eq!(snap.cards[0].last, live.cards[0].last);
+        assert_eq!(seqs(&snap.recent), seqs(&live.recent));
+        // 서버가 준 미리보기가 자동 보고면(예전 서버) 쓰지 않는다.
+        let mut auto_last = snap.cards[0].clone();
+        auto_last.last = Some(rows[3].clone());
+        let s2 = BoardSnapshot::from_tail(vec![], vec![auto_last], vec![], 6, vec![], vec![]);
+        assert_eq!(s2.cards[0].last, None);
     }
 
     #[test]
