@@ -7,6 +7,7 @@
 #   2. 바이너리가 0755 로 들어가고 임시 파일이 남지 않는다
 #   3. 복사·권한 설정이 중간에 실패하면 기존 바이너리를 하나도 바꾸지 않는다
 #   4. 실행 중인 바이너리(ETXTBSY)도 바꿔 넣고, 돌던 프로세스는 계속 돈다
+#      (sleep 이 멀티콜 바이너리여도 띄울 수 있다)
 #   5. 아카이브에 바이너리가 빠졌으면 아무것도 바꾸지 않는다
 #   6. 한 줄 설치: 체크섬이 맞으면 설치, 틀리면 아무것도 바꾸지 않는다
 #
@@ -53,13 +54,27 @@ same_bins() { # same_bins <원본> <대상>
   for b in $BINS; do cmp -s "$1/$b" "$2/$b" || fail "$2/$b 가 $1/$b 와 다르다"; done
 }
 # 백그라운드 프로세스가 exec 를 마칠 때까지 기다린다(/proc 가 없으면 잠깐 쉰다).
+# 끝내 그 파일을 exec 하지 못했거나 죽었으면 바로 실패한다.
 wait_exec() { # wait_exec <pid> <실행 파일>
   local i
   for i in $(seq 1 50); do
-    if [ ! -d /proc ]; then sleep 0.3; return; fi
+    kill -0 "$1" 2>/dev/null || fail "sleeper 가 뜨지 않았다: $2"
+    if [ ! -d /proc ]; then
+      sleep 0.3
+      kill -0 "$1" 2>/dev/null || fail "sleeper 가 뜨지 않았다: $2"
+      return
+    fi
     [ "$(readlink "/proc/$1/exe" 2>/dev/null)" = "$2" ] && return
     sleep 0.05
   done
+  fail "sleeper 가 $2 를 exec 하지 않았다"
+}
+# sleep 사본을 <파일> 이름으로 띄워 SLEEPER 에 pid 를 둔다.
+# argv[0] 은 sleep 으로 준다. 멀티콜 coreutils(uutils, busybox)는 argv[0] 으로 명령을 고른다.
+start_sleeper() { # start_sleeper <파일>
+  (exec -a sleep "$1" 60) &
+  SLEEPER=$!
+  wait_exec "$SLEEPER" "$1"
 }
 block() { sed -n '/^# >>> install_bins/,/^# <<< install_bins/p' "$1"; }
 
@@ -106,18 +121,48 @@ no_leftovers "$T/unit" "cp 실패"
 ok "install_bins: cp 실패 시 기존 바이너리 유지, 임시 파일 정리"
 
 # ---------- 4. 아카이브 install.sh: 실행 중인 바이너리 ----------
+# 진짜 실행 파일(sleep)을 jadecode 자리에 두고 띄운다. 셸 스크립트는 ETXTBSY 를 일으키지 않는다.
+# INSTALL_TEST_SLEEP 로 다른 sleep 을 줄 수 있다(멀티콜 바이너리 시험용).
+sleep_bin=${INSTALL_TEST_SLEEP:-$(command -v sleep)}
+
+# 멀티콜 sleep 이어도 start_sleeper 가 돈다(argv[0] 을 보고 고르는 작은 바이너리로 본다).
+if command -v cc >/dev/null 2>&1; then
+  mkdir -p "$T/mc"
+  cat > "$T/mc/mc.c" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  const char *n = strrchr(argv[0], '/');
+  n = n ? n + 1 : argv[0];
+  if (strcmp(n, "sleep") != 0) { fprintf(stderr, "%s: utility not found\n", n); return 1; }
+  if (argc > 1) sleep((unsigned)atoi(argv[1]));
+  return 0;
+}
+C
+  if cc -o "$T/mc/multicall" "$T/mc/mc.c" 2>/dev/null; then
+    install -m 0755 "$T/mc/multicall" "$T/mc/jadecode"
+    if "$T/mc/jadecode" 0 2>/dev/null; then fail "멀티콜 흉내 바이너리가 argv[0] 을 보지 않는다"; fi
+    start_sleeper "$T/mc/jadecode"
+    kill "$SLEEPER" 2>/dev/null || true
+    SLEEPER=""
+    ok "start_sleeper: argv[0] 으로 고르는 멀티콜 sleep 도 띄운다"
+  else
+    echo "skip 멀티콜 sleep: cc 로 빌드하지 못했다"
+  fi
+else
+  echo "skip 멀티콜 sleep: cc 가 없다"
+fi
+
 pkg="$T/pkg/jadecode-vtest-x"
 fake_bins "$pkg" v2
 install -m 0755 "$ARCHIVE_SH" "$pkg/install.sh"
 dest="$T/prefix"
 mkdir -p "$dest"
 fake_bins "$dest" v1
-# 진짜 실행 파일(sleep)을 jadecode 자리에 두고 띄운다. 셸 스크립트는 ETXTBSY 를 일으키지 않는다.
-sleep_bin=$(command -v sleep)
 install -m 0755 "$sleep_bin" "$dest/jadecode"
-"$dest/jadecode" 60 &
-SLEEPER=$!
-wait_exec "$SLEEPER" "$dest/jadecode"
+start_sleeper "$dest/jadecode"
 # 예전 방식(cp 덮어쓰기)이 여기서 실패하는지 본다. 실패하지 않는 시스템이면 알리기만 한다.
 if command cp "$pkg/jadecode" "$dest/jadecode" 2>/dev/null; then
   echo "note 이 시스템에서는 실행 중인 파일에 cp 덮어쓰기가 통한다(ETXTBSY 재현 안 됨)"
@@ -177,9 +222,7 @@ else
   mkdir -p "$pre"
   fake_bins "$pre" v1
   install -m 0755 "$sleep_bin" "$pre/jadecode-mcp"
-  "$pre/jadecode-mcp" 60 &
-  SLEEPER=$!
-  wait_exec "$SLEEPER" "$pre/jadecode-mcp"
+  start_sleeper "$pre/jadecode-mcp"
   out=$(run_root "$pre" 2>&1) || fail "한 줄 설치 실패: $out"
   same_bins "$T/stage/$name" "$pre"
   for b in $BINS; do mode_755 "$pre/$b"; done
