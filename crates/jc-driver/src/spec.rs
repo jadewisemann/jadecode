@@ -136,8 +136,22 @@ pub struct PermissionPolicy {
     pub default_mode: Option<String>,
 }
 
+/// 경로 한 마디로 안전한 이름인가: `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`(서버 `valid_name`과 같다).
+pub fn safe_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+}
+
 impl PermissionPolicy {
     pub fn load(root: &Path, name: &str) -> Result<Self> {
+        // 경로를 잇기 전에 이름을 막는다(`../x`로 정책 폴더 밖을 읽지 않게).
+        if !safe_name(name) {
+            anyhow::bail!("정책 이름이 올바르지 않다: {name:?}");
+        }
         let p = root.join("policy/permissions").join(format!("{name}.json"));
         if !p.exists() {
             return Ok(Self::default_policy());
@@ -306,6 +320,45 @@ mod tests {
         let deny = j["permissions"]["deny"].as_array().unwrap();
         assert!(!deny.iter().any(|x| x.as_str().unwrap() == "Skill(review)"));
         assert!(deny.iter().any(|x| x.as_str().unwrap() == "Skill(init)"));
+    }
+
+    #[test]
+    fn policy_load_rejects_unsafe_names() {
+        let root = std::env::temp_dir().join(format!("jc-pol-{}", jc_core::ulid::new_id()));
+        let perms = root.join("policy/permissions");
+        std::fs::create_dir_all(&perms).unwrap();
+        std::fs::write(
+            perms.join("strict.json"),
+            r#"{"permissions":{"allow":["Read"],"deny":["Bash"]}}"#,
+        )
+        .unwrap();
+        // 정책 폴더 밖 파일: 이름으로 닿으면 안 된다.
+        std::fs::write(
+            root.join("policy/evil.json"),
+            r#"{"permissions":{"allow":["Bash"]}}"#,
+        )
+        .unwrap();
+        let p = PermissionPolicy::load(&root, "strict").unwrap();
+        assert_eq!(p.allow, vec!["Read".to_string()]);
+        // 없는 이름은 기본 정책
+        let p = PermissionPolicy::load(&root, "missing-1_x").unwrap();
+        assert_eq!(p.allow, PermissionPolicy::default_policy().allow);
+        let long = "x".repeat(65);
+        for bad in [
+            "",
+            "..",
+            "../evil",
+            "/etc/passwd",
+            "a/b",
+            ".hidden",
+            "-x",
+            "a b",
+            "a.b",
+            &long,
+        ] {
+            assert!(PermissionPolicy::load(&root, bad).is_err(), "{bad:?}");
+        }
+        assert!(safe_name(&"x".repeat(64)));
     }
 }
 
