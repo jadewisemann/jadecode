@@ -215,7 +215,7 @@ MCP 도구 `report`·`ask`·`propose`·`error`·`escalate`·`ack`·`send`·`repl
 
 ### 자식 환경
 
-서버가 띄우는 자식은 모두 `jc_driver::sys::isolated_command`로 빈 환경에 고른 변수만 넣고 새 프로세스 그룹에서 띄운다(S1·S4). 끝낼 때는 그룹째 치워 자손이 남지 않는다.
+에이전트, 단계 명령, 커넥터 MCP 서버, `--version` 확인(아래 표의 네 가지)은 `jc_driver::sys::isolated_command`로 빈 환경에 고른 변수만 넣고 새 프로세스 그룹에서 띄운다(S1·S4). 끝낼 때는 그룹째 치워 자손이 남지 않는다.
 
 | 자식 | 환경 |
 |---|---|
@@ -223,6 +223,8 @@ MCP 도구 `report`·`ask`·`propose`·`error`·`escalate`·`ack`·`send`·`repl
 | 단계 명령(`policy/stages.toml`) | `sys::tool_env`: 화이트리스트 + 빌드 도구(`CARGO_HOME`·`GOPATH`·`JAVA_HOME`·`VIRTUAL_ENV`·`CC` 등) + 네트워크(`HTTP(S)_PROXY`·`NO_PROXY`·CA 파일) + `LC_*` + 그 단계의 `env` 목록 |
 | 커넥터 MCP 서버 | `sys::tool_env` + 그 커넥터의 `[connector.env]` |
 | `--version` 확인 | `sys::tool_env` |
+
+그 밖의 자식은 아직 서버 환경을 그대로 물려받는다: `git`(워크트리, `jc-server/src/worktree.rs`), `gh`(`intake.sync_github`), 실행 파일 찾기(`sh -c 'command -v …'`, `jc-driver/src/any.rs`), 리눅스 밖에서 부모 pid를 보는 `ps`(`jc-server/src/caller.rs`). 이들에게는 서버의 API 키와 세션 변수가 보인다.
 
 도구 환경에는 에이전트 API 키가 없다. 단계 명령에 키가 필요하면 `stages.toml`의 그 단계에 `env = ["이름"]`으로 적는다. 부모 Claude Code 세션 변수(`CLAUDECODE*`·`CLAUDE_CODE_*`, 인증 변수는 빼고)는 어디에도 넘기지 않고, `env`에 적으면 `exit_config`로 거절한다. 예전에는 단계 명령과 커넥터가 서버 환경을 통째로 물려받아 서버의 API 키와 세션 변수가 그대로 보였다.
 
