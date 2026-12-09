@@ -54,23 +54,28 @@ policy = "orchestrator"
 allowed_skills = []
 "#;
 
-pub const POLICY_TOML: &str = r#"# 사람이 정하는 값. 봇 정의(자기개선 대상)와 분리한다(C1).
+/// `policy/policy.toml` 기본 내용. 값은 `crate::policy`의 상수에서 만든다.
+pub fn policy_toml() -> String {
+    use crate::policy::{BOTS_MAX, HUMAN_PROCEDURES, PERMISSION_TIMEOUT_MIN};
+    let procs: String = HUMAN_PROCEDURES
+        .iter()
+        .map(|p| format!("  \"{p}\",\n"))
+        .collect();
+    format!(
+        r#"# 사람이 정하는 값. 봇 정의(자기개선 대상)와 분리한다(C1).
 
 # 사람이 답하지 않으면 권한 요청을 거절하는 시간(분). CLI 무응답 중단(1800초)보다 짧아야 한다.
-permission_timeout_min = 25
+permission_timeout_min = {PERMISSION_TIMEOUT_MIN}
 
 # 봇 수 상한·예산은 아직 강제하지 않는다(첫 버전).
-bots_max = 10
+bots_max = {BOTS_MAX}
 
 # 사람 절차 기본값. 봇은 이 목록의 일을 직접 하지 않고 propose로 올린다.
 human_procedures = [
-  "merge_protected_branch",
-  "deploy",
-  "external_message",
-  "budget_exceeded",
-  "project_delete",
-]
-"#;
+{procs}]
+"#
+    )
+}
 
 /// 단계 종료 조건 예시. 기본으로는 아무 관문도 켜지 않는다(모두 주석).
 pub const STAGES_TOML: &str = r#"# 단계 종료 조건(사람이 정하는 값). 봇이 고칠 수 있는 work/ 아래가 아니라 여기에 둔다.
@@ -142,7 +147,7 @@ pub fn install(root: &Path) -> Result<Vec<String>> {
     }
     let perms = root.join("policy/permissions");
     std::fs::create_dir_all(&perms)?;
-    write_if_absent(&root.join("policy/policy.toml"), POLICY_TOML)?;
+    write_if_absent(&root.join(crate::policy::POLICY_FILE), &policy_toml())?;
     write_if_absent(&root.join("policy/stages.toml"), STAGES_TOML)?;
     write_if_absent(&perms.join("orchestrator.json"), PERMISSIONS_ORCHESTRATOR)?;
     created.push("policy/".into());
@@ -192,13 +197,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn policy_file_bytes_unchanged() {
+        // 상수로 만든 파일이 예전 글자 그대로다.
+        const OLD: &str = r#"# 사람이 정하는 값. 봇 정의(자기개선 대상)와 분리한다(C1).
+
+# 사람이 답하지 않으면 권한 요청을 거절하는 시간(분). CLI 무응답 중단(1800초)보다 짧아야 한다.
+permission_timeout_min = 25
+
+# 봇 수 상한·예산은 아직 강제하지 않는다(첫 버전).
+bots_max = 10
+
+# 사람 절차 기본값. 봇은 이 목록의 일을 직접 하지 않고 propose로 올린다.
+human_procedures = [
+  "merge_protected_branch",
+  "deploy",
+  "external_message",
+  "budget_exceeded",
+  "project_delete",
+]
+"#;
+        assert_eq!(policy_toml(), OLD);
+    }
+
+    #[test]
     fn installs_four_bots_and_policy() {
-        let d = std::env::temp_dir().join(format!(
-            "jc-bots-{}-{}",
-            std::process::id(),
-            crate::ulid::new_id()
-        ));
-        std::fs::create_dir_all(&d).unwrap();
+        let tmp = crate::testkit::TempRoot::new("jcbot");
+        let d = tmp.path().to_path_buf();
         let made = install(&d).unwrap();
         assert_eq!(made.len(), 5, "{made:?}");
         for n in ["orchestrator", "worker", "reviewer", "researcher"] {

@@ -102,23 +102,11 @@ impl Workspace {
 
     /// 프로젝트 폴더를 만든다.
     pub fn add_project(&mut self, name: &str, repo: Option<&str>) -> Result<PathBuf> {
-        let slug: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>()
-            .split('-')
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("-");
+        let slug = slugify(name);
         if slug.is_empty() {
             bail!("project name needs ascii letters or digits: {name:?}");
         }
+        crate::names::check_project(&slug)?;
         let rel = format!("work/{slug}");
         let abs = self.root.join(&rel);
         if abs.exists() {
@@ -158,21 +146,11 @@ impl Workspace {
     pub fn find_card(&self, needle: &str) -> Result<CardEntry> {
         let cards = self.cards()?;
         let needle = needle.trim_end_matches('/');
-        let hits: Vec<&CardEntry> = cards
-            .iter()
-            .filter(|c| {
-                let dir = c.rel.rsplit('/').next().unwrap_or("");
-                c.rel == needle
-                    || dir == needle
-                    || c.state.front.id == needle
-                    || (!needle.is_empty() && c.state.front.id.starts_with(needle))
-            })
+        let hits: Vec<CardEntry> = cards
+            .into_iter()
+            .filter(|c| card_matches(&c.rel, &c.state.front.id, needle))
             .collect();
-        match hits.len() {
-            1 => Ok(hits[0].clone()),
-            0 => bail!("no card matches {needle:?}"),
-            n => bail!("{n} cards match {needle:?}; be more specific"),
-        }
+        Ok(pick_one(hits, needle)?)
     }
 
     pub fn store(&self) -> Result<Store> {
@@ -185,6 +163,81 @@ impl Workspace {
 
     pub fn journal_path(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
+    }
+}
+
+/// 프로젝트 이름 → slug. 영문·숫자는 소문자로, 나머지는 `-`로 바꾸고 연속·앞뒤 `-`를 없앤다.
+/// 서버 `project.add`와 CLI가 같은 규칙을 써야 같은 폴더를 가리킨다.
+pub fn slugify(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// 카드가 찾는 말에 맞는가(경로·폴더 이름·ULID·ULID 앞부분). 빈 칸·빈 말은 보지 않는다.
+pub fn card_matches(path: &str, id: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let dir = path.rsplit('/').next().unwrap_or("");
+    (!path.is_empty() && (dir == needle || path == needle))
+        || (!id.is_empty() && id.starts_with(needle))
+}
+
+/// 하나만 골라야 할 때 실패 이유.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickError {
+    NotFound { needle: String },
+    Ambiguous { needle: String, n: usize },
+}
+
+impl std::fmt::Display for PickError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PickError::NotFound { needle } => write!(f, "no card matches {needle:?}"),
+            PickError::Ambiguous { needle, n } => {
+                write!(f, "{n} cards match {needle:?}; be more specific")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PickError {}
+
+/// 후보가 꼭 하나일 때만 돌려준다.
+pub fn pick_one<T>(mut hits: Vec<T>, needle: &str) -> std::result::Result<T, PickError> {
+    match hits.len() {
+        1 => Ok(hits.remove(0)),
+        0 => Err(PickError::NotFound {
+            needle: needle.to_string(),
+        }),
+        n => Err(PickError::Ambiguous {
+            needle: needle.to_string(),
+            n,
+        }),
+    }
+}
+
+/// `start`에서 위로 올라가며 `jadecode.toml`이 있는 폴더를 찾는다.
+pub fn find_root(start: &std::path::Path) -> Option<PathBuf> {
+    let mut d = start.to_path_buf();
+    loop {
+        if d.join("jadecode.toml").exists() {
+            return Some(d);
+        }
+        if !d.pop() {
+            return None;
+        }
     }
 }
 
@@ -221,22 +274,22 @@ mod tests {
     #[test]
     fn init_and_reopen() {
         let d = tempdir();
-        let (ws, created) = Workspace::init(&d, "acme").unwrap();
+        let (ws, created) = Workspace::init(d.path(), "acme").unwrap();
         assert!(created);
         assert!(ws.root.join("jadecode.toml").exists());
         assert!(ws.root.join("work").is_dir());
         assert_eq!(ws.name(), "acme");
-        let (ws2, created2) = Workspace::init(&d, "other").unwrap();
+        let (ws2, created2) = Workspace::init(d.path(), "other").unwrap();
         assert!(!created2);
         assert_eq!(ws2.name(), "acme");
-        assert!(Workspace::open(&d).is_ok());
-        assert!(Workspace::open(d.join("nope")).is_err());
+        assert!(Workspace::open(d.path()).is_ok());
+        assert!(Workspace::open(d.path().join("nope")).is_err());
     }
 
     #[test]
     fn add_project_and_card() {
         let d = tempdir();
-        let (mut ws, _) = Workspace::init(&d, "acme").unwrap();
+        let (mut ws, _) = Workspace::init(d.path(), "acme").unwrap();
         ws.add_project("Rate Limit", Some("api")).unwrap();
         assert!(ws.root.join("work/rate-limit/project.toml").exists());
         assert!(ws.add_project("rate limit", None).is_err());
@@ -265,7 +318,7 @@ mod tests {
     #[test]
     fn full_check_clean_after_writes() {
         let d = tempdir();
-        let (mut ws, _) = Workspace::init(&d, "acme").unwrap();
+        let (mut ws, _) = Workspace::init(d.path(), "acme").unwrap();
         ws.add_project("p1", None).unwrap();
         for i in 0..3 {
             ws.add_card(crate::NewCard {
@@ -286,7 +339,7 @@ mod tests {
     fn project_toml_escapes_repo_name() {
         // 따옴표·줄바꿈이 든 레포 이름이 파일을 깨거나 표를 끼워 넣으면 안 된다.
         let d = tempdir();
-        let (mut ws, _) = Workspace::init(&d, "acme").unwrap();
+        let (mut ws, _) = Workspace::init(d.path(), "acme").unwrap();
         let evil = "a\"b\n[evil]\nk = \"v";
         let p = ws.add_project("p1", Some(evil)).unwrap();
         let text = std::fs::read_to_string(p.join("project.toml")).unwrap();
@@ -301,15 +354,85 @@ mod tests {
     fn project_toml_plain_bytes_unchanged() {
         // 평범한 이름은 예전과 같은 바이트로 쓴다.
         let d = tempdir();
-        write_project_toml(&d, "Rate \"Limit\"", "rate-limit", Some("api"), None).unwrap();
+        write_project_toml(d.path(), "Rate \"Limit\"", "rate-limit", Some("api"), None).unwrap();
         assert_eq!(
-            std::fs::read_to_string(d.join("project.toml")).unwrap(),
+            std::fs::read_to_string(d.path().join("project.toml")).unwrap(),
             "# jadecode 프로젝트\nname = \"Rate 'Limit'\"\nslug = \"rate-limit\"\n[[repos]]\nname = \"api\"\n"
         );
     }
 
-    pub fn tempdir() -> PathBuf {
-        crate::workspace::short_temp_root("jct")
+    /// 예전 slug 규칙(workspace.rs·server.rs에 똑같이 있던 코드)을 그대로 옮긴 사본.
+    fn old_slug(name: &str) -> String {
+        let slug: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        slug
+    }
+
+    #[test]
+    fn slugify_matches_old_rule() {
+        for n in [
+            "Rate Limit",
+            "  a--b  ",
+            "로그인 API v2",
+            "x.y_z",
+            "---",
+            "",
+            "ABC123",
+            "a\"b'c",
+        ] {
+            assert_eq!(slugify(n), old_slug(n), "{n:?}");
+        }
+        assert_eq!(slugify("Rate Limit"), "rate-limit");
+    }
+
+    #[test]
+    fn add_project_refuses_long_slug() {
+        let d = tempdir();
+        let (mut ws, _) = Workspace::init(d.path(), "acme").unwrap();
+        assert!(ws.add_project(&"a".repeat(129), None).is_err());
+        assert!(ws.add_project(&"b".repeat(128), None).is_ok());
+    }
+
+    #[test]
+    fn matching_and_picking() {
+        assert!(card_matches("work/p/c1", "01ABC", "c1"));
+        assert!(card_matches("work/p/c1", "01ABC", "work/p/c1"));
+        assert!(card_matches("work/p/c1", "01ABC", "01A"));
+        assert!(!card_matches("work/p/c1", "01ABC", ""));
+        assert!(!card_matches("", "", "x"));
+        assert_eq!(pick_one(vec![1], "x"), Ok(1));
+        let e = pick_one::<u8>(vec![], "x").unwrap_err();
+        assert_eq!(e.to_string(), "no card matches \"x\"");
+        let e = pick_one(vec![1, 2], "x").unwrap_err();
+        assert_eq!(e.to_string(), "2 cards match \"x\"; be more specific");
+    }
+
+    #[test]
+    fn find_root_walks_up() {
+        let d = tempdir();
+        let (ws, _) = Workspace::init(d.path(), "acme").unwrap();
+        let deep = ws.root.join("work/a/b");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(find_root(&deep), Some(ws.root.clone()));
+        let other = tempdir();
+        assert_eq!(find_root(other.path()), None);
+    }
+
+    /// 시험이 끝나면 지우는 임시 폴더.
+    pub fn tempdir() -> crate::testkit::TempRoot {
+        crate::testkit::TempRoot::new("jct")
     }
 }
 
@@ -445,7 +568,8 @@ mod sock_tests {
     #[test]
     fn long_roots_with_same_name_get_different_sockets() {
         // 이름이 같은 긴 경로 두 워크스페이스가 같은 소켓을 쓰면 안 된다.
-        let base = short_temp_root("jcl");
+        let tmp = crate::testkit::TempRoot::new("jcl");
+        let base = tmp.path();
         let long = "x".repeat(90);
         let a = base.join(&long).join("A").join("work");
         let b = base.join(&long).join("B").join("work");
@@ -461,13 +585,13 @@ mod sock_tests {
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::metadata(sa.parent().unwrap()).unwrap();
         assert_eq!(m.mode() & 0o077, 0);
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn private_dir_skips_untrusted_candidates() {
         use std::os::unix::fs::MetadataExt;
-        let base = short_temp_root("jcp");
+        let tmp = crate::testkit::TempRoot::new("jcp");
+        let base = tmp.path();
         let uid = unsafe { libc::getuid() };
         // 폴더가 아닌 것(파일), 남의 폴더로 가는 링크는 건너뛴다.
         let file = base.join("f");
@@ -486,7 +610,6 @@ mod sock_tests {
             pick_private_dir(&[good.clone(), target.clone()], other),
             None
         );
-        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

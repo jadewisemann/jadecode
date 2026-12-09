@@ -3,36 +3,12 @@
 use jc_core::index::{card_rows, remove_index, scan_layout};
 use jc_core::store::{full_check, Fsync, Store};
 use jc_core::taskmd::card_state;
-use jc_core::{NewCard, Workspace};
-
-fn tmp() -> std::path::PathBuf {
-    jc_core::short_temp_root("jcs")
-}
-
-fn workspace() -> (Workspace, std::path::PathBuf) {
-    let d = tmp();
-    let (ws, _) = Workspace::init(&d, "test").unwrap();
-    (ws, d)
-}
-
-fn add_cards(ws: &mut Workspace, path: &[&str], n: usize) -> Vec<jc_core::workspace::CardEntry> {
-    ws.add_project("p1", None).unwrap();
-    for i in 0..n {
-        ws.add_card(NewCard {
-            project: "p1".into(),
-            title: format!("card {i}"),
-            path: path.iter().map(|s| s.to_string()).collect(),
-            ..Default::default()
-        })
-        .unwrap();
-    }
-    ws.cards().unwrap()
-}
+use jc_core::testkit::workspace_with_cards_on;
 
 #[test]
 fn append_assigns_contiguous_seq_and_writes_journals() {
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, &["refine"], 2);
+    let (ws, tmp, cards) = workspace_with_cards_on(&["refine"], 2);
+    let d = tmp.to_path_buf();
     let mut store = ws.store_with(Fsync::Always).unwrap();
     let before = store.last_seq();
     let seqs = store
@@ -69,8 +45,8 @@ fn append_assigns_contiguous_seq_and_writes_journals() {
 
 #[test]
 fn reopen_keeps_seq_and_loads_cards() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, &["refine", "implement"], 1);
+    let (ws, tmp, _) = workspace_with_cards_on(&["refine", "implement"], 1);
+    let d = tmp.to_path_buf();
     {
         let mut s = ws.store().unwrap();
         s.append(vec![jc_core::NewEvent::new(
@@ -95,8 +71,8 @@ fn reopen_keeps_seq_and_loads_cards() {
 
 #[test]
 fn torn_last_line_is_truncated_and_kept_in_recovery() {
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, &["refine"], 1);
+    let (ws, tmp, cards) = workspace_with_cards_on(&["refine"], 1);
+    let d = tmp.to_path_buf();
     {
         let mut s = ws.store().unwrap();
         s.append(vec![jc_core::NewEvent::new(
@@ -130,8 +106,8 @@ fn torn_last_line_is_truncated_and_kept_in_recovery() {
 
 #[test]
 fn seq_gap_after_index_is_discarded_as_unapproved() {
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, &["refine"], 1);
+    let (ws, tmp, cards) = workspace_with_cards_on(&["refine"], 1);
+    let d = tmp.to_path_buf();
     {
         let mut s = ws.store().unwrap();
         s.append(vec![jc_core::NewEvent::new(
@@ -160,8 +136,8 @@ fn seq_gap_after_index_is_discarded_as_unapproved() {
 
 #[test]
 fn index_can_be_deleted_and_rebuilt_from_journals() {
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, &["refine"], 2);
+    let (ws, tmp, cards) = workspace_with_cards_on(&["refine"], 2);
+    let d = tmp.to_path_buf();
     {
         let mut s = ws.store().unwrap();
         for i in 0..5 {
@@ -187,8 +163,8 @@ fn index_can_be_deleted_and_rebuilt_from_journals() {
 
 #[test]
 fn corrupt_index_is_rebuilt_silently() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, &["refine"], 1);
+    let (ws, tmp, _) = workspace_with_cards_on(&["refine"], 1);
+    let d = tmp.to_path_buf();
     {
         let mut s = ws.store().unwrap();
         s.append(vec![jc_core::NewEvent::new(
@@ -209,8 +185,8 @@ fn corrupt_index_is_rebuilt_silently() {
 
 #[test]
 fn board_projection_matches_cards() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, &["refine", "implement"], 3);
+    let (ws, tmp, _) = workspace_with_cards_on(&["refine", "implement"], 3);
+    let d = tmp.to_path_buf();
     let conn = jc_core::index::open_index_ro(&d).unwrap();
     let rows = card_rows(&conn).unwrap();
     assert_eq!(rows.len(), 3);
@@ -223,8 +199,8 @@ fn board_projection_matches_cards() {
 
 #[test]
 fn external_body_edit_is_accepted_and_logged() {
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, &["refine"], 1);
+    let (ws, tmp, cards) = workspace_with_cards_on(&["refine"], 1);
+    let d = tmp.to_path_buf();
     let rel = cards[0].rel.clone();
     let p = d.join(&rel).join("task.md");
     // 서버가 살아 있는 동안(색인이 현재 파일을 안다) 바깥에서 고친다.
@@ -243,8 +219,8 @@ fn external_body_edit_is_accepted_and_logged() {
 
 #[test]
 fn external_status_change_is_rejected_and_reverted() {
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, &["refine", "implement"], 1);
+    let (ws, tmp, cards) = workspace_with_cards_on(&["refine", "implement"], 1);
+    let d = tmp.to_path_buf();
     let rel = cards[0].rel.clone();
     let p = d.join(&rel).join("task.md");
     // 서버가 살아 있는 동안(색인이 현재 파일을 안다) 상태 칸을 바깥에서 바꾼다.
@@ -273,8 +249,8 @@ fn external_status_change_is_rejected_and_reverted() {
 fn server_front_write_keeps_agent_edits() {
     // 서버 쓰기와 외부 편집이 겹쳐도 잃지 않는다: 서버가 본 내용 뒤에 누가 쓰면 비교 후 교체가 실패하고
     // 다시 읽어 반영한다(CAS 재시도).
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, &["refine", "implement"], 1);
+    let (ws, tmp, cards) = workspace_with_cards_on(&["refine", "implement"], 1);
+    let d = tmp.to_path_buf();
     let rel = cards[0].rel.clone();
     let p = d.join(&rel).join("task.md");
     let mut store = ws.store().unwrap();
@@ -303,8 +279,8 @@ fn server_front_write_keeps_agent_edits() {
 
 #[test]
 fn layout_scans_nested_cards() {
-    let (mut ws, _d) = workspace();
-    add_cards(&mut ws, &["refine"], 2);
+    let (ws, tmp, _) = workspace_with_cards_on(&["refine"], 2);
+    let _d = tmp.to_path_buf();
     let l = scan_layout(&ws.root).unwrap();
     assert_eq!(l.cards.len(), 2);
     assert_eq!(l.projects, vec!["work/p1".to_string()]);
@@ -313,8 +289,8 @@ fn layout_scans_nested_cards() {
 
 #[test]
 fn fsync_off_still_commits_index() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, &["refine"], 1);
+    let (ws, tmp, _) = workspace_with_cards_on(&["refine"], 1);
+    let d = tmp.to_path_buf();
     {
         let mut s = ws.store_with(Fsync::Off).unwrap();
         s.append(vec![jc_core::NewEvent::new(
@@ -331,8 +307,8 @@ fn fsync_off_still_commits_index() {
 #[test]
 fn batch_group_still_durable_after_flush() {
     // BatchGroup은 fsync를 미루지만, flush_sync 뒤에는 일지가 디스크에 있어야 한다.
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, &["refine"], 2);
+    let (ws, tmp, cards) = workspace_with_cards_on(&["refine"], 2);
+    let d = tmp.to_path_buf();
     {
         let mut s = ws.store_with(Fsync::BatchGroup).unwrap();
         for i in 0..50 {
@@ -356,8 +332,8 @@ fn batch_group_still_durable_after_flush() {
 
 #[test]
 fn batch_group_keeps_seq_order() {
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, &["refine"], 3);
+    let (ws, tmp, cards) = workspace_with_cards_on(&["refine"], 3);
+    let d = tmp.to_path_buf();
     let mut s = ws.store_with(Fsync::BatchGroup).unwrap();
     // 여러 카드에 번갈아 넣어도 seq는 전역으로 이어져야 한다.
     let mut all = vec![];

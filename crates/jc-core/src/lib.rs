@@ -7,11 +7,18 @@
 //!   색인(`.jadecode/index.sqlite`)은 언제든 지우고 일지에서 다시 만들 수 있다.
 
 pub mod card;
+pub mod cli_args;
 pub mod event;
 pub mod index;
+pub mod names;
+pub mod policy;
 pub mod scaffold;
 pub mod store;
 pub mod taskmd;
+#[doc(hidden)]
+pub mod testkit;
+pub mod text;
+pub mod time;
 pub mod topic;
 pub mod ulid;
 pub mod version;

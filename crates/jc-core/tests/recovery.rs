@@ -2,28 +2,9 @@
 
 use jc_core::index::{open_index_ro, remove_index};
 use jc_core::store::{full_check, Fsync, Store};
-use jc_core::{NewCard, NewEvent, Workspace};
+use jc_core::testkit::workspace_with_cards;
+use jc_core::NewEvent;
 use std::io::Write;
-
-fn workspace() -> (Workspace, std::path::PathBuf) {
-    let d = jc_core::short_temp_root("jcv");
-    let (ws, _) = Workspace::init(&d, "test").unwrap();
-    (ws, d)
-}
-
-fn add_cards(ws: &mut Workspace, n: usize) -> Vec<jc_core::workspace::CardEntry> {
-    ws.add_project("p1", None).unwrap();
-    for i in 0..n {
-        ws.add_card(NewCard {
-            project: "p1".into(),
-            title: format!("card {i}"),
-            path: vec!["refine".into(), "implement".into()],
-            ..Default::default()
-        })
-        .unwrap();
-    }
-    ws.cards().unwrap()
-}
 
 fn global(kind: &str) -> NewEvent {
     NewEvent::new("global", kind, serde_json::json!({}))
@@ -37,8 +18,8 @@ fn append_raw(p: &std::path::Path, bytes: &[u8]) {
 
 #[test]
 fn bad_topic_fails_whole_batch_without_touching_journal() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, 1);
+    let (ws, tmp, _) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
     let jp = d.join("events/global.jsonl");
     let mut s = ws.store().unwrap();
     let before = std::fs::read(&jp).unwrap();
@@ -66,8 +47,8 @@ fn bad_topic_fails_whole_batch_without_touching_journal() {
 
 #[test]
 fn failed_index_commit_rolls_back_journal_lines() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, 1);
+    let (ws, tmp, _) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
     let jp = d.join("events/global.jsonl");
     let mut s = ws.store().unwrap();
     let before = std::fs::read(&jp).unwrap();
@@ -100,8 +81,8 @@ fn failed_index_commit_rolls_back_journal_lines() {
 
 #[test]
 fn rebuild_after_deleting_a_card_folder_keeps_later_history() {
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, 2);
+    let (ws, tmp, cards) = workspace_with_cards(2);
+    let d = tmp.to_path_buf();
     {
         let mut s = ws.store().unwrap();
         for i in 0..5 {
@@ -131,8 +112,8 @@ fn rebuild_after_deleting_a_card_folder_keeps_later_history() {
 
 #[test]
 fn corrupt_line_in_unacked_tail_is_moved_to_recovery() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, 1);
+    let (ws, tmp, _) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
     {
         let mut s = ws.store().unwrap();
         s.append(vec![global("a")]).unwrap();
@@ -154,8 +135,8 @@ fn corrupt_line_in_unacked_tail_is_moved_to_recovery() {
 
 #[test]
 fn non_ascii_corrupt_line_does_not_panic_open_or_check() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, 1);
+    let (_ws, tmp, _) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
     let gp = d.join("events/global.jsonl");
     // 120바이트째가 글자 가운데에 걸린 깨진 줄(예전에는 패닉).
     append_raw(&gp, format!("{{{}\n", "가".repeat(50)).as_bytes());
@@ -171,8 +152,8 @@ fn non_ascii_corrupt_line_does_not_panic_open_or_check() {
 
 #[test]
 fn corrupt_line_in_middle_on_fresh_rebuild_keeps_lines_after_it() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, 1);
+    let (ws, tmp, _) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
     let gp = d.join("events/global.jsonl");
     {
         let mut s = ws.store().unwrap();
@@ -205,8 +186,8 @@ fn corrupt_line_in_middle_on_fresh_rebuild_keeps_lines_after_it() {
 
 #[test]
 fn batch_group_commits_index_only_after_flush() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, 1);
+    let (ws, tmp, _) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
     let mut s = ws.store_with(Fsync::BatchGroup).unwrap();
     let seqs = s.append(vec![global("pending")]).unwrap();
     assert!(s.has_pending());
@@ -236,8 +217,8 @@ fn batch_group_commits_index_only_after_flush() {
 
 #[test]
 fn clean_close_skips_quick_check_flag() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, 1);
+    let (ws, tmp, _) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
     let clean = |d: &std::path::Path| -> i64 {
         open_index_ro(d)
             .unwrap()
@@ -258,8 +239,8 @@ fn clean_close_skips_quick_check_flag() {
 
 #[test]
 fn edit_front_sees_current_file() {
-    let (mut ws, d) = workspace();
-    let cards = add_cards(&mut ws, 1);
+    let (ws, tmp, cards) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
     let rel = cards[0].rel.clone();
     let mut s = ws.store().unwrap();
     // 두 번 연속 '다음 단계로'를 읽기-고치기-쓰기로 하면 두 번째는 첫 번째 결과를 본다.
@@ -291,8 +272,8 @@ fn edit_front_sees_current_file() {
 
 #[test]
 fn batch_group_failed_flush_keeps_rows_pending_and_stops() {
-    let (mut ws, d) = workspace();
-    add_cards(&mut ws, 1);
+    let (ws, tmp, _) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
     let mut s = ws.store_with(Fsync::BatchGroup).unwrap();
     let last = s.last_seq();
     // 색인 커밋이 UNIQUE 위반으로 실패하게 한다.

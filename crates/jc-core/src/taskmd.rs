@@ -7,6 +7,16 @@ use serde::{Deserialize, Serialize};
 
 pub const FRONT_KEY: &str = "jadecode";
 
+/// 카드 폴더의 정본 문서 이름.
+pub const TASK_MD: &str = "task.md";
+
+/// 카드 폴더(`work/<p>/<c>`)의 `task.md`를 읽어 상태를 만든다.
+pub fn read_card(root: &std::path::Path, rel: &str) -> Result<CardState> {
+    let p = root.join(rel).join(TASK_MD);
+    let content = std::fs::read_to_string(&p).map_err(|e| anyhow!("read {}: {e}", p.display()))?;
+    card_state(&content)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, Eq)]
 pub struct RepoRef {
     pub repo: String,
@@ -230,6 +240,17 @@ mod tests {
         f.status = "done".into();
         let out = with_front(&s, &f).unwrap();
         assert!(out.contains("owner: someone"), "{out}");
+    }
+
+    #[test]
+    fn read_card_from_folder() {
+        let tmp = crate::testkit::TempRoot::new("jctm");
+        let dir = tmp.path().join("work/p1/c1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(TASK_MD), sample()).unwrap();
+        let cs = read_card(tmp.path(), "work/p1/c1").unwrap();
+        assert_eq!(cs.id(), "01S5CARD0000000000000001");
+        assert!(read_card(tmp.path(), "work/p1/none").is_err());
     }
 
     #[test]
