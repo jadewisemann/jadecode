@@ -10,6 +10,7 @@
 //! - 이벤트: `agent_start`, `turn_start`, `message_start/update/end`, `tool_execution_start/end`,
 //!   `turn_end`, `agent_end`
 
+use crate::proc::{terminate_group, PgGuard};
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -30,6 +31,7 @@ pub struct PiDriver {
     reader: Option<tokio::task::JoinHandle<()>>,
     stderr: Option<tokio::task::JoinHandle<()>>,
     pub stderr_path: PathBuf,
+    guard: PgGuard,
     /// 턴별로 모은 텍스트(마지막 응답).
     last_text: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -214,6 +216,7 @@ impl PiDriver {
         }
         let mut child = cmd.spawn().with_context(|| format!("spawn {bin}"))?;
         let pid = child.id().unwrap_or(0);
+        let guard = PgGuard::new(pid);
         let stdin = child.stdin.take().context("no stdin")?;
         let stdout = child.stdout.take().context("no stdout")?;
         let stderr = child.stderr.take();
@@ -264,6 +267,7 @@ impl PiDriver {
             reader: Some(reader),
             stderr: stderr_task,
             stderr_path,
+            guard,
             last_text,
         })
     }
@@ -294,18 +298,7 @@ impl PiDriver {
 
     pub async fn terminate(mut self) -> Result<()> {
         self.stdin.take();
-        unsafe {
-            libc::kill(-(self.pid as i32), libc::SIGTERM);
-        }
-        match tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait()).await {
-            Ok(_) => {}
-            Err(_) => {
-                unsafe {
-                    libc::kill(-(self.pid as i32), libc::SIGKILL);
-                }
-                let _ = self.child.wait().await;
-            }
-        }
+        terminate_group(&mut self.child, &mut self.guard).await;
         for t in [self.reader.take(), self.stderr.take()]
             .into_iter()
             .flatten()

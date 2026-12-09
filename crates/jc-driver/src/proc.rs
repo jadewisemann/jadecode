@@ -244,6 +244,7 @@ pub struct Driver {
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     pub stderr_path: Option<PathBuf>,
     pub pid: u32,
+    guard: PgGuard,
 }
 
 impl Driver {
@@ -278,6 +279,7 @@ impl Driver {
             .spawn()
             .with_context(|| format!("spawn {} {:?}", config.bin(), args))?;
         let pid = child.id().unwrap_or(0);
+        let guard = PgGuard::new(pid);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().context("no stdout")?;
         let stderr = child.stderr.take();
@@ -331,6 +333,7 @@ impl Driver {
             stderr_task,
             stderr_path: Some(stderr_path),
             pid,
+            guard,
         })
     }
 
@@ -387,26 +390,10 @@ impl Driver {
         self.stdin.take();
     }
 
-    /// SIGTERM → 5초 → SIGKILL. 프로세스 그룹 전체에 보낸다.
+    /// SIGTERM → 5초 → SIGKILL. 프로세스 그룹 전체에 보낸다(리더가 이미 끝났어도).
     pub async fn terminate(mut self) -> Result<()> {
         self.close_stdin();
-        if let Ok(Some(_)) = self.child.try_wait() {
-            self.cleanup();
-            return Ok(());
-        }
-        let pgid = self.pid as i32;
-        unsafe {
-            libc::kill(-pgid, libc::SIGTERM);
-        }
-        match tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait()).await {
-            Ok(_) => {}
-            Err(_) => {
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
-                let _ = self.child.wait().await;
-            }
-        }
+        terminate_group(&mut self.child, &mut self.guard).await;
         self.cleanup();
         Ok(())
     }
@@ -450,6 +437,45 @@ impl Driver {
         }
         bail!("프로세스가 result 없이 끝났다")
     }
+}
+
+/// 프로세스 그룹 지킴이. 드라이버가 terminate 없이 버려져도 그룹 전체를 죽인다.
+pub(crate) struct PgGuard {
+    pgid: i32,
+    armed: bool,
+}
+
+impl PgGuard {
+    pub(crate) fn new(pid: u32) -> Self {
+        Self {
+            pgid: pid as i32,
+            armed: pid > 0,
+        }
+    }
+
+    fn kill(&self, sig: i32) {
+        if self.armed && self.pgid > 0 {
+            // ESRCH(이미 없음)는 무시한다.
+            unsafe {
+                libc::kill(-self.pgid, sig);
+            }
+        }
+    }
+}
+
+impl Drop for PgGuard {
+    fn drop(&mut self) {
+        self.kill(libc::SIGKILL);
+    }
+}
+
+/// SIGTERM → 리더를 5초 기다림 → 그룹에 SIGKILL. 리더가 먼저 끝났어도 자손까지 치운다.
+pub(crate) async fn terminate_group(child: &mut Child, guard: &mut PgGuard) {
+    guard.kill(libc::SIGTERM);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+    guard.kill(libc::SIGKILL);
+    let _ = child.wait().await;
+    guard.armed = false;
 }
 
 /// 세션 폴더(`.jadecode/instances/<id>/`)를 만든다.
@@ -554,5 +580,79 @@ mod tests {
         assert!(!e.contains_key("CLAUDE_CODE_SESSION_ID"));
         assert!(e.contains_key("HOME"));
         assert!(e.contains_key("PATH"));
+    }
+
+    /// 그룹 리더로 `sh`를 띄워 백그라운드 자손 pid를 받는다.
+    async fn spawn_group(script: &str) -> (Child, i32) {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(script)
+            .stdout(Stdio::piped())
+            .kill_on_drop(false);
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let pid: i32 = out
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        (child, pid)
+    }
+
+    /// 살아 있는가(좀비는 죽은 것으로 본다).
+    fn alive(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(s) => !s
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .starts_with('Z'),
+            Err(_) => unsafe { libc::kill(pid, 0) == 0 },
+        }
+    }
+
+    async fn wait_dead(pid: i32) -> bool {
+        for _ in 0..100 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn terminate_kills_descendants_after_leader_exit() {
+        // 리더(sh)는 바로 끝나고 자손 sleep만 그룹에 남는다.
+        let (mut child, bg) = spawn_group("sleep 30 & echo $!").await;
+        let mut guard = PgGuard::new(child.id().unwrap());
+        let _ = child.wait().await;
+        assert!(alive(bg));
+        terminate_group(&mut child, &mut guard).await;
+        assert!(wait_dead(bg).await, "자손 {bg}이 남았다");
+    }
+
+    #[tokio::test]
+    async fn dropping_guard_kills_group() {
+        let (child, bg) = spawn_group("sleep 30 & echo $!; exec sleep 30").await;
+        let pid = child.id().unwrap();
+        {
+            let _g = PgGuard::new(pid);
+        }
+        assert!(wait_dead(bg).await, "자손 {bg}이 남았다");
+        assert!(wait_dead(pid as i32).await || !alive(pid as i32));
+        drop(child);
     }
 }

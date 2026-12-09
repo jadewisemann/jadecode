@@ -8,6 +8,7 @@
 //!
 //! 쓰기는 쓰기 태스크 하나가 소유하고, 요청은 채널로 보낸다.
 
+use crate::proc::{terminate_group, PgGuard};
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -53,6 +54,7 @@ pub struct AcpDriver {
     writer: Option<tokio::task::JoinHandle<()>>,
     stderr: Option<tokio::task::JoinHandle<()>>,
     pub stderr_path: PathBuf,
+    guard: PgGuard,
     next_id: u64,
     /// 요청 id → 응답 대기자. 읽기 태스크가 응답을 받아 여기로 보낸다.
     pending: Arc<tokio::sync::Mutex<std::collections::HashMap<u64, oneshot::Sender<Value>>>>,
@@ -92,6 +94,8 @@ impl AcpDriver {
             .spawn()
             .with_context(|| format!("spawn {bin} {args:?}"))?;
         let pid = child.id().unwrap_or(0);
+        // 아래 초기화가 `?`로 실패해도 그룹이 남지 않게 바로 쥔다.
+        let guard = PgGuard::new(pid);
         let mut stdin = child.stdin.take().context("no stdin")?;
         let stdout = child.stdout.take().context("no stdout")?;
         let stderr = child.stderr.take();
@@ -247,6 +251,7 @@ impl AcpDriver {
             writer: Some(writer),
             stderr: stderr_task,
             stderr_path,
+            guard,
             next_id: 1,
             pending: pending.clone(),
             result_tx,
@@ -378,18 +383,7 @@ impl AcpDriver {
     }
 
     pub async fn terminate(mut self) -> Result<()> {
-        unsafe {
-            libc::kill(-(self.pid as i32), libc::SIGTERM);
-        }
-        match tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait()).await {
-            Ok(_) => {}
-            Err(_) => {
-                unsafe {
-                    libc::kill(-(self.pid as i32), libc::SIGKILL);
-                }
-                let _ = self.child.wait().await;
-            }
-        }
+        terminate_group(&mut self.child, &mut self.guard).await;
         for t in [self.reader.take(), self.writer.take(), self.stderr.take()]
             .into_iter()
             .flatten()
