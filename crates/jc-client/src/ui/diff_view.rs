@@ -110,7 +110,7 @@ fn status_color(f: &diff::FileDiff) -> u32 {
     }
 }
 
-/// 파일 목록의 한 글자 상태 표시.
+/// 파일 목록의 한 글자 상태 표시. 바이너리는 B(뜻은 툴팁과 파일 머리 알약이 말한다).
 fn status_letter(f: &diff::FileDiff) -> Div {
     let c = status_color(f);
     div()
@@ -124,7 +124,7 @@ fn status_letter(f: &diff::FileDiff) -> Div {
         .text_color(rgb(c))
         .text_size(px(10.))
         .font_weight(W_SEMI)
-        .child(f.status.letter())
+        .child(if f.binary { "B" } else { f.status.letter() })
 }
 
 /// 파일 머리의 상태 알약.
@@ -501,10 +501,6 @@ impl Workspace {
                         },
                         false,
                     )))
-                    // 바이너리는 글자 대신 작은 표로 알린다.
-                    .when(f.binary, |d| {
-                        d.child(txt(10., AMBER).flex_none().child("바이너리"))
-                    })
                     .child(counts(f.adds, f.dels, 11.))
                     .tooltip({
                         let tip = match (f.status.label(), f.binary) {
