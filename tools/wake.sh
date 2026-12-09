@@ -43,9 +43,20 @@ O=$("$BIN" instance start orchestrator --project api --model "$MODEL" \
 sleep 25
 
 # 워커가 낸 것과 같은 모양의 이벤트를 넣는다(실제 워커 없이 깨우기 경로만 본다).
+# `jadecode rpc`는 오류도 stdout에 프레임으로 쓴다. 오류면 까닭을 stderr에 남기고 SEQ를 비운다.
 SEQ=$("$BIN" rpc events.append "{\"topic\":\"project/api/card/$BASE\",\"kind\":\"msg.ask\",\"body\":{\"question\":\"wake-probe 신호인가?\",\"summary\":\"WAKE_PROBE\",\"actor\":{\"role\":\"worker\",\"instance\":\"w-test\",\"card\":\"work/api/$BASE\"}}}" \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["seq"])')
-[ -n "$SEQ" ] || fail append x
+      | python3 -c '
+import json,sys
+raw=sys.stdin.read()
+try:
+    v=json.loads(raw)
+except ValueError:
+    print("events.append: 응답이 JSON이 아니다:", raw[:300], file=sys.stderr); sys.exit(0)
+if "error" in v:
+    print("events.append:", json.dumps(v["error"], ensure_ascii=False), file=sys.stderr)
+else:
+    print(v.get("result",{}).get("seq",""))')
+[ -n "$SEQ" ] || fail append rpc-error
 
 # 오케스트레이터가 다이제스트를 받고 ack를 남길 때까지 기다린다.
 DEADLINE=$((SECONDS + 240))
