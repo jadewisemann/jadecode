@@ -75,6 +75,8 @@ async fn info_lists_methods() {
         "connectors.sync",
         "connectors.test",
         "msg.post",
+        "card.pr_open",
+        "card.pr_status",
     ];
     assert_eq!(r["result"]["methods"], json!(want.as_slice()), "{r}");
     assert_eq!(r["result"]["name"], "jadecode");

@@ -1,7 +1,7 @@
 //! RPC 메서드 표. 이름·인자 형·결과 형·성질(사람만, 기다림)을 한 곳에 둔다.
 //!
 //! 순서는 예전 `Method::names()`(핵심 26개 뒤에 수집함·커넥터 13개)와 같고 새 메서드는 끝에 붙인다
-//! (`msg.post`).
+//! (`msg.post`, `card.pr_open`, `card.pr_status`).
 //! `server.info`가 이 순서로 메서드를 알려 준다.
 
 use super::params::*;
@@ -81,6 +81,9 @@ macro_rules! __jc_method_table {
             (ConnectorsSync, "connectors.sync", $crate::proto::params::ConnectorsSyncParams, $crate::__serde_json::Value; human = false, wait = Long),
             (ConnectorsTest, "connectors.test", $crate::proto::params::ConnectorNameParams, $crate::__serde_json::Value; human = false, wait = Long),
             (MsgPost, "msg.post", $crate::proto::params::MsgPostParams, $crate::proto::params::MsgPostResult; human = false, wait = Default),
+            // 에이전트도 부를 수 있다(일을 끝낸 워커). 워커는 자기 카드만, 오케스트레이터는 자기 프로젝트 카드만, 늘 초안으로 연다.
+            (CardPrOpen, "card.pr_open", $crate::proto::params::CardPrOpenParams, $crate::proto::params::CardPrResult; human = false, wait = Long),
+            (CardPrStatus, "card.pr_status", $crate::proto::params::CardRefParams, $crate::proto::params::CardPrResult; human = false, wait = Long),
         }
     };
 }

@@ -63,6 +63,19 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 
 <img src="docs/screenshots/zoom/review.png" alt="변경사항 탭: 파일 목록, hunk, 줄 코멘트 칸과 보내기 단추" width="772">
 
+### PR은 카드에서 연다
+
+카드 패널의 "PR"을 누르면 카드 제목을 채운 확인 줄이 열리고, "PR 열기"(또는 <kbd>Enter</kbd>)로 서버가 카드 브랜치를 올린 뒤 `gh pr create`로 PR을 연다. 본문은 카드의 목표와 마지막 완료 보고로 채운다. 열린 PR은 카드 칸과 패널에 번호와 체크 알약(통과 · 실패 · 진행 중 · 병합됨 · 닫힘)으로 보이고, 누르면 브라우저로 PR을 연다. 서버는 PR이 열려 있는 동안 체크를 다시 읽어 바뀐 요약만 남기고, 병합되거나 닫히면 멈춘다. 단계는 옮기지 않는다.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/zoom/pr.png" alt="카드 패널의 PR 번호와 체크 알약"><br><sub>PR 번호 · 체크 알약 · 체크와 리뷰 요약</sub></td>
+<td width="50%"><img src="docs/screenshots/zoom/pr-confirm.png" alt="PR 제목 확인 줄"><br><sub>두 번째 누름에서 열린다. 제목은 고칠 수 있다</sub></td>
+</tr>
+</table>
+
+`gh`가 설치되고 `gh auth login`이 되어 있어야 한다. 다른 `gh`를 쓰려면 `JADECODE_GH=<경로>`, 다시 읽는 간격은 `JADECODE_PR_POLL_SEC`(기본 60초, `0`은 끔).
+
 ### 어디서든 <kbd>⌘J</kbd>로 맡기기
 
 <img src="docs/screenshots/zoom/quick-ask.png" alt="오케스트레이터에게 바로 맡기기" width="880">
@@ -72,7 +85,7 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 <img src="docs/screenshots/zoom/bots.png" alt="봇 목록: 오케스트레이터, 리서처, 리뷰어, 워커" width="880">
 
 <details>
-<summary><b>모든 화면 보기 (19장)</b></summary>
+<summary><b>모든 화면 보기 (21장)</b></summary>
 
 | | |
 |---|---|
@@ -85,7 +98,8 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 | <img src="docs/screenshots/latest/12-settings-agents.png" alt="설정 에이전트"><br><sub>설정 · 에이전트와 봇</sub> | <img src="docs/screenshots/latest/13-new-card.png" alt="새 카드"><br><sub>새 카드</sub> |
 | <img src="docs/screenshots/latest/14-new-project.png" alt="새 프로젝트"><br><sub>새 프로젝트</sub> | <img src="docs/screenshots/latest/15-narrow.png" alt="좁은 창"><br><sub>좁은 창</sub> |
 | <img src="docs/screenshots/latest/16-card-gate.png" alt="카드 종료 조건"><br><sub>카드 · 종료 조건과 승인</sub> | <img src="docs/screenshots/latest/17-inbox-gate.png" alt="확인 요청의 단계 승인"><br><sub>확인 요청 · 단계 승인</sub> |
-| <img src="docs/screenshots/latest/18-card-review.png" alt="변경사항 줄 코멘트"><br><sub>카드 · 변경사항에 줄 코멘트</sub> | |
+| <img src="docs/screenshots/latest/18-card-review.png" alt="변경사항 줄 코멘트"><br><sub>카드 · 변경사항에 줄 코멘트</sub> | <img src="docs/screenshots/latest/19-card-pr.png" alt="열린 PR이 있는 카드"><br><sub>카드 · 열린 PR과 체크</sub> |
+| <img src="docs/screenshots/latest/20-pr-confirm.png" alt="PR 확인 줄"><br><sub>카드 · PR 열기 확인</sub> | |
 
 </details>
 
@@ -233,7 +247,7 @@ jadecode agents     # claude·opencode·omp·pi 설치·버전 확인
 
 ```sh
 cargo build --workspace --bins
-cargo test --workspace                      # 500개 남짓. e2e 시나리오 14개 포함(2초 안쪽)
+cargo test --workspace                      # 500개 남짓. e2e 시나리오 16개 포함(2초 안쪽)
 tools/gate.sh                               # 관문: fmt · clippy · 빌드 · 전체 테스트 · 키 순서 모드(--bench, --cov, --ui)
 
 J=target/debug/jadecode
@@ -281,6 +295,8 @@ jadecode-client --dump               # 창 없이 보드 스냅숏 JSON
 | `stage_gates` | 명령 조건이 통과해야, 사람이 승인해야 다음 단계로 감 |
 | `no_self_approval` | 오케스트레이터가 CLI로 워커의 권한 요청을 스스로 승인하면 서버가 거절함 |
 | `agent_forgery` | 워커가 CLI로 `instance.started`를 꾸며 리뷰 관문을 열려 하면 `reserved`로 거절함 |
+| `card_pr` | 앞선 커밋이 없으면 거절, 워커가 커밋하면 사람이 PR을 열고(로컬 bare 원격으로 푸시, 가짜 `gh`), 다시 열면 같은 PR, 체크가 바뀌면 기록, 병합되면 읽기를 멈추고 단계는 그대로 |
+| `card_pr_agent` | 워커가 CLI로 워크트리를 `main`으로 바꿔 PR을 열거나 남의 카드 PR을 열면 거절(원격 `main`은 그대로), 자기 카드 PR은 초안으로 열림 |
 
 ```sh
 cargo test -p jc-e2e --test scenarios                 # 바이너리를 먼저 빌드해 둘 것
@@ -289,6 +305,7 @@ tools/coverage.sh                                     # 자식 프로세스까�
 ```
 
 실패한 시나리오는 워크스페이스를 지우지 않고 오류에 경로와 서버 로그 끝을 붙인다.
+시험기가 띄운 서버의 `gh`는 늘 가짜(`tools/fake-gh.sh`, `JADECODE_GH`)라 진짜 `gh`나 네트워크에 닿지 않는다. 시나리오 맨 위 `env = {...}`는 서버에만 넘기고, `sh = "..."` 단계는 워크스페이스에서 셸 명령(로컬 git 준비 등)을 돌린다.
 
 실제 Claude Code로 끝까지 돌려 보려면(구독 로그인 필요, 과금):
 
@@ -309,7 +326,7 @@ README와 랜딩 페이지의 그림은 스크립트 세 개로 다시 만든다
 ```sh
 sudo apt-get install -y xvfb openbox imagemagick mesa-vulkan-drivers fonts-noto-cjk python3-pil
 cargo build --release --workspace --features jc-client/ui --bins
-tools/screenshots.sh docs/screenshots/latest 2 1440x900   # 데모 데이터로 화면 18장(2880x1800)
+tools/screenshots.sh docs/screenshots/latest 2 1440x900   # 데모 데이터로 화면 21장(2880x1800)
 tools/crops.py docs/screenshots/latest docs/screenshots/zoom   # 요소 확대 조각
 tools/site-assets.py                                       # site/assets/ (WebP)
 ```
@@ -319,6 +336,8 @@ tools/site-assets.py                                       # site/assets/ (WebP)
   루프를 시작하지 않고, 창이 검게 남는다(이전에 "이 컨테이너에서는 창이 검게 나온다"던 원인).
 - 클라이언트의 `JADECODE_SHOTS=<폴더>` 순회가 화면을 차례로 띄우며 창 영역만 잘라 찍는다.
   `JADECODE_WINDOW=1440x900`으로 창 크기를 고정한다. 조각 좌표는 `tools/crops.py`의 표(논리 픽셀)에 있다.
+- 데모 서버의 `gh`는 가짜(`tools/fake-gh.sh`)다. 데모 PR #42는 서버가 로컬 bare 원격으로 올리고 연 것이다.
+- 같은 기계에서 여러 번 동시에 찍으면 디스플레이가 겹친다. `JADECODE_SHOTS_DISPLAY=:97`처럼 다른 번호를 준다.
 - 리눅스에서 찍었으므로 글꼴은 Noto Sans CJK이고, macOS의 신호등 단추는 없다(랜딩 페이지는 그 자리에 단추를 그려 넣는다).
 
 ## 구조
@@ -420,7 +439,7 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 
 예외는 셋이다. CLI는 `--socket <p>`가 있으면 그 소켓을 쓰고, `server.json`의 TCP 주소·토큰은 `--tcp`를 줄 때만 쓴다(서버는 TCP 연결을 사람으로 보므로, 저절로 쓰면 에이전트 셸의 `jadecode permission allow`가 사람 승인이 된다). `jadecode-mcp`와 pi 확장은 서버가 띄울 때 넘긴 `--socket`을 쓴다. e2e 하니스는 자기가 띄운 서버에만 붙도록 `JADECODE_SOCKET`을 보지 않는다.
 
-**응답 대기 한도.** `JADECODE_RPC_TIMEOUT`(초, `0`은 끝없이)을 분명히 정하면 모든 메서드에 그 값을 쓴다. 정하지 않으면 메서드 표의 기다림을 따른다: 보통 30초, `permission.request`는 사람 답을 기다리므로 1560초, 바깥 서비스를 부르는 `intake.sync_github`·`connectors.sync`·`connectors.test`는 보통의 10배(300초), `card.advance`는 서버가 단계 명령마다 `timeout_sec`로 끊으므로 끝없이. 붙기와 WebSocket 인사도 이 한도 안에 든다. 숫자가 아닌 값은 정하지 않은 것으로 본다.
+**응답 대기 한도.** `JADECODE_RPC_TIMEOUT`(초, `0`은 끝없이)을 분명히 정하면 모든 메서드에 그 값을 쓴다. 정하지 않으면 메서드 표의 기다림을 따른다: 보통 30초, `permission.request`는 사람 답을 기다리므로 1560초, 바깥 서비스를 부르는 `intake.sync_github`·`connectors.sync`·`connectors.test`·`card.pr_open`·`card.pr_status`는 보통의 10배(300초), `card.advance`는 서버가 단계 명령마다 `timeout_sec`로 끊으므로 끝없이. 붙기와 WebSocket 인사도 이 한도 안에 든다. 숫자가 아닌 값은 정하지 않은 것으로 본다.
 
 | 메서드 | 하는 일 |
 |---|---|
@@ -437,6 +456,7 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 | `permission.request` / `permission.resolve` | 권한 RPC(Claude Code가 부름) / 사람 답 |
 | `permissions.pending` | 아직 답하지 않은 권한 요청 목록(인박스·`jadecode permission list`) |
 | `card.approve` `{card,note?}` / `card.exit_status` `{card}` | 지금 단계의 사람 승인 / 단계 종료 조건 점검표(`policy/stages.toml`) |
+| `card.pr_open` `{card,title?,body?,draft?,repo?}` / `card.pr_status` `{card}` | 카드 브랜치를 올리고 PR 열기(이미 열린 PR이 있으면 그것) / 체크를 다시 읽어 바뀌었으면 기록 |
 | `bots.list` / `agents.list` / `policy.get` | 봇 정의 / 에이전트 백엔드 설치·버전 / 사람이 정한 값 |
 | `intake.add` / `intake.list` / `intake.get` / `intake.triage` / `intake.close` / `intake.reply` / `intake.sync_github` | 수집함(`docs/implementation.md`의 바깥 사이클) |
 | `connectors.list` / `connectors.presets` / `connectors.save` / `connectors.remove` / `connectors.sync` / `connectors.test` | 수집 커넥터(MCP) 설정·동기화 |
@@ -453,7 +473,9 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 `events.append`·`card.append_event`로 넣는 종류는 쓰는 쪽이 정해져 있다(`jc_core::proto::kind::writer`).
 
 - 에이전트 연결은 에이전트 종류(`msg.report` 등)와 자유 메모(`msg`, `card.note`)만 넣을 수 있다. 서버 종류(`instance.*`, `card.stage_changed`, `permission.*`, `msg.human` 등)와 자동 보고(`msg.report`의 `auto:true`)는 `reserved`로 거절한다.
-- 서버 전용 종류(`card.approved`, `card.exit_checked`, `security.refused`)는 사람이 넣어도 `reserved`로 거절한다.
+- 서버 전용 종류(`card.approved`, `card.exit_checked`, `security.refused`)는 사람이 넣어도 `reserved`로 거절한다. `card.pr_opened`·`card.pr_status`는 서버 종류라 에이전트 연결은 넣을 수 없다.
+- `card.pr_open`·`card.pr_status`는 에이전트도 부를 수 있지만, 서버가 띄운 살아 있는 인스턴스여야 하고(아니면 `instance`) 워커는 자기 카드만, 오케스트레이터는 자기 프로젝트 카드만 찾는다(`not_found`). 에이전트가 여는 PR은 늘 초안이다. 병합은 사람이 한다.
+- 서버가 올리는 것은 카드 브랜치뿐이다. 워크트리가 다른 브랜치에 있으면 `state`로 거절한다. 서버의 git은 레포 훅·fsmonitor를 돌리지 않고, 레포 설정에 명령을 띄우는 키(`core.sshCommand`, `credential.helper` 등)가 있으면 인증 정보를 든 git·gh를 띄우지 않는다. 그런 설정은 전역 설정에 둔다.
 - `instance.send`는 사람 연결이 보낼 때만(`from`이 없거나 `"human"`) `msg.human`을 남긴다. 에이전트 연결이면 `from`과 상관없이 서버는 아무것도 남기지 않는다(봇끼리의 말은 MCP 도구가 `msg.instruction`·`msg.reply`로 남긴다).
 - 에이전트 연결의 `intake.add`는 `connector`·`raw_id`(답장 대상)를 정할 수 없다(`human_only`).
 - 에이전트 연결의 `intake.get`·`intake.triage`·`intake.close`는 자기 인스턴스의 프로젝트 항목만 찾는다(다른 프로젝트 항목은 `not_found`).

@@ -239,6 +239,11 @@ enum Action {
         from: String,
         stage: String,
     },
+    /// 카드 브랜치를 올리고 PR을 연다(`card.pr_open`). 제목이 비면 서버가 카드 제목을 쓴다.
+    OpenPr {
+        card: String,
+        title: String,
+    },
     /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
     CheckUpdate(bool),
     /// 함께 설치된 `jadecode update`로 갈아 끼운다.
@@ -265,6 +270,8 @@ enum Outcome {
     GateFailed,
     /// 승인 요청이 끝났다(성공·실패 모두). 카드 경로.
     ApproveDone(String),
+    /// PR 열기 요청이 끝났다(성공·실패 모두). 카드 경로.
+    PrDone(String),
     /// 종료 조건 때문에 단계를 옮기지 못했다(카드 경로, 못 채운 조건 안내).
     GateRefused(String, String),
     History {
@@ -369,6 +376,11 @@ pub struct Workspace {
     gate_seen: u64,
     /// 승인을 보내고 답을 기다리는 카드(그동안 승인 단추를 막는다).
     approving: Option<String>,
+    /// PR 제목을 확인받는 중인 카드(PR 단추를 한 번 누른 상태).
+    pr_confirm: Option<String>,
+    /// PR을 여는 중인 카드(그동안 단추를 막는다).
+    pr_busy: Option<String>,
+    pr_title: Entity<TextInput>,
     histories: HashMap<String, Vec<EventRow>>,
     /// 이력 키별로 빠짐없이 반영한 마지막 seq.
     hist_synced: HashMap<String, u64>,
@@ -673,11 +685,6 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// "PR 만들기" 버튼이 워커에게 보내는 지시.
-const PR_PROMPT: &str =
-    "지금까지 바꾼 내용을 확인하고 커밋한 뒤 브랜치를 푸시해서 Draft PR을 열어 주세요. \
-보호 브랜치에 직접 병합하지는 마세요. 끝나면 PR 링크를 report로 알려 주세요.";
-
 /// 데스크톱 알림(받은편지함에 새 일이 들어왔을 때). 실패해도 조용히 넘어간다.
 fn notify_desktop(title: &str, body: &str) {
     let (title, body) = (title.to_string(), body.to_string());
@@ -848,6 +855,7 @@ fn dropped_outcome(a: &Action) -> Option<Outcome> {
 fn settled_outcome(a: &Action) -> Option<Outcome> {
     match a {
         Action::Approve { card, .. } => Some(Outcome::ApproveDone(card.clone())),
+        Action::OpenPr { card, .. } => Some(Outcome::PrDone(card.clone())),
         _ => None,
     }
 }
@@ -937,6 +945,13 @@ fn run_action(
                 format::stage_label(&stage)
             )),
             Err(e) => fail("승인하지 못했습니다", e),
+        },
+        Action::OpenPr { card, title } => match rt.block_on(b.pr_open(&card, Some(&title))) {
+            Ok(r) => Outcome::Info(vm::pr_opened_text(&r)),
+            Err(e) => match crate::board::refusal(&e) {
+                Some((reason, msg)) => Outcome::Error(vm::pr_refusal_text(reason.as_deref(), &msg)),
+                None => fail("PR을 열지 못했습니다", e),
+            },
         },
         Action::LoadCard(card) => match rt.block_on(b.card_detail(&card)) {
             Ok(d) => Outcome::Card(d),
@@ -1467,6 +1482,7 @@ impl Workspace {
                 .multiline(4)
                 .bare()
         });
+        let pr_title = cx.new(|cx| TextInput::new(cx, "PR 제목 · Enter로 열기"));
 
         let mut subs = vec![];
         {
@@ -1601,6 +1617,24 @@ impl Workspace {
                 cx,
             );
             watch(
+                &pr_title,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(t) => {
+                        if let Some(card) = this.pr_confirm.clone() {
+                            this.open_pr(card, t.clone(), cx);
+                        }
+                        window.focus(&this.focus);
+                    }
+                    InputEvent::Cancelled => {
+                        this.pr_confirm = None;
+                        window.focus(&this.focus);
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
                 &reply_input,
                 |this, ev, window, cx| match ev {
                     InputEvent::Submitted(t) if !t.trim().is_empty() => {
@@ -1691,6 +1725,9 @@ impl Workspace {
             gate_again: false,
             gate_seen: 0,
             approving: None,
+            pr_confirm: None,
+            pr_busy: None,
+            pr_title,
             histories: HashMap::new(),
             hist_synced: HashMap::new(),
             hist_loading: Default::default(),
@@ -1856,6 +1893,11 @@ impl Workspace {
                 Outcome::ApproveDone(card) => {
                     if self.approving.as_deref() == Some(card.as_str()) {
                         self.approving = None;
+                    }
+                }
+                Outcome::PrDone(card) => {
+                    if self.pr_busy.as_deref() == Some(card.as_str()) {
+                        self.pr_busy = None;
                     }
                 }
                 Outcome::GateRefused(card, text) => {
@@ -2496,6 +2538,29 @@ impl Workspace {
         cx.notify();
     }
 
+    /// PR 단추 첫 누름: 카드 제목을 채운 확인 칸을 연다.
+    fn ask_pr(&mut self, card: String, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pr_busy.is_some() {
+            return;
+        }
+        let t = vm::pr_title_default(title);
+        self.pr_title.update(cx, |i, cx| i.set_text(t, cx));
+        self.pr_confirm = Some(card);
+        window.focus(&self.pr_title.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// 두 번째 누름(또는 Enter): PR을 연다. 답이 오기 전에는 다시 보내지 않는다.
+    fn open_pr(&mut self, card: String, title: String, cx: &mut Context<Self>) {
+        if self.pr_busy.is_some() {
+            return;
+        }
+        self.pr_confirm = None;
+        self.pr_busy = Some(card.clone());
+        self.send(Action::OpenPr { card, title });
+        cx.notify();
+    }
+
     /// 고른 확인 요청이 단계 승인이면 승인한다. 아래 입력칸에 쓴 말은 승인 메모로 남긴다.
     fn approve_selected(&mut self, cx: &mut Context<Self>) {
         let items = self.inbox_items();
@@ -3052,7 +3117,7 @@ impl Workspace {
             wait(2500).await;
             // 이름은 그대로 둔다(문서·잘라 내기 표가 이름으로 찾는다). 새 화면은 번호를 이어 붙이고,
             // 창을 줄이는 15번은 늘 마지막에 찍는다.
-            const STEPS: [&str; 18] = [
+            const STEPS: [&str; 20] = [
                 "01-orchestrator",
                 "02-quick-ask",
                 "03-inbox",
@@ -3070,6 +3135,8 @@ impl Workspace {
                 "16-card-gate",
                 "17-inbox-gate",
                 "18-card-review",
+                "19-card-pr",
+                "20-pr-confirm",
                 "15-narrow",
             ];
             // 수집함에 데모 항목을 넣는다.
@@ -3201,7 +3268,32 @@ impl Workspace {
                                     this.shot_compose(&p, window, cx);
                                 }
                             }
+                            17 => {
+                                // 앞 장면에서 쓰던 줄 코멘트는 접는다.
+                                this.cancel_comment(cx);
+                                // 열린 PR이 있는 카드(데모의 의존성 카드, #42 체크 통과).
+                                let with_pr = snap
+                                    .cards
+                                    .iter()
+                                    .find(|c| c.pr.is_some())
+                                    .map(|c| c.path.clone());
+                                this.go(Nav::Board, window, cx);
+                                if let Some(p) = with_pr {
+                                    this.card_tab = CardTab::Thread;
+                                    this.open_card(p, cx);
+                                }
+                            }
+                            18 => {
+                                // PR 단추를 한 번 누른 상태: 카드 제목을 채운 확인 줄.
+                                if let Some(c) = first.as_ref().and_then(|p| snap.card_by_path(p)) {
+                                    let (p, t) = (c.path.clone(), c.title.clone());
+                                    this.card_tab = CardTab::Thread;
+                                    this.open_card(p.clone(), cx);
+                                    this.ask_pr(p, &t, window, cx);
+                                }
+                            }
                             _ => {
+                                this.pr_confirm = None;
                                 this.go(Nav::Orchestrator, window, cx);
                                 window.resize(size(px(860.), px(640.)));
                             }

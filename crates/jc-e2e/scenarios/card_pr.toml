@@ -1,0 +1,122 @@
+name = "카드 PR: 워커가 커밋하면 사람이 PR을 열고, 서버가 체크를 따라가다 병합되면 멈춘다(기준 C6)"
+
+# 서버의 gh는 시험기의 가짜(.e2e/gh)다. 원격은 로컬 bare 레포라 네트워크에 닿지 않는다.
+env = { JADECODE_PR_POLL_SEC = "1" }
+
+[bots]
+worker = [
+  { on = "", once = true, do = [ { say = "카드를 읽었다. 아직 커밋하지 않았다." } ] },
+  { on = "커밋해", do = [
+    { bash = "echo hi > hello.txt && git add hello.txt && git -c user.name=w -c user.email=w@example.invalid commit -qm hello" },
+    { mcp = "report", args = { status = "done", summary = "hello.txt를 커밋했다" } },
+  ] },
+  { on = "", do = [ { say = "받았다." } ] },
+]
+
+# 원본 레포와 그 원격(bare).
+[[step]]
+sh = """
+git init -q -b main .e2e/app
+echo app > .e2e/app/README.md
+git -C .e2e/app add .
+git -C .e2e/app commit -qm init
+git clone -q --bare .e2e/app .e2e/remote.git
+git -C .e2e/app remote add origin "$PWD/.e2e/remote.git"
+git -C .e2e/app fetch -q origin
+"""
+
+[[step]]
+rpc = "project.add"
+params = { name = "api", repo_path = "${ws}/.e2e/app" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "인사말 추가", path = ["implement", "pr"] }
+save = { card = "/path" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "worker" }
+save = { worker = "/instance/id" }
+
+[[step]]
+wait = { kind = "instance.turn_end", body = { instance = "${worker}" } }
+
+# 아직 base보다 앞선 커밋이 없다.
+[[step]]
+rpc = "card.pr_open"
+params = { card = "${card}" }
+expect_error = "no_commits"
+
+[[step]]
+rpc = "instance.send"
+params = { instance = "${worker}", text = "커밋해" }
+
+[[step]]
+permission = { match = { tool = "Bash" }, allow = true, message = "시험기가 허용" }
+
+[[step]]
+wait = { kind = "msg.report_done", topic = "${card_topic}" }
+
+# 사람이 연다: 서버가 브랜치를 올리고 가짜 gh로 PR을 만든다.
+[[step]]
+rpc = "card.pr_open"
+params = { card = "${card}", title = "인사말 추가" }
+expect = { existing = false, pr = { number = 1, draft = false, state = "open", base = "main" } }
+
+[[step]]
+wait = { kind = "card.pr_opened", topic = "${card_topic}", body = { number = 1, base = "main", repo = "app" } }
+
+# 브랜치가 원격에 올라갔다.
+[[step]]
+sh = "git -C .e2e/remote.git log --all --format=%s | grep -qx hello"
+
+[[step]]
+sh = "grep -q -- '--title 인사말 추가' .e2e/gh-state/log"
+
+# 열자마자 한 번 읽은 상태: 체크 하나가 도는 중.
+[[step]]
+wait = { kind = "card.pr_status", topic = "${card_topic}", body = { number = 1, state = "open", checks = { pending = 1, passing = 0 } } }
+
+# 이미 열린 PR이 있으면 새로 만들지 않고 그것을 돌려준다.
+[[step]]
+rpc = "card.pr_open"
+params = { card = "${card}" }
+expect = { existing = true, pr = { number = 1 } }
+
+[[step]]
+sh = "test \"$(grep -c '^pr create' .e2e/gh-state/log)\" = 1"
+
+# 체크가 통과하면 주기 읽기가 바뀐 요약만 남긴다.
+[[step]]
+write_file = { path = ".e2e/gh-state/view.json", content = """
+{"number":1,"url":"https://example.invalid/demo/app/pull/1","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","reviewDecision":"APPROVED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
+""" }
+
+[[step]]
+wait = { kind = "card.pr_status", topic = "${card_topic}", body = { state = "open", checks = { passing = 1, pending = 0 }, review = "APPROVED" }, timeout_ms = 15000 }
+
+[[step]]
+rpc = "card.pr_status"
+params = { card = "${card}" }
+expect = { changed = false, pr = { number = 1, checks = { passing = 1 } } }
+
+# 병합되면 기록하고 더는 읽지 않는다. 단계는 옮기지 않는다.
+[[step]]
+write_file = { path = ".e2e/gh-state/view.json", content = """
+{"number":1,"url":"https://example.invalid/demo/app/pull/1","state":"MERGED","isDraft":false,"mergeable":"UNKNOWN","reviewDecision":"APPROVED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
+""" }
+
+[[step]]
+wait = { kind = "card.pr_status", topic = "${card_topic}", body = { state = "merged" }, timeout_ms = 15000 }
+
+[[step]]
+sh = "n=$(wc -l < .e2e/gh-state/log); sleep 3; test \"$(wc -l < .e2e/gh-state/log)\" = \"$n\""
+
+[[step]]
+rpc = "card.get"
+params = { card = "${card}" }
+expect = { stage = "implement" }
+
+[[step]]
+check = true

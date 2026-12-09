@@ -237,6 +237,7 @@ MCP 도구 `report`·`ask`·`propose`·`error`·`escalate`·`ack`·`send`·`repl
 | 단계 명령(`policy/stages.toml`) | `sys::tool_env`: 화이트리스트 + 빌드 도구(`CARGO_HOME`·`GOPATH`·`JAVA_HOME`·`VIRTUAL_ENV`·`CC` 등) + 네트워크(`HTTP(S)_PROXY`·`NO_PROXY`·CA 파일) + `LC_*` + 그 단계의 `env` 목록 |
 | 커넥터 MCP 서버 | `sys::tool_env` + 그 커넥터의 `[connector.env]` |
 | `--version` 확인 | `sys::tool_env` |
+| 카드 PR의 `git`·`gh`(`jc-server/src/pr.rs`) | `sys::git_env`: `tool_env` + git·gh 인증(`GIT_AUTH_ENV`: `GH_TOKEN`·`GITHUB_TOKEN`·`GH_HOST`·`GH_CONFIG_DIR`·`XDG_CONFIG_HOME`·`SSH_AUTH_SOCK`·`GIT_SSH_COMMAND`·`GIT_CONFIG_GLOBAL`·작성자 이름과 메일 등) + 묻지 않기(`GIT_TERMINAL_PROMPT=0`·`GH_PROMPT_DISABLED=1`). 에이전트 API 키는 없다 |
 
 그 밖의 자식은 아직 서버 환경을 그대로 물려받는다: `git`(워크트리, `jc-server/src/worktree.rs`), `gh`(`intake.sync_github`), 실행 파일 찾기(`sh -c 'command -v …'`, `jc-driver/src/any.rs`), 리눅스 밖에서 부모 pid를 보는 `ps`(`jc-server/src/caller.rs`). 이들에게는 서버의 API 키와 세션 변수가 보인다.
 
@@ -318,11 +319,35 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 
 남은 것: 실제 launchd·systemd에서 돌려 본 적은 없다(이 컨테이너에는 사용자 systemd가 없고 Mac이 없다. `PathState`·`ConditionPathExists`가 재시작을 멈추는지도 실기에서 봐야 한다). 로그는 서비스가 뜰 때만 돌린다. linger는 켜 주지 않고 알리기만 한다. 앱 번들을 옮기거나 지우면 유닛이 옛 경로를 가리키므로 다시 설치해야 한다(`jadecode update`는 같은 경로에 갈아 끼우므로 괜찮다). 로컬 백엔드로 도는 앱이 있을 때 CLI로 서비스를 설치하면 서비스는 앱을 닫을 때까지 75로 물러난다(설치가 알린다. 앱의 설치 단추는 넘겨준다). 서비스에 붙은 앱은 서비스가 재시작하는 동안 "다시 연결하는 중…"으로 기다린다.
 
+## 카드 PR (C6)
+
+`card.pr_open {card, title?, body?, draft?, repo?}`가 카드 브랜치를 올리고 PR을 연다(`jc-server/src/pr.rs`). 카드마다 잠금을 잡고 차례로 한다.
+
+1. 카드의 레포 워크트리를 고른다(`repo`, 없으면 첫 레포). 워크트리가 없으면 `no_repo`. 올릴 브랜치는 카드에 정해진 것(`worktree::branch_for`: 앞머리 `repos[].branch`, 없으면 `jc/<카드>`)뿐이다. 워크트리가 다른 브랜치(기준 브랜치 포함)나 detached HEAD에 있거나, 카드 브랜치가 기준과 같으면 `state`로 거절하고 아무것도 올리지 않는다. 그렇지 않으면 에이전트가 워크트리를 `main`으로 바꿔 커밋한 뒤 PR을 열어 서버가 기준 브랜치에 바로 올리게 할 수 있었다.
+2. `gh pr view <브랜치> --json …`으로 이미 열린 PR을 찾는다. 있으면 그것을 돌려준다(`existing:true`). 번호가 기록과 다를 때만 `card.pr_opened`를 다시 남긴다.
+3. 기준 브랜치(카드 앞머리 `repos`의 `base` → `origin/HEAD` → `main`·`master`)보다 앞선 커밋이 없으면 `no_commits`로 거절한다. 커밋하지 않은 변경이 있으면 메시지에 적는다.
+4. `git push --no-verify -u origin refs/heads/<브랜치>:refs/heads/<브랜치>`(HEAD가 아니라 이름을 정한 refspec, 실패하면 `push_failed`), `gh pr create --head --base --title --body [--draft]`(실패하면 `gh_failed`, 실행 파일이 없으면 `gh_missing`과 `gh auth login` 안내).
+5. 출력의 주소에서 번호를 읽어 `card.pr_opened {number, url, branch, base, repo, draft}`를 남기고, 바로 한 번 상태를 읽는다.
+
+제목은 카드 제목, 본문은 카드 `task.md`의 `## 목표` 절과 마지막 `msg.report_done` 요약, 카드 꼬리표로 채운다. `git`·`gh`는 `isolated_command`(빈 환경 + `git_env`, 새 프로세스 그룹, stdin 없음)로 띄우고 시간 상한(push 120초, gh 60초, 그 밖의 git 20초)을 넘기면 그룹째 죽인다. `gh`는 서버 설정 → `JADECODE_GH` → PATH 순으로 찾는다.
+
+인증 변수(`GH_TOKEN`·`GITHUB_TOKEN`·`SSH_AUTH_SOCK` 등)는 원격에 닿는 `git push`·`git fetch`와 `gh`에만 준다. 브랜치·커밋 수·`status`를 보는 로컬 git은 도구 환경만 받는다. 워크트리와 공유 git 폴더는 에이전트가 쓸 수 있으므로, 서버의 git에는 `GIT_CONFIG_COUNT`로 `core.hooksPath=/dev/null`·`core.fsmonitor=false`·`protocol.ext.allow=never`를 늘 덮어쓴다(명령줄 `-c`와 같은 우선순위이고, `gh`가 띄우는 git에도 간다). 그래서 레포에 심은 `pre-push`·`reference-transaction` 훅이나 fsmonitor는 돌지 않는다. 사람이 둔 훅도 돌지 않으므로 git-lfs 레포는 서버의 push로 LFS 객체가 올라가지 않는다. 레포·워크트리 범위 설정에 명령을 띄우는 키(`core.sshCommand`·`core.askPass`·`core.gitProxy`, `credential.*helper`, `remote.*.uploadpack`·`receivepack`, git-lfs가 아닌 `filter.*`)가 있으면 `state`로 거절한다(`risky_config`). 전역·시스템 설정은 사람 것이라 보지 않는다. 한계: 확인과 실행 사이에 에이전트가 설정을 바꾸는 틈, 그리고 `url.*.insteadOf`처럼 명령을 띄우지 않고 원격만 바꾸는 키는 막지 않는다. 서버 git이 지금도 전체 환경을 물려받는 `worktree.rs`(워크트리 열기)는 이 정리 밖이다.
+
+`card.pr_status {card}`는 `gh pr view <주소> --json number,url,state,isDraft,mergeable,statusCheckRollup,reviewDecision`을 읽어 체크를 통과·실패·진행 중으로 센다(CheckRun은 `status`·`conclusion`, StatusContext는 `state`). 요약(상태·초안·체크 수·리뷰·병합 가능)이 마지막 기록과 다를 때만 `card.pr_status`를 남긴다. 서버는 PR이 열려 있는 카드를 `JADECODE_PR_POLL_SEC`(기본 60초, `0`은 끔)마다 같은 식으로 읽는다. 실패하면 그 카드만 간격을 두 배씩(최대 16배) 늘리고, 병합·닫힘을 기록하면 더 읽지 않는다. 병합을 보고 단계를 옮기지는 않는다. 그런 규칙은 아직 없고, 단계 이동은 종료 조건과 사람·오케스트레이터 몫이다. 두 종류 모두 서버 종류(writer=Server)라 에이전트는 꾸밀 수 없다. `card.pr_opened`는 카드 대화에 남고, `card.pr_status`는 조용하다(오케스트레이터를 깨우지 않는다). `cards.list`의 줄마다 `pr`(두 종류를 접은 `PrInfo`)이 붙는다.
+
+**사람만 하는 일인가.** 아니다. 일을 끝낸 워커가 스스로 PR을 여는 흐름이 흔하고, PR을 여는 것은 되돌릴 수 있다(병합이 아니다). 대신 에이전트 연결은 서버가 띄운 살아 있는 인스턴스여야 하고(`instance`), 워커는 자기가 붙은 카드만, 오케스트레이터는 자기 프로젝트 카드만 다룬다(그 밖은 `not_found`, `pr::agent_may`). 여는 PR은 `draft`와 상관없이 늘 초안이다. 단계는 보지 않는다. 단계 이름은 프로젝트마다 정하는 것이라 "PR 단계"를 서버가 알 수 없다. 병합은 사람이 GitHub에서 한다. 메서드 표에는 `human=false`, 기다림 `Long`(300초)으로 적혀 있다. 에이전트 정책은 여전히 `git push`를 막는다. 브랜치를 올리는 것은 서버다.
+
+앱은 "PR"을 누르면 카드 제목을 채운 확인 줄을 열고, "PR 열기"나 <kbd>Enter</kbd>로 `card.pr_open`을 보낸다(<kbd>Esc</kbd>·"취소"로 닫는다). 답이 올 때까지 "PR 여는 중…"으로 막는다. 열린 PR이 있으면 단추 대신 카드 칸 발과 패널 머리에 `#번호`와 알약을 그리고, 누르면 브라우저로 연다. 주소는 `http(s)://`일 때만 연다(`view_model::pr_link`, 서버도 gh가 준 주소 중 http(s)만 남긴다. `pr::web_url`)(`view_model::pr_pill`·`pr_hint`·`pr_refusal_text`, 스냅숏은 두 종류를 seq 순으로 접는다). 거절 이유마다 할 일을 알린다(커밋하라, 워커를 시작하라, `gh auth login` 등).
+
+시험: 서버 시험 `jc-server/tests/pr.rs`(가짜 `gh` 스크립트 + 로컬 bare 원격: 새 PR, 초안·제목, 기존 PR, 앞선 커밋 없음, `gh` 없음, `gh` 실패·워크트리 없음, 바뀐 요약만 기록, 병합에서 읽기 멈춤, 실패 시 늦춤, 인스턴스가 아닌 에이전트 연결, 카드 브랜치가 아닌 워크트리에서 아무것도 올리지 않음, 카드 브랜치가 기준과 같음, 레포에 심은 훅·fsmonitor가 돌지 않고 명령 설정이 있으면 거절), 순수 함수 단위 시험(에이전트 범위, 위험한 설정, 주소), e2e `card_pr`·`card_pr_agent`(워커가 CLI로 기준 브랜치에 올리기·남의 카드 PR을 시도하면 거절, 자기 카드는 초안)(e2e 서버의 `gh`는 늘 `tools/fake-gh.sh`), 데모 데이터의 PR #42(`tools/demo-seed.py`, 서버 `gh`가 워크스페이스의 가짜일 때만).
+
+남은 것: 병합으로 단계 옮기기, 초안을 리뷰 요청으로 바꾸기, 이미 연 PR에 새 커밋 올리기(`card.pr_open`은 열린 PR이 있으면 푸시하지 않는다), 여러 레포 카드에서 레포를 고르는 화면(RPC의 `repo`만 있다), GitHub 밖의 호스트(`gh`가 지원하는 GitHub Enterprise만).
+
 ## 명세 대비 남은 것
 
 - **사람 절차 검사** — `policy.toml`의 `human_procedures`(병합·배포 등)는 아직 봇 지침과 `propose`에 맡긴다. 단계 종료 조건과 사람만 하는 RPC는 들어갔다(아래 절).
 - **봇 버전 관리(git 커밋)·자기개선(RSI)** — 사용자가 범위에서 뺐다. 봇은 폴더 + 기억(`memory/`)까지만.
-- **클라이언트 다음 단계** — 내장 터미널 패널(PTY). (커밋·PR은 워커에게 맡기는 버튼, 여러 줄 입력, 칸반 끌어 놓기, 데스크톱 알림은 들어갔다.)
+- **클라이언트 다음 단계** — 내장 터미널 패널(PTY). (서버가 여는 PR과 체크 알약, 여러 줄 입력, 칸반 끌어 놓기, 데스크톱 알림은 들어갔다.)
 - **GPU 프레임 병목** — 이 환경에서 못 잰다(`docs/performance.md` 참고). Mac에서 Metal System Trace로
   재야 한다. 클라이언트 데이터 계층은 이미 고쳤다(스냅숏 869us → 0.025us).
 - **재시작 비용** — `Store::open`이 매번 `task.md` 1,000개를 읽어 해시를 비교한다(1.5초).

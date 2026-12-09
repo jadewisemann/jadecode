@@ -190,6 +190,38 @@ pub fn card_rows(conn: &Connection) -> Result<Vec<CardRow>> {
     Ok(rows)
 }
 
+/// 이 종류들의 줄 전부(seq 순, `topic`이 있으면 그 주제만). 드문 종류를 한 번에 모아 접을 때 쓴다
+/// (`card.pr_*`: 카드마다 따로 묻지 않는다).
+pub fn lines_of_kinds(
+    conn: &Connection,
+    kinds: &[&str],
+    topic: Option<&str>,
+) -> Result<Vec<String>> {
+    if kinds.is_empty() {
+        return Ok(vec![]);
+    }
+    let marks = (0..kinds.len())
+        .map(|i| format!("?{}", i + 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT line FROM events WHERE kind IN ({marks}) AND (?1 IS NULL OR topic = ?1) ORDER BY seq"
+    );
+    let mut st = conn.prepare_cached(&sql)?;
+    let args: Vec<rusqlite::types::Value> = std::iter::once(match topic {
+        Some(t) => rusqlite::types::Value::Text(t.to_string()),
+        None => rusqlite::types::Value::Null,
+    })
+    .chain(
+        kinds
+            .iter()
+            .map(|k| rusqlite::types::Value::Text(k.to_string())),
+    )
+    .collect();
+    let rows = st.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 /// 카드 대화에서 사람에게 보일 마지막 말(목록 미리보기). 없으면 None.
 /// 종류 목록은 등록부에서 만들고 SQL 매개변수로 넘긴다.
 /// 자동 보고(`auto: true`인 msg.report)는 뺀다. 실시간 반영(`kind::chat_preview`)과 같은 규칙이다.

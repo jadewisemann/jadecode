@@ -259,6 +259,42 @@ fn server_card_producers() {
 }
 
 #[test]
+fn server_pr_producers() {
+    // pr.rs card.pr_opened(v1 뒤에 더한 종류: 이 모양이 이제 고정이다)
+    same(
+        &CardPrOpened {
+            number: 12,
+            url: "https://github.com/o/r/pull/12".into(),
+            branch: "jc/c1".into(),
+            base: "main".into(),
+            repo: "app".into(),
+            draft: false,
+        },
+        json!({"number": 12, "url": "https://github.com/o/r/pull/12", "branch": "jc/c1",
+               "base": "main", "repo": "app", "draft": false}),
+    );
+    // pr.rs card.pr_status
+    same(
+        &CardPrStatus {
+            number: 12,
+            url: "https://github.com/o/r/pull/12".into(),
+            state: jc_core::proto::PrState::Open,
+            draft: false,
+            checks: PrChecks {
+                passing: 3,
+                failing: 0,
+                pending: 1,
+            },
+            review: "REVIEW_REQUIRED".into(),
+            mergeable: "MERGEABLE".into(),
+        },
+        json!({"number": 12, "url": "https://github.com/o/r/pull/12", "state": "open",
+               "draft": false, "checks": {"passing": 3, "failing": 0, "pending": 1},
+               "review": "REVIEW_REQUIRED", "mergeable": "MERGEABLE"}),
+    );
+}
+
+#[test]
 fn server_security_refused() {
     for pid in [Some(4242), None] {
         let method = "permission.resolve";
@@ -1004,7 +1040,7 @@ fn typed_events_round_trip_through_journal_line() {
 /// 줄마다 기대하는 결과: T 정해진 모양, U 모양 없는 종류, M 모양 어긋남.
 /// `tests/fixtures/journal_v1.jsonl`의 줄 순서와 같다.
 const CORPUS_EXPECT: &str =
-    "TTTTTTTUTUTTTTTTTTTTTTTTTTTTTTTTTTTTTUTTTTUTTTUTUUUUUUUUUUUUMMMMMMMTTUTMMMU";
+    "TTTTTTTUTUTTTTTTTTTTTTTTTTTTTTTTTTTTTUTTTTUTTTUTUUUUUUUUUUUUMMMMMMMTTUTMMMUTT";
 
 #[test]
 fn decode_corpus_v1() {

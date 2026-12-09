@@ -110,6 +110,8 @@ bodies! {
     CardFileInvalid,
     CardFileChanged,
     CardStateChangeRejected,
+    CardPrOpened,
+    CardPrStatus,
     InstanceStarted,
     InstanceBriefed,
     InstanceFailed,

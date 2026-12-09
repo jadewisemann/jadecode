@@ -88,6 +88,27 @@ pub const NETWORK_ENV: &[&str] = &[
     "REQUESTS_CA_BUNDLE",
 ];
 
+/// git·gh가 원격에 붙는 데 쓰는 변수(서버가 부르는 `git push`·`gh pr`에만). 에이전트에는 넘기지 않는다.
+/// `HOME`(`~/.gitconfig`, `~/.config/gh`)은 화이트리스트에 이미 있다.
+pub const GIT_AUTH_ENV: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GH_HOST",
+    "GH_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+];
+
 /// 부모 Claude Code 세션 변수. 환경을 물려받는 자식에게서도 늘 지운다.
 pub const SESSION_ENV: &[&str] = &[
     "CLAUDECODE",
@@ -166,6 +187,30 @@ where
             || k.starts_with("LC_")
     });
     finish(env, extra)
+}
+
+/// git·gh 환경(서버의 PR 열기): 도구 환경 + [`GIT_AUTH_ENV`] + 묻지 않게 하는 값 + `extra`.
+/// 에이전트 API 키는 넘기지 않는다. 사람에게 묻는 프롬프트는 끈다(stdin이 없어 멈춘다).
+pub fn git_env<I, K, V>(parent: I, extra: &BTreeMap<String, String>) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let parent: Vec<(K, V)> = parent.into_iter().collect();
+    let mut more = pick(parent.iter().map(|(k, v)| (k, v)), |k| {
+        GIT_AUTH_ENV.contains(&k)
+    });
+    for (k, v) in [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GH_PROMPT_DISABLED", "1"),
+        ("GH_NO_UPDATE_NOTIFIER", "1"),
+        ("NO_COLOR", "1"),
+    ] {
+        more.insert(k.to_string(), v.to_string());
+    }
+    more.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    tool_env(parent, &more)
 }
 
 /// 환경을 비우고 `env`만 넣은 명령. 새 프로세스 그룹에서 돌고 stdout·stderr는 파이프다.
@@ -412,6 +457,33 @@ mod tests {
         // 부르는 쪽이 넘긴 것은 그대로 들어간다.
         let extra: BTreeMap<String, String> = [("STAGE".to_string(), "x".to_string())].into();
         assert_eq!(tool_env(parent(), &extra)["STAGE"], "x");
+    }
+
+    #[test]
+    fn git_env_keeps_git_auth_and_drops_agent_keys() {
+        let mut p = parent();
+        p.extend([
+            ("GH_TOKEN", "ghp_x"),
+            ("SSH_AUTH_SOCK", "/tmp/agent.sock"),
+            ("GIT_TERMINAL_PROMPT", "1"),
+        ]);
+        let e = git_env(p, &BTreeMap::new());
+        assert_eq!(e.get("GH_TOKEN").map(String::as_str), Some("ghp_x"));
+        assert_eq!(
+            e.get("SSH_AUTH_SOCK").map(String::as_str),
+            Some("/tmp/agent.sock")
+        );
+        assert_eq!(e["GIT_TERMINAL_PROMPT"], "0", "묻지 않는다");
+        assert_eq!(e["GH_PROMPT_DISABLED"], "1");
+        assert!(e.contains_key("HOME") && e.contains_key("HTTPS_PROXY"));
+        assert!(!e.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!e.contains_key("CLAUDECODE"));
+        assert!(!e.contains_key("CLAUDE_CODE_SESSION_ID"));
+        // 도구·에이전트 환경에는 git 인증이 없다.
+        let t = tool_env([("GH_TOKEN", "ghp_x")], &BTreeMap::new());
+        assert!(!t.contains_key("GH_TOKEN"));
+        let c = child_env([("GH_TOKEN", "ghp_x")], &BTreeMap::new());
+        assert!(!c.contains_key("GH_TOKEN"));
     }
 
     #[test]

@@ -13,6 +13,9 @@
 //!
 //! 단계 종류는 [`World::step`]에 있다. 문자열 안의 `${이름}`은 앞 단계가 저장한 값으로 바뀐다.
 //! 서버·MCP·CLI는 실제 바이너리를 띄운다. `cargo llvm-cov`로 돌리면 자식 프로세스 커버리지도 모인다.
+//!
+//! 맨 위 `env = { 이름 = "값" }`은 서버에만 넘긴다(예: `JADECODE_PR_POLL_SEC`).
+//! 서버의 `gh`는 늘 가짜다([`FAKE_GH`]). 진짜 `gh`나 네트워크에는 닿지 않는다.
 
 use anyhow::{anyhow, bail, Context, Result};
 use jc_core::proto::{kind, Method};
@@ -81,7 +84,14 @@ pub struct World {
     keep: bool,
     /// 마지막으로 쓴 클라이언트. 주소가 바뀌면 새로 만든다.
     client: RefCell<Option<BlockingClient>>,
+    /// 서버에만 넘길 환경 변수(시나리오 맨 위 `env`).
+    pub env: BTreeMap<String, String>,
 }
+
+/// 서버가 부르는 가짜 `gh`(`JADECODE_GH`, `tools/fake-gh.sh`). 상태는 `.e2e/gh-state/`의 파일이다.
+/// `gh pr create`는 1번 PR(체크 하나 진행 중)을 만든다. 시나리오는 `write_file`로
+/// `view.json`을 바꿔 체크 결과·병합을 흉내 낸다. 파일 규칙은 스크립트 머리말에 있다.
+pub const FAKE_GH: &str = include_str!("../../../tools/fake-gh.sh");
 
 /// e2e 호출 한도. 메서드 표(`JADECODE_RPC_TIMEOUT`)를 따르되 끝없이 기다리지는 않는다.
 /// 멈춘 서버는 시나리오를 걸어 두지 않고 실패시킨다.
@@ -185,10 +195,13 @@ impl World {
         ));
         let claude = e2e.join("claude");
         std::fs::write(&claude, wrapper)?;
+        std::fs::write(e2e.join("gh"), FAKE_GH)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
+            for f in [&claude, &e2e.join("gh")] {
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755))?;
+            }
         }
         let mut vars = BTreeMap::new();
         vars.insert("ws".into(), root.display().to_string());
@@ -203,6 +216,7 @@ impl World {
             metrics: BTreeMap::new(),
             keep: std::env::var("JC_E2E_KEEP").ok().as_deref() == Some("1"),
             client: RefCell::new(None),
+            env: BTreeMap::new(),
         })
     }
 
@@ -233,6 +247,9 @@ impl World {
             .env("JADECODE_CLAUDE", self.root.join(".e2e/claude"))
             .env("JADECODE_MCP", &self.bins.mcp)
             .env("JADECODE_BIN", &self.bins.jadecode)
+            // 진짜 gh 대신 가짜를 쓴다(PR 시험이 네트워크·계정에 닿지 않게).
+            .env("JADECODE_GH", self.root.join(".e2e/gh"))
+            .envs(&self.env)
             // 띄운 서버와 그 자식이 밖의 서버를 가리키지 않게 한다.
             .env_remove(jc_rpc::SOCKET_ENV);
         // 시험을 Claude 세션 안에서 돌려도 서버가 그 세션 변수를 물려받지 않게 한다.
@@ -689,6 +706,27 @@ impl World {
         } else if s.get("crash_ack").is_some() {
             let note = self.crash_ack(&s["crash_ack"])?;
             ("crash_ack".into(), note)
+        } else if let Some(cmd) = s["sh"].as_str() {
+            // 사람이 터미널에서 하는 일(로컬 git 준비 등). 워크스페이스에서 돈다.
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .current_dir(&self.root)
+                .env("JADECODE_WORKSPACE", &self.root)
+                .env("GIT_AUTHOR_NAME", "e2e")
+                .env("GIT_AUTHOR_EMAIL", "e2e@example.invalid")
+                .env("GIT_COMMITTER_NAME", "e2e")
+                .env("GIT_COMMITTER_EMAIL", "e2e@example.invalid")
+                .stdin(Stdio::null())
+                .output()?;
+            if !out.status.success() {
+                bail!(
+                    "sh 실패: {}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            ("sh".into(), cmd.lines().next().unwrap_or("").to_string())
         } else if let Some(m) = s["mark"].as_str() {
             self.marks.insert(m.to_string(), Instant::now());
             ("mark".into(), m.to_string())
@@ -755,6 +793,15 @@ pub fn run_file(path: &Path) -> Result<Value> {
         &doc.get("bots").cloned().unwrap_or(json!({})),
     )?;
     w.name = name;
+    if let Some(env) = doc.get("env").and_then(Value::as_object) {
+        for (k, v) in env {
+            let v = v
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| v.to_string());
+            w.env.insert(k.clone(), v);
+        }
+    }
     if doc["server"].as_bool() != Some(false) {
         w.start_server()?;
     }

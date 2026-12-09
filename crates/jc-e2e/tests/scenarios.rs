@@ -51,4 +51,6 @@ scenarios!(
     stage_gates,
     no_self_approval,
     agent_forgery,
+    card_pr,
+    card_pr_agent,
 );

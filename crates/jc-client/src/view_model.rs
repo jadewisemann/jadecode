@@ -7,8 +7,8 @@ use jc_core::proto::body::{
     CardExitChecked, CardStatusChanged, InstanceTurnError, MsgInstruction, MsgReply,
 };
 use jc_core::proto::kind::Group;
-use jc_core::proto::params::ExitCondition;
-use jc_core::proto::{kind, CardStatus, Decision, InstanceState, Role, DEFAULT_PATH};
+use jc_core::proto::params::{CardPrResult, ExitCondition, PrInfo};
+use jc_core::proto::{kind, CardStatus, Decision, InstanceState, PrState, Role, DEFAULT_PATH};
 use jc_core::text::ellipsize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -522,6 +522,130 @@ pub fn refusal_text(stage: &str, rows: &[ExitCondition]) -> String {
     }
 }
 
+// ---------- PR ----------
+
+/// 카드 PR 알약(카드 칸·카드 패널).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrPill {
+    /// 열려 있고 체크가 모두 통과(체크가 없어도 막힌 것이 없으니 통과로 본다).
+    Passing,
+    /// 실패한 체크가 하나라도 있다.
+    Failing,
+    /// 체크가 도는 중이거나 아직 확인하지 않았다.
+    Pending,
+    Merged,
+    Closed,
+}
+
+impl PrPill {
+    pub fn label(self) -> &'static str {
+        match self {
+            PrPill::Passing => "통과",
+            PrPill::Failing => "실패",
+            PrPill::Pending => "진행 중",
+            PrPill::Merged => "병합됨",
+            PrPill::Closed => "닫힘",
+        }
+    }
+}
+
+/// PR 상태 → 알약. 병합·닫힘이 먼저, 열려 있으면 실패 → 진행 중 → 통과 순으로 본다.
+pub fn pr_pill(p: &PrInfo) -> PrPill {
+    match p.state {
+        PrState::Merged => PrPill::Merged,
+        PrState::Closed => PrPill::Closed,
+        PrState::Open => match p.checks {
+            None => PrPill::Pending,
+            Some(c) if c.failing > 0 => PrPill::Failing,
+            Some(c) if c.pending > 0 => PrPill::Pending,
+            Some(_) => PrPill::Passing,
+        },
+    }
+}
+
+/// 알약 앞에 보일 번호(`#123`).
+pub fn pr_number(p: &PrInfo) -> String {
+    format!("#{}", p.number)
+}
+
+/// 브라우저로 열 PR 주소. http(s)만 열고(여는 명령에 옵션이나 다른 스킴이 가지 않게) 나머지는 `None`.
+pub fn pr_link(p: &PrInfo) -> Option<&str> {
+    let u = p.url.trim();
+    ((u.starts_with("https://") || u.starts_with("http://")) && !u.chars().any(char::is_whitespace))
+        .then_some(u)
+}
+
+/// 패널에 보일 설명: 체크 수, 초안, 리뷰.
+pub fn pr_hint(p: &PrInfo) -> String {
+    let mut parts: Vec<String> = vec![];
+    match p.checks {
+        None => parts.push("체크 확인 전".into()),
+        Some(c) if c.total() == 0 => parts.push("체크 없음".into()),
+        Some(c) => {
+            let mut v = vec![];
+            for (n, what) in [
+                (c.passing, "통과"),
+                (c.failing, "실패"),
+                (c.pending, "진행 중"),
+            ] {
+                if n > 0 {
+                    v.push(format!("{n}개 {what}"));
+                }
+            }
+            parts.push(format!("체크 {}", v.join(" · ")));
+        }
+    }
+    if p.draft && p.state.is_open() {
+        parts.push("초안".into());
+    }
+    match p.review.as_str() {
+        "APPROVED" => parts.push("리뷰 승인".into()),
+        "CHANGES_REQUESTED" => parts.push("수정 요청".into()),
+        "REVIEW_REQUIRED" => parts.push("리뷰 기다림".into()),
+        _ => {}
+    }
+    parts.join(" · ")
+}
+
+/// PR 단추를 보이나: PR이 없거나 병합·닫혀 새로 열 수 있을 때.
+pub fn can_open_pr(pr: Option<&PrInfo>) -> bool {
+    pr.is_none_or(|p| !p.state.is_open())
+}
+
+/// 확인 칸에 미리 채울 제목(카드 제목).
+pub fn pr_title_default(card_title: &str) -> String {
+    card_title.trim().to_string()
+}
+
+/// `card.pr_open` 답 알림.
+pub fn pr_opened_text(r: &CardPrResult) -> String {
+    if r.existing {
+        format!("이미 열린 PR이 있습니다 · {}", pr_number(&r.pr))
+    } else {
+        format!("PR을 열었습니다 · {}", pr_number(&r.pr))
+    }
+}
+
+/// PR을 열지 못한 이유(서버 거절 이유 → 사람이 할 일).
+pub fn pr_refusal_text(reason: Option<&str>, message: &str) -> String {
+    let detail = message.trim();
+    match reason {
+        Some("no_commits") if detail.contains("커밋하지 않은") => {
+            "PR에 올릴 커밋이 없습니다 · 커밋하지 않은 변경이 있으니 먼저 커밋해 주세요".into()
+        }
+        Some("no_commits") => {
+            "PR에 올릴 커밋이 없습니다 · 워커가 커밋한 뒤 다시 눌러 주세요".into()
+        }
+        Some("no_repo") => "이 카드에는 레포 워크트리가 없습니다 · 워커를 시작하면 열립니다".into(),
+        Some("gh_missing") => {
+            "gh를 찾지 못했습니다 · gh를 설치하고 `gh auth login`을 해 주세요".into()
+        }
+        Some("push_failed") => format!("브랜치를 올리지 못했습니다 · {detail}"),
+        Some("gh_failed") => format!("gh가 실패했습니다 · {detail}"),
+        _ => format!("PR을 열지 못했습니다 · {detail}"),
+    }
+}
+
 /// 고른 카드의 조건 목록을 다시 읽어야 하는 이벤트인가.
 /// 조건은 카드 주제의 이 종류들로만 바뀐다(`jc-server/src/stages.rs`): 확인 결과(명령),
 /// 승인(사람), 단계 진입, 보고(완료 보고·리뷰), 봇 시작(리뷰 봇을 이 단계에서 띄웠나).
@@ -1005,6 +1129,17 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
                 }
             ),
             "info",
+        ),
+        kind::CARD_PR_OPENED => (
+            Bubble::System,
+            String::new(),
+            format!(
+                "PR을 열었습니다 · #{} · {} → {}",
+                b["number"].as_u64().unwrap_or(0),
+                txt("branch"),
+                txt("base")
+            ),
+            "ok",
         ),
         kind::CARD_STAGE_CHANGED => (
             Bubble::System,
@@ -2281,6 +2416,7 @@ mod tests {
             stage: stage.into(),
             status: status.into(),
             last: None,
+            pr: None,
         }
     }
 
@@ -3374,5 +3510,168 @@ mod tests {
         // 단계를 옮겼으면(뒤로라도) 그 확인은 지난 것이다.
         s.cards[0].stage = "implement".into();
         assert!(gate_waits(&s).is_empty());
+    }
+
+    fn pr(state: PrState, checks: Option<(u32, u32, u32)>) -> PrInfo {
+        PrInfo {
+            number: 123,
+            url: "https://github.com/o/r/pull/123".into(),
+            repo: "app".into(),
+            branch: "jc/c".into(),
+            base: "main".into(),
+            state,
+            draft: false,
+            checks: checks.map(
+                |(passing, failing, pending)| jc_core::proto::body::PrChecks {
+                    passing,
+                    failing,
+                    pending,
+                },
+            ),
+            review: String::new(),
+            mergeable: String::new(),
+            seq: 1,
+        }
+    }
+
+    #[test]
+    fn pr_pill_maps_state_and_checks() {
+        assert_eq!(
+            pr_pill(&pr(PrState::Open, Some((3, 0, 0)))),
+            PrPill::Passing
+        );
+        assert_eq!(
+            pr_pill(&pr(PrState::Open, Some((0, 0, 0)))),
+            PrPill::Passing
+        );
+        assert_eq!(
+            pr_pill(&pr(PrState::Open, Some((3, 1, 2)))),
+            PrPill::Failing
+        );
+        assert_eq!(
+            pr_pill(&pr(PrState::Open, Some((3, 0, 2)))),
+            PrPill::Pending
+        );
+        assert_eq!(pr_pill(&pr(PrState::Open, None)), PrPill::Pending);
+        // 병합·닫힘은 체크보다 먼저다.
+        assert_eq!(
+            pr_pill(&pr(PrState::Merged, Some((0, 1, 0)))),
+            PrPill::Merged
+        );
+        assert_eq!(pr_pill(&pr(PrState::Closed, None)), PrPill::Closed);
+        let labels: Vec<&str> = [
+            PrPill::Passing,
+            PrPill::Failing,
+            PrPill::Pending,
+            PrPill::Merged,
+            PrPill::Closed,
+        ]
+        .iter()
+        .map(|p| p.label())
+        .collect();
+        assert_eq!(labels, ["통과", "실패", "진행 중", "병합됨", "닫힘"]);
+        assert_eq!(pr_number(&pr(PrState::Open, None)), "#123");
+    }
+
+    #[test]
+    fn pr_link_opens_only_web_urls() {
+        let mut p = pr(PrState::Open, None);
+        assert_eq!(pr_link(&p), Some("https://github.com/o/r/pull/123"));
+        p.url = "http://ghe.local/o/r/pull/1".into();
+        assert_eq!(pr_link(&p), Some("http://ghe.local/o/r/pull/1"));
+        for bad in [
+            "",
+            "--help",
+            "-a /bin/sh",
+            "file:///etc/passwd",
+            "javascript:x",
+            "https://x/a b",
+        ] {
+            p.url = bad.into();
+            assert_eq!(pr_link(&p), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn pr_hint_lists_checks_draft_and_review() {
+        assert_eq!(pr_hint(&pr(PrState::Open, None)), "체크 확인 전");
+        assert_eq!(pr_hint(&pr(PrState::Open, Some((0, 0, 0)))), "체크 없음");
+        assert_eq!(
+            pr_hint(&pr(PrState::Open, Some((3, 1, 0)))),
+            "체크 3개 통과 · 1개 실패"
+        );
+        let mut p = pr(PrState::Open, Some((0, 0, 2)));
+        p.draft = true;
+        p.review = "CHANGES_REQUESTED".into();
+        assert_eq!(pr_hint(&p), "체크 2개 진행 중 · 초안 · 수정 요청");
+        p.state = PrState::Merged;
+        p.review = "APPROVED".into();
+        assert_eq!(
+            pr_hint(&p),
+            "체크 2개 진행 중 · 리뷰 승인",
+            "병합된 PR은 초안이 아니다"
+        );
+    }
+
+    #[test]
+    fn pr_button_and_texts() {
+        assert!(can_open_pr(None));
+        assert!(!can_open_pr(Some(&pr(PrState::Open, None))));
+        assert!(can_open_pr(Some(&pr(PrState::Merged, None))));
+        assert!(can_open_pr(Some(&pr(PrState::Closed, None))));
+        assert_eq!(pr_title_default("  로그인 막기 "), "로그인 막기");
+        let r = CardPrResult {
+            path: "work/p/c".into(),
+            pr: pr(PrState::Open, None),
+            existing: false,
+            changed: false,
+            seqs: vec![],
+        };
+        assert_eq!(pr_opened_text(&r), "PR을 열었습니다 · #123");
+        let r = CardPrResult {
+            existing: true,
+            ..r
+        };
+        assert_eq!(pr_opened_text(&r), "이미 열린 PR이 있습니다 · #123");
+    }
+
+    #[test]
+    fn pr_refusals_say_what_to_do() {
+        assert!(pr_refusal_text(
+            Some("no_commits"),
+            "브랜치 x에 기준 main보다 앞선 커밋이 없다"
+        )
+        .contains("워커가 커밋한 뒤"));
+        assert!(pr_refusal_text(
+            Some("no_commits"),
+            "앞선 커밋이 없다(커밋하지 않은 변경이 있다: 먼저 커밋한다)"
+        )
+        .contains("먼저 커밋해"));
+        assert!(pr_refusal_text(Some("gh_missing"), "x").contains("gh auth login"));
+        assert!(pr_refusal_text(Some("no_repo"), "x").contains("워크트리"));
+        assert_eq!(
+            pr_refusal_text(Some("push_failed"), " rejected "),
+            "브랜치를 올리지 못했습니다 · rejected"
+        );
+        assert_eq!(
+            pr_refusal_text(Some("gh_failed"), "GraphQL: boom"),
+            "gh가 실패했습니다 · GraphQL: boom"
+        );
+        assert_eq!(pr_refusal_text(None, "e"), "PR을 열지 못했습니다 · e");
+    }
+
+    #[test]
+    fn pr_opened_shows_in_the_thread() {
+        let e = ev(
+            5,
+            "project/p/card/c",
+            "card.pr_opened",
+            serde_json::json!({"number":7,"url":"u","branch":"jc/c","base":"main","repo":"app","draft":false}),
+        );
+        let t = thread_item(&e);
+        assert_eq!(t.text, "PR을 열었습니다 · #7 · jc/c → main");
+        assert_eq!(t.tone, "ok");
+        assert!(kind::is_thread("card.pr_opened"));
+        assert!(!kind::is_thread("card.pr_status"));
     }
 }

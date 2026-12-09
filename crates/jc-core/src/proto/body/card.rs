@@ -2,7 +2,7 @@
 
 use super::EventBody;
 use crate::proto::kind as k;
-use crate::proto::status::{CardStatus, Source};
+use crate::proto::status::{CardStatus, PrState, Source};
 use crate::taskmd::RepoRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -149,6 +149,45 @@ pub struct CardStateChangeRejected {
     pub source: String,
 }
 
+/// `card.pr_opened` — 카드 브랜치로 PR을 열었다(또는 이미 열린 PR을 찾았다).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardPrOpened {
+    pub number: u64,
+    pub url: String,
+    pub branch: String,
+    pub base: String,
+    /// 카드의 레포 이름(`repos[].repo`).
+    pub repo: String,
+    pub draft: bool,
+}
+
+/// PR 체크 요약(통과·실패·진행 중 수).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrChecks {
+    pub passing: u32,
+    pub failing: u32,
+    pub pending: u32,
+}
+
+impl PrChecks {
+    pub fn total(&self) -> u32 {
+        self.passing + self.failing + self.pending
+    }
+}
+
+/// `card.pr_status` — PR 상태를 확인했다. 요약이 바뀔 때만 남긴다.
+/// `review`·`mergeable`은 gh 값 그대로다(`APPROVED`, `MERGEABLE` 등, 없으면 빈 글).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardPrStatus {
+    pub number: u64,
+    pub url: String,
+    pub state: PrState,
+    pub draft: bool,
+    pub checks: PrChecks,
+    pub review: String,
+    pub mergeable: String,
+}
+
 super::event_body! {
     CardCreated => k::CARD_CREATED,
     CardAdded => k::CARD_ADDED,
@@ -163,4 +202,6 @@ super::event_body! {
     CardFileInvalid => k::CARD_FILE_INVALID,
     CardFileChanged => k::CARD_FILE_CHANGED,
     CardStateChangeRejected => k::CARD_STATE_CHANGE_REJECTED,
+    CardPrOpened => k::CARD_PR_OPENED,
+    CardPrStatus => k::CARD_PR_STATUS,
 }

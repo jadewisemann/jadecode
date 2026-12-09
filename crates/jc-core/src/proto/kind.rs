@@ -153,6 +153,10 @@ kinds! {
     CARD_FROM_INTAKE = "card.from_intake" => server().thread();
     CARD_NOTE = "card.note" => free();
     CARD_PERMISSION_RESOLVED = "card.permission_resolved" => server();
+    /// 서버가 카드 브랜치로 PR을 열었다(`card.pr_open`). 스레드에 한 줄 보인다.
+    CARD_PR_OPENED = "card.pr_opened" => server().thread();
+    /// PR 상태 요약. 바뀔 때만 남지만 스레드에는 보이지 않는다(카드 머리의 알약이 보인다).
+    CARD_PR_STATUS = "card.pr_status" => server();
     CARD_RECONCILED = "card.reconciled" => server();
     CARD_STAGE_CHANGED = "card.stage_changed" => server().wake().thread();
     CARD_STATE_CHANGE_REJECTED = "card.state_change_rejected" => server().wake();
