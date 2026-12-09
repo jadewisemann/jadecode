@@ -451,7 +451,7 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 2. `.jadecode/server.json`: 서버가 실제로 연 `socket`, 또는 TCP `endpoint.addr` + `endpoint.token`(`Authorization: Bearer`로 낸다),
 3. 기본 소켓 `.jadecode/jadecode.sock`. 경로가 100자를 넘으면 사용자 전용 폴더(보통 `/tmp/jc-<uid>`)의 해시한 짧은 경로(`jc-<이름>-<해시>.sock`).
 
-예외는 셋이다. CLI는 `--socket <p>`가 있으면 그 소켓을 쓰고, `server.json`의 TCP 주소·토큰은 `--tcp`를 줄 때만 쓴다(서버는 TCP 연결을 사람으로 보므로, 저절로 쓰면 에이전트 셸의 `jadecode permission allow`가 사람 승인이 된다). `jadecode-mcp`와 pi 확장은 서버가 띄울 때 넘긴 `--socket`을 쓴다. e2e 하니스는 자기가 띄운 서버에만 붙도록 `JADECODE_SOCKET`을 보지 않는다.
+예외는 셋이다. CLI는 `--socket <p>`가 있으면 그 소켓을 쓰고, `server.json`의 TCP 주소·토큰은 `--tcp`를 줄 때만 쓴다(토큰은 같은 사용자의 에이전트도 읽을 수 있다. 서버는 TCP 상대도 프로세스로 가르지만 두 겹으로 막는다). `jadecode-mcp`와 pi 확장은 서버가 띄울 때 넘긴 `--socket`을 쓴다. e2e 하니스는 자기가 띄운 서버에만 붙도록 `JADECODE_SOCKET`을 보지 않는다.
 
 **응답 대기 한도.** `JADECODE_RPC_TIMEOUT`(초, `0`은 끝없이)을 분명히 정하면 모든 메서드에 그 값을 쓴다. 정하지 않으면 메서드 표의 기다림을 따른다: 보통 30초, `permission.request`는 사람 답을 기다리므로 1560초, 바깥 서비스를 부르는 `intake.sync_github`·`connectors.sync`·`connectors.test`·`card.pr_open`·`card.pr_status`는 보통의 10배(300초), `card.advance`와 `instance.start`(새 워크트리의 셋업 명령)는 서버가 명령마다 `timeout_sec`로 끊으므로 끝없이. 붙기와 WebSocket 인사도 이 한도 안에 든다. 숫자가 아닌 값은 정하지 않은 것으로 본다.
 
@@ -484,6 +484,7 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 
 `permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`와 `card.worktree_cleanup`의 `force`는 사람만 부를 수 있다.
 서버는 소켓으로 붙은 프로세스가 자기 자손(에이전트)이면 `human_only`로 거절하고 `security.refused`를 남긴다.
+루프백 TCP도 토큰만 보지 않는다. 상대 소켓을 가진 프로세스를 찾아(리눅스 `/proc`, macOS `lsof`) 같은 규칙으로 가르고, 찾지 못하면 에이전트로 본다.
 
 `events.append`·`card.append_event`로 넣는 종류는 쓰는 쪽이 정해져 있다(`jc_core::proto::kind::writer`).
 

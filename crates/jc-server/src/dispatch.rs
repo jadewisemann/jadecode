@@ -130,7 +130,7 @@ impl Conn {
                 "global",
                 &SecurityRefused {
                     method: m.name().to_string(),
-                    pid: peer.pid,
+                    pid: peer.pid(),
                     reason: Reason::HumanOnly,
                 },
             )])
@@ -141,7 +141,7 @@ impl Conn {
                  (pid {}, a process started by the jadecode server). \
                  Ask a human to do it from the jadecode app or their own terminal.",
                 m.name(),
-                peer.pid.unwrap_or(0)
+                peer.pid().unwrap_or(0)
             ),
             Reason::HumanOnly,
         );

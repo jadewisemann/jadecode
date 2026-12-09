@@ -797,8 +797,8 @@ async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
         Bound::Tcp {
             listener, token, ..
         } => loop {
-            let sock = match listener.accept().await {
-                Ok((sock, _)) => sock,
+            let (sock, peer_addr) = match listener.accept().await {
+                Ok(x) => x,
                 Err(e) => {
                     eprintln!("accept: {e}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -806,6 +806,7 @@ async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
                 }
             };
             let _ = sock.set_nodelay(true);
+            let local_addr = sock.local_addr().unwrap_or(peer_addr);
             let sh = shared.clone();
             let token = token.clone();
             tokio::spawn(async move {
@@ -823,7 +824,8 @@ async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
                     .await
                 {
                     Ok(ws) => {
-                        let peer = Arc::new(Peer::tcp());
+                        // 토큰은 에이전트도 읽을 수 있다. 상대 프로세스로 가른다(caller.rs).
+                        let peer = Arc::new(Peer::tcp(local_addr, peer_addr));
                         if let Some(k) = sh.peer_override {
                             peer.force(k);
                         }
@@ -1142,7 +1144,7 @@ async fn check_actor(cx: &Cx, method: rpc::Method, actor: &Value) -> Result<(), 
             "global",
             &SecurityRefused {
                 method: method.name().to_string(),
-                pid: peer.pid,
+                pid: peer.pid(),
                 reason: Reason::Reserved,
             },
         )])
@@ -1936,7 +1938,7 @@ pub(crate) async fn card_worktree_cleanup(
                 "global",
                 &SecurityRefused {
                     method: rpc::Method::CardWorktreeCleanup.name().to_string(),
-                    pid: cx.peer.pid,
+                    pid: cx.peer.pid(),
                     reason: Reason::HumanOnly,
                 },
             )])

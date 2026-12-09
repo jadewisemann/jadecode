@@ -64,8 +64,8 @@ fn usage() -> &'static str {
   tail [--topics a,b] [--limit n]        최근 이벤트
   check                                  일지·색인 전수 검사
   rpc <method> [json]                    서버에 JSON-RPC 한 번
-                                         (--socket <p>: 이 소켓. --tcp: server.json의 TCP 주소·토큰,
-                                          사람만. 서버는 TCP 연결을 사람으로 본다)
+                                         (--socket <p>: 이 소켓. --tcp: server.json의 TCP 주소·토큰.
+                                          서버는 TCP 상대도 프로세스로 가른다)
   rpc-stream                             stdin의 JSON-RPC 줄을 한 연결로 보낸다
   bot list                               봇 목록
   bot add <name> --agent <a> [--model <m>]
@@ -965,9 +965,10 @@ fn text_from(args: &[String], i: usize) -> String {
 /// 서버 주소: `--socket`이 있으면 그 소켓. 없으면 다른 클라이언트와 같은 차례로 찾는다
 /// (`JADECODE_SOCKET`, `.jadecode/server.json`의 소켓, 기본 소켓).
 ///
-/// `server.json`의 TCP 주소 + 토큰은 `--tcp`를 줄 때만 쓴다. 서버는 TCP 연결을 모두 사람으로 보므로
-/// (`jc-server` caller.rs), 저절로 쓰면 서버가 띄운 에이전트의 `jadecode permission allow`·
-/// `card approve`가 사람 일로 통한다(기준 C2). 없으면 예전처럼 기본 소켓으로 간다.
+/// `server.json`의 TCP 주소 + 토큰은 `--tcp`를 줄 때만 쓴다. 예전 서버는 TCP 연결을 모두 사람으로 봐서,
+/// 저절로 쓰면 서버가 띄운 에이전트의 `jadecode permission allow`·`card approve`가 사람 일로 통했다(기준 C2).
+/// 지금 서버는 TCP 상대도 프로세스로 가르지만(`jc-server` caller.rs) 두 겹으로 막으려고 그대로 둔다.
+/// 없으면 예전처럼 기본 소켓으로 간다.
 fn endpoint(root: &Path, args: &[String]) -> Endpoint {
     if let Some(p) = flag(args, "--socket") {
         return Endpoint::unix(p);
@@ -1780,8 +1781,8 @@ mod tests {
         );
     }
 
-    /// TCP 서버를 찾아도 `--tcp`가 없으면 기본 소켓으로 간다. 서버는 TCP 연결을 사람으로 보므로,
-    /// 저절로 쓰면 에이전트가 셸에서 부른 `jadecode permission allow`가 사람 승인이 된다(기준 C2).
+    /// TCP 서버를 찾아도 `--tcp`가 없으면 기본 소켓으로 간다. 예전 서버는 TCP 연결을 사람으로 봐서,
+    /// 저절로 쓰면 에이전트가 셸에서 부른 `jadecode permission allow`가 사람 승인이 됐다(기준 C2).
     #[test]
     fn discovered_tcp_needs_opt_in() {
         if std::env::var_os(jc_rpc::SOCKET_ENV).is_some() {

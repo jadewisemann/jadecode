@@ -8,16 +8,20 @@
 //! - 유닉스 소켓: 상대 pid(`SO_PEERCRED`·`LOCAL_PEERPID`)를 읽는다. 서버 자신(앱이 서버를 품은 경우)이거나
 //!   서버 프로세스의 자손이 아니면 사람, 자손이면 에이전트다. 에이전트는 서버가 띄운 프로세스
 //!   (claude → 셸 → jadecode CLI·jadecode-mcp)이므로 모두 서버의 자손이다.
-//! - TCP: 토큰을 낸 연결이므로 사람으로 본다.
+//! - TCP: 토큰만으로는 사람이라고 보지 않는다. 토큰은 `server.json`에 있어 같은 사용자로 도는
+//!   에이전트도 읽을 수 있다. 그래서 상대 소켓을 가진 프로세스를 찾아(리눅스 `/proc/net/tcp*`와
+//!   `/proc/<pid>/fd`, macOS `lsof`) 유닉스 소켓과 같은 규칙으로 가른다. 프로세스를 찾지 못하면
+//!   (다른 기계, 다른 사용자, 이미 끝남) 에이전트로 본다(닫힌 쪽으로).
 //!
 //! 한계(정직하게 적는다): 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다.
 //! 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 부모가 끝나 init에 입양되는 것,
-//! launchd·systemd에 일을 맡기는 것, TCP 토큰을 읽어 붙는 것)는 막지 못한다. 그런 적대적 프로세스는 범위 밖이다.
+//! launchd·systemd에 일을 맡기는 것)는 막지 못한다. 그런 적대적 프로세스는 범위 밖이다.
 //! 분류는 사람·에이전트를 가려야 할 때 처음 한 번 하고 연결 동안 기억한다: 사람만 하는 메서드,
 //! 서버 등급 종류·자동 보고(`auto: true`)를 넣는 `events.append`·`card.append_event`,
 //! `from`이 없거나 `"human"`인 `instance.send`, `connector`·`raw_id`가 있는 `intake.add`.
 //! 에이전트·자유 등급 종류를 넣는 append는 분류하지 않는다.
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
@@ -38,27 +42,38 @@ pub enum Caller {
 /// 연결 하나의 상대.
 #[derive(Debug)]
 pub struct Peer {
-    /// 유닉스 소켓 상대 pid. TCP면 `None`이고 `tcp`가 참이다.
+    /// 유닉스 소켓 상대 pid. TCP면 `None`이다(분류할 때 찾은 pid는 `pid()`).
     pub pid: Option<i32>,
-    pub tcp: bool,
+    /// TCP 연결이면 (서버 쪽 주소, 상대 주소).
+    pub tcp: Option<(SocketAddr, SocketAddr)>,
     kind: OnceLock<Caller>,
+    /// TCP 상대를 분류할 때 찾은 pid(기록용).
+    tcp_pid: OnceLock<Option<i32>>,
 }
 
 impl Peer {
     pub fn unix(pid: Option<i32>) -> Self {
         Self {
             pid,
-            tcp: false,
+            tcp: None,
             kind: OnceLock::new(),
+            tcp_pid: OnceLock::new(),
         }
     }
 
-    pub fn tcp() -> Self {
+    /// TCP 상대. `local`은 서버가 받은 소켓의 주소, `peer`는 상대 주소.
+    pub fn tcp(local: SocketAddr, peer: SocketAddr) -> Self {
         Self {
             pid: None,
-            tcp: true,
+            tcp: Some((local, peer)),
             kind: OnceLock::new(),
+            tcp_pid: OnceLock::new(),
         }
+    }
+
+    /// 기록에 남길 pid: 유닉스 소켓 상대, 또는 분류할 때 찾은 TCP 상대.
+    pub fn pid(&self) -> Option<i32> {
+        self.pid.or_else(|| self.tcp_pid.get().copied().flatten())
     }
 
     /// 분류를 미리 정한다(시험용 `ServerConfig::peer_override`).
@@ -71,11 +86,18 @@ impl Peer {
         if let Some(k) = self.kind.get() {
             return *k;
         }
-        let k = if self.tcp {
-            Caller::Human
+        let server = std::process::id();
+        let k = if let Some((local, peer)) = self.tcp {
+            let (k, pid) = tokio::task::spawn_blocking(move || {
+                let pids = tcp_peer_pids(local, peer);
+                (classify_tcp(&pids, server), pids.first().map(|p| *p as i32))
+            })
+            .await
+            .unwrap_or((Caller::Agent, None));
+            let _ = self.tcp_pid.set(pid);
+            k
         } else {
             let pid = self.pid;
-            let server = std::process::id();
             tokio::task::spawn_blocking(move || classify(pid, server))
                 .await
                 .unwrap_or(Caller::Agent)
@@ -131,6 +153,175 @@ pub fn classify(pid: Option<i32>, server: u32) -> Caller {
         Some(false) => Caller::Human,
         Some(true) | None => Caller::Agent,
     }
+}
+
+/// TCP 상대를 찾지 못한 일을 한 번만 기록한다.
+static WARNED_TCP: AtomicBool = AtomicBool::new(false);
+
+/// TCP 상대를 분류한다. 상대 소켓을 가진 프로세스가 하나라도 서버의 자손이면 에이전트.
+/// 프로세스를 찾지 못하면(다른 기계·다른 사용자·이미 끝남) 에이전트로 본다(닫힌 쪽으로).
+/// 토큰은 같은 사용자의 에이전트도 읽을 수 있으므로 토큰만으로 사람이라고 보지 않는다.
+pub fn classify_tcp(pids: &[u32], server: u32) -> Caller {
+    if pids.is_empty() {
+        if !WARNED_TCP.swap(true, Ordering::Relaxed) {
+            eprintln!("caller: tcp peer process not found; treating it as an agent");
+        }
+        return Caller::Agent;
+    }
+    if pids
+        .iter()
+        .any(|p| classify(Some(*p as i32), server) == Caller::Agent)
+    {
+        Caller::Agent
+    } else {
+        Caller::Human
+    }
+}
+
+/// IPv4를 품은 IPv6 주소(`::ffff:a.b.c.d`)는 IPv4로 맞춘다(두 표에서 같은 연결을 찾게).
+pub fn norm_addr(a: SocketAddr) -> SocketAddr {
+    match a {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(v4.into(), v6.port()),
+            None => a,
+        },
+        v4 => v4,
+    }
+}
+
+/// 같은 기계의 TCP 상대 소켓을 가진 프로세스들. `local`은 서버 쪽 주소, `peer`는 상대 주소다.
+/// 상대 소켓은 거꾸로(로컬 = `peer`, 원격 = `local`) 보인다. 찾지 못하면 비었다. 블로킹이다.
+pub fn tcp_peer_pids(local: SocketAddr, peer: SocketAddr) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut inodes = Vec::new();
+        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(s) = std::fs::read_to_string(table) {
+                inodes.extend(socket_inodes(&s, peer, local));
+            }
+        }
+        if inodes.is_empty() {
+            return Vec::new();
+        }
+        pids_with_sockets(&inodes)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let host = match peer.ip() {
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+            ip => ip.to_string(),
+        };
+        let out = std::process::Command::new("lsof")
+            .args([
+                "-nP",
+                "-a",
+                &format!("-iTCP@{host}:{}", peer.port()),
+                "-Fpn",
+            ])
+            .output();
+        match out {
+            Ok(o) => parse_lsof(&String::from_utf8_lossy(&o.stdout), peer, local),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// `/proc/net/tcp*`의 주소 칸(`0100007F:1F90`, IPv6는 32자리). 주소는 32비트 낱말마다
+/// 커널 바이트 순서 그대로 찍히고 포트는 숫자로 찍힌다.
+pub fn parse_proc_addr(s: &str) -> Option<SocketAddr> {
+    let (ip, port) = s.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let word = |i: usize| -> Option<[u8; 4]> {
+        Some(
+            u32::from_str_radix(ip.get(i * 8..i * 8 + 8)?, 16)
+                .ok()?
+                .to_ne_bytes(),
+        )
+    };
+    let ip: std::net::IpAddr = match ip.len() {
+        8 => std::net::Ipv4Addr::from(word(0)?).into(),
+        32 => {
+            let mut b = [0u8; 16];
+            for i in 0..4 {
+                b[i * 4..i * 4 + 4].copy_from_slice(&word(i)?);
+            }
+            std::net::Ipv6Addr::from(b).into()
+        }
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, port))
+}
+
+/// 표에서 로컬 주소가 `local`, 원격 주소가 `remote`인 소켓의 inode들.
+pub fn socket_inodes(table: &str, local: SocketAddr, remote: SocketAddr) -> Vec<u64> {
+    let (local, remote) = (norm_addr(local), norm_addr(remote));
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let (a, b) = (parse_proc_addr(f.get(1)?)?, parse_proc_addr(f.get(2)?)?);
+            if norm_addr(a) == local && norm_addr(b) == remote {
+                f.get(9)?.parse().ok()
+            } else {
+                None
+            }
+        })
+        .filter(|i| *i != 0)
+        .collect()
+}
+
+/// 이 소켓 inode들을 연 프로세스(`/proc/<pid>/fd`). 읽을 수 있는 프로세스(같은 사용자)만 본다.
+#[cfg(target_os = "linux")]
+fn pids_with_sockets(inodes: &[u64]) -> Vec<u32> {
+    let want: Vec<String> = inodes.iter().map(|i| format!("socket:[{i}]")).collect();
+    let mut out = Vec::new();
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for p in procs.flatten() {
+        let Some(pid) = p.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
+            continue;
+        };
+        let hit = fds.flatten().any(|fd| {
+            std::fs::read_link(fd.path())
+                .ok()
+                .and_then(|l| l.to_str().map(|s| want.iter().any(|w| w == s)))
+                .unwrap_or(false)
+        });
+        if hit {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// `lsof -Fpn` 출력에서 이름이 `peer->local`인 소켓을 연 pid들(macOS).
+pub fn parse_lsof(out: &str, peer: SocketAddr, local: SocketAddr) -> Vec<u32> {
+    let (peer, local) = (norm_addr(peer), norm_addr(local));
+    let mut pid = None;
+    let mut pids = Vec::new();
+    for l in out.lines() {
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.trim().parse::<u32>().ok();
+        } else if let Some(n) = l.strip_prefix('n') {
+            let Some((a, b)) = n.split_once("->") else {
+                continue;
+            };
+            let (Ok(a), Ok(b)) = (a.parse::<SocketAddr>(), b.parse::<SocketAddr>()) else {
+                continue;
+            };
+            if norm_addr(a) == peer && norm_addr(b) == local {
+                if let Some(p) = pid.filter(|p| !pids.contains(p)) {
+                    pids.push(p);
+                }
+            }
+        }
+    }
+    pids
 }
 
 /// `pid`가 `ancestor`의 자손인가. 부모를 `parent_of`로 거슬러 올라간다.
@@ -233,7 +424,8 @@ mod tests {
         let me = std::process::id();
         let mine = ancestors(me, parent_pid);
         assert_eq!(mine[0], me);
-        assert!(Peer::tcp().ancestor_pids().is_empty());
+        let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(Peer::tcp(a, a).ancestor_pids().is_empty());
         assert_eq!(Peer::unix(Some(me as i32)).ancestor_pids(), mine);
     }
 
@@ -273,6 +465,95 @@ mod tests {
         let c = child.id();
         assert_eq!(parent_pid(c), Some(me));
         assert_eq!(classify(Some(c as i32), me), Caller::Agent);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// 커널이 찍는 모양(낱말마다 이 기계의 바이트 순서)으로 주소 칸을 만든다.
+    fn proc_v4(ip: [u8; 4], port: u16) -> String {
+        format!("{:08X}:{port:04X}", u32::from_ne_bytes(ip))
+    }
+
+    #[test]
+    fn proc_net_tcp_parsing() {
+        let a = proc_v4([127, 0, 0, 1], 8080);
+        assert_eq!(parse_proc_addr(&a), Some("127.0.0.1:8080".parse().unwrap()));
+        // IPv6 ::1 은 마지막 낱말만 1
+        let v6 = format!(
+            "{:08X}{:08X}{:08X}{:08X}:0050",
+            0u32,
+            0u32,
+            0u32,
+            u32::from_ne_bytes([0, 0, 0, 1])
+        );
+        assert_eq!(parse_proc_addr(&v6), Some("[::1]:80".parse().unwrap()));
+        assert_eq!(parse_proc_addr("zz:1"), None);
+        // 상대(로컬 54321 → 서버 8080) 줄만 고른다. 서버 쪽 줄(거꾸로)은 아니다.
+        let head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
+        let row = |n: u32, a: String, b: String, inode: u32| {
+            format!(
+                "{n}: {a} {b} 01 00000000:00000000 00:00000000 00000000  1000        0 {inode} 1 0"
+            )
+        };
+        let table = [
+            head.to_string(),
+            row(
+                0,
+                proc_v4([127, 0, 0, 1], 54321),
+                proc_v4([127, 0, 0, 1], 8080),
+                111,
+            ),
+            row(
+                1,
+                proc_v4([127, 0, 0, 1], 8080),
+                proc_v4([127, 0, 0, 1], 54321),
+                222,
+            ),
+        ]
+        .join("\n");
+        let server: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert_eq!(socket_inodes(&table, peer, server), vec![111]);
+        // IPv4를 품은 IPv6로 받아도 같은 줄이다.
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:54321".parse().unwrap();
+        assert_eq!(socket_inodes(&table, mapped, server), vec![111]);
+    }
+
+    #[test]
+    fn lsof_parsing() {
+        let out = "p100\nf5\nn127.0.0.1:8080->127.0.0.1:54321\np200\nf7\nn127.0.0.1:54321->127.0.0.1:8080\np300\nn[::1]:5->[::1]:6\n";
+        let server: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert_eq!(parse_lsof(out, peer, server), vec![200]);
+        assert_eq!(
+            parse_lsof(out, "[::1]:5".parse().unwrap(), "[::1]:6".parse().unwrap()),
+            vec![300]
+        );
+    }
+
+    #[test]
+    fn tcp_peer_is_found_and_classified() {
+        // 이 프로세스 안의 연결: 상대 소켓을 이 프로세스가 가졌으므로 사람(서버 자신)이다.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, peer) = l.accept().unwrap();
+        let me = std::process::id();
+        let pids = tcp_peer_pids(s.local_addr().unwrap(), peer);
+        if cfg!(target_os = "linux") {
+            assert_eq!(pids, vec![me]);
+        }
+        if !pids.is_empty() {
+            assert_eq!(classify_tcp(&pids, me), Caller::Human);
+        }
+        drop(c);
+        // 찾지 못하면 에이전트로 본다.
+        assert_eq!(classify_tcp(&[], me), Caller::Agent);
+        // 하나라도 자손이면 에이전트.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .spawn()
+            .unwrap();
+        assert_eq!(classify_tcp(&[me, child.id()], me), Caller::Agent);
         let _ = child.kill();
         let _ = child.wait();
     }
