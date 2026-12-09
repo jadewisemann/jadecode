@@ -1041,7 +1041,7 @@ fn check_body(body: &Value) -> Result<(), Error> {
 
 /// 서버만 쓰는 종류(`card.approved` 등)는 RPC로 넣을 수 없다. 사람 승인을 흉내 내지 못하게 한다.
 fn check_kind(kind: &str) -> Result<(), Error> {
-    if crate::stages::RESERVED_KINDS.contains(&kind) {
+    if crate::stages::is_reserved(kind) {
         return Err(Error::refused(
             format!("event kind {kind} is written only by the server"),
             "reserved",

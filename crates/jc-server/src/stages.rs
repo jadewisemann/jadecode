@@ -22,6 +22,8 @@
 //! `report`·`review`는 보고 본문의 `actor`(인스턴스가 스스로 밝힌 값)를 믿는다. 서버가 강제하는 것은
 //! `command`와 `human`이고, 나머지 둘은 협조하는 봇 사이의 약속이다.
 
+use jc_core::proto::kind::{self as k, Writer};
+use jc_core::proto::ReportStatus;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -32,8 +34,11 @@ pub const DEFAULT_TIMEOUT_SEC: u64 = 600;
 /// 명령 출력은 끝부분만 남긴다.
 pub const OUTPUT_TAIL: usize = 2048;
 
-/// 서버만 쓰는 이벤트 종류. `events.append`·`card.append_event`로는 넣을 수 없다.
-pub const RESERVED_KINDS: &[&str] = &["card.approved", "card.exit_checked", "security.refused"];
+/// 서버만 쓰는 이벤트 종류인가(등록부의 `ServerOnly`). `events.append`·`card.append_event`로는
+/// 누구도 넣을 수 없다.
+pub fn is_reserved(kind: &str) -> bool {
+    k::writer(kind) == Writer::ServerOnly
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cond {
@@ -127,7 +132,7 @@ pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String
         } else if let Some(r) = tb.get("report") {
             let status = r
                 .as_str()
-                .filter(|s| ["done", "progress", "blocked"].contains(s))
+                .filter(|s| ReportStatus::parse(s).is_some())
                 .ok_or_else(|| bad("report must be done|progress|blocked".into()))?;
             out.push(Cond::Report {
                 status: status.to_string(),
@@ -179,8 +184,8 @@ pub fn work_dir(root: &Path, card_rel: &str) -> PathBuf {
 pub fn stage_entry_seq(conn: &Connection, topic: &str) -> rusqlite::Result<u64> {
     let v: i64 = conn.query_row(
         "SELECT COALESCE(MAX(seq), 0) FROM events
-         WHERE topic = ?1 AND kind IN ('card.stage_changed', 'card.created')",
-        [topic],
+         WHERE topic = ?1 AND kind IN (?2, ?3)",
+        rusqlite::params![topic, k::CARD_STAGE_CHANGED, k::CARD_CREATED],
         |r| r.get(0),
     )?;
     Ok(v.max(0) as u64)
@@ -197,20 +202,21 @@ pub fn check_event(
     let since = since as i64;
     Ok(match cond {
         Cond::Report { status } => {
-            let hit: Option<i64> = if status == "done" {
+            // 완료 보고는 따로 센다(`msg.report_done`).
+            let hit: Option<i64> = if status == ReportStatus::Done.as_str() {
                 conn.query_row(
-                    "SELECT seq FROM events WHERE topic = ?1 AND seq > ?2 AND kind = 'msg.report_done'
+                    "SELECT seq FROM events WHERE topic = ?1 AND seq > ?2 AND kind = ?3
                      ORDER BY seq DESC LIMIT 1",
-                    rusqlite::params![topic, since],
+                    rusqlite::params![topic, since, k::MSG_REPORT_DONE],
                     |r| r.get(0),
                 )
                 .optional()?
             } else {
                 conn.query_row(
-                    "SELECT seq FROM events WHERE topic = ?1 AND seq > ?2 AND kind = 'msg.report'
+                    "SELECT seq FROM events WHERE topic = ?1 AND seq > ?2 AND kind = ?4
                        AND json_extract(line, '$.body.status') = ?3
                      ORDER BY seq DESC LIMIT 1",
-                    rusqlite::params![topic, since, status],
+                    rusqlite::params![topic, since, status, k::MSG_REPORT],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -225,14 +231,14 @@ pub fn check_event(
             let hit: Option<i64> = conn
                 .query_row(
                     "SELECT r.seq FROM events r
-                     WHERE r.topic = ?1 AND r.seq > ?2 AND r.kind = 'msg.report_done'
+                     WHERE r.topic = ?1 AND r.seq > ?2 AND r.kind = ?4
                        AND EXISTS (
                          SELECT 1 FROM events s
-                         WHERE s.kind = 'instance.started'
+                         WHERE s.kind = ?5
                            AND json_extract(s.line, '$.body.instance') = json_extract(r.line, '$.body.actor.instance')
                            AND json_extract(s.line, '$.body.bot') = ?3)
                      ORDER BY r.seq DESC LIMIT 1",
-                    rusqlite::params![topic, since, bot],
+                    rusqlite::params![topic, since, bot, k::MSG_REPORT_DONE, k::INSTANCE_STARTED],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -247,10 +253,10 @@ pub fn check_event(
         Cond::Human => {
             let hit: Option<i64> = conn
                 .query_row(
-                    "SELECT seq FROM events WHERE topic = ?1 AND seq > ?2 AND kind = 'card.approved'
+                    "SELECT seq FROM events WHERE topic = ?1 AND seq > ?2 AND kind = ?4
                        AND json_extract(line, '$.body.stage') = ?3
                      ORDER BY seq DESC LIMIT 1",
-                    rusqlite::params![topic, since, stage],
+                    rusqlite::params![topic, since, stage, k::CARD_APPROVED],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -264,18 +270,6 @@ pub fn check_event(
         }
         Cond::Command { .. } => (false, "not run".to_string()),
     })
-}
-
-/// 문자열 끝 `max` 바이트(글자 경계에서 자른다).
-pub fn tail(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut i = s.len() - max;
-    while !s.is_char_boundary(i) {
-        i += 1;
-    }
-    s[i..].to_string()
 }
 
 /// 명령 조건 하나를 돌린다. 시간을 넘기면 프로세스 그룹째 죽인다.
@@ -318,7 +312,7 @@ pub async fn run_command(command: &str, dir: &Path, timeout_sec: u64) -> Value {
                 Some(c) => format!("exit {c}"),
                 None => "killed by signal".to_string(),
             });
-            base["output"] = json!(tail(&text, OUTPUT_TAIL));
+            base["output"] = json!(jc_core::text::tail_bytes(&text, OUTPUT_TAIL));
         }
         Ok(Err(e)) => {
             base["ok"] = json!(false);
@@ -397,10 +391,10 @@ pub fn status(
     let since = stage_entry_seq(conn, &topic)?;
     let last: Option<(i64, String)> = conn
         .query_row(
-            "SELECT seq, line FROM events WHERE topic = ?1 AND seq > ?2 AND kind = 'card.exit_checked'
+            "SELECT seq, line FROM events WHERE topic = ?1 AND seq > ?2 AND kind = ?4
                AND json_extract(line, '$.body.stage') = ?3
              ORDER BY seq DESC LIMIT 1",
-            rusqlite::params![topic, since as i64, stage],
+            rusqlite::params![topic, since as i64, stage, k::CARD_EXIT_CHECKED],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -525,11 +519,19 @@ exit = []
     }
 
     #[test]
-    fn tail_keeps_char_boundary() {
-        assert_eq!(tail("abc", 10), "abc");
-        assert_eq!(tail("abcdef", 3), "def");
-        // '한'은 3바이트: 4바이트 끝을 자르면 글자 경계로 물러선다
-        assert_eq!(tail("가나다", 4), "다");
+    fn reserved_kinds_are_the_server_only_tier() {
+        for kind in ["card.approved", "card.exit_checked", "security.refused"] {
+            assert!(is_reserved(kind), "{kind}");
+        }
+        for kind in [
+            "msg.report_done",
+            "card.note",
+            "msg",
+            "instance.started",
+            "x.y",
+        ] {
+            assert!(!is_reserved(kind), "{kind}");
+        }
     }
 
     #[tokio::test]
