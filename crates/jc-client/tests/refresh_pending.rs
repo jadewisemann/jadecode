@@ -1,6 +1,8 @@
 //! 다시 붙을 때 꼬리 밖으로 밀려난 권한 요청도 받은함에 남는지 본다.
 
 use jc_client::{ensure_backend, BackendKind};
+use jc_core::proto::method::m;
+use jc_core::proto::params::EventsAppendParams;
 use serde_json::json;
 
 #[test]
@@ -18,24 +20,30 @@ fn old_pending_permission_survives_refresh() {
         let slug = rpc.add_project("api", None).await.unwrap();
         let card = rpc.add_card(&slug, "로그인", None).await.unwrap();
         let topic = jc_core::topic::card_topic(&card);
-        let req = rpc
-            .call(
-                "events.append",
-                json!({"topic": topic, "kind": "permission.requested",
-                       "body": {"instance":"i1","tool":"Bash","input":{}}}),
-            )
+        // 앱은 이벤트를 직접 쓰지 않는다: 시험은 같은 RPC 클라이언트로 쓴다.
+        let mut raw = jc_rpc::Client::connect(&jc_rpc::Endpoint::Unix(b.conn.socket.clone()))
             .await
             .unwrap();
-        let seq = req["seq"].as_u64().unwrap();
+        let append = |topic: &str, kind: &str, body: serde_json::Value| EventsAppendParams {
+            topic: topic.into(),
+            kind: Some(kind.into()),
+            body: Some(body),
+        };
+        let req = raw
+            .call_typed::<m::EventsAppend>(&append(
+                &topic,
+                "permission.requested",
+                json!({"instance":"i1","tool":"Bash","input":{}}),
+            ))
+            .await
+            .unwrap();
+        let seq = req.seq.unwrap();
         rpc.set_status(&card, "waiting_human").await.unwrap();
         // 다른 주제에 이벤트가 많이 쌓여 전역 꼬리(200개)에서 밀려난다.
         for i in 0..250 {
-            rpc.call(
-                "events.append",
-                json!({"topic": "project/other", "kind": "note", "body": {"i": i}}),
-            )
-            .await
-            .unwrap();
+            raw.call_typed::<m::EventsAppend>(&append("project/other", "note", json!({"i": i})))
+                .await
+                .unwrap();
         }
         let board = b.conn.open().await.unwrap();
         let s = board.snapshot();

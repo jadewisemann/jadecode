@@ -78,15 +78,7 @@ pub fn stop_all_instances(conn: &Connection, within: Duration) -> Result<usize> 
     rt.block_on(async {
         tokio::time::timeout(within, async {
             let mut b = conn.open_rpc().await?;
-            let list = b.call("instances.list", serde_json::json!({})).await?;
-            let ids: Vec<String> = list["instances"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|i| i["id"].as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ids: Vec<String> = b.instances().await?.into_iter().map(|i| i.id).collect();
             let mut n = 0;
             for id in ids {
                 if b.stop_instance(&id).await.is_ok() {

@@ -4,12 +4,19 @@
 //! 스냅숏을 받고, `events.subscribe`의 `from_seq`로 그 뒤를 이어 받는다(S5 계약).
 
 use anyhow::{Context, Result};
-use jc_core::proto::body::{
-    self as proto_body, CardStageChanged, Decoded, EventBody, InstanceStarted, PermissionRequested,
+use jc_core::proto::body::{CardStageChanged, InstanceStarted, PermissionRequested};
+use jc_core::proto::method::m;
+use jc_core::proto::params::{
+    CardAddParams, CardAdvanceParams, CardRefParams, CardSetStatusParams, CardsListParams,
+    ConnectorNameParams, ConnectorsSaveParams, ConnectorsSyncParams, EventsSubscribeParams,
+    EventsTailParams, InstanceSendParams, InstanceStartParams, InstanceStopParams, IntakeAddParams,
+    IntakeCloseParams, IntakeListParams, IntakeReplyParams, IntakeTriageParams, NoParams,
+    PermissionResolveParams, ProjectAddParams,
 };
-use jc_core::proto::{kind, CardStatus, InstanceState, Role};
+use jc_core::proto::{kind, CardStatus, InstanceState, Role, Rpc};
+use jc_rpc::{ClientError, Timeout};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,30 +75,62 @@ pub struct Project {
     pub cards: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EventRow {
-    pub seq: u64,
-    pub ts: u64,
-    pub topic: String,
-    pub kind: String,
-    pub body: Value,
+/// `cards.list`의 한 줄. `path`가 없는 줄은 받지 않는다.
+impl TryFrom<&Value> for Card {
+    type Error = anyhow::Error;
+    fn try_from(v: &Value) -> Result<Self> {
+        let path = v["path"].as_str().context("cards.list: path 없음")?;
+        Ok(Card {
+            path: path.to_string(),
+            id: str_of(v, "id"),
+            title: str_of(v, "title"),
+            project: str_of(v, "project"),
+            stage: str_of(v, "stage"),
+            status: v["status"]
+                .as_str()
+                .unwrap_or(CardStatus::Idle.as_str())
+                .to_string(),
+            last: serde_json::from_value(v["last"].clone()).ok(),
+        })
+    }
 }
 
-impl EventRow {
-    /// 이 줄이 `B`의 종류면 그 모양으로 읽는다. 종류가 다르거나 모양이 어긋나면 `None`
-    /// (`jc_core::Event::body_as`와 같다).
-    pub fn body_as<B: EventBody>(&self) -> Option<B> {
-        if self.kind != B::KIND {
-            return None;
+/// `instances.list`의 한 줄.
+impl From<&Value> for Instance {
+    fn from(v: &Value) -> Self {
+        Instance {
+            id: str_of(v, "id"),
+            role: str_of(v, "role"),
+            agent: str_of(v, "agent"),
+            state: str_of(v, "state"),
+            bot: str_of(v, "bot"),
+            card: v["card"].as_str().map(String::from),
+            project: str_of(v, "project"),
+            turns: v["turns"].as_u64().unwrap_or(0),
         }
-        serde_json::from_value(self.body.clone()).ok()
-    }
-
-    /// 종류에 맞춰 본문을 읽는다.
-    pub fn decode(&self) -> Decoded {
-        proto_body::decode(&self.kind, &self.body)
     }
 }
+
+/// `projects.list`의 한 줄. `slug`가 없는 줄은 받지 않는다.
+impl TryFrom<&Value> for Project {
+    type Error = anyhow::Error;
+    fn try_from(v: &Value) -> Result<Self> {
+        let slug = v["slug"].as_str().context("projects.list: slug 없음")?;
+        Ok(Project {
+            slug: slug.to_string(),
+            name: str_of(v, "name"),
+            cards: v["cards"].as_u64().unwrap_or(0),
+        })
+    }
+}
+
+/// 글자 칸(없으면 빈 글자).
+fn str_of(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap_or("").to_string()
+}
+
+/// 이벤트 한 줄(일지 줄 그대로). 본문 읽기는 `body_as`·`decode`.
+pub type EventRow = jc_core::event::Event;
 
 /// 화면이 그리는 한 장면.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -596,23 +635,27 @@ impl Board {
         &self.snapshot
     }
 
-    /// RPC 한 번. 호출 중에 온 구독 알림은 연결에 쌓여 다음 `poll`이 돌려준다.
+    /// 형이 정해진 RPC 한 번(인자·결과 형은 `proto::method::m`의 표에서 온다).
+    /// 호출 중에 온 구독 알림은 연결에 쌓여 다음 `poll`이 돌려준다.
     /// 서버 거절은 `jc_rpc::ClientError::Rpc`로 남는다(`data.reason` 포함).
-    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let t = self
-            .timeout
-            .unwrap_or_else(|| jc_rpc::Timeout::for_method(method));
-        let c = self.client.as_mut().ok_or(jc_rpc::ClientError::Closed)?;
-        match c.call_within(method, params, t).await {
-            Ok(v) => Ok(v),
+    async fn rpc<P: Rpc>(&mut self, params: P::Params) -> Result<P::Result> {
+        let name = P::METHOD.name();
+        let t = self.timeout.unwrap_or_else(|| Timeout::for_method(name));
+        let p = serde_json::to_value(&params)
+            .map_err(|e| ClientError::Protocol(format!("{name}: params: {e}")))?;
+        let c = self.client.as_mut().ok_or(ClientError::Closed)?;
+        let v = match c.call_within(name, p, t).await {
+            Ok(v) => v,
             Err(e) => {
                 // 끊겼거나 늦은 연결은 버린다(동작 스레드가 다시 연다).
-                if e.is_connection_lost() || matches!(e, jc_rpc::ClientError::Timeout { .. }) {
+                if e.is_connection_lost() || matches!(e, ClientError::Timeout { .. }) {
                     self.client = None;
                 }
-                Err(e.into())
+                return Err(e.into());
             }
-        }
+        };
+        serde_json::from_value(v)
+            .map_err(|e| ClientError::Protocol(format!("{name}: result: {e}")).into())
     }
 
     /// 스냅숏을 새로 받는다.
@@ -621,70 +664,32 @@ impl Board {
     /// 구독은 head 다음부터 다시 보내므로 꼬리와 겹치지 않고, 그 사이에 생긴
     /// 프로젝트·카드도 놓치지 않는다(생성 이벤트 재적용은 멱등).
     pub async fn refresh(&mut self) -> Result<()> {
-        let head_v = self.call("events.head", json!({})).await.ok();
-        let projects = self.call("projects.list", json!({})).await?;
-        let cards = self.call("cards.list", json!({})).await?;
-        let instances = self.call("instances.list", json!({})).await?;
-        let head = head_v
-            .as_ref()
-            .and_then(|v| v["seq"].as_u64())
-            .unwrap_or_else(|| cards["head_seq"].as_u64().unwrap_or(0));
+        let head = self.rpc::<m::EventsHead>(NoParams {}).await.ok();
+        let projects = self.rpc::<m::ProjectsList>(NoParams {}).await?;
+        let cards = self.rpc::<m::CardsList>(CardsListParams::default()).await?;
+        let instances = self.instances().await?;
+        let head = head.map(|h| h.seq).unwrap_or(cards.head_seq);
 
-        let projects: Vec<Project> = projects["projects"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| {
-                Some(Project {
-                    slug: v["slug"].as_str()?.to_string(),
-                    name: v["name"].as_str().unwrap_or("").to_string(),
-                    cards: v["cards"].as_u64().unwrap_or(0),
-                })
-            })
+        let projects: Vec<Project> = list_of(&projects, "projects")
+            .iter()
+            .filter_map(|v| Project::try_from(v).ok())
             .collect();
-        let cards: Vec<Card> = cards["cards"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| {
-                Some(Card {
-                    path: v["path"].as_str()?.to_string(),
-                    id: v["id"].as_str().unwrap_or("").to_string(),
-                    title: v["title"].as_str().unwrap_or("").to_string(),
-                    project: v["project"].as_str().unwrap_or("").to_string(),
-                    stage: v["stage"].as_str().unwrap_or("").to_string(),
-                    status: v["status"]
-                        .as_str()
-                        .unwrap_or(CardStatus::Idle.as_str())
-                        .to_string(),
-                    last: serde_json::from_value(v["last"].clone()).ok(),
-                })
-            })
-            .collect();
-        let instances: Vec<Instance> = instances["instances"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|v| Instance {
-                id: v["id"].as_str().unwrap_or("").to_string(),
-                role: v["role"].as_str().unwrap_or("").to_string(),
-                agent: v["agent"].as_str().unwrap_or("").to_string(),
-                state: v["state"].as_str().unwrap_or("").to_string(),
-                bot: v["bot"].as_str().unwrap_or("").to_string(),
-                card: v["card"].as_str().map(String::from),
-                project: v["project"].as_str().unwrap_or("").to_string(),
-                turns: v["turns"].as_u64().unwrap_or(0),
-            })
+        let cards: Vec<Card> = cards
+            .cards
+            .iter()
+            .filter_map(|v| Card::try_from(v).ok())
             .collect();
 
         // 최근 대화·권한 대기는 이벤트 꼬리에서 만든다(head까지만).
         let tail = self
-            .call("events.tail", json!({"limit": 200, "before_seq": head + 1}))
+            .rpc::<m::EventsTail>(EventsTailParams {
+                limit: Some(200),
+                before_seq: Some(head + 1),
+                ..Default::default()
+            })
             .await
-            .unwrap_or(json!({"events":[]}));
+            .map(|p| p.events)
+            .unwrap_or_default();
         let rows = event_rows(&tail);
         // 꼬리 밖으로 밀려난 권한 요청도 되살린다(재시작·재연결 뒤 받은함이 비지 않게).
         let older = self.older_pending().await?;
@@ -694,8 +699,8 @@ impl Board {
 
     /// 꼬리에 없는 오래된 권한 대기(`permissions.pending`). 서버는 늘 이 메서드를 안다.
     async fn older_pending(&mut self) -> Result<Vec<EventRow>> {
-        let v = self.call("permissions.pending", json!({})).await?;
-        Ok(event_rows(&v)
+        let page = self.rpc::<m::PermissionsPending>(NoParams {}).await?;
+        Ok(event_rows(&page.events)
             .into_iter()
             .filter(|r| r.kind == kind::PERMISSION_REQUESTED)
             .collect())
@@ -704,8 +709,11 @@ impl Board {
     /// 이후 이벤트를 구독한다(현재 head부터).
     pub async fn subscribe(&mut self) -> Result<()> {
         let head = self.snapshot.head_seq;
-        self.call("events.subscribe", json!({"from_seq": head, "topics": []}))
-            .await?;
+        self.rpc::<m::EventsSubscribe>(EventsSubscribeParams {
+            topics: Some(vec![]),
+            from_seq: Some(head),
+        })
+        .await?;
         Ok(())
     }
 
@@ -749,48 +757,68 @@ impl Board {
     // ---------- 사람이 쓰는 동작 ----------
 
     pub async fn set_status(&mut self, card: &str, status: &str) -> Result<()> {
-        self.call("card.set_status", json!({"card": card, "status": status}))
-            .await?;
+        self.rpc::<m::CardSetStatus>(CardSetStatusParams {
+            card: card.into(),
+            status: status.into(),
+        })
+        .await?;
         Ok(())
     }
 
     pub async fn advance(&mut self, card: &str) -> Result<String> {
-        let v = self.call("card.advance", json!({"card": card})).await?;
-        Ok(v["stage"].as_str().unwrap_or("").to_string())
+        let r = self
+            .rpc::<m::CardAdvance>(CardAdvanceParams {
+                card: card.into(),
+                ..Default::default()
+            })
+            .await?;
+        Ok(r.stage)
     }
 
     /// 카드를 경로 안의 다른 단계로 옮긴다(칸반 끌어 놓기).
     pub async fn move_to_stage(&mut self, card: &str, stage: &str) -> Result<String> {
-        let v = self
-            .call("card.advance", json!({"card": card, "to": stage}))
+        let r = self
+            .rpc::<m::CardAdvance>(CardAdvanceParams {
+                card: card.into(),
+                to: Some(stage.into()),
+                ..Default::default()
+            })
             .await?;
-        Ok(v["stage"].as_str().unwrap_or("").to_string())
+        Ok(r.stage)
     }
 
     /// 프로젝트의 오케스트레이터에게 보낸다. 떠 있지 않으면 먼저 띄운다.
     pub async fn send_to_orchestrator(&mut self, project: &str, text: &str) -> Result<()> {
         let inst = self.orchestrator_of(project).await?;
-        self.call("instance.send", json!({"instance": inst, "text": text}))
-            .await?;
-        Ok(())
+        self.send_to_instance(&inst, text).await
+    }
+
+    /// 서버의 인스턴스 목록.
+    pub async fn instances(&mut self) -> Result<Vec<Instance>> {
+        let v = self.rpc::<m::InstancesList>(NoParams {}).await?;
+        Ok(list_of(&v, "instances")
+            .iter()
+            .map(Instance::from)
+            .collect())
     }
 
     /// 오케스트레이터 인스턴스 id. 없으면 띄운다.
     pub async fn orchestrator_of(&mut self, project: &str) -> Result<String> {
-        let list = self.call("instances.list", json!({})).await?;
-        let found = list["instances"].as_array().and_then(|a| {
-            a.iter()
-                .find(|i| i["role"] == "orchestrator" && i["project"] == project)
-                .and_then(|i| i["id"].as_str().map(String::from))
-        });
-        if let Some(id) = found {
-            return Ok(id);
+        let found = self
+            .instances()
+            .await?
+            .into_iter()
+            .find(|i| i.is_orchestrator() && i.project == project);
+        if let Some(i) = found {
+            return Ok(i.id);
         }
         let v = self
-            .call(
-                "instance.start",
-                json!({"role":"orchestrator","project":project,"bot":"orchestrator"}),
-            )
+            .rpc::<m::InstanceStart>(InstanceStartParams {
+                role: Some(Role::Orchestrator),
+                project: project.into(),
+                bot: Some("orchestrator".into()),
+                ..Default::default()
+            })
             .await
             .context("오케스트레이터를 띄우지 못했다")?;
         v["instance"]["id"]
@@ -801,26 +829,36 @@ impl Board {
 
     /// 인스턴스에 직접 말한다.
     pub async fn send_to_instance(&mut self, instance: &str, text: &str) -> Result<()> {
-        self.call("instance.send", json!({"instance": instance, "text": text}))
-            .await?;
+        self.rpc::<m::InstanceSend>(InstanceSendParams {
+            instance: instance.into(),
+            text: text.into(),
+            from: None,
+        })
+        .await?;
         Ok(())
     }
 
     pub async fn stop_instance(&mut self, instance: &str) -> Result<()> {
-        self.call("instance.stop", json!({"instance": instance}))
-            .await?;
+        self.rpc::<m::InstanceStop>(InstanceStopParams {
+            instance: instance.into(),
+        })
+        .await?;
         Ok(())
     }
 
-    /// 새 프로젝트. 돌려주는 값은 slug.
-    /// 프로젝트를 만든다. `repo_path`는 사람 컴퓨터의 git 레포 폴더(선택).
+    /// 프로젝트를 만든다. `repo_path`는 사람 컴퓨터의 git 레포 폴더(선택). 돌려주는 값은 slug.
     pub async fn add_project(&mut self, name: &str, repo_path: Option<&str>) -> Result<String> {
-        let mut p = json!({"name": name});
-        if let Some(r) = repo_path.filter(|r| !r.trim().is_empty()) {
-            p["repo_path"] = json!(r.trim());
-        }
-        let v = self.call("project.add", p).await?;
-        let slug = v["slug"].as_str().unwrap_or("").to_string();
+        let r = self
+            .rpc::<m::ProjectAdd>(ProjectAddParams {
+                name: name.into(),
+                repo_path: repo_path
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(String::from),
+                repo: None,
+            })
+            .await?;
+        let slug = r.slug;
         // projects.list는 이벤트로 오지 않으므로 바로 넣는다.
         if !slug.is_empty() && !self.snapshot.projects.iter().any(|p| p.slug == slug) {
             self.snapshot.projects.push(Project {
@@ -839,20 +877,27 @@ impl Board {
         title: &str,
         body: Option<&str>,
     ) -> Result<String> {
-        let mut p = json!({"project": project, "title": title});
-        if let Some(b) = body.filter(|b| !b.trim().is_empty()) {
-            p["body"] = json!(b);
-        }
-        let v = self.call("card.add", p).await?;
-        v["path"]
-            .as_str()
-            .map(String::from)
-            .context("card.add 응답에 path가 없다")
+        let r = self
+            .rpc::<m::CardAdd>(CardAddParams {
+                project: project.into(),
+                title: title.into(),
+                body: body.filter(|b| !b.trim().is_empty()).map(String::from),
+                ..Default::default()
+            })
+            .await?;
+        anyhow::ensure!(!r.path.is_empty(), "card.add 응답에 path가 없다");
+        Ok(r.path)
+    }
+
+    /// `card.get` 결과(task.md 원문 + 앞머리).
+    async fn card_get(&mut self, card: &str) -> Result<Value> {
+        self.rpc::<m::CardGet>(CardRefParams { card: card.into() })
+            .await
     }
 
     /// 카드 상세(task.md 원문 + 앞머리).
     pub async fn card_detail(&mut self, card: &str) -> Result<CardDetail> {
-        let v = self.call("card.get", json!({"card": card})).await?;
+        let v = self.card_get(card).await?;
         let stages = v["front"]["path"]
             .as_array()
             .map(|a| {
@@ -899,24 +944,24 @@ impl Board {
         topics: &[String],
         limit: u64,
     ) -> Result<(Vec<EventRow>, u64)> {
-        let v = self
-            .call("events.tail", json!({"topics": topics, "limit": limit}))
+        let page = self
+            .rpc::<m::EventsTail>(EventsTailParams {
+                topics: Some(topics.to_vec()),
+                limit: Some(limit),
+                before_seq: None,
+            })
             .await?;
-        let mut rows = event_rows(&v);
+        let mut rows = event_rows(&page.events);
         rows.sort_by_key(|r| r.seq);
         let last = rows.last().map(|r| r.seq).unwrap_or(0);
-        let head = v["head_seq"].as_u64().unwrap_or(last).max(last);
-        Ok((rows, head))
+        Ok((rows, page.head_seq.max(last)))
     }
 
     /// 에이전트 백엔드 설치 상태.
     pub async fn agents(&mut self) -> Result<Vec<AgentInfo>> {
-        let v = self.call("agents.list", json!({})).await?;
-        Ok(v["agents"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
+        let v = self.rpc::<m::AgentsList>(NoParams {}).await?;
+        Ok(list_of(&v, "agents")
+            .iter()
             .map(|a| AgentInfo {
                 name: a["agent"]
                     .as_str()
@@ -936,12 +981,9 @@ impl Board {
 
     /// 봇 정의 목록(이름·에이전트).
     pub async fn bots(&mut self) -> Result<Vec<BotInfo>> {
-        let v = self.call("bots.list", json!({})).await?;
-        Ok(v["bots"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
+        let v = self.rpc::<m::BotsList>(NoParams {}).await?;
+        Ok(list_of(&v, "bots")
+            .iter()
             .map(|b| BotInfo {
                 name: b["name"].as_str().unwrap_or("").to_string(),
                 agent: b["agent"].as_str().unwrap_or("").to_string(),
@@ -953,31 +995,34 @@ impl Board {
     // ---------- 외부 사이클 ----------
 
     pub async fn intake_list(&mut self, project: Option<&str>) -> Result<Vec<IntakeItem>> {
-        let mut p = json!({});
-        if let Some(pr) = project {
-            p["project"] = json!(pr);
-        }
-        let v = self.call("intake.list", p).await?;
-        Ok(v["items"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|x| serde_json::from_value(x).ok())
+        let v = self
+            .rpc::<m::IntakeList>(IntakeListParams {
+                project: project.map(String::from),
+                state: None,
+            })
+            .await?;
+        Ok(list_of(&v, "items")
+            .iter()
+            .filter_map(|x| serde_json::from_value(x.clone()).ok())
             .collect())
     }
 
     pub async fn intake_add(&mut self, project: &str, title: &str, body: &str) -> Result<String> {
         let v = self
-            .call(
-                "intake.add",
-                json!({"project": project, "title": title, "body": body, "source": "memo", "from": "나"}),
-            )
+            .rpc::<m::IntakeAdd>(IntakeAddParams {
+                project: project.into(),
+                title: title.into(),
+                body: Some(body.into()),
+                source: Some("memo".into()),
+                from: Some("나".into()),
+                ..Default::default()
+            })
             .await?;
         Ok(v["id"].as_str().unwrap_or("").to_string())
     }
 
     /// 카드로 만들거나(`brief`가 카드 본문) 보관한다. 카드면 경로를 돌려준다.
+    /// 끝 조건(`done_when`)은 아직 화면에서 받지 않는다.
     pub async fn intake_triage(
         &mut self,
         id: &str,
@@ -985,35 +1030,41 @@ impl Board {
         title: Option<&str>,
         brief: Option<&str>,
     ) -> Result<Option<String>> {
-        let mut p = json!({"id": id, "decision": decision});
-        if let Some(t) = title {
-            p["title"] = json!(t);
-        }
-        if let Some(b) = brief {
-            p["brief"] = json!(b);
-        }
-        let v = self.call("intake.triage", p).await?;
+        let v = self
+            .rpc::<m::IntakeTriage>(IntakeTriageParams {
+                id: id.into(),
+                decision: Some(decision.into()),
+                title: title.map(String::from),
+                brief: brief.map(String::from),
+                done_when: None,
+                note: None,
+            })
+            .await?;
         Ok(v["card"].as_str().map(String::from))
     }
 
     pub async fn intake_close(&mut self, id: &str) -> Result<()> {
-        self.call("intake.close", json!({"id": id})).await?;
+        self.rpc::<m::IntakeClose>(IntakeCloseParams {
+            id: id.into(),
+            note: None,
+        })
+        .await?;
         Ok(())
     }
 
     pub async fn intake_reply(&mut self, id: &str, text: &str) -> Result<()> {
-        self.call("intake.reply", json!({"id": id, "text": text}))
-            .await?;
+        self.rpc::<m::IntakeReply>(IntakeReplyParams {
+            id: id.into(),
+            text: text.into(),
+        })
+        .await?;
         Ok(())
     }
 
     pub async fn connectors(&mut self) -> Result<Vec<ConnectorInfo>> {
-        let v = self.call("connectors.list", json!({})).await?;
-        Ok(v["connectors"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
+        let v = self.rpc::<m::ConnectorsList>(NoParams {}).await?;
+        Ok(list_of(&v, "connectors")
+            .iter()
             .map(|c| ConnectorInfo {
                 name: c["name"].as_str().unwrap_or("").to_string(),
                 project: c["project"].as_str().unwrap_or("").to_string(),
@@ -1044,30 +1095,35 @@ impl Board {
         preset: &str,
         fields: Value,
     ) -> Result<()> {
-        self.call(
-            "connectors.save",
-            json!({"name": name, "project": project, "preset": preset, "fields": fields}),
-        )
+        self.rpc::<m::ConnectorsSave>(ConnectorsSaveParams {
+            name: name.into(),
+            project: project.into(),
+            preset: preset.into(),
+            fields: match fields {
+                Value::Object(m) => Some(m),
+                _ => None,
+            },
+        })
         .await?;
         Ok(())
     }
 
     pub async fn connector_remove(&mut self, name: &str) -> Result<()> {
-        self.call("connectors.remove", json!({"name": name}))
+        self.rpc::<m::ConnectorsRemove>(ConnectorNameParams { name: name.into() })
             .await?;
         Ok(())
     }
 
     /// 동기화. 돌려주는 값은 (새 항목 수, 오류들).
     pub async fn connector_sync(&mut self, name: Option<&str>) -> Result<(u64, Vec<String>)> {
-        let mut p = json!({});
-        if let Some(n) = name {
-            p["name"] = json!(n);
-        }
-        let v = self.call("connectors.sync", p).await?;
+        let v = self
+            .rpc::<m::ConnectorsSync>(ConnectorsSyncParams {
+                name: name.map(String::from),
+            })
+            .await?;
         let mut added = 0;
         let mut errs = vec![];
-        for r in v["results"].as_array().cloned().unwrap_or_default() {
+        for r in list_of(&v, "results") {
             added += r["added"].as_u64().unwrap_or(0);
             if let Some(e) = r["error"].as_str() {
                 errs.push(format!("{}: {e}", r["name"].as_str().unwrap_or("?")));
@@ -1077,20 +1133,18 @@ impl Board {
     }
 
     pub async fn connector_test(&mut self, name: &str) -> Result<Vec<String>> {
-        let v = self.call("connectors.test", json!({"name": name})).await?;
-        Ok(v["tools"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default())
+        let v = self
+            .rpc::<m::ConnectorsTest>(ConnectorNameParams { name: name.into() })
+            .await?;
+        Ok(list_of(&v, "tools")
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect())
     }
 
     /// 서버가 쓰는 워크스페이스 절대 경로.
     pub async fn workspace(&mut self) -> Result<PathBuf> {
-        let v = self.call("server.info", json!({})).await?;
+        let v = self.rpc::<m::ServerInfo>(NoParams {}).await?;
         v["workspace"]
             .as_str()
             .map(PathBuf::from)
@@ -1098,10 +1152,11 @@ impl Board {
     }
 
     pub async fn resolve_permission(&mut self, seq: u64, allow: bool, message: &str) -> Result<()> {
-        self.call(
-            "permission.resolve",
-            json!({"request_seq": seq, "allow": allow, "message": message}),
-        )
+        self.rpc::<m::PermissionResolve>(PermissionResolveParams {
+            request_seq: seq,
+            allow,
+            message: Some(message.into()),
+        })
         .await?;
         Ok(())
     }
@@ -1113,12 +1168,7 @@ impl Board {
         card: &str,
         agent: Option<&str>,
     ) -> Result<String> {
-        let mut p = json!({"role":"worker","project":project,"card":card,"bot":"worker"});
-        if let Some(a) = agent {
-            p["agent"] = json!(a);
-        }
-        let v = self.call("instance.start", p).await?;
-        Ok(v["instance"]["id"].as_str().unwrap_or("").to_string())
+        self.start_bot(project, card, "worker", agent).await
     }
 
     /// 카드 대화에 다른 봇(리뷰어·리서처 등)을 부른다.
@@ -1129,11 +1179,16 @@ impl Board {
         bot: &str,
         agent: Option<&str>,
     ) -> Result<String> {
-        let mut p = json!({"role":"worker","project":project,"card":card,"bot":bot});
-        if let Some(a) = agent {
-            p["agent"] = json!(a);
-        }
-        let v = self.call("instance.start", p).await?;
+        let v = self
+            .rpc::<m::InstanceStart>(InstanceStartParams {
+                role: Some(Role::Worker),
+                project: project.into(),
+                card: Some(card.into()),
+                bot: Some(bot.into()),
+                agent: agent.map(String::from),
+                ..Default::default()
+            })
+            .await?;
         Ok(v["instance"]["id"].as_str().unwrap_or("").to_string())
     }
 
@@ -1143,9 +1198,14 @@ impl Board {
     }
 
     pub async fn card_markdown(&mut self, card: &str) -> Result<String> {
-        let v = self.call("card.get", json!({"card": card})).await?;
+        let v = self.card_get(card).await?;
         Ok(v["markdown"].as_str().unwrap_or("").to_string())
     }
+}
+
+/// 열린 모양 결과의 목록 칸(없으면 빈 목록).
+fn list_of<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v[key].as_array().map(Vec::as_slice).unwrap_or(&[])
 }
 
 /// 구독 알림에서 이벤트를 꺼낸다. 다른 알림이면 `None`.
@@ -1156,15 +1216,12 @@ fn event_of_note(n: &Value) -> Option<EventRow> {
     serde_json::from_value(n["params"]["event"].clone()).ok()
 }
 
-fn event_rows(v: &Value) -> Vec<EventRow> {
-    v["events"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| serde_json::from_value(x.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+/// 결과의 이벤트 줄들. 모양이 어긋난 줄은 건너뛴다.
+fn event_rows(events: &[Value]) -> Vec<EventRow> {
+    events
+        .iter()
+        .filter_map(|x| serde_json::from_value(x.clone()).ok())
+        .collect()
 }
 
 /// 사람 답을 기다리는 권한 요청인가. 정책이 바로 허용한 요청(`mode: auto_allow`)은 아니다:
@@ -1208,6 +1265,7 @@ pub fn card_path_from_topic(topic: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn ev(seq: u64, topic: &str, kind: &str, body: Value) -> EventRow {
         EventRow {
@@ -1763,12 +1821,9 @@ mod tests {
                 300,
             )));
             let t0 = std::time::Instant::now();
-            let r = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                b.call("connectors.sync", json!({})),
-            )
-            .await
-            .expect("기한이 알림 때문에 늘어나면 안 된다");
+            let r = tokio::time::timeout(std::time::Duration::from_secs(5), b.connector_sync(None))
+                .await
+                .expect("기한이 알림 때문에 늘어나면 안 된다");
             assert!(r.is_err());
             assert!(t0.elapsed() < std::time::Duration::from_secs(2));
             assert!(!b.is_connected(), "늦은 연결은 버려 다시 열게 한다");
@@ -1785,6 +1840,7 @@ mod tests {
 #[cfg(test)]
 mod handle_tests {
     use super::*;
+    use serde_json::json;
 
     fn ev(seq: u64, topic: &str, kind: &str, body: Value) -> EventRow {
         EventRow {
