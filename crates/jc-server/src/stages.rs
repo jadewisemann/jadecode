@@ -16,7 +16,8 @@
 //! 조건 종류:
 //! - `command`: 카드 작업 폴더(첫 레포 워크트리, 없으면 카드 폴더)에서 `sh -c`로 돌려 종료 코드 0이면 통과.
 //!   환경은 도구 환경(화이트리스트·빌드 도구·프록시·`LC_*`)과 그 단계의 `env` 목록만 넘긴다.
-//!   API 키는 `env`에 적지 않으면 없고, 부모 세션 변수(`CLAUDECODE*`)는 적을 수 없다. stdin은 비어 있다.
+//!   API 키는 `env`에 적지 않으면 없고, 부모 세션 변수(`CLAUDECODE*`·`CLAUDE_CODE_*`, 인증 변수는 빼고)는
+//!   적을 수 없다. stdin은 비어 있다.
 //! - `report`: 지금 단계에 들어온 뒤 카드 주제에 그 상태의 보고(`done`이면 `msg.report_done`)가 있으면 통과.
 //! - `review`: 지금 단계에 들어온 뒤 그 이름의 봇으로 띄운 인스턴스가 `msg.report_done`을 남겼으면 통과.
 //! - `human`: 지금 단계에 들어온 뒤 그 단계의 `card.approved`가 있으면 통과. `card.approved`는
@@ -196,7 +197,7 @@ fn parse_env(v: Option<&toml::Value>) -> Result<Vec<String>, String> {
             .as_str()
             .filter(|n| !n.is_empty() && !n.contains('=') && !n.contains('\0'))
             .ok_or_else(|| format!("env item must be a variable name: {it}"))?;
-        if sys::SESSION_ENV.contains(&name) {
+        if sys::is_session_var(name) {
             return Err(format!("env cannot pass the session variable {name}"));
         }
         out.push(name.to_string());
@@ -328,7 +329,7 @@ where
         .iter()
         .filter_map(|(k, v)| {
             let k = k.as_ref().to_str()?;
-            if !pass.iter().any(|p| p == k) || sys::SESSION_ENV.contains(&k) {
+            if !pass.iter().any(|p| p == k) || sys::is_session_var(k) {
                 return None;
             }
             Some((k.to_string(), v.as_ref().to_str()?.to_string()))
@@ -588,6 +589,8 @@ exit = []
             "[stage.a]\nexit = []\nenv = [1]",
             "[stage.a]\nexit = []\nenv = [\"A=B\"]",
             "[stage.a]\nexit = []\nenv = [\"CLAUDECODE\"]",
+            "[stage.a]\nexit = []\nenv = [\"CLAUDE_CODE_ENTRYPOINT\"]",
+            "[stage.a]\nexit = []\nenv = [\"CLAUDECODE_X\"]",
             "not toml [",
         ] {
             assert!(parse(bad, "p", "a").is_err(), "{bad}");
@@ -703,6 +706,10 @@ exit = [ { command = "make check" } ]
         assert!(!env.contains_key("OTHER_TOKEN"));
         let env = command_env(parent, &["CLAUDECODE".to_string()]);
         assert!(!env.contains_key("CLAUDECODE"));
+        // 접두사로 잡는 세션 변수도 목록에 있어도 넘기지 않는다
+        let parent = fake_parent(&[("CLAUDE_CODE_ENTRYPOINT", "cli")]);
+        let env = command_env(parent, &["CLAUDE_CODE_ENTRYPOINT".to_string()]);
+        assert!(!env.contains_key("CLAUDE_CODE_ENTRYPOINT"));
     }
 
     /// 명령은 이 프로세스의 환경을 물려받지 않는다. cargo가 시험 프로세스에 넣는
