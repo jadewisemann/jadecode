@@ -273,6 +273,7 @@ setup = [["sh", "-c", "echo broken; exit 3"], ["sh", "-c", "touch never.txt"]]
     assert_eq!(steps.len(), 1, "{steps:?}");
     assert_eq!(steps[0]["exit_code"], 3);
     assert_eq!(steps[0]["detail"], "exit 3");
+    assert!(steps[0].get("error_kind").is_none(), "{steps:?}");
     let wt = h.srv.root.join(&card).join("app");
     assert!(wt.join("README").exists());
     assert!(!wt.join("never.txt").exists());
@@ -358,17 +359,20 @@ shared = ["node_modules", ".env.local", "README", "../outside", "/etc", "missing
     assert_eq!(by["node_modules"]["ok"], true, "{b}");
     assert_eq!(by["node_modules"]["detail"], "linked");
     assert_eq!(by[".env.local"]["ok"], true);
-    for (p, why) in [
-        ("README", "tracked"),
-        ("../outside", ".."),
-        ("/etc", "absolute"),
-        ("missing", "not in the main checkout"),
-        ("esc/x", "outside the repository"),
-        (".git", ".git"),
+    assert!(by["node_modules"].get("code").is_none(), "{b}");
+    for (p, why, code) in [
+        ("README", "tracked", "tracked"),
+        ("../outside", "..", "refused_path"),
+        ("/etc", "absolute", "refused_path"),
+        ("missing", "not in the main checkout", "not_in_main"),
+        ("esc/x", "outside the repository", "outside_repo"),
+        (".git", ".git", "refused_path"),
     ] {
         assert_eq!(by[p]["ok"], false, "{p}: {b}");
         let d = by[p]["detail"].as_str().unwrap();
         assert!(d.contains(why), "{p}: {d}");
+        // 클라이언트가 한국어 글을 고르는 이름.
+        assert_eq!(by[p]["code"], code, "{p}: {b}");
     }
     let wt = h.srv.root.join(&card).join("app");
     assert!(is_link(&wt.join("node_modules")));
@@ -407,6 +411,7 @@ shared = ["node_modules", ".env.local", "README", "../outside", "/etc", "missing
         !clash[0].ok && clash[0].detail.contains("already exists"),
         "{clash:?}"
     );
+    assert_eq!(clash[0].code.as_deref(), Some("exists"));
     assert_eq!(
         std::fs::read_to_string(wt.join(".env.local")).unwrap(),
         "mine"

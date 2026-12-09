@@ -722,6 +722,9 @@ pub struct ExitCondition {
         deserialize_with = "super::body::nullable::deserialize"
     )]
     pub checked_seq: Option<Option<u64>>,
+    /// 명령을 시작하지 못했거나 기다리지 못한 io 오류 종류(`not_found` 등). 새로 더함.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
 }
 
 impl ExitCondition {

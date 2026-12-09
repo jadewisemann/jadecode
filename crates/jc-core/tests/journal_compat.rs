@@ -1110,18 +1110,21 @@ fn server_worktree_lifecycle() {
                     exit_code: Some(0),
                     ms: 1200,
                     detail: "exit 0".into(),
+                    error_kind: None,
                 },
                 SetupStep {
                     cmd: "sleep 9".into(),
                     exit_code: None,
                     ms: 600_000,
                     detail: "timed out after 600s".into(),
+                    error_kind: None,
                 },
             ],
             shared: vec![SharedLink {
                 path: "node_modules".into(),
                 ok: true,
                 detail: "linked".into(),
+                code: None,
             }],
             log: ".jadecode/logs/worktree/p1/c1/app.log".into(),
         },
@@ -1133,6 +1136,37 @@ fn server_worktree_lifecycle() {
             ],
             "shared": [{"path": "node_modules", "ok": true, "detail": "linked"}],
             "log": ".jadecode/logs/worktree/p1/c1/app.log",
+        }),
+    );
+    // 새 칸(`error_kind`·`code`)은 있을 때만 끝에 붙는다.
+    same(
+        &CardWorktreeSetup {
+            repo: "app".into(),
+            ok: false,
+            required: false,
+            steps: vec![SetupStep {
+                cmd: "nope".into(),
+                exit_code: None,
+                ms: 1,
+                detail: "failed to start: No such file or directory (os error 2)".into(),
+                error_kind: Some("not_found".into()),
+            }],
+            shared: vec![SharedLink {
+                path: "dist".into(),
+                ok: false,
+                detail: "tracked by git (only untracked paths are shared)".into(),
+                code: Some("tracked".into()),
+            }],
+            log: "l".into(),
+        },
+        json!({
+            "repo": "app", "ok": false, "required": false,
+            "steps": [{"cmd": "nope", "exit_code": null, "ms": 1,
+                "detail": "failed to start: No such file or directory (os error 2)",
+                "error_kind": "not_found"}],
+            "shared": [{"path": "dist", "ok": false,
+                "detail": "tracked by git (only untracked paths are shared)", "code": "tracked"}],
+            "log": "l",
         }),
     );
     same(

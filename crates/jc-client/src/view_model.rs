@@ -5,7 +5,7 @@
 use crate::board::{BoardSnapshot, Card, EventRow};
 use jc_core::proto::body::{
     CardExitChecked, CardStatusChanged, CardWorktreePreserved, CardWorktreeRemoved,
-    CardWorktreeSetup, InstanceTurnError, MsgInstruction, MsgReply, SetupStep,
+    CardWorktreeSetup, InstanceTurnError, MsgInstruction, MsgReply, SetupStep, SharedLink,
 };
 use jc_core::proto::kind::Group;
 use jc_core::proto::params::{CardPrResult, ExitCondition, PrInfo};
@@ -321,48 +321,64 @@ fn seq_ref(detail: &str) -> Option<&str> {
         .filter(|w| w.len() > 1 && w.starts_with('#') && w[1..].bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// 명령 결과 설명(서버는 영어로 준다: `exit 1`, `timed out after 600s` 등).
-/// 모르는 모양이면 서버 글을 줄여 그대로 쓴다.
-fn command_detail(state: GateState, detail: &str) -> String {
+/// 서버의 명령 결과 글(`exit 1`, `timed out after 600s`, `failed to start: …`, `wait failed: …`,
+/// `killed by signal`)을 짧은 한국어로. 셋업 명령과 단계 조건이 함께 쓴다. 모르는 모양이면 `None`.
+pub fn run_result_text(detail: &str) -> Option<String> {
     let d = detail.trim();
-    match state {
-        GateState::NotRun => return "아직 돌리지 않음".into(),
-        GateState::Met => return "통과".into(),
-        _ => {}
-    }
     if let Some(n) = d.strip_prefix("exit ").filter(|n| n.parse::<i64>().is_ok()) {
-        return format!("종료 코드 {n}");
+        return Some(format!("종료 코드 {n}"));
     }
     if let Some(n) = d
         .strip_prefix("timed out after ")
         .and_then(|r| r.strip_suffix('s'))
         .filter(|n| n.parse::<u64>().is_ok())
     {
-        return format!("{n}초 넘어 멈춤");
+        return Some(format!("시간 초과({n}초)"));
     }
     if d.starts_with("failed to start") {
-        return "실행하지 못함".into();
+        return Some("실행하지 못함".into());
     }
     if d.starts_with("wait failed") {
-        return "끝을 기다리지 못함".into();
+        return Some("끝을 기다리지 못함".into());
     }
     if d == "killed by signal" {
-        return "신호로 멈춤".into();
+        return Some("신호로 멈춤".into());
     }
-    ellipsize(d, 40)
+    None
 }
 
-/// 실패한 명령의 이유 한 줄: 출력의 마지막 줄, 없으면 서버 오류 글(`failed to start: …`).
+/// 명령을 시작하거나 기다리지 못한 까닭. io 오류 종류(`error_kind`)로 만들고, 모르는 종류면
+/// 서버의 io 글을 그대로 쓴다. `direct`는 셸 없이 바로 실행한 명령(셋업)이다.
+fn spawn_error_text(kind: Option<&str>, detail: &str, direct: bool) -> String {
+    match kind {
+        Some("not_found") if direct => "명령을 찾지 못했습니다".into(),
+        Some("not_found") => "셸이나 작업 폴더를 찾지 못했습니다".into(),
+        Some("permission_denied") => "실행 권한이 없습니다".into(),
+        _ => ["failed to start: ", "wait failed: "]
+            .iter()
+            .find_map(|p| detail.trim().strip_prefix(p))
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+/// 명령 결과 설명. 모르는 모양이면 서버 글을 줄여 그대로 쓴다.
+fn command_detail(state: GateState, detail: &str) -> String {
+    match state {
+        GateState::NotRun => "아직 돌리지 않음".into(),
+        GateState::Met => "통과".into(),
+        _ => run_result_text(detail).unwrap_or_else(|| ellipsize(detail, 40)),
+    }
+}
+
+/// 실패한 명령의 이유 한 줄: 출력의 마지막 줄, 없으면 시작·기다리기 실패 까닭.
 fn command_output(c: &ExitCondition) -> String {
     let out = c.output.clone().flatten().unwrap_or_default();
     let last = out.lines().rev().map(str::trim).find(|l| !l.is_empty());
-    let why = last.map(String::from).or_else(|| {
-        ["failed to start: ", "wait failed: "]
-            .iter()
-            .find_map(|p| c.detail.trim().strip_prefix(p))
-            .map(String::from)
-    });
-    why.map(|w| ellipsize(&w, 80)).unwrap_or_default()
+    let why = last
+        .map(String::from)
+        .unwrap_or_else(|| spawn_error_text(c.error_kind.as_deref(), &c.detail, false));
+    ellipsize(&why, 80)
 }
 
 /// 조건 한 줄을 화면 글로.
@@ -2303,21 +2319,65 @@ pub struct WorktreeLine {
     pub tone: &'static str,
 }
 
-/// 셋업 단계의 서버 설명(`exit 1`, `timed out after 600s`, `failed to start: …`)을 짧은 한국어로.
+/// 셋업 단계의 결과를 짧은 한국어로(단계 조건과 같은 글).
 fn setup_step_text(s: &SetupStep) -> String {
-    let d = s.detail.as_str();
-    if let Some(sec) = d
-        .strip_prefix("timed out after ")
-        .and_then(|r| r.strip_suffix('s'))
-    {
-        return format!("시간 초과({sec}초)");
-    }
-    if d.starts_with("failed to start") {
-        return "실행하지 못함".into();
-    }
-    match s.exit_code {
+    run_result_text(&s.detail).unwrap_or_else(|| match s.exit_code {
         Some(c) => format!("종료 코드 {c}"),
-        None => "신호로 끝남".into(),
+        None => ellipsize(&s.detail, 40),
+    })
+}
+
+/// 공유 경로를 걸지 못한 까닭. `code`(새 칸)로 만들고, 없는 예전 일지는 서버 영어 글을 읽는다.
+pub fn link_problem(l: &SharedLink) -> String {
+    let d = l.detail.trim();
+    let code = l.code.as_deref().or_else(|| legacy_link_code(d));
+    match code {
+        Some("refused_path") => "쓸 수 없는 경로입니다(레포 안의 상대 경로만)".into(),
+        Some("not_in_main") => "원본 체크아웃에 없습니다".into(),
+        Some("outside_repo") => "레포 밖을 가리킵니다".into(),
+        Some("tracked") => "git이 추적하는 경로라 공유하지 않습니다".into(),
+        Some("outside_worktree") => "워크트리 밖을 가리킵니다".into(),
+        Some("exists") => "워크트리에 이미 있습니다".into(),
+        Some("no_main") => "원본 체크아웃을 찾지 못했습니다".into(),
+        Some("io") => format!("링크를 걸지 못했습니다 · {}", ellipsize(d, 80)),
+        _ => ellipsize(d, 80),
+    }
+}
+
+/// 예전 일지의 공유 경로 오류 글 → 까닭 이름.
+fn legacy_link_code(d: &str) -> Option<&'static str> {
+    let starts = |p: &str| d.starts_with(p);
+    if matches!(
+        d,
+        "empty path" | "absolute paths are refused" | ".git is refused" | ".. is refused"
+    ) || starts("only plain relative paths")
+    {
+        Some("refused_path")
+    } else if d == "not in the main checkout" {
+        Some("not_in_main")
+    } else if d == "resolves outside the repository" {
+        Some("outside_repo")
+    } else if starts("tracked by git") {
+        Some("tracked")
+    } else if d == "resolves outside the worktree" {
+        Some("outside_worktree")
+    } else if starts("already exists in the worktree") {
+        Some("exists")
+    } else if d == "main checkout not found" {
+        Some("no_main")
+    } else if [
+        "cannot resolve: ",
+        "mkdir: ",
+        "symlink: ",
+        "exclude: ",
+        "git ",
+    ]
+    .iter()
+    .any(|p| starts(p))
+    {
+        Some("io")
+    } else {
+        None
     }
 }
 
@@ -2462,12 +2522,12 @@ pub fn worktree_event(e: &EventRow) -> Option<(String, String, &'static str)> {
                 if b.steps.is_empty() {
                     "워크트리를 준비했습니다".to_string()
                 } else {
-                    format!("셋업 완료 · 명령 {}개 · {}", b.steps.len(), short_ms(total))
+                    format!("준비 완료 · 명령 {}개 · {}", b.steps.len(), short_ms(total))
                 }
             } else {
                 let last = b.steps.last();
                 let mut t = format!(
-                    "셋업 실패 · {}",
+                    "준비 명령 실패 · {}",
                     last.map(|s| format!("`{}` {}", ellipsize(&s.cmd, 40), setup_step_text(s)))
                         .unwrap_or_default()
                 );
@@ -2477,17 +2537,26 @@ pub fn worktree_event(e: &EventRow) -> Option<(String, String, &'static str)> {
                 t
             };
             if links > 0 {
-                text.push_str(&format!(" · 공유 {links}개"));
+                text.push_str(&format!(" · 공유 경로 {links}개 연결"));
             }
             if bad_links > 0 {
-                text.push_str(&format!(" · 공유 {bad_links}개 못 걸음"));
+                text.push_str(&format!(" · 공유 경로 {bad_links}개 연결 실패"));
             }
-            let mut detail: Vec<String> = b
-                .shared
-                .iter()
-                .filter(|l| !l.ok)
-                .map(|l| format!("{}: {}", l.path, l.detail))
-                .collect();
+            let mut detail: Vec<String> = vec![];
+            // 시작하지 못한 명령은 까닭을 먼저 적는다(출력은 로그에 있다).
+            if let Some(s) = b.steps.last().filter(|s| {
+                !b.ok
+                    && (s.detail.starts_with("failed to start")
+                        || s.detail.starts_with("wait failed"))
+            }) {
+                detail.push(spawn_error_text(s.error_kind.as_deref(), &s.detail, true));
+            }
+            detail.extend(
+                b.shared
+                    .iter()
+                    .filter(|l| !l.ok)
+                    .map(|l| format!("{}: {}", l.path, link_problem(l))),
+            );
             if !b.ok && !b.log.is_empty() {
                 detail.push(format!("로그 {}", b.log));
             }
@@ -3586,7 +3655,7 @@ mod tests {
         assert_eq!(more[0].state, GateState::NotRun);
         assert_eq!(more[0].detail, "아직 돌리지 않음");
         assert_eq!(more[1].state, GateState::Failed);
-        assert_eq!(more[1].detail, "600초 넘어 멈춤");
+        assert_eq!(more[1].detail, "시간 초과(600초)");
         assert_eq!(more[2].detail, "승인됨 #52");
         assert_eq!(
             (more[3].arg.as_str(), more[3].detail.as_str()),
@@ -3609,10 +3678,23 @@ mod tests {
         assert_eq!(r.state, GateState::Failed);
         assert_eq!(r.detail, "종료 코드 101");
         assert_eq!(r.output, "error: test failed");
+        // 예전 줄(io 종류 없음)은 io 글 그대로.
         let r = row(json!({"kind":"command","command":"x","ok":false,
             "detail":"failed to start: No such file or directory (os error 2)"}));
         assert_eq!(r.detail, "실행하지 못함");
         assert_eq!(r.output, "No such file or directory (os error 2)");
+        // io 종류가 있으면 한국어로.
+        let r = row(json!({"kind":"command","command":"x","ok":false,
+            "detail":"failed to start: No such file or directory (os error 2)",
+            "error_kind":"not_found"}));
+        assert_eq!(r.output, "셸이나 작업 폴더를 찾지 못했습니다");
+        let r = row(json!({"kind":"command","command":"x","ok":false,
+            "detail":"failed to start: Permission denied (os error 13)",
+            "error_kind":"permission_denied"}));
+        assert_eq!(r.output, "실행 권한이 없습니다");
+        let r = row(json!({"kind":"command","command":"x","ok":false,
+            "detail":"wait failed: odd", "error_kind":"interrupted"}));
+        assert_eq!(r.output, "odd");
         let r = row(
             json!({"kind":"command","command":"x","ok":false,"detail":"killed by signal",
             "exit_code":null,"output":""}),
@@ -3962,7 +4044,10 @@ mod tests {
         let l = worktree_lines(&[ok]);
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].repo, "app");
-        assert_eq!(l[0].text, "셋업 완료 · 명령 2개 · 2.0초 · 공유 1개");
+        assert_eq!(
+            l[0].text,
+            "준비 완료 · 명령 2개 · 2.0초 · 공유 경로 1개 연결"
+        );
         assert_eq!(l[0].tone, "ok");
         assert_eq!(l[0].detail, "");
 
@@ -3976,12 +4061,12 @@ mod tests {
         let l = worktree_lines(&[failed]);
         assert_eq!(
             l[0].text,
-            "셋업 실패 · `pnpm install` 종료 코드 1 · 워커를 띄우지 않습니다 · 공유 1개 못 걸음"
+            "준비 명령 실패 · `pnpm install` 종료 코드 1 · 워커를 띄우지 않습니다 · 공유 경로 1개 연결 실패"
         );
         assert_eq!(l[0].tone, "err");
         assert_eq!(
             l[0].detail,
-            "../x: .. is refused · 로그 .jadecode/logs/worktree/p/c/app.log"
+            "../x: 쓸 수 없는 경로입니다(레포 안의 상대 경로만) · 로그 .jadecode/logs/worktree/p/c/app.log"
         );
 
         let timeout = wt_setup(
@@ -3992,7 +4077,7 @@ mod tests {
         );
         assert_eq!(
             worktree_lines(&[timeout])[0].text,
-            "셋업 실패 · `make` 시간 초과(600초)"
+            "준비 명령 실패 · `make` 시간 초과(600초)"
         );
         let nostart = wt_setup(
             4,
@@ -4000,9 +4085,41 @@ mod tests {
                 "steps": [{"cmd": "nope", "exit_code": null, "ms": 1, "detail": "failed to start: No such file"}],
                 "shared": [], "log": "l"}),
         );
+        let l = worktree_lines(&[nostart]);
+        assert_eq!(l[0].text, "준비 명령 실패 · `nope` 실행하지 못함");
+        assert_eq!(l[0].detail, "No such file · 로그 l");
+        // io 종류가 있으면 한국어로. 기다리지 못함·신호는 신호로 끝났다고 하지 않는다.
+        let nostart = wt_setup(
+            4,
+            json!({"repo": "api", "ok": false, "required": false,
+                "steps": [{"cmd": "nope", "exit_code": null, "ms": 1,
+                    "detail": "failed to start: No such file or directory (os error 2)",
+                    "error_kind": "not_found"}],
+                "shared": [], "log": "l"}),
+        );
         assert_eq!(
-            worktree_lines(&[nostart])[0].text,
-            "셋업 실패 · `nope` 실행하지 못함"
+            worktree_lines(&[nostart])[0].detail,
+            "명령을 찾지 못했습니다 · 로그 l"
+        );
+        let waited = wt_setup(
+            4,
+            json!({"repo": "api", "ok": false, "required": false,
+                "steps": [{"cmd": "make", "exit_code": null, "ms": 1, "detail": "wait failed: boom"}],
+                "shared": [], "log": "l"}),
+        );
+        assert_eq!(
+            worktree_lines(&[waited])[0].text,
+            "준비 명령 실패 · `make` 끝을 기다리지 못함"
+        );
+        let signal = wt_setup(
+            4,
+            json!({"repo": "api", "ok": false, "required": false,
+                "steps": [{"cmd": "make", "exit_code": null, "ms": 1, "detail": "killed by signal"}],
+                "shared": [], "log": "l"}),
+        );
+        assert_eq!(
+            worktree_lines(&[signal])[0].text,
+            "준비 명령 실패 · `make` 신호로 멈춤"
         );
         let links_only = wt_setup(
             5,
@@ -4013,10 +4130,87 @@ mod tests {
         let l = worktree_lines(&[links_only]);
         assert_eq!(
             l[0].text,
-            "워크트리를 준비했습니다 · 공유 1개 · 공유 1개 못 걸음"
+            "워크트리를 준비했습니다 · 공유 경로 1개 연결 · 공유 경로 1개 연결 실패"
         );
         assert_eq!(l[0].tone, "warn");
-        assert_eq!(l[0].detail, "b: tracked by git");
+        assert_eq!(l[0].detail, "b: git이 추적하는 경로라 공유하지 않습니다");
+    }
+
+    #[test]
+    fn run_results_read_the_same_for_setup_and_gates() {
+        for (d, want) in [
+            ("exit 0", Some("종료 코드 0")),
+            ("exit -1", Some("종료 코드 -1")),
+            ("timed out after 600s", Some("시간 초과(600초)")),
+            ("failed to start: x", Some("실행하지 못함")),
+            ("wait failed: x", Some("끝을 기다리지 못함")),
+            ("killed by signal", Some("신호로 멈춤")),
+            ("exit later", None),
+            ("timed out after soon", None),
+        ] {
+            assert_eq!(run_result_text(d).as_deref(), want, "{d}");
+        }
+    }
+
+    #[test]
+    fn shared_link_problems_are_korean() {
+        let link = |detail: &str, code: Option<&str>| SharedLink {
+            path: "p".into(),
+            ok: false,
+            detail: detail.into(),
+            code: code.map(String::from),
+        };
+        for (code, want) in [
+            (
+                "refused_path",
+                "쓸 수 없는 경로입니다(레포 안의 상대 경로만)",
+            ),
+            ("not_in_main", "원본 체크아웃에 없습니다"),
+            ("outside_repo", "레포 밖을 가리킵니다"),
+            ("tracked", "git이 추적하는 경로라 공유하지 않습니다"),
+            ("outside_worktree", "워크트리 밖을 가리킵니다"),
+            ("exists", "워크트리에 이미 있습니다"),
+            ("no_main", "원본 체크아웃을 찾지 못했습니다"),
+        ] {
+            assert_eq!(link_problem(&link("x", Some(code))), want, "{code}");
+        }
+        assert_eq!(
+            link_problem(&link("symlink: File exists (os error 17)", Some("io"))),
+            "링크를 걸지 못했습니다 · symlink: File exists (os error 17)"
+        );
+        // 예전 일지는 영어 글로 까닭을 찾는다.
+        for (d, want) in [
+            ("empty path", "쓸 수 없는 경로입니다(레포 안의 상대 경로만)"),
+            (
+                "absolute paths are refused",
+                "쓸 수 없는 경로입니다(레포 안의 상대 경로만)",
+            ),
+            (
+                ".git is refused",
+                "쓸 수 없는 경로입니다(레포 안의 상대 경로만)",
+            ),
+            (
+                "only plain relative paths are allowed: ./a",
+                "쓸 수 없는 경로입니다(레포 안의 상대 경로만)",
+            ),
+            ("not in the main checkout", "원본 체크아웃에 없습니다"),
+            ("resolves outside the repository", "레포 밖을 가리킵니다"),
+            (
+                "tracked by git (only untracked paths are shared)",
+                "git이 추적하는 경로라 공유하지 않습니다",
+            ),
+            ("resolves outside the worktree", "워크트리 밖을 가리킵니다"),
+            ("already exists in the worktree", "워크트리에 이미 있습니다"),
+            ("main checkout not found", "원본 체크아웃을 찾지 못했습니다"),
+            (
+                "cannot resolve: loop",
+                "링크를 걸지 못했습니다 · cannot resolve: loop",
+            ),
+            ("mkdir: denied", "링크를 걸지 못했습니다 · mkdir: denied"),
+            ("something new", "something new"),
+        ] {
+            assert_eq!(link_problem(&link(d, None)), want, "{d}");
+        }
     }
 
     #[test]

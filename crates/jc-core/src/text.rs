@@ -33,9 +33,37 @@ pub fn ellipsize(s: &str, n: usize) -> String {
     }
 }
 
+/// io 오류 종류의 snake_case 이름(`not_found`, `permission_denied`). 화면 글은 클라이언트가 만든다.
+pub fn io_kind(e: &std::io::Error) -> String {
+    let name = format!("{:?}", e.kind());
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn io_kinds_are_snake_case() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(io_kind(&Error::from(ErrorKind::NotFound)), "not_found");
+        assert_eq!(
+            io_kind(&Error::from(ErrorKind::PermissionDenied)),
+            "permission_denied"
+        );
+        assert_eq!(io_kind(&Error::other("x")), "other");
+    }
 
     #[test]
     fn clip_and_tail_keep_char_boundaries() {

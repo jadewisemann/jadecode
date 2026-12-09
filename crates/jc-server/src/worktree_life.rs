@@ -266,53 +266,71 @@ pub fn link_shared(src: &Path, wt: &Path, paths: &[String]) -> Vec<SharedLink> {
     paths
         .iter()
         .map(|p| {
-            let (ok, detail) = match link_one(src, wt, p) {
-                Ok(d) => (true, d),
-                Err(d) => (false, d),
+            let (ok, detail, code) = match link_one(src, wt, p) {
+                Ok(d) => (true, d, None),
+                Err((c, d)) => (false, d, Some(c.to_string())),
             };
             SharedLink {
                 path: p.clone(),
                 ok,
                 detail,
+                code,
             }
         })
         .collect()
 }
 
-fn link_one(src: &Path, wt: &Path, p: &str) -> Result<String, String> {
-    check_shared_path(p)?;
+/// 링크를 걸지 못한 까닭의 이름(`SharedLink.code`). 화면 글은 클라이언트가 만든다.
+pub mod link_code {
+    pub const REFUSED_PATH: &str = "refused_path";
+    pub const NOT_IN_MAIN: &str = "not_in_main";
+    pub const OUTSIDE_REPO: &str = "outside_repo";
+    pub const TRACKED: &str = "tracked";
+    pub const OUTSIDE_WORKTREE: &str = "outside_worktree";
+    pub const EXISTS: &str = "exists";
+    pub const NO_MAIN: &str = "no_main";
+    pub const IO: &str = "io";
+}
+
+fn link_one(src: &Path, wt: &Path, p: &str) -> Result<String, (&'static str, String)> {
+    use link_code as c;
+    let io = |e: String| (c::IO, e);
+    check_shared_path(p).map_err(|e| (c::REFUSED_PATH, e))?;
     let from = src.join(p);
     if std::fs::symlink_metadata(&from).is_err() {
-        return Err("not in the main checkout".into());
+        return Err((c::NOT_IN_MAIN, "not in the main checkout".into()));
     }
     // 링크된 원본도 레포 안이어야 한다.
     let from = from
         .canonicalize()
-        .map_err(|e| format!("cannot resolve: {e}"))?;
-    let src_c = src.canonicalize().map_err(|e| format!("{e}"))?;
+        .map_err(|e| io(format!("cannot resolve: {e}")))?;
+    let src_c = src.canonicalize().map_err(|e| io(format!("{e}")))?;
     if !from.starts_with(&src_c) || from == src_c {
-        return Err("resolves outside the repository".into());
+        return Err((c::OUTSIDE_REPO, "resolves outside the repository".into()));
     }
-    let tracked = git_out(src, &["ls-files", "-z", "--", p])?;
+    let tracked = git_out(src, &["ls-files", "-z", "--", p]).map_err(io)?;
     if !tracked.is_empty() {
-        return Err("tracked by git (only untracked paths are shared)".into());
+        return Err((
+            c::TRACKED,
+            "tracked by git (only untracked paths are shared)".into(),
+        ));
     }
     let to = wt.join(p);
     if !inside(wt, to.parent().unwrap_or(wt)) {
-        return Err("resolves outside the worktree".into());
+        return Err((c::OUTSIDE_WORKTREE, "resolves outside the worktree".into()));
     }
     if let Ok(m) = std::fs::symlink_metadata(&to) {
         if m.file_type().is_symlink() && std::fs::read_link(&to).ok().as_deref() == Some(&from) {
-            exclude_if_ignored(src, wt, p)?;
+            exclude_if_ignored(src, wt, p).map_err(io)?;
             return Ok("already linked".into());
         }
-        return Err("already exists in the worktree".into());
+        return Err((c::EXISTS, "already exists in the worktree".into()));
     }
     if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| io(format!("mkdir: {e}")))?;
     }
-    std::os::unix::fs::symlink(&from, &to).map_err(|e| format!("symlink: {e}"))?;
-    exclude_if_ignored(src, wt, p)?;
+    std::os::unix::fs::symlink(&from, &to).map_err(|e| io(format!("symlink: {e}")))?;
+    exclude_if_ignored(src, wt, p).map_err(io)?;
     Ok("linked".into())
 }
 
@@ -423,7 +441,8 @@ pub async fn run_setup(
         let cmd = display_cmd(argv);
         write_log(&mut file, &format!("$ {cmd}\n"));
         let t0 = Instant::now();
-        let (code, detail) = run_step(argv, wt, cfg.timeout_sec, &env, file.as_ref()).await;
+        let (code, detail, error_kind) =
+            run_step(argv, wt, cfg.timeout_sec, &env, file.as_ref()).await;
         let ms = t0.elapsed().as_millis() as u64;
         write_log(&mut file, &format!("\n[{detail}, {ms} ms]\n\n"));
         let passed = code == Some(0);
@@ -432,6 +451,7 @@ pub async fn run_setup(
             exit_code: code,
             ms,
             detail,
+            error_kind,
         });
         if !passed {
             ok = false;
@@ -464,7 +484,7 @@ fn write_log(file: &mut Option<std::fs::File>, text: &str) {
     }
 }
 
-/// 명령 하나: (종료 코드, 설명). 출력은 `out`(로그)으로 간다. 시간을 넘기면 그룹째 죽이고,
+/// 명령 하나: (종료 코드, 설명, io 오류 종류). 출력은 `out`(로그)으로 간다. 시간을 넘기면 그룹째 죽이고,
 /// 제때 끝났어도 그룹에 남은 자손(배경 프로세스)을 죽인다.
 async fn run_step(
     argv: &[String],
@@ -472,7 +492,7 @@ async fn run_step(
     timeout_sec: u64,
     env: &BTreeMap<String, String>,
     out: Option<&std::fs::File>,
-) -> (Option<i32>, String) {
+) -> (Option<i32>, String, Option<String>) {
     let mut std_cmd = sys::isolated_command(&argv[0], &argv[1..], Some(dir), env, Stdio::null());
     let pipes = out.and_then(|f| Some((f.try_clone().ok()?, f.try_clone().ok()?)));
     match pipes {
@@ -483,7 +503,13 @@ async fn run_step(
     cmd.kill_on_drop(true);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (None, format!("failed to start: {e}")),
+        Err(e) => {
+            return (
+                None,
+                format!("failed to start: {e}"),
+                Some(jc_core::text::io_kind(&e)),
+            )
+        }
     };
     let pid = child.id();
     let waited = tokio::time::timeout(Duration::from_secs(timeout_sec), child.wait()).await;
@@ -492,13 +518,17 @@ async fn run_step(
     }
     match waited {
         Ok(Ok(st)) => match st.code() {
-            Some(c) => (Some(c), format!("exit {c}")),
-            None => (None, "killed by signal".to_string()),
+            Some(c) => (Some(c), format!("exit {c}"), None),
+            None => (None, "killed by signal".to_string(), None),
         },
-        Ok(Err(e)) => (None, format!("wait failed: {e}")),
+        Ok(Err(e)) => (
+            None,
+            format!("wait failed: {e}"),
+            Some(jc_core::text::io_kind(&e)),
+        ),
         Err(_) => {
             let _ = child.wait().await;
-            (None, format!("timed out after {timeout_sec}s"))
+            (None, format!("timed out after {timeout_sec}s"), None)
         }
     }
 }
@@ -723,6 +753,7 @@ pub async fn prepare_card(sh: &Shared, rel: &str) -> Result<(), Error> {
                             path: p.clone(),
                             ok: false,
                             detail: "main checkout not found".into(),
+                            code: Some(link_code::NO_MAIN.into()),
                         })
                         .collect(),
                 }
@@ -1015,6 +1046,20 @@ fn retry_cards(root: &Path, from: u64, to: u64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn steps_that_cannot_start_carry_the_io_kind() {
+        let d = std::env::temp_dir();
+        let env = sys::tool_env(sys::parent_env(), &BTreeMap::new());
+        let argv = vec!["jc-no-such-command-x".to_string()];
+        let (code, detail, kind) = run_step(&argv, &d, 10, &env, None).await;
+        assert_eq!(code, None);
+        assert!(detail.starts_with("failed to start"), "{detail}");
+        assert_eq!(kind.as_deref(), Some("not_found"));
+        let argv = vec!["sh".to_string(), "-c".to_string(), "exit 2".to_string()];
+        let (code, detail, kind) = run_step(&argv, &d, 10, &env, None).await;
+        assert_eq!((code, detail.as_str(), kind), (Some(2), "exit 2", None));
+    }
 
     #[test]
     fn parses_global_and_project_overrides() {

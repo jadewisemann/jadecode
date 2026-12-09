@@ -394,6 +394,7 @@ pub async fn run_command(
         Err(e) => {
             base["ok"] = json!(false);
             base["detail"] = json!(format!("failed to start: {e}"));
+            base["error_kind"] = json!(jc_core::text::io_kind(&e));
             return base;
         }
     };
@@ -418,6 +419,7 @@ pub async fn run_command(
         Ok(Err(e)) => {
             base["ok"] = json!(false);
             base["detail"] = json!(format!("wait failed: {e}"));
+            base["error_kind"] = json!(jc_core::text::io_kind(&e));
         }
         Err(_) => {
             // 셸은 kill_on_drop으로 죽지만 손자 프로세스가 남을 수 있어 그룹째 죽인다.
@@ -679,6 +681,15 @@ exit = []
         // 긴 출력은 끝부분만
         let long = run_command("yes x | head -c 10000", &d, 10, &env).await;
         assert!(long["output"].as_str().unwrap().len() <= OUTPUT_TAIL);
+        assert!(long.get("error_kind").is_none(), "{long}");
+        // 작업 폴더가 없으면 시작하지 못하고 io 종류를 싣는다.
+        let gone = run_command("true", &d.join("jc-no-such-dir-x"), 10, &env).await;
+        assert_eq!(gone["ok"], false, "{gone}");
+        assert!(gone["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("failed to start"));
+        assert_eq!(gone["error_kind"], "not_found", "{gone}");
     }
 
     /// 단계 명령은 빌드 도구 변수는 받고, 서버의 API 키·부모 세션 변수는 받지 않는다.

@@ -190,20 +190,26 @@ pub struct CardPrStatus {
 
 /// 셋업 명령 한 단계의 결과. `cmd`는 사람이 읽는 한 줄(인자를 셸 인용으로 이은 것)이다.
 /// `exit_code`는 시작하지 못했거나 신호·시간 초과로 끝났으면 `None`이다.
+/// `error_kind`(새로 더함)는 시작·기다리기가 실패한 io 오류 종류(`not_found` 등)다.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupStep {
     pub cmd: String,
     pub exit_code: Option<i32>,
     pub ms: u64,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
 }
 
 /// 공유 경로 하나의 결과(원본 체크아웃 → 워크트리 심볼릭 링크).
+/// `code`(새로 더함)는 걸지 못한 까닭(`tracked`, `not_in_main` 등)이고, `detail`은 영어 한 줄이다.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedLink {
     pub path: String,
     pub ok: bool,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// `card.worktree_setup` — 새 워크트리를 준비했다. `ok`는 셋업 명령이 모두 통과했나다
