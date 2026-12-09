@@ -1684,3 +1684,39 @@ async fn permissions_pending_skips_policy_allowed_requests() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// `permission.resolve`는 `allow`·`request_seq`를 꼭 받는다. 예전에는 빠진·문자열 `allow`를
+/// 조용히 거절로, 빠진 `request_seq`를 seq 0으로 읽어 `permission`으로 거절했다.
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_resolve_needs_allow_and_request_seq() {
+    let (h, _cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    let r = call(&mut ws, 1, "permission.resolve", json!({"request_seq": 5})).await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert_eq!(r["error"]["message"], "params.allow required", "{r}");
+    let r = call(
+        &mut ws,
+        2,
+        "permission.resolve",
+        json!({"request_seq": 5, "allow": "true"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(msg.starts_with("params.allow: "), "{r}");
+    let r = call(&mut ws, 3, "permission.resolve", json!({"allow": true})).await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert_eq!(r["error"]["message"], "params.request_seq required", "{r}");
+    // 모양이 맞으면 예전처럼 처리한다(없는 요청은 `permission`으로 거절).
+    let r = call(
+        &mut ws,
+        4,
+        "permission.resolve",
+        json!({"request_seq": "999999", "allow": false}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 4000, "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "permission", "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}

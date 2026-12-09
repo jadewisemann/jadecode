@@ -10,6 +10,7 @@ use jc_core::proto::body::{
     CardStatusChanged, MsgAsk, MsgHuman, PermissionRequested, ProjectCreated, SecurityRefused,
 };
 use jc_core::proto::kind::{self as k, Writer};
+use jc_core::proto::params::{from_params, PermissionResolveParams};
 use jc_core::proto::{CardStatus, Reason, Role, Source};
 use jc_core::store::{Fsync, Store};
 use jc_core::taskmd::{card_state, read_card, Front, TASK_MD};
@@ -1422,12 +1423,9 @@ where
             Method::PermissionResolve => {
                 let sh2 = sh.clone();
                 spawn_req(permit, async move {
-                    let seq = params["request_seq"].as_u64().unwrap_or(0);
-                    let allow = params["allow"].as_bool().unwrap_or(false);
-                    let msg = params["message"].as_str().unwrap_or("").to_string();
-                    let resp = match sh2.instances.resolve_permission(seq, allow, &msg).await {
-                        Ok(()) => rpc::ok(&id, json!({"request_seq": seq, "allow": allow})),
-                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), Reason::Permission)),
+                    let resp = match permission_resolve(&sh2, &params).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
                     };
                     let _ = out.send(resp).await;
                 });
@@ -2247,6 +2245,17 @@ async fn permission_request(sh: Arc<Shared>, params: &Value) -> Result<Value, Er
     } else {
         json!({"behavior": "deny", "message": d.message})
     })
+}
+
+/// `permission.resolve {request_seq, allow, message?}`. `allow`가 없거나 참·거짓이 아니면,
+/// `request_seq`가 없으면 -32602로 거절한다(빠진 칸을 거절·seq 0으로 읽지 않는다).
+async fn permission_resolve(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let p: PermissionResolveParams = from_params(params)?;
+    sh.instances
+        .resolve_permission(p.request_seq, p.allow, p.message())
+        .await
+        .map_err(|e| Error::refused(e.to_string(), Reason::Permission))?;
+    Ok(json!({"request_seq": p.request_seq, "allow": p.allow}))
 }
 
 /// `permissions.pending` — 답이 없는 `permission.requested` 줄(색인, seq 순).

@@ -670,9 +670,9 @@ async fn permission_is_resolved_and_stop_cancels_pending() {
         .unwrap()
         .unwrap();
     assert_eq!(d["result"]["behavior"], "allow", "{d}");
-    // 요청 seq가 없으면(0) 받지 않는다.
+    // 요청 seq가 없으면 인자 오류다(seq 0으로 찾지 않는다).
     let r = call(&mut ws, 3, "permission.resolve", json!({"allow": true})).await;
-    assert_eq!(r["error"]["code"], 4000, "{r}");
+    assert_eq!(r["error"]["code"], -32602, "{r}");
 
     // 답을 기다리는 중에 인스턴스를 멈추면 대기는 거절로 끝나고 카드는 건드리지 않는다.
     let s3 = socket.clone();
