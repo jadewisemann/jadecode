@@ -2097,21 +2097,24 @@ async fn instance_send(sh: &Shared, params: &Value) -> Result<Value, Error> {
         .await
         .map_err(|e| Error::refused(e.to_string(), "instance"))?;
     // 사람이 보낸 말도 이력으로 남긴다(늦게 봐도 대화 앞뒤가 이어지도록).
+    // 봇이 보낸 말(`from`이 사람이 아님)은 MCP 도구가 `msg.instruction`·`msg.reply`로 이미 남긴다.
+    let human = params
+        .get("from")
+        .and_then(|v| v.as_str())
+        .is_none_or(|f| f == "human");
+    if !human {
+        return Ok(json!({"instance": inst, "sent": true}));
+    }
     if let Some(info) = sh.instances.list().await.into_iter().find(|i| i.id == inst) {
         let topic = match &info.card {
             Some(c) => card_topic(c),
             None => format!("project/{}", info.project),
         };
-        let from = params
-            .get("from")
-            .and_then(|v| v.as_str())
-            .unwrap_or("human")
-            .to_string();
         let _ = sh
             .append(vec![NewEvent::new(
                 topic,
                 "msg.human",
-                json!({"instance": inst, "text": text, "from": from}),
+                json!({"instance": inst, "text": text, "from": "human"}),
             )])
             .await;
     }

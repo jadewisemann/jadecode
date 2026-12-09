@@ -917,3 +917,55 @@ async fn failed_spawn_frees_the_id_before_replying() {
     }
     t.abort();
 }
+
+/// 봇이 `from`을 밝혀 보낸 말은 사람 말(`msg.human`)로 남기지 않는다(MCP 도구가 따로 남긴다).
+#[tokio::test(flavor = "multi_thread")]
+async fn bot_sends_are_not_journaled_as_human() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "hm", "connected")).await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w7"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let path = r["result"]["instance"]["card"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let topic = format!("project/p1/card/{}", path.trim_start_matches("work/p1/"));
+    wait_for_file(&dir.join("hm.log"), "[jadecode]", 10).await;
+    let sends = [
+        json!({"instance":"w7","text":"from-orch","from":"orchestrator"}),
+        json!({"instance":"w7","text":"from-human"}),
+        json!({"instance":"w7","text":"from-human-2","from":"human"}),
+    ];
+    for (i, p) in sends.iter().enumerate() {
+        let r = call(&mut ws, 10 + i as u64, "instance.send", p.clone()).await;
+        assert!(r.get("result").is_some(), "{r}");
+    }
+    // 세 말 모두 인스턴스에는 닿는다.
+    wait_for_file(&dir.join("hm.log"), "from-human-2", 10).await;
+    let log = std::fs::read_to_string(dir.join("hm.log")).unwrap();
+    assert!(log.contains("from-orch"), "{log}");
+    let tail = call(
+        &mut ws,
+        20,
+        "events.tail",
+        json!({"topics":[topic],"limit":200}),
+    )
+    .await;
+    let human: Vec<&str> = tail["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "msg.human")
+        .map(|e| e["body"]["text"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(human, ["from-human", "from-human-2"], "{tail}");
+    let r = call(&mut ws, 30, "instance.stop", json!({"instance":"w7"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    t.abort();
+}
