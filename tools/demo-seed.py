@@ -11,7 +11,8 @@ import os
 import subprocess
 import sys
 
-ws, jc = sys.argv[1], sys.argv[2]
+# main()이 채운다. 시험은 모듈로 읽어 직접 채운다(crates/jc-e2e/tests/demo_seed.rs).
+ws, jc = None, None
 env = dict(os.environ, GIT_AUTHOR_NAME="demo", GIT_AUTHOR_EMAIL="demo@example.com",
            GIT_COMMITTER_NAME="demo", GIT_COMMITTER_EMAIL="demo@example.com")
 
@@ -34,133 +35,141 @@ def git(d, *a):
     subprocess.run(["git", "-C", d, *a], check=True, env=env, capture_output=True)
 
 
-src = os.path.join(os.path.dirname(os.path.abspath(ws)), "demo-app")
-os.makedirs(os.path.join(src, "src"), exist_ok=True)
-git(src, "init", "-q", "-b", "main")
-with open(os.path.join(src, "src", "login.ts"), "w") as f:
-    f.write("export function canSubmit(form: HTMLFormElement) {\n  return form.checkValidity();\n}\n")
-with open(os.path.join(src, "README.md"), "w") as f:
-    f.write("# demo-app\n")
-git(src, "add", ".")
-git(src, "commit", "-qm", "init")
-
-rpc("project.add", {"name": "webapp", "repo_path": src})
-rpc("project.add", {"name": "docs-site"})
-
-# 오케스트레이터 대화: 들어온 일 → 사람의 부탁 → 오케스트레이터의 답과 행동.
-orch = {"actor": {"instance": "o-01kp3", "role": "orchestrator"}, "bot": "orchestrator"}
-rpc("intake.add", {"project": "webapp", "title": "결제 페이지에서 쿠폰이 두 번 적용돼요",
-                   "body": "모바일 결제 페이지에서 쿠폰을 한 번 눌렀는데 할인이 두 번 들어갔다는 문의입니다.",
-                   "source": "slack", "from": "김하늘"})
-for kind, body in [
-    ("instance.started", {"agent": "claude", "role": "orchestrator", **orch}),
-    ("msg.human", {"text": "사파리 로그인 문의랑 결제 영수증 문구 건, 카드로 만들어서 진행해 줘."}),
-    ("instance.output", {"text": "확인했습니다. Safari 로그인 문제는 재현 경로가 분명해서 바로 카드로 만들고 워커를 붙이겠습니다. 결제 영수증 문구는 구체화 단계에 두겠습니다.", **orch}),
-    ("instance.tool_use", {"tool": "mcp__jadecode__card_add", "input": {"title": "Safari 로그인 버튼이 눌리지 않음"}, **orch}),
-]:
-    rpc("events.append", {"topic": "project/webapp", "kind": kind, "body": body})
-
-cards = [
-    ("webapp", "Safari 로그인 버튼이 눌리지 않음", "working", 1),
-    ("webapp", "결제 영수증 메일 문구 다듬기", "idle", 0),
-    ("webapp", "API rate limit 429 응답 처리", "blocked", 2),
-    ("webapp", "의존성 보안 업데이트", "done", 4),
-    ("webapp", "다크 모드 대비 개선", "idle", 0),
-    ("docs-site", "설치 가이드 스크린샷 교체", "working", 1),
-    ("docs-site", "검색 결과 정렬 버그", "failed", 2),
-]
-first = None
-rels = {}
-for project, title, status, steps in cards:
-    r = rpc("card.add", {"project": project, "title": title,
-                         "body": f"## 목표\n\n{title}.\n\n## 완료 조건\n\n- [ ] 재현 확인\n- [ ] 수정과 테스트\n- [ ] PR\n"})
-    rel = r.get("path")
-    if not rel:
-        continue
-    for _ in range(steps):
-        rpc("card.advance", {"card": rel})
-    rpc("card.set_status", {"card": rel, "status": status})
-    rels[title] = rel
-    if first is None:
-        first = rel
-
-if first:
-    parts = first.split("/")
-    topic = f"project/{parts[1]}/card/{parts[2]}"
-    # 워크트리와 변경사항
-    wt = os.path.join(ws, first, "demo-app")
-    git(src, "worktree", "add", "-q", "-b", "jc/" + parts[2], wt)
-    with open(os.path.join(wt, "src", "login.ts"), "w") as f:
-        f.write("export function canSubmit(form: HTMLFormElement) {\n"
-                "  // Safari는 :invalid 계산이 늦다. 제출 직전에 다시 확인한다.\n"
-                "  form.reportValidity();\n  return form.checkValidity();\n}\n")
-    with open(os.path.join(wt, "src", "login.test.ts"), "w") as f:
-        f.write("test('safari submit', () => {});\n")
-    me = {"actor": {"instance": "w-01kq7"}, "bot": "worker"}
-    rv = {"actor": {"instance": "w-01kr2"}, "bot": "reviewer"}
-    for kind, body in [
-        ("instance.started", {"agent": "claude", **me}),
-        ("msg.human", {"text": "iOS 17 사파리에서 로그인 버튼이 안 눌린다는 문의가 왔어요. 재현부터 해 주세요."}),
-        ("instance.output", {"text": "재현해 보겠습니다. 먼저 로그인 폼 코드를 읽습니다.", **me}),
-        ("instance.tool_use", {"tool": "Read", "input": {"file_path": "src/login.ts"}, **me}),
-        ("instance.tool_use", {"tool": "Grep", "input": {"pattern": "checkValidity"}, **me}),
-        ("instance.output", {"text": "원인을 찾았습니다. Safari는 `:invalid` 상태를 늦게 계산해서 첫 제출 때 `checkValidity()`가 false를 돌려줍니다. 제출 직전에 `reportValidity()`를 먼저 부르도록 고치겠습니다.", **me}),
-        ("instance.tool_use", {"tool": "Edit", "input": {"file_path": "src/login.ts"}, **me}),
-        ("instance.file_written", {"path": "src/login.test.ts", **me}),
-        ("instance.turn_end", {"turn": 1, "usage": {"input": 18234, "output": 1410, "cost_usd": 0.071}, **me}),
-        ("permission.requested", {"tool": "Bash", "input": {"command": "npm test -- login"}, **me}),
-        # 첫 요청은 사람이 허용한 것으로 닫는다. 같은 요청이 인박스에 두 번 남지 않게 한다.
-        ("permission.resolved", {"decision": "allow", "source": "human", "message": ""}),
-        ("instance.started", {"agent": "claude", **rv}),
-        ("instance.output", {"text": "리뷰어입니다. 변경 내용을 봤습니다. `reportValidity()`는 오류 말풍선을 띄우니, 사용자가 이미 고친 입력에도 말풍선이 한 번 더 뜰 수 있습니다. 첫 제출에서만 부르는 편이 안전합니다.", **rv}),
-        ("instance.tool_use", {"tool": "Read", "input": {"file_path": "src/login.ts"}, **rv}),
-        ("msg.human", {"text": "좋은 지적이에요. 워커가 그렇게 고쳐 주세요."}),
-        ("instance.output", {"text": "첫 제출에서만 부르도록 바꾸고 테스트를 돌리겠습니다.", **me}),
-        ("permission.requested", {"tool": "Bash", "input": {"command": "npm test -- login"}, **me}),
-        ("msg.ask", {"text": "Safari 15도 지원 대상인가요? 지원한다면 폴리필을 넣어야 합니다.", **me}),
-    ]:
-        if kind == "permission.resolved":
-            body = {**body, "request_seq": last_seq}
-        r = rpc("events.append", {"topic": topic, "kind": kind, "body": body})
-        last_seq = r.get("seq", 0) if isinstance(r, dict) else 0
-
-if first:
-    for kind, body in [
-        ("instance.tool_use", {"tool": "mcp__jadecode__instance_start", "input": {"card": first, "bot": "worker"}, **orch}),
-        ("instance.output", {"text": "Safari 로그인 카드에 워커를 붙였습니다. 결제 영수증 문구와 다크 모드 대비는 구체화 단계에 두었고, 지금 일하는 카드가 끝나면 이어서 붙이겠습니다.\n\n- 진행 중: Safari 로그인 버튼\n- 막힘: API rate limit 429 (스테이징 키 만료)", **orch}),
-        ("instance.turn_end", {"turn": 1, "usage": {"input": 9120, "output": 612, "cost_usd": 0.031}, **orch}),
-        ("msg.human", {"text": "다크 모드 대비도 이번 주 안에 챙겨줘. 급하진 않아."}),
-        ("instance.output", {"text": "알겠습니다. 기준은 WCAG AA(본문 4.5:1)로 잡고, 이번 주 목요일까지 끝내도록 순서를 잡겠습니다.", **orch}),
-    ]:
-        rpc("events.append", {"topic": "project/webapp", "kind": kind, "body": body})
-
-# 다른 카드에도 짧은 대화를 남겨 목록 미리보기가 보이게 한다.
 def card_topic(rel):
     p = rel.split("/")
     return f"project/{p[1]}/card/{p[2]}"
 
-others = {
-    "API rate limit 429 응답 처리": [
-        ("msg.human", {"text": "429가 오면 재시도하도록 해 주세요."}),
-        ("instance.output", {"text": "Retry-After 헤더를 따르는 백오프를 넣었습니다. 다만 스테이징 키가 만료돼서 통합 테스트가 막혔습니다.", "actor": {"instance": "w-01ks4"}, "bot": "worker"}),
-        ("msg.ask", {"text": "새 스테이징 키를 받을 수 있을까요?", "actor": {"instance": "w-01ks4"}, "bot": "worker"}),
-    ],
-    "설치 가이드 스크린샷 교체": [
-        ("instance.output", {"text": "macOS 15 화면으로 7장 중 4장을 바꿨습니다. 나머지 3장을 찍는 중입니다.", "actor": {"instance": "w-01kt8"}, "bot": "worker"}),
-    ],
-    "검색 결과 정렬 버그": [
-        ("instance.output", {"text": "정렬 기준이 로케일마다 달라서 생긴 문제입니다. Intl.Collator로 바꾸는 안을 정리했습니다.", "actor": {"instance": "w-01kv1"}, "bot": "researcher"}),
-        ("msg.error", {"text": "빌드가 실패했습니다: docs 빌드 캐시가 깨졌습니다.", "actor": {"instance": "w-01kv1"}, "bot": "researcher"}),
-    ],
-    "의존성 보안 업데이트": [
-        ("msg.report_done", {"text": "보안 공지 2건에 해당하는 패키지를 올리고 테스트를 통과했습니다. PR #42를 열었습니다.", "actor": {"instance": "w-01kw0"}, "bot": "worker"}),
-    ],
-}
-for title, evs in others.items():
-    rel = rels.get(title)
-    if not rel:
-        continue
-    for kind, body in evs:
-        rpc("events.append", {"topic": card_topic(rel), "kind": kind, "body": body})
 
-print("seeded", first)
+def main():
+    global ws, jc
+    ws, jc = sys.argv[1], sys.argv[2]
+    src = os.path.join(os.path.dirname(os.path.abspath(ws)), "demo-app")
+    os.makedirs(os.path.join(src, "src"), exist_ok=True)
+    git(src, "init", "-q", "-b", "main")
+    with open(os.path.join(src, "src", "login.ts"), "w") as f:
+        f.write("export function canSubmit(form: HTMLFormElement) {\n  return form.checkValidity();\n}\n")
+    with open(os.path.join(src, "README.md"), "w") as f:
+        f.write("# demo-app\n")
+    git(src, "add", ".")
+    git(src, "commit", "-qm", "init")
+
+    rpc("project.add", {"name": "webapp", "repo_path": src})
+    rpc("project.add", {"name": "docs-site"})
+
+    # 오케스트레이터 대화: 들어온 일 → 사람의 부탁 → 오케스트레이터의 답과 행동.
+    orch = {"actor": {"instance": "o-01kp3", "role": "orchestrator"}, "bot": "orchestrator"}
+    rpc("intake.add", {"project": "webapp", "title": "결제 페이지에서 쿠폰이 두 번 적용돼요",
+                       "body": "모바일 결제 페이지에서 쿠폰을 한 번 눌렀는데 할인이 두 번 들어갔다는 문의입니다.",
+                       "source": "slack", "from": "김하늘"})
+    for kind, body in [
+        ("instance.started", {"agent": "claude", "role": "orchestrator", **orch}),
+        ("msg.human", {"text": "사파리 로그인 문의랑 결제 영수증 문구 건, 카드로 만들어서 진행해 줘."}),
+        ("instance.output", {"text": "확인했습니다. Safari 로그인 문제는 재현 경로가 분명해서 바로 카드로 만들고 워커를 붙이겠습니다. 결제 영수증 문구는 구체화 단계에 두겠습니다.", **orch}),
+        ("instance.tool_use", {"tool": "mcp__jadecode__card_add", "input": {"title": "Safari 로그인 버튼이 눌리지 않음"}, **orch}),
+    ]:
+        rpc("events.append", {"topic": "project/webapp", "kind": kind, "body": body})
+
+    cards = [
+        ("webapp", "Safari 로그인 버튼이 눌리지 않음", "working", 1),
+        ("webapp", "결제 영수증 메일 문구 다듬기", "idle", 0),
+        ("webapp", "API rate limit 429 응답 처리", "blocked", 2),
+        ("webapp", "의존성 보안 업데이트", "done", 4),
+        ("webapp", "다크 모드 대비 개선", "idle", 0),
+        ("docs-site", "설치 가이드 스크린샷 교체", "working", 1),
+        ("docs-site", "검색 결과 정렬 버그", "failed", 2),
+    ]
+    first = None
+    rels = {}
+    for project, title, status, steps in cards:
+        r = rpc("card.add", {"project": project, "title": title,
+                             "body": f"## 목표\n\n{title}.\n\n## 완료 조건\n\n- [ ] 재현 확인\n- [ ] 수정과 테스트\n- [ ] PR\n"})
+        rel = r.get("path")
+        if not rel:
+            continue
+        for _ in range(steps):
+            rpc("card.advance", {"card": rel})
+        rpc("card.set_status", {"card": rel, "status": status})
+        rels[title] = rel
+        if first is None:
+            first = rel
+
+    if first:
+        parts = first.split("/")
+        topic = f"project/{parts[1]}/card/{parts[2]}"
+        # 워크트리와 변경사항
+        wt = os.path.join(ws, first, "demo-app")
+        git(src, "worktree", "add", "-q", "-b", "jc/" + parts[2], wt)
+        with open(os.path.join(wt, "src", "login.ts"), "w") as f:
+            f.write("export function canSubmit(form: HTMLFormElement) {\n"
+                    "  // Safari는 :invalid 계산이 늦다. 제출 직전에 다시 확인한다.\n"
+                    "  form.reportValidity();\n  return form.checkValidity();\n}\n")
+        with open(os.path.join(wt, "src", "login.test.ts"), "w") as f:
+            f.write("test('safari submit', () => {});\n")
+        me = {"actor": {"instance": "w-01kq7"}, "bot": "worker"}
+        rv = {"actor": {"instance": "w-01kr2"}, "bot": "reviewer"}
+        for kind, body in [
+            ("instance.started", {"agent": "claude", **me}),
+            ("msg.human", {"text": "iOS 17 사파리에서 로그인 버튼이 안 눌린다는 문의가 왔어요. 재현부터 해 주세요."}),
+            ("instance.output", {"text": "재현해 보겠습니다. 먼저 로그인 폼 코드를 읽습니다.", **me}),
+            ("instance.tool_use", {"tool": "Read", "input": {"file_path": "src/login.ts"}, **me}),
+            ("instance.tool_use", {"tool": "Grep", "input": {"pattern": "checkValidity"}, **me}),
+            ("instance.output", {"text": "원인을 찾았습니다. Safari는 `:invalid` 상태를 늦게 계산해서 첫 제출 때 `checkValidity()`가 false를 돌려줍니다. 제출 직전에 `reportValidity()`를 먼저 부르도록 고치겠습니다.", **me}),
+            ("instance.tool_use", {"tool": "Edit", "input": {"file_path": "src/login.ts"}, **me}),
+            ("instance.file_written", {"path": "src/login.test.ts", **me}),
+            ("instance.turn_end", {"turn": 1, "usage": {"input": 18234, "output": 1410, "cost_usd": 0.071}, **me}),
+            ("permission.requested", {"tool": "Bash", "input": {"command": "npm test -- login"}, **me}),
+            # 첫 요청은 사람이 허용한 것으로 닫는다. 같은 요청이 인박스에 두 번 남지 않게 한다.
+            ("permission.resolved", {"decision": "allow", "source": "human", "message": ""}),
+            ("instance.started", {"agent": "claude", **rv}),
+            ("instance.output", {"text": "리뷰어입니다. 변경 내용을 봤습니다. `reportValidity()`는 오류 말풍선을 띄우니, 사용자가 이미 고친 입력에도 말풍선이 한 번 더 뜰 수 있습니다. 첫 제출에서만 부르는 편이 안전합니다.", **rv}),
+            ("instance.tool_use", {"tool": "Read", "input": {"file_path": "src/login.ts"}, **rv}),
+            ("msg.human", {"text": "좋은 지적이에요. 워커가 그렇게 고쳐 주세요."}),
+            ("instance.output", {"text": "첫 제출에서만 부르도록 바꾸고 테스트를 돌리겠습니다.", **me}),
+            ("permission.requested", {"tool": "Bash", "input": {"command": "npm test -- login"}, **me}),
+            ("msg.ask", {"text": "Safari 15도 지원 대상인가요? 지원한다면 폴리필을 넣어야 합니다.", **me}),
+        ]:
+            if kind == "permission.resolved":
+                body = {**body, "request_seq": last_seq}
+            r = rpc("events.append", {"topic": topic, "kind": kind, "body": body})
+            last_seq = r.get("seq", 0) if isinstance(r, dict) else 0
+
+    if first:
+        for kind, body in [
+            ("instance.tool_use", {"tool": "mcp__jadecode__instance_start", "input": {"card": first, "bot": "worker"}, **orch}),
+            ("instance.output", {"text": "Safari 로그인 카드에 워커를 붙였습니다. 결제 영수증 문구와 다크 모드 대비는 구체화 단계에 두었고, 지금 일하는 카드가 끝나면 이어서 붙이겠습니다.\n\n- 진행 중: Safari 로그인 버튼\n- 막힘: API rate limit 429 (스테이징 키 만료)", **orch}),
+            ("instance.turn_end", {"turn": 1, "usage": {"input": 9120, "output": 612, "cost_usd": 0.031}, **orch}),
+            ("msg.human", {"text": "다크 모드 대비도 이번 주 안에 챙겨줘. 급하진 않아."}),
+            ("instance.output", {"text": "알겠습니다. 기준은 WCAG AA(본문 4.5:1)로 잡고, 이번 주 목요일까지 끝내도록 순서를 잡겠습니다.", **orch}),
+        ]:
+            rpc("events.append", {"topic": "project/webapp", "kind": kind, "body": body})
+
+    # 다른 카드에도 짧은 대화를 남겨 목록 미리보기가 보이게 한다.
+    others = {
+        "API rate limit 429 응답 처리": [
+            ("msg.human", {"text": "429가 오면 재시도하도록 해 주세요."}),
+            ("instance.output", {"text": "Retry-After 헤더를 따르는 백오프를 넣었습니다. 다만 스테이징 키가 만료돼서 통합 테스트가 막혔습니다.", "actor": {"instance": "w-01ks4"}, "bot": "worker"}),
+            ("msg.ask", {"text": "새 스테이징 키를 받을 수 있을까요?", "actor": {"instance": "w-01ks4"}, "bot": "worker"}),
+        ],
+        "설치 가이드 스크린샷 교체": [
+            ("instance.output", {"text": "macOS 15 화면으로 7장 중 4장을 바꿨습니다. 나머지 3장을 찍는 중입니다.", "actor": {"instance": "w-01kt8"}, "bot": "worker"}),
+        ],
+        "검색 결과 정렬 버그": [
+            ("instance.output", {"text": "정렬 기준이 로케일마다 달라서 생긴 문제입니다. Intl.Collator로 바꾸는 안을 정리했습니다.", "actor": {"instance": "w-01kv1"}, "bot": "researcher"}),
+            ("msg.error", {"text": "빌드가 실패했습니다: docs 빌드 캐시가 깨졌습니다.", "actor": {"instance": "w-01kv1"}, "bot": "researcher"}),
+        ],
+        "의존성 보안 업데이트": [
+            ("msg.report_done", {"text": "보안 공지 2건에 해당하는 패키지를 올리고 테스트를 통과했습니다. PR #42를 열었습니다.", "actor": {"instance": "w-01kw0"}, "bot": "worker"}),
+        ],
+    }
+    for title, evs in others.items():
+        rel = rels.get(title)
+        if not rel:
+            continue
+        for kind, body in evs:
+            rpc("events.append", {"topic": card_topic(rel), "kind": kind, "body": body})
+
+    print("seeded", first)
+
+
+if __name__ == "__main__":
+    main()
