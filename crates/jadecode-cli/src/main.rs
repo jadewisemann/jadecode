@@ -17,6 +17,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::cli_args::{all_values, flag, has_flag};
+use jc_core::names::{check_git_ref, check_segment};
 use jc_core::proto::body::{CardStageChanged, CardStatusChanged, EventBody};
 use jc_core::proto::status::default_path;
 use jc_core::proto::{CardStatus, Method, Source};
@@ -134,30 +135,13 @@ fn main() -> Result<()> {
             let mut ws = open_ws()?;
             match args.get(1).map(|s| s.as_str()) {
                 Some("add") => {
-                    let title = args.get(2).context("card add <title>")?;
-                    let project = flag(&args, "--project").context("--project <p>")?;
-                    let path: Vec<String> = flag(&args, "--path")
-                        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
-                        .unwrap_or_else(default_path);
-                    let repos: Vec<RepoRef> = all_values(&args, "--repo")
-                        .into_iter()
-                        .map(|s| {
-                            let (repo, branch) = s.split_once('=').unwrap_or((s.as_str(), ""));
-                            RepoRef {
-                                repo: repo.to_string(),
-                                branch: branch.to_string(),
-                                base: flag(&args, "--base").unwrap_or_else(|| "main".into()),
-                            }
-                        })
-                        .collect();
-                    let depends_on = all_values(&args, "--after");
-                    let parent = flag(&args, "--parent");
+                    // 서버로 보내든 직접 쓰든 같은 값으로 만든다.
+                    let card = card_add_args(&args)?;
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
                             &sock,
                             Method::CardAdd,
-                            json!({"project":project,"title":title,"path":path,"repos":repos,
-                                   "depends_on":depends_on,"parent":parent}),
+                            card_add_params(&card),
                         ))?;
                         println!(
                             "{}",
@@ -165,15 +149,7 @@ fn main() -> Result<()> {
                         );
                         return Ok(());
                     }
-                    let p = ws.add_card(NewCard {
-                        project,
-                        title: title.clone(),
-                        path,
-                        repos,
-                        depends_on,
-                        parent,
-                        body: None,
-                    })?;
+                    let p = ws.add_card(card)?;
                     println!("{}", p.display());
                     Ok(())
                 }
@@ -828,6 +804,45 @@ fn main() -> Result<()> {
     }
 }
 
+/// `card add <title> --project <p> [--path a,b] [--repo r=branch].. [--base b] [--after id].. [--parent id]`.
+/// 서버 경로와 오프라인 경로가 함께 쓴다. `--base`가 없으면 서버 `card.add`처럼 빈 값이다.
+/// 레포·브랜치·기준은 여기서 검사한다(프로젝트 이름은 `add_card`·서버가 검사한다).
+fn card_add_args(args: &[String]) -> Result<NewCard> {
+    let title = args.get(2).context("card add <title>")?;
+    let project = flag(args, "--project").context("--project <p>")?;
+    let path: Vec<String> = flag(args, "--path")
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+        .unwrap_or_else(default_path);
+    let base = flag(args, "--base").unwrap_or_default();
+    check_git_ref("base", &base)?;
+    let mut repos: Vec<RepoRef> = vec![];
+    for s in all_values(args, "--repo") {
+        let (repo, branch) = s.split_once('=').unwrap_or((s.as_str(), ""));
+        check_segment("repo", repo)?;
+        check_git_ref("branch", branch)?;
+        repos.push(RepoRef {
+            repo: repo.to_string(),
+            branch: branch.to_string(),
+            base: base.clone(),
+        });
+    }
+    Ok(NewCard {
+        project,
+        title: title.clone(),
+        path,
+        repos,
+        depends_on: all_values(args, "--after"),
+        parent: flag(args, "--parent"),
+        body: None,
+    })
+}
+
+/// `card.add` 인자(예전과 같은 칸).
+fn card_add_params(c: &NewCard) -> Value {
+    json!({"project": c.project, "title": c.title, "path": c.path, "repos": c.repos,
+           "depends_on": c.depends_on, "parent": c.parent})
+}
+
 /// 상태 칸 값 검사. 서버 `card.set_status`와 같은 목록(`CardStatus`)을 쓴다.
 fn check_status(status: &str) -> Result<CardStatus> {
     CardStatus::parse(status).ok_or_else(|| {
@@ -1252,6 +1267,90 @@ mod tests {
         );
         assert_eq!(CardStatusChanged::KIND, "card.status_changed");
         assert_eq!(CardStageChanged::KIND, "card.stage_changed");
+    }
+
+    fn argv(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// `--base`가 없으면 서버 기본값("")을 보낸다(예전에는 "main"을 박아 보냈다).
+    #[test]
+    fn card_add_base_defaults_to_server_default() {
+        let a = argv(&[
+            "card",
+            "add",
+            "t",
+            "--project",
+            "p1",
+            "--repo",
+            "api=feat/x",
+        ]);
+        let c = card_add_args(&a).unwrap();
+        assert_eq!(
+            c.repos,
+            vec![RepoRef {
+                repo: "api".into(),
+                branch: "feat/x".into(),
+                base: String::new(),
+            }]
+        );
+        // 서버로 가는 인자도 같다.
+        let p = card_add_params(&c);
+        assert_eq!(p["repos"][0]["base"], "");
+        assert_eq!(p["project"], "p1");
+        assert_eq!(p["path"], json!(jc_core::proto::DEFAULT_PATH));
+        // 준 `--base`는 그대로 둔다.
+        let a = argv(&[
+            "card",
+            "add",
+            "t",
+            "--project",
+            "p1",
+            "--repo",
+            "api",
+            "--repo",
+            "web=b",
+            "--base",
+            "dev",
+        ]);
+        let c = card_add_args(&a).unwrap();
+        let bases: Vec<&str> = c.repos.iter().map(|r| r.base.as_str()).collect();
+        assert_eq!(bases, ["dev", "dev"]);
+        assert_eq!(card_add_params(&c)["repos"][1]["base"], "dev");
+    }
+
+    /// 레포 이름·브랜치·기준을 서버처럼 검사한다(오프라인에서 그대로 파일에 쓰지 않게).
+    #[test]
+    fn card_add_rejects_bad_repo_refs() {
+        let base = ["card", "add", "t", "--project", "p1"];
+        for bad in [
+            &["--repo", "../x"][..],
+            &["--repo", "a/b=x"],
+            &["--repo", "-x"],
+            &["--repo", "api=-b"],
+            &["--repo", "api", "--base", "-b"],
+            &["--repo", "api=a\nb"],
+        ] {
+            let a: Vec<String> = argv(&base).into_iter().chain(argv(bad)).collect();
+            assert!(card_add_args(&a).is_err(), "{bad:?}");
+        }
+    }
+
+    /// 오프라인 `card add`도 기준을 비워 둔다.
+    #[test]
+    fn offline_card_add_writes_empty_base() {
+        let dir = test_dir("add-base");
+        let (mut ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
+        ws.add_project("p1", None).unwrap();
+        let a = argv(&["card", "add", "t", "--project", "p1", "--repo", "api=feat"]);
+        ws.add_card(card_add_args(&a).unwrap()).unwrap();
+        let cards = ws.cards().unwrap();
+        assert_eq!(cards.len(), 1);
+        let repos = &cards[0].state.front.repos;
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].branch, "feat");
+        assert_eq!(repos[0].base, "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
