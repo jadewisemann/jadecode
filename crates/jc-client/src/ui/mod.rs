@@ -2945,7 +2945,7 @@ impl Workspace {
             wait(2500).await;
             // 이름은 그대로 둔다(문서·잘라 내기 표가 이름으로 찾는다). 새 화면은 번호를 이어 붙이고,
             // 창을 줄이는 15번은 늘 마지막에 찍는다.
-            const STEPS: [&str; 17] = [
+            const STEPS: [&str; 18] = [
                 "01-orchestrator",
                 "02-quick-ask",
                 "03-inbox",
@@ -2962,6 +2962,7 @@ impl Workspace {
                 "14-new-project",
                 "16-card-gate",
                 "17-inbox-gate",
+                "18-card-worktree",
                 "15-narrow",
             ];
             // 수집함에 데모 항목을 넣는다.
@@ -3079,6 +3080,19 @@ impl Workspace {
                                 {
                                     this.inbox_sel = n;
                                     this.inbox_scroll.scroll_to_item(n);
+                                }
+                            }
+                            16 => {
+                                // 끝났지만 워크트리를 남긴 카드(푸시하지 않은 커밋).
+                                let kept = snap
+                                    .cards
+                                    .iter()
+                                    .find(|c| c.title.contains("의존성"))
+                                    .map(|c| c.path.clone());
+                                this.go(Nav::Board, window, cx);
+                                if let Some(p) = kept {
+                                    this.card_tab = CardTab::Thread;
+                                    this.open_card(p, cx);
                                 }
                             }
                             _ => {

@@ -87,6 +87,79 @@ pub(super) fn gate_list(rows: &[vm::GateRow], mut approve: Option<AnyElement>) -
     list
 }
 
+/// 워크트리 상자: 레포마다 마지막 셋업·정리 결과 한 줄(+ 자세한 설명 한 줄). 줄이 없으면 그리지 않는다.
+fn worktree_box(lines: &[vm::WorktreeLine]) -> Option<Div> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(10.))
+        .bg(rgb(SURF))
+        .border_1()
+        .border_color(rgb(LINE));
+    for l in lines {
+        // (표시 글자, 표시 색, 글자 색)
+        let (glyph, mark, fg) = match l.tone {
+            "ok" => ("✓", GREEN, MUTED),
+            "err" => ("✕", RED, 0xffadae),
+            "warn" => ("!", AMBER, 0xffd08a),
+            _ => ("·", FAINT, FAINT),
+        };
+        list = list.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .h(px(22.))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(15.))
+                        .rounded_full()
+                        .text_size(px(9.5))
+                        .font_weight(W_BOLD)
+                        .text_color(rgb(mark))
+                        .bg(rgba(alpha(mark, 0.2)))
+                        .child(glyph),
+                )
+                .child(
+                    txt(FS_SM, MUTED)
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .child(l.repo.clone()),
+                )
+                .child(
+                    txt(FS_SM, fg)
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(l.text.clone()),
+                ),
+        );
+        if !l.detail.is_empty() {
+            list = list.child(
+                div()
+                    .pl(px(23.))
+                    .truncate()
+                    .font_family(MONO)
+                    .text_size(px(11.5))
+                    .text_color(rgb(FAINT))
+                    .child(l.detail.clone()),
+            );
+        }
+    }
+    Some(list)
+}
+
 /// 채운 조건을 접은 한 줄(`✓ 명령 · 완료 보고`). 조건 줄과 같은 들여쓰기.
 fn gate_folded(summary: String) -> Div {
     div()
@@ -1126,6 +1199,8 @@ impl Workspace {
             })));
         }
         let gate_box = gate.and_then(|g| self.gate_box(g, &card, cx));
+        // 워크트리 셋업 결과와 남긴 이유(카드 이벤트에서).
+        let wt_box = worktree_box(&vm::worktree_lines(&self.card_events(&path)));
         if self.extra_bots {
             acts = acts.child(
                 btn_sm(
@@ -1337,6 +1412,7 @@ impl Workspace {
             )
             .child(parts::stage_path(&stages, &card.stage, format::stage_label))
             .children(gate_box)
+            .children(wt_box)
             .child(acts)
             .when(!members.is_empty(), |d| d.child(members_row))
             .children(invite_row);
