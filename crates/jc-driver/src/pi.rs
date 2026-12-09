@@ -10,7 +10,7 @@
 //! - 이벤트: `agent_start`, `turn_start`, `message_start/update/end`, `tool_execution_start/end`,
 //!   `turn_end`, `agent_end`
 
-use crate::proc::{spawn_stderr_drain, terminate_group, DriverState, PgGuard};
+use crate::proc::{kill_group_now, spawn_stderr_drain, terminate_group, DriverState, PgGuard};
 use crate::spec::PermissionPolicy;
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use anyhow::{Context, Result};
@@ -394,9 +394,12 @@ impl PiDriver {
         }
         let mut child = cmd.spawn().with_context(|| format!("spawn {bin}"))?;
         let pid = child.id().unwrap_or(0);
-        let guard = PgGuard::new(pid);
-        let stdin = child.stdin.take().context("no stdin")?;
-        let stdout = child.stdout.take().context("no stdout")?;
+        // 아래가 실패하면 그룹을 죽이고 거둔다(실패마다 프로세스가 남지 않게).
+        let mut guard = PgGuard::new(pid);
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            kill_group_now(&mut child, &mut guard).await;
+            anyhow::bail!("pi: {bin}의 stdin/stdout을 열 수 없다");
+        };
         let stderr = child.stderr.take();
 
         let (tx, rx) = mpsc::channel::<DriverEvent>(1024);

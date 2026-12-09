@@ -8,7 +8,7 @@
 //!
 //! 쓰기는 쓰기 태스크 하나가 소유하고, 요청은 채널로 보낸다.
 
-use crate::proc::{spawn_stderr_drain, terminate_group, DriverState, PgGuard};
+use crate::proc::{kill_group_now, spawn_stderr_drain, terminate_group, DriverState, PgGuard};
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -102,10 +102,12 @@ impl AcpDriver {
             .spawn()
             .with_context(|| format!("spawn {bin} {args:?}"))?;
         let pid = child.id().unwrap_or(0);
-        // 아래 초기화가 `?`로 실패해도 그룹이 남지 않게 바로 쥔다.
-        let guard = PgGuard::new(pid);
-        let mut stdin = child.stdin.take().context("no stdin")?;
-        let stdout = child.stdout.take().context("no stdout")?;
+        // 아래 초기화가 실패하면 그룹을 죽이고 거둔다(실패마다 프로세스가 남지 않게).
+        let mut guard = PgGuard::new(pid);
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            kill_group_now(&mut child, &mut guard).await;
+            bail!("acp: {bin}의 stdin/stdout을 열 수 없다");
+        };
         let stderr = child.stderr.take();
 
         let (ev_tx, ev_rx) = mpsc::channel::<DriverEvent>(1024);
@@ -271,21 +273,38 @@ impl AcpDriver {
             ev_weak: ev_tx.downgrade(),
         };
 
-        let init = d
+        // 핸드셰이크가 실패하면(오류 응답·시간 초과·도중 종료) 자식을 그룹째 치운다.
+        match d.handshake(cwd, mcp_servers, &ev_tx).await {
+            Ok(()) => Ok(d),
+            Err(e) => {
+                d.abort_spawn().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// `initialize` + `session/new`. 끝나면 `Init`을 이벤트 흐름에 넣는다.
+    async fn handshake(
+        &mut self,
+        cwd: &Path,
+        mcp_servers: Value,
+        ev_tx: &mpsc::Sender<DriverEvent>,
+    ) -> Result<()> {
+        let init = self
             .rpc(
                 "initialize",
                 json!({"protocolVersion":1,
                        "clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true}}}),
             )
             .await?;
-        d.agent_info = init.get("agentInfo").cloned().unwrap_or(Value::Null);
-        let name = d
+        self.agent_info = init.get("agentInfo").cloned().unwrap_or(Value::Null);
+        let name = self
             .agent_info
             .get("name")
             .and_then(|x| x.as_str())
             .unwrap_or("agent")
             .to_string();
-        let version = d
+        let version = self
             .agent_info
             .get("version")
             .and_then(|x| x.as_str())
@@ -300,24 +319,24 @@ impl AcpDriver {
                     .collect()
             })
             .unwrap_or_default();
-        let new = d
+        let new = self
             .rpc(
                 "session/new",
                 json!({"cwd": cwd.display().to_string(), "mcpServers": mcp_servers}),
             )
             .await?;
-        d.session_id = new
+        self.session_id = new
             .get("sessionId")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if d.session_id.is_empty() {
+        if self.session_id.is_empty() {
             bail!("acp: session/new gave no sessionId: {new}");
         }
         // ACP는 MCP 연결 상태를 알려 주지 않는다. session/new가 받아들였으면 붙은 것으로 본다.
         let _ = ev_tx
             .send(DriverEvent::Init {
-                session_id: d.session_id.clone(),
+                session_id: self.session_id.clone(),
                 model: format!("{name} {version}").trim().to_string(),
                 mcp_servers: names
                     .into_iter()
@@ -329,7 +348,18 @@ impl AcpDriver {
                 tools: vec![],
             })
             .await;
-        Ok(d)
+        Ok(())
+    }
+
+    /// 띄우다 실패했을 때 정리: 그룹을 바로 죽이고 리더를 거둔 뒤 태스크를 멈춘다.
+    async fn abort_spawn(&mut self) {
+        kill_group_now(&mut self.child, &mut self.guard).await;
+        for t in [self.reader.take(), self.writer.take(), self.stderr.take()]
+            .into_iter()
+            .flatten()
+        {
+            t.abort();
+        }
     }
 
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -745,6 +775,113 @@ read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
         )
         .await
         .unwrap()
+    }
+
+    /// 가짜 에이전트를 띄우되 핸드셰이크가 실패해야 한다. 스크립트가 `pids`에 남긴 pid를 돌려준다.
+    async fn spawn_must_fail(root: &Path, body: &str) -> (String, Vec<i32>) {
+        let pids = root.join("pids");
+        let script = format!("echo $$ > {}\n{body}", pids.display());
+        let env: BTreeMap<String, String> = [(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_default(),
+        )]
+        .into();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            AcpDriver::spawn(
+                "sh",
+                &["-c".to_string(), script],
+                root,
+                &env,
+                host(root),
+                json!([]),
+                root.join("stderr.log"),
+            ),
+        )
+        .await
+        .expect("핸드셰이크 실패가 늦다");
+        let err = match r {
+            Ok(_) => panic!("핸드셰이크가 성공하면 안 된다"),
+            Err(e) => format!("{e:#}"),
+        };
+        let ids = std::fs::read_to_string(&pids)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        (err, ids)
+    }
+
+    /// 살아 있는가(좀비는 죽은 것으로 본다).
+    fn alive(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(s) => !s
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .starts_with('Z'),
+            Err(_) => unsafe { libc::kill(pid, 0) == 0 },
+        }
+    }
+
+    async fn assert_cleaned(ids: &[i32]) {
+        // 리더는 우리 자식이다: 죽었을 뿐 아니라 거둬져야 한다.
+        assert!(
+            !Path::new(&format!("/proc/{}", ids[0])).exists(),
+            "리더 {}가 남았다(좀비 포함)",
+            ids[0]
+        );
+        for &pid in &ids[1..] {
+            let mut gone = false;
+            for _ in 0..100 {
+                if !alive(pid) {
+                    gone = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(gone, "자손 {pid}이 남았다");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_session_new_kills_hanging_agent() {
+        let root = tmp_root();
+        let (err, ids) = spawn_must_fail(
+            &root,
+            &format!(
+                r#"sleep 30 & echo $! >> {}
+read l; echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+exec sleep 30"#,
+                root.join("pids").display()
+            ),
+        )
+        .await;
+        assert!(err.contains("sessionId"), "{err}");
+        assert_eq!(ids.len(), 2);
+        assert_cleaned(&ids).await;
+    }
+
+    #[tokio::test]
+    async fn initialize_error_kills_agent() {
+        let root = tmp_root();
+        let (err, ids) = spawn_must_fail(
+            &root,
+            r#"read l; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}'
+exec sleep 30"#,
+        )
+        .await;
+        assert!(err.contains("boom"), "{err}");
+        assert_cleaned(&ids).await;
+    }
+
+    #[tokio::test]
+    async fn agent_exiting_during_handshake_is_reaped() {
+        let root = tmp_root();
+        let (_err, ids) = spawn_must_fail(&root, "read l; exit 3").await;
+        assert_cleaned(&ids).await;
     }
 
     async fn next(d: &mut AcpDriver) -> Option<DriverEvent> {
