@@ -688,74 +688,36 @@ impl Manager {
         if orchestrators.is_empty() {
             return;
         }
+        // 가장 뒤처진 커서부터 읽는다. 처음 보는 오케스트레이터만 있으면 head만 본다.
+        let from = orchestrators
+            .iter()
+            .filter_map(|o| self.wake_cursor.get(&o.id).copied())
+            .min()
+            .unwrap_or(u64::MAX);
         let root = self.root.clone();
-        let rows =
-            tokio::task::spawn_blocking(move || -> Result<Vec<(u64, String, String, String)>> {
-                let conn = index::open_index_ro(&root)?;
-                let mut st = conn.prepare(
-                "SELECT seq, topic, kind, line FROM events WHERE seq > ?1 ORDER BY seq LIMIT 500",
-            )?;
-                let from = 0i64;
-                let v = st
-                    .query_map([from], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)? as u64,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    })?
-                    .filter_map(|x| x.ok())
-                    .collect();
-                Ok(v)
-            })
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
+        let Some(page) =
+            tokio::task::spawn_blocking(move || read_wake_rows(&root, from, WAKE_PAGE))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+        else {
+            return;
+        };
 
         for inst in orchestrators {
-            let cursor = *self.wake_cursor.get(&inst.id).unwrap_or(&0);
             // 처음 보는 오케스트레이터는 지금 head부터 본다(과거 이벤트를 몰아 받지 않는다).
-            if cursor == 0 {
-                let head = rows.last().map(|r| r.0).unwrap_or(0);
-                self.wake_cursor.insert(inst.id.clone(), head);
+            let Some(cursor) = self.wake_cursor.get(&inst.id).copied() else {
+                self.wake_cursor.insert(inst.id.clone(), page.head);
                 continue;
-            }
-            let prefix = format!("project/{}", inst.project);
-            let mut picked: Vec<(u64, String, Value)> = vec![];
-            let mut max_seq = cursor;
-            for (seq, topic, kind, line) in &rows {
-                if *seq <= cursor {
-                    continue;
-                }
-                max_seq = max_seq.max(*seq);
-                if !(topic == &prefix || topic.starts_with(&format!("{prefix}/"))) {
-                    continue;
-                }
-                if !is_wake_kind(kind) {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                // 자기 자신이 낸 이벤트는 깨우지 않는다.
-                if v["body"]["actor"]["role"].as_str() == Some("orchestrator") {
-                    continue;
-                }
-                // 자동 기록(report auto)은 깨우지 않는다(S3 규칙 1).
-                if kind == "msg.report" && v["body"]["auto"].as_bool().unwrap_or(false) {
-                    continue;
-                }
-                picked.push((*seq, kind.clone(), v));
-            }
+            };
+            let picked = pick_wake(&inst.project, cursor, &page.rows);
             if picked.is_empty() {
-                if max_seq > cursor {
-                    self.wake_keys_settle(&inst.id, max_seq);
+                if page.upto > cursor {
+                    self.wake_keys_settle(&inst.id, page.upto);
                 }
                 continue;
             }
-            let last = picked.last().map(|p| p.0).unwrap_or(max_seq);
+            let upto = page.upto.max(cursor);
             let digest = digest_text(&inst.project, &picked);
             let sent = match self.live.get(&inst.id) {
                 Some(l) => {
@@ -775,7 +737,8 @@ impl Manager {
                 None => false,
             };
             if sent {
-                self.wake_cursor.insert(inst.id.clone(), last);
+                let last = picked.last().map(|p| p.0).unwrap_or(upto);
+                self.wake_cursor.insert(inst.id.clone(), upto);
                 let _ = self
                     .emit(vec![NewEvent::new(
                         format!("instance/{}", inst.id),
@@ -783,10 +746,8 @@ impl Manager {
                         json!({"events": picked.len(), "upto": last}),
                     )])
                     .await;
-            } else {
-                // 못 넣었으면 다음 tick에 다시 시도한다(이벤트는 남아 있다).
-                self.wake_keys_settle(&inst.id, cursor);
             }
+            // 못 넣었으면 커서를 그대로 두고 다음 tick에 다시 시도한다(이벤트는 남아 있다).
         }
     }
 
@@ -796,21 +757,111 @@ impl Manager {
 }
 
 /// 깨우는 이벤트 종류.
+const WAKE_KINDS: &[&str] = &[
+    "msg.report_done",
+    "msg.ask",
+    "msg.propose",
+    "msg.error",
+    "msg.escalation",
+    "instance.exited",
+    "card.blocked_on_permission",
+    "card.stage_changed",
+    "card.file_missing",
+    "card.state_change_rejected",
+    "intake.received",
+];
+
 fn is_wake_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "msg.report_done"
-            | "msg.ask"
-            | "msg.propose"
-            | "msg.error"
-            | "msg.escalation"
-            | "instance.exited"
-            | "card.blocked_on_permission"
-            | "card.stage_changed"
-            | "card.file_missing"
-            | "card.state_change_rejected"
-            | "intake.received"
-    )
+    WAKE_KINDS.contains(&kind)
+}
+
+/// 한 tick에 읽는 깨우기 후보 상한.
+const WAKE_PAGE: usize = 500;
+
+/// 깨우기 후보 한 쪽.
+struct WakePage {
+    /// 읽기 직전 head.
+    head: u64,
+    /// 여기까지는 다 봤다(쪽이 가득 차면 마지막 행, 아니면 head).
+    upto: u64,
+    rows: Vec<(u64, String, String, String)>,
+}
+
+/// `from` 뒤의 깨우는 이벤트만 seq 순으로 읽는다.
+fn read_wake_rows(root: &Path, from: u64, limit: usize) -> Result<WakePage> {
+    let conn = index::open_index_ro(root)?;
+    let head: i64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    let head = head.max(0) as u64;
+    if from >= head {
+        return Ok(WakePage {
+            head,
+            upto: head,
+            rows: vec![],
+        });
+    }
+    let kinds = WAKE_KINDS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT seq, topic, kind, line FROM events WHERE seq > ?1 AND seq <= ?2 AND kind IN ({kinds}) ORDER BY seq LIMIT ?3"
+    );
+    let mut st = conn.prepare(&sql)?;
+    let rows: Vec<(u64, String, String, String)> = st
+        .query_map(
+            rusqlite::params![from as i64, head as i64, limit as i64],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )?
+        .filter_map(|x| x.ok())
+        .collect();
+    let upto = if rows.len() >= limit {
+        rows.last().map(|r| r.0).unwrap_or(head)
+    } else {
+        head
+    };
+    Ok(WakePage { head, upto, rows })
+}
+
+/// 오케스트레이터 하나에게 넣을 이벤트를 고른다(프로젝트 주제 마디 일치, 자기·자동 보고 제외).
+fn pick_wake(
+    project: &str,
+    cursor: u64,
+    rows: &[(u64, String, String, String)],
+) -> Vec<(u64, String, Value)> {
+    let prefix = format!("project/{project}");
+    let mut picked = vec![];
+    for (seq, topic, kind, line) in rows {
+        if *seq <= cursor {
+            continue;
+        }
+        if !(topic == &prefix || topic.starts_with(&format!("{prefix}/"))) {
+            continue;
+        }
+        if !is_wake_kind(kind) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        // 자기 자신이 낸 이벤트는 깨우지 않는다.
+        if v["body"]["actor"]["role"].as_str() == Some("orchestrator") {
+            continue;
+        }
+        // 자동 기록(report auto)은 깨우지 않는다(S3 규칙 1).
+        if kind == "msg.report" && v["body"]["auto"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        picked.push((*seq, kind.clone(), v));
+    }
+    picked
 }
 
 fn digest_text(project: &str, picked: &[(u64, String, Value)]) -> String {

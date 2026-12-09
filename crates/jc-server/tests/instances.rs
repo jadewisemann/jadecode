@@ -19,6 +19,38 @@ fn dud_bin() -> String {
 }
 
 async fn setup() -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
+    setup_with(|_| dud_bin()).await
+}
+
+/// 가짜 claude: init(MCP 상태는 `mcp_status`)을 내고, 받은 stdin 줄을 `<name>.log`에 적고
+/// 턴마다 result를 낸다. `--resume`으로 뜨면 `<name>.log.resume`에 적고 MCP는 연결됨이다.
+/// 자기 pid는 `<log>.pids`에 남긴다. 실제 에이전트 없이 관리자 계약을 본다.
+fn fake_claude(dir: &std::path::Path, name: &str, mcp_status: &str) -> String {
+    let log = dir.join(format!("{name}.log"));
+    let script = dir.join(format!("{name}.sh"));
+    let body = format!(
+        r#"#!/bin/sh
+LOG="{log}"
+STATUS="{mcp_status}"
+case " $* " in *" --resume "*) LOG="$LOG.resume"; STATUS=connected;; esac
+echo $$ >> "$LOG.pids"
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"fake","mcp_servers":[{{"name":"jadecode","status":"'$STATUS'"}}],"tools":[]}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok","num_turns":1,"session_id":"s","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+done
+"#,
+        log = log.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.display().to_string()
+}
+
+async fn setup_with(
+    bin: impl FnOnce(&std::path::Path) -> String,
+) -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
     // macOS 유닉스 소켓 경로 한도(104) 때문에 짧은 경로를 쓴다.
     let dir = jc_core::short_temp_root("jci");
     let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
@@ -34,6 +66,7 @@ async fn setup() -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
     let card_dir = card.file_name().unwrap().to_string_lossy().to_string();
     let socket = dir.join(".jadecode/s.sock");
     let root = dir.clone();
+    let claude = bin(&dir);
     let sock = socket.clone();
     let cfg = ServerConfig {
         watch: true,
@@ -41,7 +74,7 @@ async fn setup() -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
         mcp_socket: socket.clone(),
         // 실제 claude를 띄우지 않도록 "아무것도 안 하는" 바이너리를 준다.
         // `/bin/false`는 macOS에 없으므로 이식 가능한 쪽을 쓴다.
-        claude_bin: Some(dud_bin()),
+        claude_bin: Some(claude),
         ..Default::default()
     };
     let t = tokio::spawn(async move {
@@ -291,4 +324,76 @@ async fn many_workspaces_do_not_collide() {
         serde_json::json!({}),
     )])
     .unwrap();
+}
+
+/// 파일에 `needle`이 나타날 때까지 기다린다.
+async fn wait_for_file(p: &std::path::Path, needle: &str, secs: u64) -> String {
+    let t0 = std::time::Instant::now();
+    loop {
+        let s = std::fs::read_to_string(p).unwrap_or_default();
+        if s.contains(needle) {
+            return s;
+        }
+        if t0.elapsed() > Duration::from_secs(secs) {
+            panic!("{} has no {needle:?}: {s}", p.display());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn orchestrator_is_woken_after_journal_passes_500_events() {
+    let (dir, socket, t, _card) = setup_with(|d| fake_claude(d, "orch", "connected")).await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"orchestrator","project":"p1","bot":"orchestrator","id":"o1"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let log = dir.join("orch.log");
+    // 브리프가 들어갔고 깨우기 커서가 잡힐 때까지 기다린다.
+    wait_for_file(&log, "[jadecode]", 10).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // 깨우지 않는 이벤트로 일지를 500건 넘게 채운다.
+    let n = 620u64;
+    for i in 0..n {
+        ws.send(Message::text(
+            json!({"jsonrpc":"2.0","id":1000+i,"method":"events.append",
+                   "params":{"topic":"project/p1/noise","kind":"instance.output","body":{"i":i}}})
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+    let mut got = 0;
+    while got < n {
+        let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
+            .await
+            .expect("timeout")
+            .expect("closed")
+            .unwrap();
+        if let Message::Text(t) = msg {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v.get("id")
+                .and_then(|x| x.as_u64())
+                .is_some_and(|x| x >= 1000)
+            {
+                got += 1;
+            }
+        }
+    }
+    let r = call(
+        &mut ws,
+        2,
+        "events.append",
+        json!({"topic":"project/p1/work/x","kind":"msg.ask",
+               "body":{"question":"wake-me-please","actor":{"role":"worker","instance":"w9"}}}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    wait_for_file(&log, "wake-me-please", 10).await;
+    t.abort();
 }
