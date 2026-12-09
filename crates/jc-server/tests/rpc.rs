@@ -1626,3 +1626,34 @@ async fn project_names_follow_the_slug_rule() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 카드를 못 찾음과 여럿이 맞음은 둘 다 -32602지만 이유로 가른다(클라이언트가 다시 물을지 정한다).
+#[tokio::test(flavor = "multi_thread")]
+async fn card_lookup_failures_carry_reasons() {
+    let (h, cards) = setup(&["refine"]).await;
+    let mut ws = connect(&h.socket).await;
+    let r = call(&mut ws, 1, "card.get", json!({"card": "nope"})).await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "not_found", "{r}");
+    // 두 카드 ULID의 공통 앞부분(시간 칸)은 둘 다에 맞는다
+    let (a, b) = (&cards[0].state.front.id, &cards[1].state.front.id);
+    let common: String = a
+        .chars()
+        .zip(b.chars())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x)
+        .collect();
+    assert!(!common.is_empty(), "{a} {b}");
+    let r = call(&mut ws, 2, "card.advance", json!({"card": common})).await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "ambiguous", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2 cards match"),
+        "{r}"
+    );
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}

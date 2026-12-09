@@ -14,7 +14,7 @@ use jc_core::proto::{CardStatus, Reason, Role, Source};
 use jc_core::store::{Fsync, Store};
 use jc_core::taskmd::{card_state, read_card, Front, TASK_MD};
 use jc_core::topic::{card_topic, instance_topic, project_topic};
-use jc_core::workspace::{card_matches, pick_one};
+use jc_core::workspace::{card_matches, pick_one, PickError};
 use jc_core::{NewEvent, Workspace};
 use notify::{RecursiveMode, Watcher};
 use serde_json::{json, Value};
@@ -1726,8 +1726,24 @@ fn index_card_ids(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, 
     rows.collect()
 }
 
+/// 하나만 고른다. 없거나 여럿이면 -32602에 이유(`not_found`·`ambiguous`)를 실어 둘을 가른다.
 fn pick_card(hits: Vec<String>, needle: &str) -> Result<String, Error> {
-    pick_one(hits, needle).map_err(|e| Error::invalid_params(e.to_string()))
+    pick_one(hits, needle).map_err(|e| {
+        let reason = match e {
+            PickError::NotFound { .. } => Reason::NotFound,
+            PickError::Ambiguous { .. } => Reason::Ambiguous,
+        };
+        Error::invalid_params(e.to_string()).with_reason(reason)
+    })
+}
+
+/// `card::materialize` 실패를 RPC 오류로. 디스크 오류는 서버 쪽 문제(-32603), 나머지는 인자 문제(-32602).
+fn materialize_error(e: anyhow::Error) -> Error {
+    if e.chain().any(|c| c.is::<std::io::Error>()) {
+        Error::internal(format!("{e:#}"))
+    } else {
+        Error::invalid_params(e.to_string())
+    }
 }
 
 fn card_rows(sh: &Shared) -> Result<Vec<CardRow>, Error> {
@@ -2418,7 +2434,7 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
         tokio::task::spawn_blocking(move || jc_core::card::materialize(&root, &nc))
             .await
             .map_err(|e| Error::internal(e.to_string()))?
-            .map_err(|e| Error::invalid_params(e.to_string()))?;
+            .map_err(materialize_error)?;
     let (rtx, rrx) = oneshot::channel();
     sh.cmd
         .send(Cmd::RegisterCard {
@@ -2672,4 +2688,35 @@ fn agents_list(sh: &Shared) -> Result<Value, Error> {
         })
         .collect();
     Ok(json!({"agents": rows, "default": "claude"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_add_disk_errors_are_internal() {
+        // 디스크 오류(권한·공간·이름 길이)는 서버 쪽 문제다
+        let io =
+            anyhow::Error::from(std::io::Error::other("disk full")).context("create work/p1/c");
+        assert_eq!(materialize_error(io).code, rpc::error_codes::INTERNAL);
+        // 인자 문제(없는 프로젝트 등)는 그대로 -32602
+        let bad = anyhow::anyhow!("no such project: x");
+        assert_eq!(
+            materialize_error(bad).code,
+            rpc::error_codes::INVALID_PARAMS
+        );
+    }
+
+    #[test]
+    fn card_lookup_failures_carry_distinct_reasons() {
+        let none = pick_card(vec![], "x").unwrap_err();
+        assert_eq!(none.code, rpc::error_codes::INVALID_PARAMS);
+        assert_eq!(none.reason(), Some(Reason::NotFound));
+        let two = pick_card(vec!["a".into(), "b".into()], "x").unwrap_err();
+        assert_eq!(two.code, rpc::error_codes::INVALID_PARAMS);
+        assert_eq!(two.reason(), Some(Reason::Ambiguous));
+        assert!(two.message.contains("2 cards match"), "{two}");
+        assert_eq!(pick_card(vec!["a".into()], "x").unwrap(), "a");
+    }
 }
