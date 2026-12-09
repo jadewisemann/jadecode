@@ -4,7 +4,6 @@
 //! 스냅숏을 받고, `events.subscribe`의 `from_seq`로 그 뒤를 이어 받는다(S5 계약).
 
 use anyhow::{Context, Result};
-use futures_util::{SinkExt, StreamExt};
 use jc_core::proto::body::{
     self as proto_body, CardStageChanged, Decoded, EventBody, InstanceStarted, PermissionRequested,
 };
@@ -12,7 +11,6 @@ use jc_core::proto::{kind, CardStatus, InstanceState, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Card {
@@ -542,16 +540,13 @@ impl Connection {
 
     /// RPC만 하는 연결(스냅숏·구독 없음). 동작 스레드가 쓴다.
     pub async fn open_rpc(&self) -> Result<Board> {
-        let stream = tokio::net::UnixStream::connect(&self.socket)
-            .await
-            .with_context(|| format!("서버에 붙을 수 없다: {}", self.socket.display()))?;
-        let (ws, _) = tokio_tungstenite::client_async("ws://localhost/jadecode", stream).await?;
+        let ep = jc_rpc::Endpoint::Unix(self.socket.clone());
+        let client = jc_rpc::Client::connect(&ep).await?;
         Ok(Board {
             conn: self.clone(),
             snapshot: BoardSnapshot::default(),
-            ws: Some(ws),
-            next_id: 100,
-            rpc_timeout: RPC_TIMEOUT,
+            client: Some(client),
+            timeout: None,
         })
     }
 }
@@ -572,14 +567,17 @@ pub fn find_workspace(start: &Path) -> Result<PathBuf> {
 pub struct Board {
     pub conn: Connection,
     pub snapshot: BoardSnapshot,
-    ws: Option<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>>,
-    next_id: u64,
-    /// RPC 한 번의 전체 기한(알림이 와도 늘지 않는다).
-    rpc_timeout: std::time::Duration,
+    /// 서버 연결. 끊기거나 늦으면 버리고 `None`이 된다(부르는 쪽이 다시 연다).
+    client: Option<jc_rpc::Client>,
+    /// 호출 한도. `None`이면 메서드마다 `Timeout::for_method`(시험만 바꾼다).
+    timeout: Option<jc_rpc::Timeout>,
 }
 
-/// RPC 응답 기한.
-pub const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 구독 알림의 메서드 이름.
+const EVENT_NOTE: &str = "events.event";
+
+/// 알림을 기다리는 시간(`poll` 한 번).
+const POLL_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
 
 impl Board {
     /// 연결 없이 스냅숏만 다루는 보드(성능 측정·시험용).
@@ -589,9 +587,8 @@ impl Board {
                 socket: std::path::PathBuf::new(),
             },
             snapshot: BoardSnapshot::default(),
-            ws: None,
-            next_id: 0,
-            rpc_timeout: RPC_TIMEOUT,
+            client: None,
+            timeout: None,
         }
     }
 
@@ -599,51 +596,21 @@ impl Board {
         &self.snapshot
     }
 
-    async fn next_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
-    }
-
-    /// RPC 한 번. 요청 id로 응답을 고른다(구독 알림은 무시).
+    /// RPC 한 번. 호출 중에 온 구독 알림은 연결에 쌓여 다음 `poll`이 돌려준다.
+    /// 서버 거절은 `jc_rpc::ClientError::Rpc`로 남는다(`data.reason` 포함).
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let id = self.next_id().await;
-        let ws = self.ws.as_mut().context("연결 없음")?;
-        ws.send(Message::text(
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
-        ))
-        .await?;
-        let deadline = tokio::time::Instant::now() + self.rpc_timeout;
-        loop {
-            let next = match tokio::time::timeout_at(deadline, ws.next()).await {
-                Ok(n) => n,
-                Err(_) => {
-                    // 응답이 늦은 연결은 버린다(동작 스레드가 다시 연다).
-                    self.ws = None;
-                    anyhow::bail!("{method} 응답 시간 초과(연결을 다시 엽니다)");
+        let t = self
+            .timeout
+            .unwrap_or_else(|| jc_rpc::Timeout::for_method(method));
+        let c = self.client.as_mut().ok_or(jc_rpc::ClientError::Closed)?;
+        match c.call_within(method, params, t).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                // 끊겼거나 늦은 연결은 버린다(동작 스레드가 다시 연다).
+                if e.is_connection_lost() || matches!(e, jc_rpc::ClientError::Timeout { .. }) {
+                    self.client = None;
                 }
-            };
-            let msg = match next {
-                Some(Ok(m)) => m,
-                Some(Err(e)) => {
-                    self.ws = None;
-                    return Err(anyhow::Error::new(e).context("연결 오류"));
-                }
-                None => {
-                    self.ws = None;
-                    anyhow::bail!("연결 닫힘");
-                }
-            };
-            let Message::Text(t) = msg else { continue };
-            let v: Value = serde_json::from_str(&t)?;
-            if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
-                if let Some(e) = v.get("error") {
-                    anyhow::bail!(
-                        "{}: {}",
-                        e["code"],
-                        e["message"].as_str().unwrap_or("error")
-                    );
-                }
-                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                Err(e.into())
             }
         }
     }
@@ -762,44 +729,29 @@ impl Board {
         Ok(())
     }
 
-    /// 다음 이벤트를 하나 읽어 스냅숏에 반영한다. 이벤트가 없으면 `None`.
+    /// 다음 이벤트를 읽어 스냅숏에 반영한다. 이벤트가 없으면 `None`.
+    /// 호출 중에 쌓인 알림이 먼저다. 없으면 잠깐 기다린다.
     pub async fn poll(&mut self) -> Option<Vec<EventRow>> {
-        let mut rows: Vec<EventRow> = vec![];
-        {
-            let ws = self.ws.as_mut()?;
-            let msg = match tokio::time::timeout(std::time::Duration::from_millis(120), ws.next())
-                .await
-            {
-                Ok(Some(Ok(Message::Text(t)))) => t.to_string(),
-                Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => {
+        let c = self.client.as_mut()?;
+        let mut notes: Vec<Value> = std::iter::from_fn(|| c.buffered_notification()).collect();
+        if notes.is_empty() {
+            match tokio::time::timeout(POLL_WAIT, c.next_notification()).await {
+                Ok(Ok(n)) => notes.push(n),
+                Ok(Err(e)) if e.is_connection_lost() => {
                     // 서버가 닫았다. 다시 붙는 것은 부르는 쪽이 한다.
-                    self.ws = None;
+                    self.client = None;
                     return None;
                 }
                 _ => return None,
-            };
-            let v: Value = serde_json::from_str(&msg).ok()?;
-            if v.get("method").and_then(|m| m.as_str()) == Some("events.event") {
-                if let Ok(ev) = serde_json::from_value::<EventRow>(v["params"]["event"].clone()) {
-                    rows.push(ev);
-                }
             }
             // 같은 배치에 더 있으면 함께 (블로킹 없이)
-            while let Ok(Some(Ok(Message::Text(t)))) =
-                tokio::time::timeout(std::time::Duration::from_millis(0), ws.next()).await
+            while let Ok(Ok(n)) =
+                tokio::time::timeout(std::time::Duration::ZERO, c.next_notification()).await
             {
-                let t: String = t.to_string();
-                if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                    if v.get("method").and_then(|m| m.as_str()) == Some("events.event") {
-                        if let Ok(e) =
-                            serde_json::from_value::<EventRow>(v["params"]["event"].clone())
-                        {
-                            rows.push(e);
-                        }
-                    }
-                }
+                notes.push(n);
             }
         }
+        let rows: Vec<EventRow> = notes.iter().filter_map(event_of_note).collect();
         if rows.is_empty() {
             return None;
         }
@@ -1207,7 +1159,7 @@ impl Board {
 
     /// 연결이 살아 있는가(끊기면 구독 스레드가 다시 붙는다).
     pub fn is_connected(&self) -> bool {
-        self.ws.is_some()
+        self.client.is_some()
     }
 
     pub async fn card_markdown(&mut self, card: &str) -> Result<String> {
@@ -1218,6 +1170,14 @@ impl Board {
 
 /// 되살릴 때 주제 꼬리를 읽어 볼 사람 대기 카드 수의 상한.
 const MAX_WAITING_SCAN: usize = 50;
+
+/// 구독 알림에서 이벤트를 꺼낸다. 다른 알림이면 `None`.
+fn event_of_note(n: &Value) -> Option<EventRow> {
+    if n["method"].as_str() != Some(EVENT_NOTE) {
+        return None;
+    }
+    serde_json::from_value(n["params"]["event"].clone()).ok()
+}
 
 fn event_rows(v: &Value) -> Vec<EventRow> {
     v["events"]
@@ -1283,15 +1243,7 @@ mod tests {
     }
 
     fn board() -> Board {
-        Board {
-            conn: Connection {
-                socket: PathBuf::from("/nonexistent"),
-            },
-            snapshot: BoardSnapshot::default(),
-            ws: None,
-            next_id: 0,
-            rpc_timeout: RPC_TIMEOUT,
-        }
+        Board::new_for_bench()
     }
 
     #[test]
@@ -1727,18 +1679,97 @@ mod tests {
         assert_eq!(b.snapshot.messages.last().unwrap().seq, 600);
     }
 
+    /// 가짜 서버가 받은 요청들.
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// 요청마다 `answer`가 돌려주는 프레임들을 차례로 보내는 가짜 서버(연결 하나).
+    /// 돌려주는 것은 소켓이 든 임시 폴더, 소켓, 받은 요청들.
+    fn fake_server(
+        answer: impl Fn(&Value) -> Vec<Value> + Send + 'static,
+    ) -> (jc_core::testkit::TempRoot, PathBuf, Seen) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let dir = jc_core::testkit::TempRoot::new("jcd");
+        let sock = dir.path().join("s.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let seen: Seen = Default::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let (st, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(st).await.unwrap();
+            while let Some(Ok(m)) = ws.next().await {
+                let Message::Text(t) = m else { continue };
+                let req: Value = serde_json::from_str(&t).unwrap();
+                log.lock().unwrap().push(req.clone());
+                for f in answer(&req) {
+                    if ws.send(Message::text(f.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        (dir, sock, seen)
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// 서버 거절의 `data.reason`이 오류 글에도, 꺼내 볼 수 있는 값에도 남는다.
+    #[test]
+    fn rpc_error_keeps_reason() {
+        rt().block_on(async {
+            let (_dir, sock, _) = fake_server(|req| {
+                vec![json!({"jsonrpc":"2.0","id":req["id"],"error":{
+                    "code":4000,"message":"exit conditions unmet: tests",
+                    "data":{"reason":"exit_unmet"}}})]
+            });
+            let mut b = Connection { socket: sock }.open_rpc().await.unwrap();
+            let e = b.advance("work/p/c1").await.unwrap_err();
+            let text = format!("{e:#}");
+            assert!(text.contains("(exit_unmet)"), "{text}");
+            let ce = e
+                .downcast_ref::<jc_rpc::ClientError>()
+                .expect("ClientError");
+            assert_eq!(ce.reason(), Some(jc_core::proto::Reason::ExitUnmet));
+            assert!(b.is_connected(), "거절은 연결을 버리지 않는다");
+        });
+    }
+
+    /// 호출 중에 온 알림은 버리지 않고 다음 `poll`이 돌려준다.
+    #[test]
+    fn note_during_call_reaches_next_poll() {
+        rt().block_on(async {
+            let (_dir, sock, _) = fake_server(|req| {
+                let ev = json!({"seq":7,"ts":1,"topic":"project/p","kind":"msg.ask",
+                    "body":{"question":"?"}});
+                vec![
+                    json!({"jsonrpc":"2.0","method":"events.event","params":{"event":ev}}),
+                    json!({"jsonrpc":"2.0","id":req["id"],
+                        "result":{"path":"work/p/c1","status":"working","seqs":[8]}}),
+                ]
+            });
+            let mut b = Connection { socket: sock }.open_rpc().await.unwrap();
+            b.set_status("work/p/c1", "working").await.unwrap();
+            let rows = b.poll().await.expect("쌓인 알림");
+            assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![7]);
+            assert_eq!(b.snapshot().messages.len(), 1);
+        });
+    }
+
     /// 알림만 보내고 답하지 않는 서버에서도 RPC는 기한 안에 끝난다.
     #[test]
     fn call_deadline_is_not_reset_by_notifications() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let dir = jc_core::short_temp_root("jcd");
-            let sock = dir.join("s.sock");
+        rt().block_on(async {
+            let dir = jc_core::testkit::TempRoot::new("jcd");
+            let sock = dir.path().join("s.sock");
             let listener = tokio::net::UnixListener::bind(&sock).unwrap();
             tokio::spawn(async move {
+                use futures_util::SinkExt;
+                use tokio_tungstenite::tungstenite::Message;
                 let (st, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(st).await.unwrap();
                 loop {
@@ -1751,7 +1782,9 @@ mod tests {
             });
             let conn = Connection { socket: sock };
             let mut b = conn.open_rpc().await.unwrap();
-            b.rpc_timeout = std::time::Duration::from_millis(300);
+            b.timeout = Some(jc_rpc::Timeout::Total(std::time::Duration::from_millis(
+                300,
+            )));
             let t0 = std::time::Instant::now();
             let r = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
