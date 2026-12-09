@@ -163,9 +163,8 @@ pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String
 /// 명령을 돌릴 폴더: 카드의 첫 레포 워크트리, 없으면 카드 폴더.
 pub fn work_dir(root: &Path, card_rel: &str) -> PathBuf {
     let card = root.join(card_rel);
-    let first = std::fs::read_to_string(card.join("task.md"))
+    let first = jc_core::taskmd::read_card(root, card_rel)
         .ok()
-        .and_then(|d| jc_core::taskmd::card_state(&d).ok())
         .and_then(|cs| cs.front.repos.first().map(|r| r.repo.clone()));
     match first {
         Some(repo) if crate::worktree::validate_name("repo", &repo).is_ok() => {

@@ -1183,3 +1183,99 @@ async fn project_add_rejects_path_like_repo_names() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 서버가 만드는 줄의 본문 모양(정해진 모양으로 바꾼 뒤에도 예전 칸 그대로).
+#[tokio::test(flavor = "multi_thread")]
+async fn server_written_bodies_keep_their_shape() {
+    let (h, cards) = setup(&["refine", "implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    let rel = cards[0].rel.clone();
+    let topic = jc_core::topic::card_topic(&rel);
+    call(
+        &mut ws,
+        1,
+        "card.set_status",
+        json!({"card": rel, "status": "working"}),
+    )
+    .await;
+    call(&mut ws, 2, "card.advance", json!({"card": rel})).await;
+    call(&mut ws, 3, "project.add", json!({"name": "Shape Test"})).await;
+    let c = call(
+        &mut ws,
+        4,
+        "card.add",
+        json!({"project": "p1", "title": "shape"}),
+    )
+    .await;
+    let new_rel = c["result"]["path"].as_str().unwrap().to_string();
+    let tail = |topics: Vec<String>| json!({"topics": topics, "limit": 100});
+    let r = call(&mut ws, 5, "events.tail", tail(vec![topic])).await;
+    let evs = r["result"]["events"].as_array().unwrap().clone();
+    let body = |kind: &str| {
+        evs.iter()
+            .rev()
+            .find(|e| e["kind"] == kind)
+            .map(|e| e["body"].clone())
+            .unwrap_or_else(|| panic!("no {kind}: {r}"))
+    };
+    assert_eq!(
+        body("card.status_changed"),
+        json!({"from": "idle", "to": "working", "source": "rpc"})
+    );
+    assert_eq!(
+        body("card.stage_changed"),
+        json!({"from": "refine", "to": "implement", "source": "rpc"})
+    );
+    let r = call(
+        &mut ws,
+        6,
+        "events.tail",
+        tail(vec!["project/shape-test".into(), "project/p1".into()]),
+    )
+    .await;
+    let evs = r["result"]["events"].as_array().unwrap();
+    let created = evs
+        .iter()
+        .find(|e| e["kind"] == "project.created" && e["body"]["slug"] == "shape-test")
+        .unwrap();
+    assert_eq!(
+        created["body"],
+        json!({"name": "Shape Test", "slug": "shape-test", "repos": null, "repo_path": null})
+    );
+    let added = evs
+        .iter()
+        .find(|e| e["kind"] == "card.added" && e["body"]["card"] == new_rel.as_str())
+        .unwrap();
+    let keys: Vec<&String> = added["body"].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["card", "id", "title"]);
+    assert_eq!(added["body"]["card"], new_rel.as_str());
+    let r = call(
+        &mut ws,
+        7,
+        "events.tail",
+        tail(vec![jc_core::topic::card_topic(&new_rel)]),
+    )
+    .await;
+    let cc = &r["result"]["events"][0];
+    assert_eq!(cc["kind"], "card.created", "{r}");
+    let keys: Vec<&String> = cc["body"].as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        [
+            "depends_on",
+            "id",
+            "parent",
+            "path",
+            "project",
+            "repos",
+            "title"
+        ]
+    );
+    assert_eq!(cc["body"]["parent"], Value::Null);
+    assert_eq!(
+        cc["body"]["path"],
+        json!(["refine", "implement", "verify", "pr", "report"])
+    );
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
