@@ -190,7 +190,8 @@ pub fn card_rows(conn: &Connection) -> Result<Vec<CardRow>> {
     Ok(rows)
 }
 
-/// 카드 대화에서 사람에게 보일 마지막 말(목록 미리보기). 없으면 None.
+/// 예전 미리보기 종류 목록. 미리보기는 이제 `proto::kind::chat_kinds()`를 쓴다.
+/// jc-client board.rs가 아직 읽어서 남겨 둔다(그쪽을 옮기면 지운다).
 pub const CHAT_KINDS: &[&str] = &[
     "msg.human",
     // 봇끼리 주고받은 말은 받는 쪽 카드 주제에 남는다.
@@ -206,17 +207,20 @@ pub const CHAT_KINDS: &[&str] = &[
     "permission.requested",
 ];
 
+/// 카드 대화에서 사람에게 보일 마지막 말(목록 미리보기). 없으면 None.
+/// 종류 목록은 등록부에서 만들고 SQL 매개변수로 넘긴다.
 pub fn last_chat_line(conn: &Connection, topic: &str) -> Result<Option<String>> {
-    let kinds = CHAT_KINDS
-        .iter()
-        .map(|k| format!("'{k}'"))
+    let kinds = crate::proto::kind::chat_kinds();
+    let marks = (0..kinds.len())
+        .map(|i| format!("?{}", i + 2))
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
-        "SELECT line FROM events WHERE topic = ?1 AND kind IN ({kinds}) ORDER BY seq DESC LIMIT 1"
+        "SELECT line FROM events WHERE topic = ?1 AND kind IN ({marks}) ORDER BY seq DESC LIMIT 1"
     );
     let mut st = conn.prepare_cached(&sql)?;
-    let mut rows = st.query([topic])?;
+    let args = std::iter::once(topic).chain(kinds.iter().copied());
+    let mut rows = st.query(rusqlite::params_from_iter(args))?;
     Ok(match rows.next()? {
         Some(r) => Some(r.get::<_, String>(0)?),
         None => None,
@@ -394,6 +398,16 @@ mod tests {
         assert_eq!(seqs, vec![4]);
         drop(c);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 남겨 둔 `CHAT_KINDS`와 등록부 목록이 같은 종류를 가리킨다.
+    #[test]
+    fn chat_kinds_match_registry() {
+        let mut old: Vec<&str> = CHAT_KINDS.to_vec();
+        let mut new: Vec<&str> = crate::proto::kind::chat_kinds().to_vec();
+        old.sort_unstable();
+        new.sort_unstable();
+        assert_eq!(old, new);
     }
 
     /// 오케스트레이터가 카드 워커에게 보낸 지시도 카드 미리보기의 마지막 말이 된다.
