@@ -1676,7 +1676,7 @@ pub fn build_brief(spec: &InstanceSpec) -> String {
     s
 }
 
-/// 경로 한 마디로 쓰는 이름(인스턴스 id·봇·정책·프로젝트). `..`·`/`·절대 경로를 막는다.
+/// 경로 한 마디로 쓰는 이름(인스턴스 id·봇·정책). `..`·`/`·절대 경로를 막는다.
 pub fn valid_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -1705,7 +1705,8 @@ pub fn build_spec(
 ) -> Result<InstanceSpec> {
     check_name("instance", &id)?;
     check_name("bot", bot_name)?;
-    check_name("project", &project)?;
+    // 프로젝트는 project.add가 만드는 slug 규칙(128자까지)을 따른다.
+    jc_core::names::check_project(&project)?;
     let bots = root.join("bots");
     let bot_dir = bots.join(bot_name);
     // 심볼릭 링크로 봇 폴더 밖을 가리키는 것도 막는다.

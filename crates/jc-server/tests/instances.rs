@@ -1452,6 +1452,36 @@ async fn auto_report_actor_uses_instance_role() {
     t.abort();
 }
 
+/// `project.add`가 만든 프로젝트면 이름이 64자를 넘어도 `instance.start`가 받는다(slug 규칙 하나).
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_start_accepts_long_project_slug() {
+    let (_d, socket, t, _card) = setup().await;
+    let mut ws = connect(&socket).await;
+    let name = "p".repeat(65);
+    let r = call(&mut ws, 1, "project.add", json!({"name": name})).await;
+    let slug = r["result"]["slug"].as_str().expect("slug").to_string();
+    assert_eq!(slug.len(), 65, "{r}");
+    let r = call(
+        &mut ws,
+        2,
+        "instance.start",
+        json!({"role":"orchestrator","project":slug,"bot":"orchestrator","id":"o12"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    assert_eq!(r["result"]["instance"]["project"], slug.as_str(), "{r}");
+    // slug 규칙 밖의 이름은 여전히 거절한다.
+    let r = call(
+        &mut ws,
+        3,
+        "instance.start",
+        json!({"role":"orchestrator","project":"my.proj","bot":"orchestrator","id":"o13"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    t.abort();
+}
+
 /// 재시작 정리가 남긴 `permission.resolved` 중 이 요청에 대한 것.
 async fn restart_answer(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
