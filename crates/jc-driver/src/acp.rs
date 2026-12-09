@@ -8,11 +8,11 @@
 //!
 //! 쓰기는 쓰기 태스크 하나가 소유하고, 요청은 채널로 보낸다.
 
-use crate::proc::{spawn_stderr_drain, terminate_group, PgGuard};
+use crate::proc::{spawn_stderr_drain, terminate_group, DriverState, PgGuard};
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -40,8 +40,16 @@ pub struct AcpHost {
     pub permission: PermissionFn,
     /// 파일 쓰기 결과(`path`, 성공 여부).
     pub on_file: FileEventFn,
-    pub events: mpsc::Sender<DriverEvent>,
 }
+
+/// 요청 id → 응답 대기자. 읽기 태스크가 끝나면 닫고 남은 대기자를 모두 깨운다.
+#[derive(Default)]
+struct PendingMap {
+    closed: bool,
+    map: HashMap<u64, oneshot::Sender<Value>>,
+}
+
+type Pending = Arc<tokio::sync::Mutex<PendingMap>>;
 
 pub struct AcpDriver {
     child: Child,
@@ -57,9 +65,9 @@ pub struct AcpDriver {
     guard: PgGuard,
     next_id: u64,
     /// 요청 id → 응답 대기자. 읽기 태스크가 응답을 받아 여기로 보낸다.
-    pending: Arc<tokio::sync::Mutex<std::collections::HashMap<u64, oneshot::Sender<Value>>>>,
-    /// 턴 끝(Result)을 이벤트 흐름에 넣는 통로.
-    result_tx: mpsc::Sender<DriverEvent>,
+    pending: Pending,
+    /// 턴 끝(Result)을 넣는 통로. 약한 참조라 프로세스가 끝나면 `next_event`가 `None`을 낸다.
+    ev_weak: mpsc::WeakSender<DriverEvent>,
 }
 
 impl AcpDriver {
@@ -102,7 +110,7 @@ impl AcpDriver {
 
         let (ev_tx, ev_rx) = mpsc::channel::<DriverEvent>(1024);
         let (req_tx, mut req_rx) = mpsc::channel::<String>(128);
-        let (resp_tx, mut resp_rx) = mpsc::channel::<(u64, Value)>(64);
+        let pending: Pending = Arc::default();
 
         // 쓰기 태스크
         let writer = tokio::spawn(async move {
@@ -119,14 +127,21 @@ impl AcpDriver {
             }
         });
 
-        // 읽기 태스크: 응답은 resp 채널로, 서버 요청은 여기서 답한다.
+        // 읽기 태스크: 응답은 대기자에게 바로 넘기고, 에이전트 요청은 여기서 답한다.
         let host_r = host.clone();
         let ev_tx2 = ev_tx.clone();
-
+        let pend_r = pending.clone();
         let req_tx2 = req_tx.clone();
         let reader = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut rd = BufReader::new(stdout);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match rd.read_until(b'\n', &mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = String::from_utf8_lossy(&raw);
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -137,7 +152,9 @@ impl AcpDriver {
                 let has_result = v.get("result").is_some() || v.get("error").is_some();
                 if let (Some(id), true) = (idv, has_result) {
                     if v.get("method").is_none() {
-                        let _ = resp_tx.send((id, v)).await;
+                        if let Some(tx) = pend_r.lock().await.map.remove(&id) {
+                            let _ = tx.send(v);
+                        }
                         continue;
                     }
                 }
@@ -220,14 +237,14 @@ impl AcpDriver {
                     }
                 }
             }
+            // 프로세스가 끝났다: 대기자를 모두 깨워 턴 대기·rpc가 바로 끝나게 한다.
+            let mut p = pend_r.lock().await;
+            p.closed = true;
+            p.map.clear();
         });
 
         let stderr_task = stderr.map(|s| spawn_stderr_drain(s, stderr_path.clone()));
 
-        let pending: Arc<
-            tokio::sync::Mutex<std::collections::HashMap<u64, oneshot::Sender<Value>>>,
-        > = Arc::new(tokio::sync::Mutex::new(Default::default()));
-        let result_tx = ev_tx.clone();
         let mut d = Self {
             child,
             pid,
@@ -241,18 +258,9 @@ impl AcpDriver {
             stderr_path,
             guard,
             next_id: 1,
-            pending: pending.clone(),
-            result_tx,
+            pending,
+            ev_weak: ev_tx.downgrade(),
         };
-        // 응답 대기: 별도 태스크가 resp_rx를 받아 요청 id별로 돌려준다.
-        let pend = pending.clone();
-        tokio::spawn(async move {
-            while let Some((id, v)) = resp_rx.recv().await {
-                if let Some(tx) = pend.lock().await.remove(&id) {
-                    let _ = tx.send(v);
-                }
-            }
-        });
 
         let init = d
             .rpc(
@@ -274,16 +282,15 @@ impl AcpDriver {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
-        let _ = host
-            .events
-            .send(DriverEvent::Init {
-                session_id: String::new(),
-                model: format!("{name} {version}").trim().to_string(),
-                mcp_servers: vec![],
-                tools: vec![],
-            })
-            .await;
 
+        let names: Vec<String> = mcp_servers
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m.get("name").and_then(|x| x.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
         let new = d
             .rpc(
                 "session/new",
@@ -298,6 +305,21 @@ impl AcpDriver {
         if d.session_id.is_empty() {
             bail!("acp: session/new gave no sessionId: {new}");
         }
+        // ACP는 MCP 연결 상태를 알려 주지 않는다. session/new가 받아들였으면 붙은 것으로 본다.
+        let _ = ev_tx
+            .send(DriverEvent::Init {
+                session_id: d.session_id.clone(),
+                model: format!("{name} {version}").trim().to_string(),
+                mcp_servers: names
+                    .into_iter()
+                    .map(|name| crate::stream::McpServerState {
+                        name,
+                        status: "connected".into(),
+                    })
+                    .collect(),
+                tools: vec![],
+            })
+            .await;
         Ok(d)
     }
 
@@ -309,12 +331,22 @@ impl AcpDriver {
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    /// 응답 원문을 그대로 받는다(오류도 값으로).
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    /// 대기자를 등록한다. 읽기 태스크가 이미 끝났으면 실패한다.
+    async fn register(&mut self) -> Result<(u64, oneshot::Receiver<Value>)> {
         let id = self.next_id;
         self.next_id += 1;
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        let mut p = self.pending.lock().await;
+        if p.closed {
+            bail!("acp 프로세스가 끝났다");
+        }
+        p.map.insert(id, tx);
+        Ok((id, rx))
+    }
+
+    /// 응답 원문을 그대로 받는다(오류도 값으로).
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let (id, rx) = self.register().await?;
         let line = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
         self.req_tx.send(line).await.context("acp writer gone")?;
         let v = tokio::time::timeout(std::time::Duration::from_secs(180), rx)
@@ -327,40 +359,54 @@ impl AcpDriver {
     /// 한 턴. 끝(`session/prompt` 응답)은 `DriverEvent::Result`로 이벤트 흐름에 들어온다.
     pub async fn prompt(&mut self, text: &str) -> Result<()> {
         let sid = self.session_id.clone();
-        let id = self.next_id;
-        self.next_id += 1;
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        let ev_tx = self.ev_weak.upgrade().context("acp 프로세스가 끝났다")?;
+        let (id, rx) = self.register().await?;
         let line = json!({"jsonrpc":"2.0","id":id,"method":"session/prompt",
             "params":{"sessionId":sid,"prompt":[{"type":"text","text":text}]}})
         .to_string();
         self.req_tx.send(line).await.context("acp writer gone")?;
         // 턴 끝 응답을 기다리는 태스크: Result 이벤트로 이벤트 흐름에 넣는다.
-        let ev_tx = self.result_tx.clone();
+        // 프로세스가 끝나면 대기자가 깨져 바로 "exited"로 끝나고 송신자를 놓는다.
+        let pend = self.pending.clone();
         tokio::spawn(async move {
-            let Ok(Ok(v)) = tokio::time::timeout(std::time::Duration::from_secs(3600), rx).await
-            else {
-                let _ = ev_tx
-                    .send(DriverEvent::Result {
-                        subtype: "timeout".into(),
-                        is_error: true,
-                        text: Some("턴 응답 시간 초과".into()),
-                        usage: Default::default(),
-                        num_turns: 1,
-                        session_id: None,
-                        permission_denials: vec![],
-                    })
-                    .await;
-                return;
-            };
-            let ev = prompt_response_to_result(v.get("result").unwrap_or(&v));
-            let _ = ev_tx.send(ev).await;
+            let (subtype, text) =
+                match tokio::time::timeout(std::time::Duration::from_secs(3600), rx).await {
+                    Ok(Ok(v)) => {
+                        let ev = prompt_response_to_result(v.get("result").unwrap_or(&v));
+                        let _ = ev_tx.send(ev).await;
+                        return;
+                    }
+                    Ok(Err(_)) => ("exited", "에이전트 프로세스가 턴 도중 끝났다"),
+                    Err(_) => {
+                        pend.lock().await.map.remove(&id);
+                        ("timeout", "턴 응답 시간 초과")
+                    }
+                };
+            let _ = ev_tx
+                .send(DriverEvent::Result {
+                    subtype: subtype.into(),
+                    is_error: true,
+                    text: Some(text.into()),
+                    usage: Default::default(),
+                    num_turns: 1,
+                    session_id: None,
+                    permission_denials: vec![],
+                })
+                .await;
         });
         Ok(())
     }
 
+    /// 다음 이벤트. 프로세스가 끝나고 남은 이벤트를 다 내면 `None`.
     pub async fn next_event(&mut self) -> Option<DriverEvent> {
         self.rx.recv().await
+    }
+
+    pub fn try_state(&mut self) -> DriverState {
+        match self.child.try_wait() {
+            Ok(Some(_)) => DriverState::Exited,
+            _ => DriverState::Busy,
+        }
     }
 
     pub async fn cancel(&mut self) -> Result<()> {
@@ -518,6 +564,110 @@ fn write_allowed(root: &Path, add: &[PathBuf], p: &str, content: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tmp_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("jc-acp-{}", jc_core::ulid::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn host(root: &Path) -> AcpHost {
+        AcpHost {
+            root: root.to_path_buf(),
+            add_dirs: vec![],
+            permission: Arc::new(|_p| oneshot::channel().1),
+            on_file: Arc::new(|_p: &str, _ok: bool| {}),
+        }
+    }
+
+    /// 셸 스크립트로 만든 가짜 ACP 에이전트를 띄운다(initialize·session/new에 답한다).
+    async fn fake_agent(root: &Path, after_session: &str) -> AcpDriver {
+        let script = format!(
+            r#"read l; echo '{{"jsonrpc":"2.0","id":1,"result":{{"agentInfo":{{"name":"fake","version":"1"}}}}}}'
+read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
+{after_session}"#
+        );
+        let env: BTreeMap<String, String> = [(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_default(),
+        )]
+        .into();
+        AcpDriver::spawn(
+            "sh",
+            &["-c".to_string(), script],
+            root,
+            &env,
+            host(root),
+            json!([{"name":"jadecode","command":"x","args":[],"env":[]}]),
+            root.join("stderr.log"),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn next(d: &mut AcpDriver) -> Option<DriverEvent> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), d.next_event())
+            .await
+            .expect("이벤트가 오지 않는다(멈춤)")
+    }
+
+    #[tokio::test]
+    async fn init_reaches_event_stream_with_mcp_connected() {
+        let root = tmp_root();
+        let mut d = fake_agent(&root, "read l").await;
+        match next(&mut d).await {
+            Some(DriverEvent::Init {
+                session_id,
+                mcp_servers,
+                ..
+            }) => {
+                assert_eq!(session_id, "s1");
+                assert!(mcp_servers
+                    .iter()
+                    .any(|m| m.name == "jadecode" && m.status == "connected"));
+            }
+            other => panic!("{other:?}"),
+        }
+        d.terminate().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn crash_mid_turn_ends_turn_and_stream() {
+        let root = tmp_root();
+        let mut d = fake_agent(&root, "read l; exit 3").await;
+        assert!(matches!(next(&mut d).await, Some(DriverEvent::Init { .. })));
+        d.prompt("hi").await.unwrap();
+        match next(&mut d).await {
+            Some(DriverEvent::Result {
+                subtype, is_error, ..
+            }) => {
+                assert_eq!(subtype, "exited");
+                assert!(is_error);
+            }
+            other => panic!("{other:?}"),
+        }
+        // 프로세스가 끝났으면 이벤트 흐름도 끝나야 재시작된다.
+        assert!(next(&mut d).await.is_none());
+        // stdout이 닫힌 뒤 좀비가 되기까지 잠깐 걸릴 수 있다.
+        let mut st = d.try_state();
+        for _ in 0..100 {
+            if st == DriverState::Exited {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            st = d.try_state();
+        }
+        assert_eq!(st, DriverState::Exited);
+        assert!(d.prompt("again").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn idle_exit_ends_stream() {
+        let root = tmp_root();
+        let mut d = fake_agent(&root, "exit 0").await;
+        assert!(matches!(next(&mut d).await, Some(DriverEvent::Init { .. })));
+        assert!(next(&mut d).await.is_none());
+    }
 
     #[test]
     fn scope_limits_writes() {

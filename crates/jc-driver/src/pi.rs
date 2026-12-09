@@ -10,7 +10,7 @@
 //! - 이벤트: `agent_start`, `turn_start`, `message_start/update/end`, `tool_execution_start/end`,
 //!   `turn_end`, `agent_end`
 
-use crate::proc::{spawn_stderr_drain, terminate_group, PgGuard};
+use crate::proc::{spawn_stderr_drain, terminate_group, DriverState, PgGuard};
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -271,6 +271,13 @@ impl PiDriver {
 
     pub async fn next_event(&mut self) -> Option<DriverEvent> {
         self.rx.recv().await
+    }
+
+    pub fn try_state(&mut self) -> DriverState {
+        match self.child.try_wait() {
+            Ok(Some(_)) => DriverState::Exited,
+            _ => DriverState::Busy,
+        }
     }
 
     pub async fn cancel(&mut self) -> Result<()> {
