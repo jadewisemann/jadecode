@@ -168,24 +168,8 @@ pub struct PreparedFiles {
     pub append_prompt: PathBuf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DriverState {
-    Starting,
-    Idle,
-    Busy,
-    Exited,
-}
-
-impl DriverState {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            DriverState::Starting => "starting",
-            DriverState::Idle => "idle",
-            DriverState::Busy => "busy",
-            DriverState::Exited => "exited",
-        }
-    }
-}
+/// 드라이버 상태. `instances.list`의 `state` 문자열과 같아야 하므로 proto 값을 그대로 쓴다.
+pub type DriverState = jc_core::proto::InstanceState;
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnOutcome {
@@ -529,6 +513,20 @@ mod tests {
         assert!(e.contains_key("HTTPS_PROXY"));
         assert!(e.contains_key("HOME"));
         assert!(e.contains_key("PATH"));
+    }
+
+    #[test]
+    fn driver_state_strings_are_proto_instance_states() {
+        let got: Vec<&str> = [
+            DriverState::Starting,
+            DriverState::Idle,
+            DriverState::Busy,
+            DriverState::Exited,
+        ]
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+        assert_eq!(got, ["starting", "idle", "busy", "exited"]);
     }
 
     #[tokio::test]
