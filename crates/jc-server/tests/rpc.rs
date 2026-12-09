@@ -144,6 +144,49 @@ async fn info_lists_methods() {
     let r = call(&mut ws, 1, "server.info", json!({})).await;
     let names = r["result"]["methods"].as_array().unwrap();
     assert!(names.iter().any(|n| n == "events.subscribe"));
+    // 순서도 계약이다(목록을 그대로 저장해 비교하는 클라이언트가 있을 수 있다).
+    let want = [
+        "server.info",
+        "server.stats",
+        "events.append",
+        "events.subscribe",
+        "events.head",
+        "events.tail",
+        "cards.list",
+        "card.get",
+        "card.set_status",
+        "card.advance",
+        "card.approve",
+        "card.exit_status",
+        "card.append_event",
+        "card.add",
+        "project.add",
+        "projects.list",
+        "instances.list",
+        "instance.start",
+        "instance.send",
+        "instance.stop",
+        "permission.request",
+        "permission.resolve",
+        "permissions.pending",
+        "bots.list",
+        "agents.list",
+        "policy.get",
+        "intake.add",
+        "intake.list",
+        "intake.get",
+        "intake.triage",
+        "intake.close",
+        "intake.reply",
+        "intake.sync_github",
+        "connectors.list",
+        "connectors.presets",
+        "connectors.save",
+        "connectors.remove",
+        "connectors.sync",
+        "connectors.test",
+    ];
+    assert_eq!(r["result"]["methods"], json!(want.as_slice()), "{r}");
     assert_eq!(r["result"]["name"], "jadecode");
     // 짧은 임시 경로를 쓰므로 이름 규칙 대신 "그 워크스페이스"인지만 본다.
     assert_eq!(

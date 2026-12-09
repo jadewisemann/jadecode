@@ -18,17 +18,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-/// 사람만 부를 수 있는 메서드.
-pub const HUMAN_ONLY: &[&str] = &[
-    "permission.resolve",
-    "intake.reply",
-    "connectors.save",
-    "connectors.remove",
-    "card.approve",
-];
-
+/// 사람만 부를 수 있는 메서드인가(메서드 표의 `human_only`).
 pub fn is_human_only(method: &str) -> bool {
-    HUMAN_ONLY.contains(&method)
+    jc_core::proto::method::spec(method).is_some_and(|s| s.human_only)
 }
 
 /// 부모를 거슬러 올라가는 깊이 상한.
@@ -243,5 +235,16 @@ mod tests {
         assert!(is_human_only("card.approve"));
         assert!(!is_human_only("card.advance"));
         assert!(!is_human_only("permission.request"));
+        assert!(!is_human_only("nope"));
+        assert_eq!(
+            jc_core::proto::method::human_only(),
+            [
+                "card.approve",
+                "permission.resolve",
+                "intake.reply",
+                "connectors.save",
+                "connectors.remove"
+            ]
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! 서버 본체: 쓰기 스레드, WebSocket JSON-RPC 연결, 일지 구독, `task.md` 감시.
 
-use crate::caller::{self, Caller, Peer};
+use crate::caller::{Caller, Peer};
 use crate::rpc::{self, error_codes, Error, Method, Request};
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -1117,7 +1117,7 @@ where
             continue;
         };
         // 사람만 하는 일은 에이전트 연결에서 거절하고 기록을 남긴다(C2).
-        if caller::is_human_only(&req.method) && peer.kind().await == Caller::Agent {
+        if method.spec().human_only && peer.kind().await == Caller::Agent {
             let _ = sh
                 .append(vec![NewEvent::new(
                     "global",
@@ -1237,7 +1237,7 @@ where
                         json!({
                             "name": "jadecode",
                             "version": jc_core::version::VERSION,
-                            "methods": Method::names(),
+                            "methods": rpc::names(),
                             "workspace": sh.root.display().to_string(),
                             "transport": "websocket+jsonrpc2",
                         }),
@@ -1265,8 +1265,21 @@ where
                     let _ = out.send(resp).await;
                 });
             }
-            Method::Ext(name) => {
+            Method::IntakeAdd
+            | Method::IntakeList
+            | Method::IntakeGet
+            | Method::IntakeTriage
+            | Method::IntakeClose
+            | Method::IntakeReply
+            | Method::IntakeSyncGithub
+            | Method::ConnectorsList
+            | Method::ConnectorsPresets
+            | Method::ConnectorsSave
+            | Method::ConnectorsRemove
+            | Method::ConnectorsSync
+            | Method::ConnectorsTest => {
                 let sh2 = sh.clone();
+                let name = method.name();
                 spawn_req(permit, async move {
                     let resp = match ext_call(sh2, name, &params).await {
                         Ok(v) => rpc::ok(&id, v),
