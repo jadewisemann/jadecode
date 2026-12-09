@@ -918,7 +918,8 @@ async fn failed_spawn_frees_the_id_before_replying() {
     t.abort();
 }
 
-/// 봇이 `from`을 밝혀 보낸 말은 사람 말(`msg.human`)로 남기지 않는다(MCP 도구가 따로 남긴다).
+/// 봇이 `from`을 밝혀 보낸 말은 사람 말(`msg.human`)로 남기지 않는다.
+/// 대신 받는 쪽 주제를 돌려줘 MCP 도구가 그 주제(카드 대화)에 한 번 남기게 한다.
 #[tokio::test(flavor = "multi_thread")]
 async fn bot_sends_are_not_journaled_as_human() {
     let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "hm", "connected")).await;
@@ -945,6 +946,8 @@ async fn bot_sends_are_not_journaled_as_human() {
     for (i, p) in sends.iter().enumerate() {
         let r = call(&mut ws, 10 + i as u64, "instance.send", p.clone()).await;
         assert!(r.get("result").is_some(), "{r}");
+        // 받는 워커의 카드 주제를 알려 준다.
+        assert_eq!(r["result"]["topic"], topic.as_str(), "{r}");
     }
     // 세 말 모두 인스턴스에는 닿는다.
     wait_for_file(&dir.join("hm.log"), "from-human-2", 10).await;
@@ -965,8 +968,33 @@ async fn bot_sends_are_not_journaled_as_human() {
         .map(|e| e["body"]["text"].as_str().unwrap_or(""))
         .collect();
     assert_eq!(human, ["from-human", "from-human-2"], "{tail}");
-    let r = call(&mut ws, 30, "instance.stop", json!({"instance":"w7"})).await;
+    // 카드 없는 오케스트레이터에게 보내면 프로젝트 주제를 알려 준다.
+    let r = call(
+        &mut ws,
+        25,
+        "instance.start",
+        json!({"role":"orchestrator","project":"p1","bot":"orchestrator","id":"o7"}),
+    )
+    .await;
     assert!(r.get("result").is_some(), "{r}");
+    let r = call(
+        &mut ws,
+        26,
+        "instance.send",
+        json!({"instance":"o7","text":"done","from":"worker"}),
+    )
+    .await;
+    assert_eq!(r["result"]["topic"], "project/p1", "{r}");
+    for (i, inst) in ["w7", "o7"].iter().enumerate() {
+        let r = call(
+            &mut ws,
+            30 + i as u64,
+            "instance.stop",
+            json!({"instance":inst}),
+        )
+        .await;
+        assert!(r.get("result").is_some(), "{r}");
+    }
     t.abort();
 }
 

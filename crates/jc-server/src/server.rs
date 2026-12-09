@@ -2098,7 +2098,8 @@ async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error>
     Ok(json!({"instance": info}))
 }
 
-/// `instance.send {instance, text}`
+/// `instance.send {instance, text, from?}` → `{instance, sent, topic}`
+/// `topic`은 받는 인스턴스의 주제(카드면 카드 주제). 봇은 자기 말을 그 주제에 남긴다.
 async fn instance_send(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let inst = require_str(params, "instance")?;
     let text = require_str(params, "text")?;
@@ -2106,29 +2107,32 @@ async fn instance_send(sh: &Shared, params: &Value) -> Result<Value, Error> {
         .send(&inst, &text)
         .await
         .map_err(|e| Error::refused(e.to_string(), "instance"))?;
+    let topic = sh
+        .instances
+        .list()
+        .await
+        .into_iter()
+        .find(|i| i.id == inst)
+        .map(|info| match &info.card {
+            Some(c) => card_topic(c),
+            None => format!("project/{}", info.project),
+        });
     // 사람이 보낸 말도 이력으로 남긴다(늦게 봐도 대화 앞뒤가 이어지도록).
-    // 봇이 보낸 말(`from`이 사람이 아님)은 MCP 도구가 `msg.instruction`·`msg.reply`로 이미 남긴다.
+    // 봇이 보낸 말(`from`이 사람이 아님)은 MCP 도구가 받는 쪽 주제에 `msg.instruction`·`msg.reply`로 남긴다.
     let human = params
         .get("from")
         .and_then(|v| v.as_str())
         .is_none_or(|f| f == "human");
-    if !human {
-        return Ok(json!({"instance": inst, "sent": true}));
-    }
-    if let Some(info) = sh.instances.list().await.into_iter().find(|i| i.id == inst) {
-        let topic = match &info.card {
-            Some(c) => card_topic(c),
-            None => format!("project/{}", info.project),
-        };
+    if let (true, Some(t)) = (human, &topic) {
         let _ = sh
             .append(vec![NewEvent::new(
-                topic,
+                t.clone(),
                 "msg.human",
                 json!({"instance": inst, "text": text, "from": "human"}),
             )])
             .await;
     }
-    Ok(json!({"instance": inst, "sent": true}))
+    Ok(json!({"instance": inst, "sent": true, "topic": topic}))
 }
 
 /// `permission.request {tool_name, input, tool_use_id, instance}`

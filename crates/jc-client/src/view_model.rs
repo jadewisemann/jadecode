@@ -530,7 +530,7 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
         .to_string();
     let (bubble, head, text, tone) = match e.kind.as_str() {
         "msg.human" if is_human_msg(e) => (Bubble::Human, "나".to_string(), txt("text"), "info"),
-        // 오케스트레이터가 보낸 말은 사람 말이 아니다(`from`으로 가른다).
+        // 예전 일지: 오케스트레이터가 보낸 말도 `msg.human`(`from`으로 가른다). 지금은 `msg.instruction`.
         "msg.human" => (Bubble::Notice, "지시".to_string(), txt("text"), "info"),
         "instance.output" => (Bubble::Agent, who.clone(), txt("text"), "muted"),
         "instance.tool_use" => (
@@ -1242,7 +1242,7 @@ pub fn bot_of(e: &EventRow, map: &std::collections::HashMap<String, String>) -> 
     if e.body["actor"]["role"].as_str() == Some("orchestrator") {
         return "orchestrator".into();
     }
-    // `instance.send`에 `from`을 넘긴 봇(예: 오케스트레이터)의 말.
+    // 예전 일지: `instance.send`에 `from`을 넘긴 봇의 말이 `msg.human`으로 남았다.
     if e.kind == "msg.human" && !is_human_msg(e) {
         return e.body["from"].as_str().unwrap_or("").to_string();
     }
@@ -1421,7 +1421,7 @@ pub fn chat_rows(
             });
             continue;
         }
-        // 봇이 `instance.send`로 보낸 말: 보낸 봇을 밝힌 시스템 줄로.
+        // 예전 일지의 봇이 보낸 `msg.human`: 보낸 봇을 밝힌 시스템 줄로.
         if e.kind == "msg.human" {
             out.push(ChatRow::System {
                 seq: e.seq,

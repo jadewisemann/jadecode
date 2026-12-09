@@ -193,6 +193,9 @@ pub fn card_rows(conn: &Connection) -> Result<Vec<CardRow>> {
 /// 카드 대화에서 사람에게 보일 마지막 말(목록 미리보기). 없으면 None.
 pub const CHAT_KINDS: &[&str] = &[
     "msg.human",
+    // 봇끼리 주고받은 말은 받는 쪽 카드 주제에 남는다.
+    "msg.instruction",
+    "msg.reply",
     "instance.output",
     "msg.ask",
     "msg.report",
@@ -362,6 +365,28 @@ mod tests {
         let open = pending_permissions(&c).unwrap();
         let seqs: Vec<u64> = open.iter().filter_map(|e| e["seq"].as_u64()).collect();
         assert_eq!(seqs, vec![1]);
+        drop(c);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 오케스트레이터가 카드 워커에게 보낸 지시도 카드 미리보기의 마지막 말이 된다.
+    #[test]
+    fn last_chat_line_includes_bot_instructions() {
+        let root = crate::short_temp_root("jclc");
+        let c = open_index(&root).unwrap();
+        let row = |seq: i64, kind: &str, text: &str| {
+            let line = json!({"seq": seq, "kind": kind, "body": {"text": text}}).to_string();
+            c.execute(
+                "INSERT INTO events(seq,ts,topic,kind,journal,line) VALUES(?1,0,'card',?2,'j',?3)",
+                rusqlite::params![seq, kind, line],
+            )
+            .unwrap();
+        };
+        row(1, "instance.output", "시작");
+        row(2, "msg.instruction", "README를 읽어라");
+        row(3, "msg.ack", "");
+        let last = last_chat_line(&c, "card").unwrap().unwrap();
+        assert!(last.contains("README를 읽어라"), "{last}");
         drop(c);
         let _ = fs::remove_dir_all(&root);
     }

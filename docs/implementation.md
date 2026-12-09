@@ -107,6 +107,7 @@
   스냅숏의 `recent`(최근 이벤트 1,000건)와 `events.tail`로 받은 주제별 이력을 합쳐 스레드를 그린다.
 - **연결**: 구독이 끊기면 2초마다 다시 붙는다. 사이드바 아래 점이 빨갛게 바뀐다. 쓰기 스레드도 끊기면 다시 연다.
 - **서버 변경**: `instance.send`가 사람 말을 `msg.human` 이벤트로 남긴다(대화 앞뒤가 이력에 이어진다).
+  봇이 보낸 말(`from`)은 남기지 않고 받는 쪽 주제를 돌려준다. MCP `send`·`reply`가 그 주제(카드 대화)에 `msg.instruction`·`msg.reply`를 한 번 남긴다.
 - 쓰기 동작은 별도 스레드·별도 연결로 실행한다(GPUI 실행기와 tokio를 섞지 않는다). 결과는 80ms 주기로 화면에 반영한다.
 - **로컬 백엔드**(`jc-client::local`): 서버에 못 붙으면 앱 프로세스 안의 백그라운드 스레드에서 `jc_server::serve`를 돌리고 그 소켓에 붙는다. 워크스페이스가 없으면 `~/jc/work`를 만든다. macOS 앱은 PATH가 짧아 로그인 셸 PATH와 흔한 설치 위치(`/opt/homebrew/bin` 등)를 붙인다. `JADECODE_NO_EMBED=1`이면 띄우지 않는다.
 - `jadecode-client --dump`는 창 없이 스냅숏을 JSON으로 낸다(CI·헤드리스 시험용).
