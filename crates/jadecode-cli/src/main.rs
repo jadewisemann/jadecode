@@ -222,7 +222,7 @@ fn main() -> Result<()> {
                     let c = ws.find_card(needle)?;
                     let cl = server_up(&ws, &args).context("서버가 떠 있지 않다")?;
                     let out = if args[1] == "approve" {
-                        let note = args[3..].join(" ");
+                        let note = text_from(&args, 3);
                         let r = call::<m::CardApprove>(
                             &cl,
                             &CardApproveParams {
@@ -585,7 +585,7 @@ fn main() -> Result<()> {
                 }
                 Some("send") => {
                     let inst = args.get(2).context("instance send <instance> <text>")?;
-                    let text = args[3..].join(" ");
+                    let text = text_from(&args, 3);
                     if text.trim().is_empty() {
                         bail!("text required");
                     }
@@ -646,7 +646,7 @@ fn main() -> Result<()> {
                         .get(2)
                         .context("permission allow|deny <request_seq> [msg]")?
                         .parse()?;
-                    let msg = args[3..].join(" ");
+                    let msg = text_from(&args, 3);
                     let msg = if msg.trim().is_empty() {
                         if allow {
                             "사람이 승인함".to_string()
@@ -881,6 +881,21 @@ fn open_ws() -> Result<Workspace> {
 fn pending_permissions(root: &Path) -> Result<Vec<Value>> {
     let conn = jc_core::index::open_index_ro(root)?;
     jc_core::index::pending_permissions(&conn)
+}
+
+/// `i`번째부터의 자유 글(승인 메모·메시지). 연결 플래그(`--socket <p>`)는 빼고 잇는다
+/// (예전에는 `permission allow 5 --socket x`의 메시지가 `--socket x`가 됐다).
+fn text_from(args: &[String], i: usize) -> String {
+    let mut out: Vec<&str> = vec![];
+    let mut rest = args.iter().skip(i);
+    while let Some(a) = rest.next() {
+        if a == "--socket" {
+            rest.next();
+            continue;
+        }
+        out.push(a);
+    }
+    out.join(" ")
 }
 
 /// 서버 주소: `--socket`이 있으면 그 소켓. 없으면 다른 클라이언트와 같은 차례로 찾는다
@@ -1462,6 +1477,26 @@ mod tests {
         ] {
             assert!(rpc_args(&argv(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    /// 메모·메시지에 연결 플래그가 섞이지 않는다.
+    #[test]
+    fn free_text_skips_connection_flags() {
+        let t = |a: &[&str]| text_from(&argv(a), 3);
+        assert_eq!(t(&["permission", "allow", "5"]), "");
+        assert_eq!(
+            t(&["permission", "allow", "5", "좋다", "고마워"]),
+            "좋다 고마워"
+        );
+        assert_eq!(
+            t(&["permission", "allow", "5", "--socket", "/s", "좋다"]),
+            "좋다"
+        );
+        assert_eq!(
+            t(&["permission", "allow", "5", "좋다", "--socket", "/s"]),
+            "좋다"
+        );
+        assert_eq!(t(&["instance", "send", "i1", "hi", "--socket"]), "hi");
     }
 
     /// 시험 안의 가짜 서버(WebSocket over 유닉스 소켓). 받은 요청을 적고,
