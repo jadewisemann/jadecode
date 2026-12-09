@@ -31,6 +31,8 @@ pub const EXIT_LOCKED: i32 = 75;
 const RESTART_SEC: u32 = 10;
 /// 끝내라고 한 뒤 강제로 죽이기까지 기다리는 시간(초). 서버 정상 종료(인스턴스 10초 + 쓰기 10초)보다 길다.
 const STOP_TIMEOUT_SEC: u32 = 30;
+/// 서비스가 뜰 때 로그가 이보다 크면 `server.log.1`로 넘기고 비운다.
+pub const LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 서비스 관리자.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -857,6 +859,28 @@ pub fn take_service_env() -> Option<String> {
     v
 }
 
+/// 로그가 `max`바이트보다 크면 `<이름>.1`로 옮기고(있던 것은 덮는다) 비운다. 옮겼으면 true.
+/// 서비스 관리자가 연 파일 서술자는 덧붙이기(`O_APPEND`)라 비운 뒤에도 앞에서부터 이어 쓴다.
+pub fn rotate_log(path: &Path, max: u64) -> Result<bool> {
+    let len = match std::fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("읽을 수 없다: {}", path.display())),
+    };
+    if len <= max {
+        return Ok(false);
+    }
+    let mut old = path.as_os_str().to_os_string();
+    old.push(".1");
+    std::fs::copy(path, &old).with_context(|| format!("옮길 수 없다: {}", path.display()))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_len(0))
+        .with_context(|| format!("비울 수 없다: {}", path.display()))?;
+    Ok(true)
+}
+
 fn remove_if_exists(p: &Path) -> Result<()> {
     match std::fs::remove_file(p) {
         Ok(()) => Ok(()),
@@ -1290,6 +1314,25 @@ mod tests {
         assert_eq!(take_service_env().as_deref(), Some("jadecode-x-1"));
         assert!(std::env::var_os(SERVICE_ENV).is_none());
         assert_eq!(take_service_env(), None);
+    }
+
+    #[test]
+    fn rotate_log_moves_big_logs() {
+        let tmp = jc_core::testkit::TempRoot::new("jsr");
+        let log = tmp.path().join("server.log");
+        assert!(!rotate_log(&log, 10).unwrap(), "없으면 아무것도 안 한다");
+        std::fs::write(&log, "0123456789").unwrap();
+        assert!(!rotate_log(&log, 10).unwrap());
+        // 덧붙이기로 연 서술자(서비스 관리자)는 비운 뒤 앞에서부터 쓴다.
+        let mut fd = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut fd, b"abc").unwrap();
+        assert!(rotate_log(&log, 10).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("server.log.1")).unwrap(),
+            "0123456789abc"
+        );
+        std::io::Write::write_all(&mut fd, b"new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "new\n");
     }
 
     #[test]

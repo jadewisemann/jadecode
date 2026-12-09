@@ -250,6 +250,11 @@ fn logs_prints_the_tail() {
 fn server_refuses_second_and_stops_on_sigterm() {
     let e = Env::new("jcsg");
     let ws = e.ws.display().to_string();
+    // 서비스로 뜨면 너무 큰 로그를 넘긴다.
+    let log = e.ws.join(".jadecode/logs/server.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let big = vec![b'x'; jc_server::service::LOG_MAX_BYTES as usize + 1];
+    std::fs::write(&log, &big).unwrap();
     let mut first = e.cmd("systemd", &["server", "--root", &ws]);
     first
         .env("JADECODE_SERVICE", "jadecode-acme-test")
@@ -260,6 +265,13 @@ fn server_refuses_second_and_stops_on_sigterm() {
     let info = wait_for(&sj, Duration::from_secs(30));
     assert_eq!(info["service"], "jadecode-acme-test");
     assert_eq!(info["pid"], child.id());
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+    assert_eq!(
+        std::fs::metadata(log.with_file_name("server.log.1"))
+            .unwrap()
+            .len(),
+        big.len() as u64
+    );
 
     let out = e
         .cmd("systemd", &["server", "--root", &ws])

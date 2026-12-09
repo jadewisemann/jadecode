@@ -414,6 +414,15 @@ fn main() -> Result<()> {
                 .unwrap_or(Fsync::Batch);
             // 서비스 유닛이 넣어 준 이름(앱이 상주 서버인지 알아본다). 자식이 물려받지 않게 환경에서 지운다.
             let service = jc_server::service::take_service_env();
+            if service.is_some() {
+                // 서비스 출력은 로그 파일로 간다. 너무 커졌으면 뜰 때 넘긴다.
+                let log = ws.root.join(jc_server::service::LOG_FILE);
+                if let Err(e) =
+                    jc_server::service::rotate_log(&log, jc_server::service::LOG_MAX_BYTES)
+                {
+                    eprintln!("로그를 넘기지 못했다: {e:#}");
+                }
+            }
             let config = jc_server::ServerConfig {
                 fsync,
                 watch: !has_flag(&args, "--no-watch"),
