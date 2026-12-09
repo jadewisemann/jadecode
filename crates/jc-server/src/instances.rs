@@ -159,6 +159,10 @@ pub enum ManagerMsg {
         events: usize,
         ok: bool,
     },
+    /// 서버가 끝난다: 인스턴스를 모두 멈춘다.
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
     /// 인스턴스 루프가 스스로 끝났다(재시작 한도·실패). 목록에서 뺀다.
     Exited {
         instance: String,
@@ -205,10 +209,25 @@ impl InstanceManager {
             wake_cursor: HashMap::new(),
             wake_inflight: Default::default(),
             self_tx: tx.downgrade(),
+            shutting_down: false,
             started: jc_core::event::now_ms(),
         };
         tokio::spawn(mgr.run(rx, wake_interval));
+        spawn_signal_shutdown(tx.downgrade());
         Self { tx, instances_dir }
+    }
+
+    /// 모든 인스턴스를 멈추고(프로세스 그룹째) 끝날 때까지 기다린다. 이후 시작은 거절한다.
+    pub async fn shutdown(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(ManagerMsg::Shutdown { reply: tx })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
     }
 
     pub async fn start(&self, spec: InstanceSpec) -> Result<InstanceInfo> {
@@ -398,6 +417,8 @@ struct Manager {
     wake_inflight: std::collections::HashSet<String>,
     /// 인스턴스 태스크가 끝났음을 알릴 때 쓴다(약한 참조: 채널 수명을 늘리지 않는다).
     self_tx: mpsc::WeakSender<ManagerMsg>,
+    /// 종료 중이면 새 인스턴스를 띄우지 않는다.
+    shutting_down: bool,
     started: u64,
 }
 
@@ -435,12 +456,31 @@ impl Manager {
             }
         }
         // 종료 시 인스턴스 정리
-        let ids: Vec<String> = self.live.keys().cloned().collect();
-        for id in ids {
-            if let Some(l) = self.live.remove(&id) {
-                let (tx, _rx) = oneshot::channel();
-                let _ = l.tx.send(InstMsg::Stop { reply: tx }).await;
+        self.stop_all().await;
+    }
+
+    /// 살아 있는 인스턴스를 모두 멈추게 하고 끝나기를(상한 안에서) 기다리는 future를 돌려준다.
+    fn stop_all(&mut self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.shutting_down = true;
+        let lives: Vec<(String, Live)> = self.live.drain().collect();
+        for (id, _) in &lives {
+            self.pending_perms.cancel_instance(id);
+        }
+        self.wake_cursor.clear();
+        async move {
+            let mut waits = vec![];
+            for (_, l) in lives {
+                let (tx, rx) = oneshot::channel();
+                if l.tx.send(InstMsg::Stop { reply: tx }).await.is_ok() {
+                    waits.push(rx);
+                }
             }
+            // terminate는 SIGTERM 뒤 5초를 기다리고 SIGKILL한다. 그보다 조금 넉넉히 기다린다.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(7),
+                futures_util::future::join_all(waits),
+            )
+            .await;
         }
     }
 
@@ -448,7 +488,20 @@ impl Manager {
         match msg {
             // 오래 걸릴 수 있는 일(프로세스 띄우기·턴 넣기·끝내기)은 태스크로 넘긴다.
             // 관리자 루프가 막히면 권한·목록·깨우기가 모두 멈춘다.
-            ManagerMsg::Start { spec, reply } => self.start(*spec, reply),
+            ManagerMsg::Start { spec, reply } => {
+                if self.shutting_down {
+                    let _ = reply.send(Err(anyhow::anyhow!("server is shutting down")));
+                } else {
+                    self.start(*spec, reply);
+                }
+            }
+            ManagerMsg::Shutdown { reply } => {
+                let done = self.stop_all();
+                tokio::spawn(async move {
+                    done.await;
+                    let _ = reply.send(());
+                });
+            }
             ManagerMsg::Send {
                 instance,
                 text,
@@ -1107,6 +1160,33 @@ async fn prompt_instance(tx: &mpsc::Sender<InstMsg>, text: String) -> Result<()>
         .map_err(|_| anyhow::anyhow!("instance gone"))?;
     rrx.await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("instance gone")))
+}
+
+/// SIGINT·SIGTERM을 받으면 인스턴스를 프로세스 그룹째 멈추고 나서 끝낸다.
+/// 에이전트는 자기 프로세스 그룹에서 돌아 터미널 신호를 받지 못하므로, 그냥 죽으면 고아로 남는다.
+fn spawn_signal_shutdown(mgr: mpsc::WeakSender<ManagerMsg>) {
+    #[cfg(unix)]
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            return;
+        };
+        let code = tokio::select! {
+            _ = term.recv() => 143,
+            _ = int.recv() => 130,
+        };
+        eprintln!("jadecode: 종료 신호를 받아 인스턴스를 멈춘다");
+        if let Some(tx) = mgr.upgrade() {
+            let (rtx, rrx) = oneshot::channel();
+            if tx.send(ManagerMsg::Shutdown { reply: rtx }).await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(10), rrx).await;
+            }
+        }
+        std::process::exit(code);
+    });
 }
 
 /// 재시작 한도(건강한 턴이 끝나면 다시 센다).
@@ -1885,6 +1965,108 @@ async fn decide_permission_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn alive(pid: &str) -> bool {
+        let pid: i32 = pid.trim().parse().unwrap();
+        // SAFETY: 신호 0은 존재 확인만 한다.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_stops_instances_and_their_children() {
+        let dir = jc_core::short_temp_root("jcs");
+        let (mut ws, _) = jc_core::workspace::Workspace::init(&dir, "t").unwrap();
+        ws.add_project("p1", None).unwrap();
+        // 가짜 에이전트: 자손(sleep)을 하나 두고 stdin을 읽으며 산다.
+        let pids = dir.join("pids");
+        let script = dir.join("agent.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ >> {p}\nsleep 1000 &\necho $! >> {p}\nexec cat >/dev/null\n",
+                p = pids.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // 가짜 쓰기 스레드: 덧붙이기에 seq를 준다.
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<crate::server::Cmd>(64);
+        tokio::spawn(async move {
+            let mut seq = 0u64;
+            while let Some(c) = cmd_rx.recv().await {
+                if let crate::server::Cmd::Append { events, reply } = c {
+                    let v: Vec<u64> = events
+                        .iter()
+                        .map(|_| {
+                            seq += 1;
+                            seq
+                        })
+                        .collect();
+                    let _ = reply.send(Ok(v));
+                }
+            }
+        });
+        let mgr = InstanceManager::spawn(
+            dir.clone(),
+            cmd_tx,
+            script.display().to_string(),
+            PathBuf::from("/nonexistent-mcp"),
+            dir.join("s.sock"),
+            Duration::from_millis(300),
+        );
+        let spec = build_spec(
+            &dir,
+            "o1".into(),
+            Role::Orchestrator,
+            "p1".into(),
+            None,
+            "orchestrator",
+            None,
+        )
+        .unwrap();
+        mgr.start(spec).await.unwrap();
+        let t0 = std::time::Instant::now();
+        let list = loop {
+            let s = std::fs::read_to_string(&pids).unwrap_or_default();
+            if s.lines().count() >= 2 {
+                break s;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "agent never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let ids: Vec<&str> = list.lines().collect();
+        assert!(alive(ids[0]) && alive(ids[1]));
+        mgr.shutdown().await;
+        // 리더와 자손 모두 끝났다(고아로 남지 않는다).
+        assert!(!alive(ids[0]), "leader {} alive", ids[0]);
+        let t0 = std::time::Instant::now();
+        while alive(ids[1]) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "child {} alive",
+                ids[1]
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(mgr.list().await.is_empty());
+        // 종료 뒤에는 새로 띄우지 않는다.
+        let spec = build_spec(
+            &dir,
+            "o2".into(),
+            Role::Orchestrator,
+            "p1".into(),
+            None,
+            "orchestrator",
+            None,
+        )
+        .unwrap();
+        assert!(mgr.start(spec).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn valid_name_blocks_paths() {
