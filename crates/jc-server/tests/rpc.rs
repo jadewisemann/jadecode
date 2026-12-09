@@ -3,7 +3,7 @@
 use futures_util::{SinkExt, StreamExt};
 use jc_core::workspace::Workspace;
 use jc_core::NewCard;
-use jc_server::{serve, server::Bind, ServerConfig};
+use jc_server::{serve, server::Bind, Caller, ServerConfig};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -22,6 +22,15 @@ async fn setup(path: &[&str]) -> (Harness, Vec<jc_core::workspace::CardEntry>) {
 
 /// `watch`가 거짓이면 시작한 뒤 디스크에 생긴 카드는 색인에 들어가지 않는다(감시 지연 흉내).
 async fn setup_with(path: &[&str], watch: bool) -> (Harness, Vec<jc_core::workspace::CardEntry>) {
+    setup_cfg(path, watch, |_, _| {}).await
+}
+
+/// `tweak`으로 서버 설정을 고친다(가짜 claude, 연결 분류 고정 등).
+async fn setup_cfg(
+    path: &[&str],
+    watch: bool,
+    tweak: impl FnOnce(&std::path::Path, &mut ServerConfig),
+) -> (Harness, Vec<jc_core::workspace::CardEntry>) {
     // macOS 유닉스 소켓 경로 한도(104) 때문에 짧은 경로를 쓴다.
     let dir = jc_core::short_temp_root("jcr");
     let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
@@ -43,13 +52,14 @@ async fn setup_with(path: &[&str], watch: bool) -> (Harness, Vec<jc_core::worksp
     let ready_tx = ready.0;
     let root = dir.clone();
     let sock = socket.clone();
-    let cfg = ServerConfig {
+    let mut cfg = ServerConfig {
         fsync: jc_core::store::Fsync::Batch,
         watch,
         debounce: Duration::from_millis(20),
         mcp_socket: socket.clone(),
         ..Default::default()
     };
+    tweak(&dir, &mut cfg);
     let client = tokio::spawn(async move {
         let mut ready_tx = Some(ready_tx);
         let r = serve(root, Bind::Unix(sock), cfg, move |_b| {
@@ -1397,6 +1407,94 @@ async fn refusal_reasons_are_unchanged() {
         );
         assert_eq!(reason.as_str(), *want);
     }
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
+
+/// 가짜 claude: init을 내고 stdin 줄마다 `<dir>/fake.log`에 적고 result를 낸다.
+fn fake_claude(dir: &std::path::Path) -> String {
+    let log = dir.join("fake.log");
+    let script = dir.join("fake-claude.sh");
+    let body = format!(
+        r#"#!/bin/sh
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"fake","mcp_servers":[{{"name":"jadecode","status":"connected"}}],"tools":[]}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok","num_turns":1,"session_id":"s","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+done
+"#,
+        log = log.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.display().to_string()
+}
+
+/// 에이전트 연결이 보낸 말은 `from`이 무엇이든 사람 말(`msg.human`)로 남지 않는다.
+/// (에이전트가 `jadecode instance send`를 부르면 `from`이 없어 예전에는 사람 말로 남았다.)
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_instance_send_never_writes_msg_human() {
+    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
+        cfg.claude_bin = Some(fake_claude(dir));
+        cfg.peer_override = Some(Caller::Agent);
+    })
+    .await;
+    let mut ws = connect(&h.socket).await;
+    let rel = cards[0].rel.clone();
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":rel,"id":"w9"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let topic = jc_core::topic::card_topic(&rel);
+    let sends = [
+        json!({"instance":"w9","text":"no-from"}),
+        json!({"instance":"w9","text":"says-human","from":"human"}),
+    ];
+    for (i, p) in sends.iter().enumerate() {
+        // 인스턴스가 막 떴으면 잠깐 거절될 수 있다
+        let mut r = Value::Null;
+        for k in 0..100u64 {
+            r = call(&mut ws, 10 + i as u64 * 100 + k, "instance.send", p.clone()).await;
+            if r.get("result").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(r["result"]["topic"], topic.as_str(), "{r}");
+    }
+    // 말은 인스턴스에 닿는다
+    let log = h.dir.join("fake.log");
+    let t0 = std::time::Instant::now();
+    while !std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("says-human")
+    {
+        assert!(t0.elapsed() < Duration::from_secs(10), "never delivered");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let tail = call(
+        &mut ws,
+        500,
+        "events.tail",
+        json!({"topics":[topic],"limit":200}),
+    )
+    .await;
+    let kinds: Vec<&str> = tail["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap_or(""))
+        .collect();
+    assert!(!kinds.contains(&"msg.human"), "{kinds:?}");
+    // 서버는 다른 이벤트로도 남기지 않는다(MCP 도구가 받는 쪽 주제에 남긴다)
+    assert!(!kinds.contains(&"msg.instruction"), "{kinds:?}");
+    let r = call(&mut ws, 501, "instance.stop", json!({"instance":"w9"})).await;
+    assert!(r.get("result").is_some(), "{r}");
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }

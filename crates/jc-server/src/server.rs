@@ -1382,8 +1382,9 @@ where
             }
             Method::InstanceSend => {
                 let sh2 = sh.clone();
+                let peer = peer.clone();
                 spawn_req(permit, async move {
-                    let resp = match instance_send(&sh2, &params).await {
+                    let resp = match instance_send(&sh2, &peer, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -2154,7 +2155,7 @@ async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error>
 
 /// `instance.send {instance, text, from?}` → `{instance, sent, topic}`
 /// `topic`은 받는 인스턴스의 주제(카드면 카드 주제). 봇은 자기 말을 그 주제에 남긴다.
-async fn instance_send(sh: &Shared, params: &Value) -> Result<Value, Error> {
+async fn instance_send(sh: &Shared, peer: &Peer, params: &Value) -> Result<Value, Error> {
     let inst = require_str(params, "instance")?;
     let text = require_str(params, "text")?;
     sh.instances
@@ -2170,10 +2171,13 @@ async fn instance_send(sh: &Shared, params: &Value) -> Result<Value, Error> {
         .map(|info| instance_topic(info.card.as_deref(), &info.project));
     // 사람이 보낸 말도 이력으로 남긴다(늦게 봐도 대화 앞뒤가 이어지도록).
     // 봇이 보낸 말(`from`이 사람이 아님)은 MCP 도구가 받는 쪽 주제에 `msg.instruction`·`msg.reply`로 남긴다.
-    let human = params
+    // `from`은 부르는 쪽이 정하므로, 에이전트 연결이면 `from`과 상관없이 사람 말로 남기지 않는다
+    // (에이전트가 `jadecode instance send`를 부르면 `from`이 없다). 서버는 다른 이벤트도 쓰지 않는다.
+    let says_human = params
         .get("from")
         .and_then(|v| v.as_str())
         .is_none_or(|f| f == "human");
+    let human = says_human && peer.kind().await == Caller::Human;
     if let (true, Some(t)) = (human, &topic) {
         let _ = sh
             .append(vec![NewEvent::typed(
