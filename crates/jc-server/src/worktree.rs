@@ -9,29 +9,14 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// 경로 한 칸으로 쓸 이름인지 검사한다(봇·프로젝트·레포 이름).
-/// `.`·`..`·절대 경로·구분자·앞 `-`를 막아 워크스페이스(카드 폴더) 밖으로 나가지 못하게 한다.
+/// 경로 한 칸으로 쓸 이름인지 검사한다(봇·레포 이름). 규칙은 `jc_core::names::check_segment`.
 pub fn validate_name(what: &str, s: &str) -> Result<()> {
-    use std::path::Component;
-    let mut comps = Path::new(s).components();
-    let one_normal = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-    if s.is_empty()
-        || s.len() > 128
-        || !one_normal
-        || s.contains(['/', '\\', '\0'])
-        || s.starts_with('-')
-    {
-        bail!("잘못된 {what} 이름: {s:?}");
-    }
-    Ok(())
+    jc_core::names::check_segment(what, s)
 }
 
-/// git 인자로 넘길 브랜치·기준 이름 검사(옵션으로 읽히는 `-` 시작을 막는다).
+/// git 인자로 넘길 브랜치·기준 이름 검사. 규칙은 `jc_core::names::check_git_ref`.
 fn validate_ref(what: &str, s: &str) -> Result<()> {
-    if s.starts_with('-') || s.contains(['\0', '\n']) {
-        bail!("잘못된 {what}: {s:?}");
-    }
-    Ok(())
+    jc_core::names::check_git_ref(what, s)
 }
 
 /// 프로젝트에 적힌 레포 하나.
@@ -278,6 +263,9 @@ mod tests {
         assert!(ensure_one(&root, "p", "work/p/c1", "../../../real-repo", "", "").is_err());
         assert!(ensure_one(&root, "p", "work/p/c1", "app", "--force", "").is_err());
         assert!(ensure_one(&root, "p", "work/p/c1", "app", "", "-x").is_err());
+        for bad in ["a\nb", "a\rb", "a\0b"] {
+            assert!(ensure_one(&root, "p", "work/p/c1", "app", bad, "").is_err());
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
