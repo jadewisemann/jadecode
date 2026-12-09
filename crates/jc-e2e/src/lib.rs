@@ -224,15 +224,16 @@ impl World {
         if let Some(d) = self.bins.jadecode.parent() {
             path.insert(0, d.to_path_buf());
         }
-        let child = Command::new(&self.bins.jadecode)
-            .arg("server")
+        let mut cmd = Command::new(&self.bins.jadecode);
+        cmd.arg("server")
             .current_dir(&self.root)
             .env("PATH", std::env::join_paths(path)?)
             .env("JADECODE_WORKSPACE", &self.root)
             .env("JADECODE_CLAUDE", self.root.join(".e2e/claude"))
             .env("JADECODE_MCP", &self.bins.mcp)
-            .env("JADECODE_BIN", &self.bins.jadecode)
-            .env_remove("CLAUDECODE")
+            .env("JADECODE_BIN", &self.bins.jadecode);
+        // 시험을 Claude 세션 안에서 돌려도 서버가 그 세션 변수를 물려받지 않게 한다.
+        let child = jc_driver::sys::scrub_session_env(&mut cmd)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
