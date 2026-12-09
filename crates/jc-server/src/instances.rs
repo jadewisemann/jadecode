@@ -1279,6 +1279,26 @@ fn continue_prompt(spec: &InstanceSpec) -> String {
     )
 }
 
+/// 인스턴스 이벤트를 일지에 넣는다. seq 답은 기다리지 않는다.
+/// 모든 종류를 `send().await`로 넣는다(`try_send`로 버리지 않는다):
+/// - 수명·결정 이벤트(turn_end·exited·failed·restarted, permission.*, msg.report)는 정본이다.
+///   빠지면 일지·화면·오케스트레이터 깨우기가 어긋나고 되살릴 길이 없다.
+/// - 출력 조각(instance.output)도 같은 길로 넣는다. 한 인스턴스 안에서 순서가 섞이지 않고,
+///   쓰기 큐는 묶여 있어(4096) 차면 이 루프만 기다린다. 쓰기 스레드는 밀리지 않는다.
+async fn emit_instance(store_cmd: &mpsc::Sender<crate::server::Cmd>, events: Vec<NewEvent>) {
+    if events.is_empty() {
+        return;
+    }
+    let (tx, _rx) = oneshot::channel();
+    if store_cmd
+        .send(crate::server::Cmd::Append { events, reply: tx })
+        .await
+        .is_err()
+    {
+        eprintln!("jadecode: 쓰기 스레드가 없어 인스턴스 이벤트를 남기지 못했다");
+    }
+}
+
 /// 인스턴스 하나의 실행 루프. 프로세스가 죽으면 같은 폴더에서 `--resume`으로 이어 붙인다.
 async fn run_instance(
     spec: InstanceSpec,
@@ -1297,21 +1317,6 @@ async fn run_instance(
     let mut last_text: Option<String> = None;
     let mut _idle_turns_without_report = 0u32;
 
-    // 정본 일지에 넣는 이벤트라 큐가 차도 버리지 않고 기다린다.
-    async fn emit(store_cmd: &mpsc::Sender<crate::server::Cmd>, events: Vec<NewEvent>) {
-        if events.is_empty() {
-            return;
-        }
-        let (tx, _rx) = oneshot::channel();
-        if store_cmd
-            .send(crate::server::Cmd::Append { events, reply: tx })
-            .await
-            .is_err()
-        {
-            eprintln!("jadecode: 쓰기 스레드가 없어 인스턴스 이벤트를 남기지 못했다");
-        }
-    }
-
     let topic = spec.journal_topic();
     // 첫 브리프를 넣는다. 이 턴이 init을 만들고 작업을 시작한다.
     let brief = build_brief(&spec);
@@ -1319,7 +1324,7 @@ async fn run_instance(
         match driver.prompt(&brief).await {
             Ok(()) => {
                 set_info(&info, |i| i.state = "busy".into());
-                emit(
+                emit_instance(
                     &store_cmd,
                     vec![NewEvent::new(
                         topic.clone(),
@@ -1330,7 +1335,7 @@ async fn run_instance(
                 .await;
             }
             Err(e) => {
-                emit(
+                emit_instance(
                     &store_cmd,
                     vec![NewEvent::new(
                         topic.clone(),
@@ -1386,7 +1391,7 @@ async fn run_instance(
                         // 프로세스가 끝났다.
                         if stopping { break; }
                         set_info(&info, |i| i.state = "exited".into());
-                        emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.exited",
+                        emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.exited",
                             json!({"instance":spec.id,"turns":turns,"restarts":restarts,"reason":"process_end"}))]).await;
                         // claude가 한가할 때 stdin이 닫히면 정상 종료다. 아니면 다시 띄운다.
                         restarts += 1;
@@ -1403,7 +1408,7 @@ async fn run_instance(
                                     i.state = "starting".into();
                                     i.pid = driver.pid();
                                 });
-                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
+                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
                                     json!({"instance":spec.id,"resume":true,"attempt":restarts,"pid":driver.pid()}))]).await;
                                 // 재시작 전에 밀린 지시가 있으면 한 번 넣는다.
                                 if driver.prompt(&continue_prompt(&spec)).await.is_ok() {
@@ -1411,7 +1416,7 @@ async fn run_instance(
                                 }
                             }
                             Err(e) => {
-                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
+                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
                                     json!({"instance":spec.id,"error":e.to_string()}))]).await;
                                 break;
                             }
@@ -1434,13 +1439,13 @@ async fn run_instance(
                                         i.model = Some(model2);
                                     }
                                 });
-                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.init",
+                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.init",
                                     json!({"instance":spec.id,"session_id":session_id,"model":model,
                                             "mcp_jadecode": jc.map(|m| m.status.clone()),
                                             "mcp_connected": connected}))]).await;
                                 // MCP가 붙지 않았으면 첫 권한 요청에서 result 없이 죽는다(S2 H2). 바로 다시 띄운다.
                                 if !connected {
-                                    emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.mcp_missing",
+                                    emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.mcp_missing",
                                         json!({"instance":spec.id,"servers":mcp_servers}))]).await;
                                     restarts += 1;
                                     if restarts > MAX_RESTARTS {
@@ -1458,7 +1463,7 @@ async fn run_instance(
                                                 i.state = "starting".into();
                                                 i.pid = pid;
                                             });
-                                            emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
+                                            emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
                                                 json!({"instance":spec.id,"resume":true,"attempt":restarts,"pid":pid,"reason":"mcp_missing"}))]).await;
                                             let text = if turns == 0 { build_brief(&spec) } else { continue_prompt(&spec) };
                                             if !text.is_empty() && driver.prompt(&text).await.is_ok() {
@@ -1466,7 +1471,7 @@ async fn run_instance(
                                             }
                                         }
                                         Err(e) => {
-                                            emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
+                                            emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
                                                 json!({"instance":spec.id,"error":e.to_string()}))]).await;
                                             break;
                                         }
@@ -1480,14 +1485,14 @@ async fn run_instance(
                                         AssistantBlock::Text { text } => {
                                             if !text.trim().is_empty() {
                                                 last_text = Some(text.clone());
-                                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.output",
+                                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.output",
                                                     json!({"instance":spec.id,"bot":spec.bot.name,"kind":"text","text":text}))]).await;
                                             }
                                         }
                                         AssistantBlock::ToolUse { name, input, .. } => {
                                             saw_tool_in_turn = true;
                                             if name.contains("report") { last_report_in_turn = true; }
-                                            emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.tool_use",
+                                            emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.tool_use",
                                                 json!({"instance":spec.id,"bot":spec.bot.name,"tool":name,"input":input}))]).await;
                                         }
                                         _ => {}
@@ -1506,7 +1511,7 @@ async fn run_instance(
                                     i.turns = turns;
                                 });
                                 let summary = text.clone().or_else(|| last_text.clone());
-                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_end",
+                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_end",
                                     json!({"instance":spec.id,"turn":turns,"num_turns":num_turns,
                                             "is_error":is_error,"usage":{"input":usage.input_tokens,"output":usage.output_tokens,
                                                 "cache_create":usage.cache_creation_input_tokens,"cache_read":usage.cache_read_input_tokens,
@@ -1516,7 +1521,7 @@ async fn run_instance(
                                 if !last_report_in_turn && !saw_tool_in_turn {
                                     _idle_turns_without_report += 1;
                                     if let Some(t) = &summary {
-                                        emit(&store_cmd, vec![NewEvent::new(topic.clone(), "msg.report",
+                                        emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "msg.report",
                                             json!({"status":"progress","summary":t,"auto":true,
                                                    "actor":{"role":"worker","instance":spec.id,"card":spec.card}}))]).await;
                                     }
@@ -1524,7 +1529,7 @@ async fn run_instance(
                                     _idle_turns_without_report = 0;
                                 }
                                 if *is_error {
-                                    emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_error",
+                                    emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_error",
                                         json!({"instance":spec.id,"turn":turns,"text":summary}))]).await;
                                 }
                                 // 턴이 끝나면 큐에 쌓인 지시를 넣는다(오케스트레이터 메시지는 프롬프트로 온다).
@@ -1542,7 +1547,7 @@ async fn run_instance(
     // 사람이 멈춘 경우에도 남긴다. 남기지 않으면 일지·화면·오케스트레이터가 멈춘 줄 모른다
     // (e2e instance_stop이 잡았다).
     let reason = if stopping { "stopped" } else { "ended" };
-    emit(
+    emit_instance(
         &store_cmd,
         vec![NewEvent::new(
             topic.clone(),
@@ -2121,6 +2126,40 @@ mod tests {
         let pid: i32 = pid.trim().parse().unwrap();
         // SAFETY: 신호 0은 존재 확인만 한다.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[tokio::test]
+    async fn emit_waits_for_a_full_writer_queue_instead_of_dropping() {
+        let (tx, mut rx) = mpsc::channel::<crate::server::Cmd>(1);
+        // 큐를 채운다: 이제 try_send였다면 버려진다.
+        let (r, _) = oneshot::channel();
+        tx.try_send(crate::server::Cmd::Append {
+            events: vec![NewEvent::new("project/p1", "instance.output", json!({}))],
+            reply: r,
+        })
+        .unwrap();
+        let tx2 = tx.clone();
+        let t = tokio::spawn(async move {
+            emit_instance(
+                &tx2,
+                vec![NewEvent::new(
+                    "project/p1",
+                    "instance.turn_end",
+                    json!({"turn":1}),
+                )],
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!t.is_finished(), "가득 찬 큐에서 기다려야 한다");
+        let mut kinds = vec![];
+        for _ in 0..2 {
+            if let Some(crate::server::Cmd::Append { events, .. }) = rx.recv().await {
+                kinds.extend(events.into_iter().map(|e| e.kind));
+            }
+        }
+        t.await.unwrap();
+        assert_eq!(kinds, ["instance.output", "instance.turn_end"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
