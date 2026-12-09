@@ -1,0 +1,90 @@
+//! `tools/demo-seed.py`를 실제 서버에 대고 돈다(화면 확인용 데모 데이터).
+//!
+//! 바이너리가 먼저 있어야 한다: `cargo build --workspace --bins`. `python3`이 없으면 건너뛴다.
+
+use jc_core::proto::Method;
+use jc_e2e::World;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+fn seed_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/demo-seed.py")
+}
+
+fn have_python() -> bool {
+    Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// 이 시험 파일만 쓰는 폴더. 데모 레포(`<ws>/../demo-app`)가 다른 실행과 겹치지 않게
+/// 워크스페이스를 그 아래에 만든다. 환경 변수는 World를 만들기 전에 한 번만 바꾼다.
+fn base() -> &'static Path {
+    static B: OnceLock<PathBuf> = OnceLock::new();
+    B.get_or_init(|| {
+        let b = std::env::temp_dir().join(format!(
+            "jc-demo-seed-{}-{}",
+            std::process::id(),
+            jc_core::time::now_ms()
+        ));
+        std::fs::create_dir_all(&b).unwrap();
+        std::env::set_var("JC_E2E_DIR", &b);
+        b
+    })
+}
+
+/// 비었으면 공용 폴더를 지운다(마지막에 끝난 시험이 지운다).
+fn cleanup() {
+    let _ = std::fs::remove_dir(base());
+}
+
+fn world(name: &str) -> World {
+    base();
+    let mut w = World::new(name, &json!({})).unwrap();
+    w.start_server().unwrap();
+    w
+}
+
+/// 모듈로 읽어 `rpc()` 하나만 부른다. (종료 코드, stderr).
+fn call_rpc(w: &World, method: &str, params: &str) -> (bool, String) {
+    let code = "import importlib.util, json, sys\n\
+                s = importlib.util.spec_from_file_location('seed', sys.argv[1])\n\
+                m = importlib.util.module_from_spec(s)\n\
+                s.loader.exec_module(m)\n\
+                m.ws, m.jc = sys.argv[2], sys.argv[3]\n\
+                sys.exit(0 if m.rpc(sys.argv[4], json.loads(sys.argv[5])) else 1)\n";
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(code)
+        .arg(seed_script())
+        .arg(&w.root)
+        .arg(&w.bins.jadecode)
+        .arg(method)
+        .arg(params)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// 실패한 호출은 서버가 보낸 오류 프레임(stdout)을 찍는다. 예전에는 빈 stderr만 찍었다.
+#[test]
+fn rpc_failure_prints_the_error_frame() {
+    if !have_python() {
+        eprintln!("python3 없음: 건너뛴다");
+        return;
+    }
+    let w = world("demo_seed_err");
+    let (ok, err) = call_rpc(&w, Method::CardGet.name(), r#"{"card":"no-such-card"}"#);
+    assert!(!ok, "실패해야 한다: {err}");
+    assert!(err.contains("rpc fail"), "{err}");
+    assert!(err.contains("-32602"), "오류 코드가 보여야 한다: {err}");
+    assert!(err.contains("no-such-card"), "오류 글이 보여야 한다: {err}");
+    drop(w);
+    cleanup();
+}

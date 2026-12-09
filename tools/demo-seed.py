@@ -21,7 +21,8 @@ def rpc(method, params):
     out = subprocess.run([jc, "rpc", method, json.dumps(params)], cwd=ws,
                          capture_output=True, text=True)
     if out.returncode != 0:
-        print("rpc fail", method, out.stderr, file=sys.stderr)
+        # `jadecode rpc`는 오류 프레임을 stdout에 쓴다. 둘 다 찍어야 까닭이 보인다.
+        print("rpc fail", method, out.stdout.strip(), out.stderr.strip(), file=sys.stderr)
         return {}
     try:
         v = json.loads(out.stdout)
