@@ -1084,7 +1084,7 @@ impl Workspace {
                     // 경로는 설치된 뒤에만, 더 흐리게.
                     .when(v.status.installed, |d| {
                         d.child(
-                            txt(11., LINE2)
+                            txt(11., FAINT)
                                 .font_family(MONO)
                                 .truncate()
                                 .child(format!("로그 {}", tilde(&v.log.display().to_string()))),
@@ -1233,7 +1233,7 @@ impl Workspace {
                             // 실행 파일 경로는 흐린 줄로 따로.
                             .when(a.installed && !a.detail.is_empty(), |d| {
                                 d.child(
-                                    txt(11., LINE2)
+                                    txt(11., FAINT)
                                         .font_family(MONO)
                                         .truncate()
                                         .child(tilde(&a.detail)),
