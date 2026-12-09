@@ -136,8 +136,9 @@ fn gate_approve_btn(id: &'static str) -> Stateful<Div> {
         .child("승인하기")
 }
 
-/// 누를 수 없는 버튼(남은 조건이 있어 눌러도 거절될 때).
-fn btn_off(id: &'static str, label: &'static str) -> Stateful<Div> {
+/// 남은 조건이 있는 '다음 단계' 단추: 흐리게 그리고 남은 수를 붙인다.
+/// 눌러도 되며, 그러면 서버가 다시 확인하고 거절하면 무엇이 남았는지 알려 준다.
+fn btn_gated(id: &'static str, left: usize) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -149,10 +150,19 @@ fn btn_off(id: &'static str, label: &'static str) -> Stateful<Div> {
         .border_1()
         .border_color(rgb(LINE))
         .text_size(px(FS_SUB))
+        .gap(px(6.))
         .font_weight(W_MEDIUM)
         .text_color(rgb(FAINT))
         .whitespace_nowrap()
-        .child(label)
+        .cursor_pointer()
+        .hover(|s| s.border_color(rgb(LINE2)).text_color(rgb(MUTED)))
+        .child("다음 단계")
+        .child(
+            div()
+                .text_size(px(FS_XS))
+                .text_color(rgb(0xffd08a))
+                .child(format!("{left}개 남음")),
+        )
 }
 
 /// 열 머리: 이름 · 개수 · (바깥 루프면) 꼬리표.
@@ -1092,19 +1102,19 @@ impl Workspace {
             .unwrap_or(vm::AdvanceGate::Open);
         if card.status != CardStatus::Done.as_str() {
             let from = card.stage.clone();
-            acts = acts.child(match advance {
-                // 명령 말고도 남은 조건이 있으면 눌러도 거절된다. 남은 수는 조건 목록 머리에 있다.
-                vm::AdvanceGate::Blocked(_) => btn_off("advance", "다음 단계"),
-                _ => btn_sm("advance", "다음 단계", Btn::Secondary).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _w, cx| {
-                        this.send(Action::Advance {
-                            card: c1.clone(),
-                            from: from.clone(),
-                        });
-                        cx.notify();
-                    },
-                )),
-            });
+            // 명령 말고도 남은 조건이 있으면 흐리게 그리고 남은 수를 붙인다. 읽어 둔 목록이 낡았을
+            // 수 있으므로 누르는 것은 막지 않는다(서버가 다시 확인하고, 거절하면 남은 조건을 알린다).
+            let b = match advance {
+                vm::AdvanceGate::Blocked(n) => btn_gated("advance", n),
+                _ => btn_sm("advance", "다음 단계", Btn::Secondary),
+            };
+            acts = acts.child(b.on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                this.send(Action::Advance {
+                    card: c1.clone(),
+                    from: from.clone(),
+                });
+                cx.notify();
+            })));
         }
         let gate_box = gate.and_then(|g| self.gate_box(g, &card, cx));
         if self.extra_bots {
