@@ -106,6 +106,12 @@ impl AgentDriver {
                     &config.project,
                     &jc_bin,
                     &config.workspace,
+                    &crate::pi::PiGate {
+                        policy: config.policy.clone(),
+                        roots: std::iter::once(config.cwd.clone())
+                            .chain(config.add_dirs.iter().cloned())
+                            .collect(),
+                    },
                 )?;
                 let env = config.env();
                 let stderr = files.dir.join("stderr.log");
