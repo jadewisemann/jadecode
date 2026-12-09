@@ -209,6 +209,7 @@ impl InstanceManager {
             socket,
             wake_cursor: HashMap::new(),
             wake_inflight: Default::default(),
+            wake_conn: None,
             self_tx: tx.downgrade(),
             shutting_down: false,
             started: jc_core::event::now_ms(),
@@ -437,6 +438,10 @@ struct Manager {
     wake_cursor: HashMap<String, u64>,
     /// 다이제스트를 넣는 중인 오케스트레이터(답이 올 때까지 다음 것을 넣지 않는다).
     wake_inflight: std::collections::HashSet<String>,
+    /// 깨우기 읽기에 다시 쓰는 읽기 전용 색인 연결. 읽을 때마다 열지 않는다.
+    /// 블로킹 읽기 동안은 빼서 넘기고 돌려받는다(관리자 루프만 쓰니 잠금이 필요 없다).
+    /// 읽기가 실패하면 버리고 다음에 새로 연다. 색인은 서버가 뜰 때만 다시 만들어지니 파일이 바뀌지 않는다.
+    wake_conn: Option<rusqlite::Connection>,
     /// 인스턴스 태스크가 끝났음을 알릴 때 쓴다(약한 참조: 채널 수명을 늘리지 않는다).
     self_tx: mpsc::WeakSender<ManagerMsg>,
     /// 종료 중이면 새 인스턴스를 띄우지 않는다.
@@ -794,9 +799,7 @@ impl Manager {
         // 들어온 일을 영영 받지 못한다(e2e orchestrator_loop·intake_triage가 잡았다).
         if spec.role == Role::Orchestrator {
             // MAX(seq) 한 번이라 관리자 루프를 거의 막지 않는다.
-            let head = read_wake_rows(&self.root, u64::MAX, 0)
-                .map(|p| p.head)
-                .unwrap_or(0);
+            let head = self.wake_head();
             self.wake_cursor.insert(spec.id.clone(), head);
         }
         let (tx, rx) = mpsc::channel::<InstMsg>(128);
@@ -952,14 +955,21 @@ impl Manager {
             .min()
             .unwrap_or(u64::MAX);
         let root = self.root.clone();
-        let Some(page) =
-            tokio::task::spawn_blocking(move || read_wake_rows(&root, from, WAKE_PAGE))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-        else {
+        let conn = self.wake_conn.take();
+        let Some((conn, page)) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let conn = match conn {
+                Some(c) => c,
+                None => index::open_index_ro(&root)?,
+            };
+            let page = read_wake_rows(&conn, from, WAKE_PAGE)?;
+            Ok((conn, page))
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok()) else {
             return;
         };
+        self.wake_conn = Some(conn);
 
         for inst in orchestrators {
             if self.wake_inflight.contains(&inst.id) {
@@ -1003,6 +1013,22 @@ impl Manager {
                     .await;
             });
         }
+    }
+
+    /// 지금 색인 head. 깨우기 연결을 같이 쓴다(없으면 열어 둔다).
+    fn wake_head(&mut self) -> u64 {
+        let conn = match self.wake_conn.take() {
+            Some(c) => Some(c),
+            None => index::open_index_ro(&self.root).ok(),
+        };
+        let head = conn
+            .as_ref()
+            .and_then(|c| read_wake_rows(c, u64::MAX, 0).ok())
+            .map(|p| p.head);
+        if head.is_some() {
+            self.wake_conn = conn;
+        }
+        head.unwrap_or(0)
     }
 
     fn wake_keys_settle(&mut self, id: &str, seq: u64) {
@@ -1049,8 +1075,8 @@ struct WakePage {
 }
 
 /// `from` 뒤의 깨우는 이벤트만 seq 순으로 읽는다.
-fn read_wake_rows(root: &Path, from: u64, limit: usize) -> Result<WakePage> {
-    let conn = index::open_index_ro(root)?;
+/// 트랜잭션을 열어 두지 않으니 같은 연결로 다시 읽어도 그새 커밋된 행이 보인다.
+fn read_wake_rows(conn: &rusqlite::Connection, from: u64, limit: usize) -> Result<WakePage> {
     let head: i64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
     let head = head.max(0) as u64;
     if from >= head {
@@ -1068,7 +1094,7 @@ fn read_wake_rows(root: &Path, from: u64, limit: usize) -> Result<WakePage> {
     let sql = format!(
         "SELECT seq, topic, kind, line FROM events WHERE seq > ?1 AND seq <= ?2 AND kind IN ({kinds}) ORDER BY seq LIMIT ?3"
     );
-    let mut st = conn.prepare(&sql)?;
+    let mut st = conn.prepare_cached(&sql)?;
     let rows: Vec<(u64, String, String, String)> = st
         .query_map(
             rusqlite::params![from as i64, head as i64, limit as i64],
@@ -1279,6 +1305,26 @@ fn continue_prompt(spec: &InstanceSpec) -> String {
     )
 }
 
+/// 인스턴스 이벤트를 일지에 넣는다. seq 답은 기다리지 않는다.
+/// 모든 종류를 `send().await`로 넣는다(`try_send`로 버리지 않는다):
+/// - 수명·결정 이벤트(turn_end·exited·failed·restarted, permission.*, msg.report)는 정본이다.
+///   빠지면 일지·화면·오케스트레이터 깨우기가 어긋나고 되살릴 길이 없다.
+/// - 출력 조각(instance.output)도 같은 길로 넣는다. 한 인스턴스 안에서 순서가 섞이지 않고,
+///   쓰기 큐는 묶여 있어(4096) 차면 이 루프만 기다린다. 쓰기 스레드는 밀리지 않는다.
+async fn emit_instance(store_cmd: &mpsc::Sender<crate::server::Cmd>, events: Vec<NewEvent>) {
+    if events.is_empty() {
+        return;
+    }
+    let (tx, _rx) = oneshot::channel();
+    if store_cmd
+        .send(crate::server::Cmd::Append { events, reply: tx })
+        .await
+        .is_err()
+    {
+        eprintln!("jadecode: 쓰기 스레드가 없어 인스턴스 이벤트를 남기지 못했다");
+    }
+}
+
 /// 인스턴스 하나의 실행 루프. 프로세스가 죽으면 같은 폴더에서 `--resume`으로 이어 붙인다.
 async fn run_instance(
     spec: InstanceSpec,
@@ -1297,21 +1343,6 @@ async fn run_instance(
     let mut last_text: Option<String> = None;
     let mut _idle_turns_without_report = 0u32;
 
-    // 정본 일지에 넣는 이벤트라 큐가 차도 버리지 않고 기다린다.
-    async fn emit(store_cmd: &mpsc::Sender<crate::server::Cmd>, events: Vec<NewEvent>) {
-        if events.is_empty() {
-            return;
-        }
-        let (tx, _rx) = oneshot::channel();
-        if store_cmd
-            .send(crate::server::Cmd::Append { events, reply: tx })
-            .await
-            .is_err()
-        {
-            eprintln!("jadecode: 쓰기 스레드가 없어 인스턴스 이벤트를 남기지 못했다");
-        }
-    }
-
     let topic = spec.journal_topic();
     // 첫 브리프를 넣는다. 이 턴이 init을 만들고 작업을 시작한다.
     let brief = build_brief(&spec);
@@ -1319,7 +1350,7 @@ async fn run_instance(
         match driver.prompt(&brief).await {
             Ok(()) => {
                 set_info(&info, |i| i.state = "busy".into());
-                emit(
+                emit_instance(
                     &store_cmd,
                     vec![NewEvent::new(
                         topic.clone(),
@@ -1330,7 +1361,7 @@ async fn run_instance(
                 .await;
             }
             Err(e) => {
-                emit(
+                emit_instance(
                     &store_cmd,
                     vec![NewEvent::new(
                         topic.clone(),
@@ -1386,7 +1417,7 @@ async fn run_instance(
                         // 프로세스가 끝났다.
                         if stopping { break; }
                         set_info(&info, |i| i.state = "exited".into());
-                        emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.exited",
+                        emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.exited",
                             json!({"instance":spec.id,"turns":turns,"restarts":restarts,"reason":"process_end"}))]).await;
                         // claude가 한가할 때 stdin이 닫히면 정상 종료다. 아니면 다시 띄운다.
                         restarts += 1;
@@ -1403,7 +1434,7 @@ async fn run_instance(
                                     i.state = "starting".into();
                                     i.pid = driver.pid();
                                 });
-                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
+                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
                                     json!({"instance":spec.id,"resume":true,"attempt":restarts,"pid":driver.pid()}))]).await;
                                 // 재시작 전에 밀린 지시가 있으면 한 번 넣는다.
                                 if driver.prompt(&continue_prompt(&spec)).await.is_ok() {
@@ -1411,7 +1442,7 @@ async fn run_instance(
                                 }
                             }
                             Err(e) => {
-                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
+                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
                                     json!({"instance":spec.id,"error":e.to_string()}))]).await;
                                 break;
                             }
@@ -1434,13 +1465,13 @@ async fn run_instance(
                                         i.model = Some(model2);
                                     }
                                 });
-                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.init",
+                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.init",
                                     json!({"instance":spec.id,"session_id":session_id,"model":model,
                                             "mcp_jadecode": jc.map(|m| m.status.clone()),
                                             "mcp_connected": connected}))]).await;
                                 // MCP가 붙지 않았으면 첫 권한 요청에서 result 없이 죽는다(S2 H2). 바로 다시 띄운다.
                                 if !connected {
-                                    emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.mcp_missing",
+                                    emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.mcp_missing",
                                         json!({"instance":spec.id,"servers":mcp_servers}))]).await;
                                     restarts += 1;
                                     if restarts > MAX_RESTARTS {
@@ -1458,7 +1489,7 @@ async fn run_instance(
                                                 i.state = "starting".into();
                                                 i.pid = pid;
                                             });
-                                            emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
+                                            emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
                                                 json!({"instance":spec.id,"resume":true,"attempt":restarts,"pid":pid,"reason":"mcp_missing"}))]).await;
                                             let text = if turns == 0 { build_brief(&spec) } else { continue_prompt(&spec) };
                                             if !text.is_empty() && driver.prompt(&text).await.is_ok() {
@@ -1466,7 +1497,7 @@ async fn run_instance(
                                             }
                                         }
                                         Err(e) => {
-                                            emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
+                                            emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
                                                 json!({"instance":spec.id,"error":e.to_string()}))]).await;
                                             break;
                                         }
@@ -1480,14 +1511,14 @@ async fn run_instance(
                                         AssistantBlock::Text { text } => {
                                             if !text.trim().is_empty() {
                                                 last_text = Some(text.clone());
-                                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.output",
+                                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.output",
                                                     json!({"instance":spec.id,"bot":spec.bot.name,"kind":"text","text":text}))]).await;
                                             }
                                         }
                                         AssistantBlock::ToolUse { name, input, .. } => {
                                             saw_tool_in_turn = true;
                                             if name.contains("report") { last_report_in_turn = true; }
-                                            emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.tool_use",
+                                            emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.tool_use",
                                                 json!({"instance":spec.id,"bot":spec.bot.name,"tool":name,"input":input}))]).await;
                                         }
                                         _ => {}
@@ -1506,7 +1537,7 @@ async fn run_instance(
                                     i.turns = turns;
                                 });
                                 let summary = text.clone().or_else(|| last_text.clone());
-                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_end",
+                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_end",
                                     json!({"instance":spec.id,"turn":turns,"num_turns":num_turns,
                                             "is_error":is_error,"usage":{"input":usage.input_tokens,"output":usage.output_tokens,
                                                 "cache_create":usage.cache_creation_input_tokens,"cache_read":usage.cache_read_input_tokens,
@@ -1516,7 +1547,7 @@ async fn run_instance(
                                 if !last_report_in_turn && !saw_tool_in_turn {
                                     _idle_turns_without_report += 1;
                                     if let Some(t) = &summary {
-                                        emit(&store_cmd, vec![NewEvent::new(topic.clone(), "msg.report",
+                                        emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "msg.report",
                                             json!({"status":"progress","summary":t,"auto":true,
                                                    "actor":{"role":"worker","instance":spec.id,"card":spec.card}}))]).await;
                                     }
@@ -1524,7 +1555,7 @@ async fn run_instance(
                                     _idle_turns_without_report = 0;
                                 }
                                 if *is_error {
-                                    emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_error",
+                                    emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_error",
                                         json!({"instance":spec.id,"turn":turns,"text":summary}))]).await;
                                 }
                                 // 턴이 끝나면 큐에 쌓인 지시를 넣는다(오케스트레이터 메시지는 프롬프트로 온다).
@@ -1542,7 +1573,7 @@ async fn run_instance(
     // 사람이 멈춘 경우에도 남긴다. 남기지 않으면 일지·화면·오케스트레이터가 멈춘 줄 모른다
     // (e2e instance_stop이 잡았다).
     let reason = if stopping { "stopped" } else { "ended" };
-    emit(
+    emit_instance(
         &store_cmd,
         vec![NewEvent::new(
             topic.clone(),
@@ -2121,6 +2152,58 @@ mod tests {
         let pid: i32 = pid.trim().parse().unwrap();
         // SAFETY: 신호 0은 존재 확인만 한다.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[tokio::test]
+    async fn emit_waits_for_a_full_writer_queue_instead_of_dropping() {
+        let (tx, mut rx) = mpsc::channel::<crate::server::Cmd>(1);
+        // 큐를 채운다: 이제 try_send였다면 버려진다.
+        let (r, _) = oneshot::channel();
+        tx.try_send(crate::server::Cmd::Append {
+            events: vec![NewEvent::new("project/p1", "instance.output", json!({}))],
+            reply: r,
+        })
+        .unwrap();
+        let tx2 = tx.clone();
+        let t = tokio::spawn(async move {
+            emit_instance(
+                &tx2,
+                vec![NewEvent::new(
+                    "project/p1",
+                    "instance.turn_end",
+                    json!({"turn":1}),
+                )],
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!t.is_finished(), "가득 찬 큐에서 기다려야 한다");
+        let mut kinds = vec![];
+        for _ in 0..2 {
+            if let Some(crate::server::Cmd::Append { events, .. }) = rx.recv().await {
+                kinds.extend(events.into_iter().map(|e| e.kind));
+            }
+        }
+        t.await.unwrap();
+        assert_eq!(kinds, ["instance.output", "instance.turn_end"]);
+    }
+
+    #[test]
+    fn cached_wake_connection_sees_later_commits() {
+        let dir = jc_core::short_temp_root("jcw");
+        let (ws, _) = jc_core::workspace::Workspace::init(&dir, "t").unwrap();
+        let mut store = ws.store_with(jc_core::store::Fsync::Always).unwrap();
+        let ask = |n: u64| NewEvent::new("project/p1", "msg.ask", json!({ "n": n }));
+        store.append(vec![ask(1)]).unwrap();
+        let conn = index::open_index_ro(&dir).unwrap();
+        let p1 = read_wake_rows(&conn, 0, WAKE_PAGE).unwrap();
+        assert_eq!(p1.rows.len(), 1);
+        // 같은 연결로 다시 읽어도 그새 커밋된 행과 head가 보인다(옛 스냅숏에 묶이지 않는다).
+        store.append(vec![ask(2), ask(3)]).unwrap();
+        let p2 = read_wake_rows(&conn, p1.upto, WAKE_PAGE).unwrap();
+        assert_eq!(p2.rows.len(), 2);
+        assert_eq!(p2.head, store.last_seq());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
