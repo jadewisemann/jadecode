@@ -12,9 +12,15 @@
 //! 카드에는 원문 전체가 아니라 **짧은 요약(brief)과 완료 조건, 출처 링크**만 넣는다.
 //! 내부 사이클(코드 작업 에이전트)로 넘어가는 맥락을 작게 유지하기 위해서다.
 
+use crate::caller::{Caller, Peer};
 use crate::rpc::Error;
-use crate::server::Shared;
+use crate::server::{check_project, Shared};
 use jc_core::index;
+use jc_core::proto::body::{CardFromIntake, IntakeClosed, IntakeReceived, IntakeTriaged};
+use jc_core::proto::kind as k;
+use jc_core::proto::{CardStatus, Reason};
+use jc_core::text::ellipsize;
+pub use jc_core::topic::intake_topic;
 use jc_core::NewEvent;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -53,11 +59,6 @@ impl Drop for ReplyingGuard {
     }
 }
 
-/// 수집 주제.
-pub fn intake_topic(project: &str) -> String {
-    format!("project/{project}/intake")
-}
-
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct IntakeItem {
     pub id: String,
@@ -93,7 +94,7 @@ pub fn fold(events: &[Value], card_done: impl Fn(&str) -> bool) -> Vec<IntakeIte
         }
         let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
         match e["kind"].as_str().unwrap_or("") {
-            "intake.received" => {
+            k::INTAKE_RECEIVED => {
                 if idx.contains_key(&id) {
                     continue;
                 }
@@ -118,7 +119,7 @@ pub fn fold(events: &[Value], card_done: impl Fn(&str) -> bool) -> Vec<IntakeIte
                     ts: e["ts"].as_u64().unwrap_or(0),
                 });
             }
-            "intake.triaged" => {
+            k::INTAKE_TRIAGED => {
                 if let Some(i) = idx.get(&id).map(|&k| &mut items[k]) {
                     match b["decision"].as_str() {
                         Some("card") => {
@@ -131,7 +132,7 @@ pub fn fold(events: &[Value], card_done: impl Fn(&str) -> bool) -> Vec<IntakeIte
                     }
                 }
             }
-            "intake.closed" => {
+            k::INTAKE_CLOSED => {
                 if let Some(i) = idx.get(&id).map(|&k| &mut items[k]) {
                     i.state = "closed".into();
                 }
@@ -208,7 +209,7 @@ fn read_items(root: &Path, project: Option<&str>) -> Result<Vec<IntakeItem>, Err
     let cards = index::card_rows(&conn).map_err(|e| Error::internal(e.to_string()))?;
     let done: HashSet<String> = cards
         .into_iter()
-        .filter(|r| r.status == "done")
+        .filter(|r| r.status == CardStatus::Done.as_str())
         .map(|r| r.path)
         .collect();
     Ok(fold(&rows, |c| done.contains(c)))
@@ -239,6 +240,9 @@ async fn find_bg(sh: &Shared, id: &str) -> Result<IntakeItem, Error> {
 /// `intake.list {project?, state?}`
 pub fn list(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let project = params.get("project").and_then(|v| v.as_str());
+    if let Some(p) = project {
+        check_project(p)?;
+    }
     let state = params.get("state").and_then(|v| v.as_str());
     let items: Vec<IntakeItem> = read_items(&sh.root, project)?
         .into_iter()
@@ -257,7 +261,17 @@ pub fn get(sh: &Shared, params: &Value) -> Result<Value, Error> {
 
 /// `intake.add {project, source, title, body?, url?, from?, external_id?}`
 /// 같은 `external_id`가 이미 있으면 새로 넣지 않는다(동기화를 여러 번 해도 안전하다).
-pub async fn add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
+///
+/// `connector`·`raw_id`(답장할 곳)는 사람만 붙인다. 에이전트가 붙이면 사람이 나중에
+/// `intake.reply`로 에이전트가 고른 곳에 답장하게 된다. 커넥터 동기화는 서버 안에서 붙인다.
+pub async fn add(sh: Arc<Shared>, peer: &Peer, params: &Value) -> Result<Value, Error> {
+    let set = |k: &str| params[k].as_str().is_some_and(|s| !s.trim().is_empty());
+    if (set("connector") || set("raw_id")) && peer.kind().await == Caller::Agent {
+        return Err(Error::refused(
+            "connector/raw_id (the reply target) can be set only by a human or a connector sync",
+            Reason::HumanOnly,
+        ));
+    }
     let project = params["project"].as_str().unwrap_or("").trim().to_string();
     let mut out = add_many(&sh, &project, std::slice::from_ref(params)).await?;
     Ok(out.pop().unwrap_or(Value::Null))
@@ -276,6 +290,7 @@ pub async fn add_many(
             "params.project and params.title required",
         ));
     }
+    check_project(project)?;
     if !sh.root.join("work").join(project).is_dir() {
         return Err(Error::invalid_params(format!("no project {project}")));
     }
@@ -307,12 +322,19 @@ pub async fn add_many(
             x if x.is_empty() => "memo".to_string(),
             x => x,
         };
-        events.push(NewEvent::new(
+        events.push(NewEvent::typed(
             intake_topic(project),
-            "intake.received",
-            json!({"id": id, "source": source, "title": s(p, "title"), "body": p["body"].as_str().unwrap_or(""),
-                   "url": s(p, "url"), "from": s(p, "from"), "external_id": external_id,
-                   "connector": s(p, "connector"), "raw_id": s(p, "raw_id")}),
+            &IntakeReceived {
+                id: id.clone(),
+                source,
+                title: s(p, "title"),
+                body: p["body"].as_str().unwrap_or("").to_string(),
+                url: s(p, "url"),
+                from: s(p, "from"),
+                external_id,
+                connector: s(p, "connector"),
+                raw_id: s(p, "raw_id"),
+            },
         ));
         fresh.push(out.len());
         out.push(json!({"id": id}));
@@ -339,17 +361,22 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     if item.state != "new" {
         return Err(Error::refused(
             format!("intake {id} is already {}", item.state),
-            "state",
+            Reason::State,
         ));
     }
     let decision = params["decision"].as_str().unwrap_or("card");
     match decision {
         "archive" => {
             let seqs = sh
-                .append(vec![NewEvent::new(
+                .append(vec![NewEvent::typed(
                     intake_topic(&item.project),
-                    "intake.triaged",
-                    json!({"id": id, "decision": "archive", "note": params["note"].as_str().unwrap_or("")}),
+                    &IntakeTriaged {
+                        id: id.clone(),
+                        decision: "archive".into(),
+                        note: Some(params["note"].as_str().unwrap_or("").to_string()),
+                        card: None,
+                        brief: None,
+                    },
                 )])
                 .await?;
             Ok(json!({"id": id, "decision": "archive", "seqs": seqs}))
@@ -364,7 +391,7 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .map(String::from)
-                .unwrap_or_else(|| short(&item.body, 600));
+                .unwrap_or_else(|| ellipsize(&item.body, 600));
             let done_when = params["done_when"].as_str().unwrap_or("");
             let body = card_body(&item, &brief, done_when);
             let created = crate::server::card_add(
@@ -375,15 +402,24 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             let card = created["path"].as_str().unwrap_or("").to_string();
             let seqs = sh
                 .append(vec![
-                    NewEvent::new(
+                    NewEvent::typed(
                         intake_topic(&item.project),
-                        "intake.triaged",
-                        json!({"id": id, "decision": "card", "card": card, "brief": brief}),
+                        &IntakeTriaged {
+                            id: id.clone(),
+                            decision: "card".into(),
+                            note: None,
+                            card: Some(card.clone()),
+                            brief: Some(brief.clone()),
+                        },
                     ),
-                    NewEvent::new(
+                    NewEvent::typed(
                         jc_core::topic::card_topic(&card),
-                        "card.from_intake",
-                        json!({"intake": id, "source": item.source, "url": item.url, "from": item.from}),
+                        &CardFromIntake {
+                            intake: id.clone(),
+                            source: item.source.clone(),
+                            url: item.url.clone(),
+                            from: item.from.clone(),
+                        },
                     ),
                 ])
                 .await?;
@@ -403,10 +439,14 @@ pub async fn close(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     let _g = lock.lock().await;
     let item = find_bg(&sh, &id).await?;
     let seqs = sh
-        .append(vec![NewEvent::new(
+        .append(vec![NewEvent::typed(
             intake_topic(&item.project),
-            "intake.closed",
-            json!({"id": id, "note": params["note"].as_str().unwrap_or("")}),
+            &IntakeClosed {
+                id: id.clone(),
+                note: params["note"].as_str().unwrap_or("").to_string(),
+                reply: None,
+                via: None,
+            },
         )])
         .await?;
     Ok(json!({"id": id, "seqs": seqs}))
@@ -430,7 +470,7 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         if item.state != "reply_pending" && item.state != "carded" {
             return Err(Error::refused(
                 format!("intake {id} is {}; 회신할 수 없다", item.state),
-                "state",
+                Reason::State,
             ));
         }
         if !replying()
@@ -440,7 +480,7 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         {
             return Err(Error::refused(
                 format!("intake {id}: 이미 회신을 보내는 중이다"),
-                "state",
+                Reason::State,
             ));
         }
         let guard = ReplyingGuard(sh.root.clone(), id.clone());
@@ -449,7 +489,7 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     if item.connector.is_empty() {
         return Err(Error::refused(
             "직접 넣은 항목이라 보낼 곳이 없다",
-            "no_connector",
+            Reason::NoConnector,
         ));
     }
     let list = crate::connectors::load(&sh.root).map_err(|e| Error::internal(e.to_string()))?;
@@ -457,17 +497,24 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         .iter()
         .find(|c| c.name == item.connector)
         .ok_or_else(|| {
-            Error::refused(format!("커넥터 {}가 없다", item.connector), "no_connector")
+            Error::refused(
+                format!("커넥터 {}가 없다", item.connector),
+                Reason::NoConnector,
+            )
         })?;
     crate::connectors::reply(c, &item.raw_id, &text)
         .await
-        .map_err(|e| Error::refused(format!("{e:#}"), "reply_failed"))?;
+        .map_err(|e| Error::refused(format!("{e:#}"), Reason::ReplyFailed))?;
     let _g = lock.lock().await;
     let seqs = sh
-        .append(vec![NewEvent::new(
+        .append(vec![NewEvent::typed(
             intake_topic(&item.project),
-            "intake.closed",
-            json!({"id": id, "note": "replied", "reply": text, "via": item.connector}),
+            &IntakeClosed {
+                id: id.clone(),
+                note: "replied".into(),
+                reply: Some(text.clone()),
+                via: Some(item.connector.clone()),
+            },
         )])
         .await?;
     Ok(json!({"id": id, "sent": true, "seqs": seqs}))
@@ -480,7 +527,7 @@ pub async fn sync_connector(
 ) -> Result<usize, Error> {
     let fetched = crate::connectors::fetch(c)
         .await
-        .map_err(|e| Error::refused(format!("{e:#}"), "fetch_failed"))?;
+        .map_err(|e| Error::refused(format!("{e:#}"), Reason::FetchFailed))?;
     let params: Vec<Value> = fetched
         .into_iter()
         .map(|f| {
@@ -512,6 +559,8 @@ pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error
         .as_str()
         .ok_or_else(|| Error::invalid_params("params.project required"))?
         .to_string();
+    // gh를 돌리기 전에 본다.
+    check_project(&project)?;
     let repo = params["repo"]
         .as_str()
         .filter(|r| r.contains('/'))
@@ -538,7 +587,7 @@ pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error
                 format!(
                     "gh CLI를 실행하지 못했다({e}). `brew install gh && gh auth login`이 필요하다"
                 ),
-                "gh_missing",
+                Reason::GhMissing,
             )
         })?;
     if !out.status.success() {
@@ -547,7 +596,7 @@ pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error
                 "gh issue list 실패: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
-            "gh_failed",
+            Reason::GhFailed,
         ));
     }
     let issues: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
@@ -574,17 +623,6 @@ pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error
             .count()
     };
     Ok(json!({"seen": issues.len(), "added": added}))
-}
-
-fn short(s: &str, n: usize) -> String {
-    let t = s.trim();
-    if t.chars().count() <= n {
-        t.to_string()
-    } else {
-        let mut x: String = t.chars().take(n).collect();
-        x.push('…');
-        x
-    }
 }
 
 #[cfg(test)]

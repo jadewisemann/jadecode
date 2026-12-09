@@ -375,3 +375,11 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 
 `permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`는 사람만 부를 수 있다.
 서버는 소켓으로 붙은 프로세스가 자기 자손(에이전트)이면 `human_only`로 거절하고 `security.refused`를 남긴다.
+
+`events.append`·`card.append_event`로 넣는 종류는 쓰는 쪽이 정해져 있다(`jc_core::proto::kind::writer`).
+
+- 에이전트 연결은 에이전트 종류(`msg.report` 등)와 자유 메모(`msg`, `card.note`)만 넣을 수 있다. 서버 종류(`instance.*`, `card.stage_changed`, `permission.*`, `msg.human` 등)와 자동 보고(`msg.report`의 `auto:true`)는 `reserved`로 거절한다.
+- 서버 전용 종류(`card.approved`, `card.exit_checked`, `security.refused`)는 사람이 넣어도 `reserved`로 거절한다.
+- `instance.send`는 사람 연결이 보낼 때만(`from`이 없거나 `"human"`) `msg.human`을 남긴다. 에이전트 연결이면 `from`과 상관없이 서버는 아무것도 남기지 않는다(봇끼리의 말은 MCP 도구가 `msg.instruction`·`msg.reply`로 남긴다).
+- 에이전트 연결의 `intake.add`는 `connector`·`raw_id`(답장 대상)를 정할 수 없다(`human_only`).
+- 프로젝트 이름은 slug 규칙을 따른다. 영문·숫자로 시작하고 영문·숫자·`_`·`-`만, 128자 이내. `project.add`는 이름을 slug로 바꾼 뒤(영문·숫자는 소문자, 나머지는 `-`) 이 규칙에 안 맞으면 거절한다. `project`를 받는 메서드(`cards.list`, `card.add`, `intake.*`, `connectors.save`)도 같은 규칙으로 `-32602`를 낸다.

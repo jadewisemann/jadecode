@@ -14,6 +14,7 @@ pub mod server;
 pub mod stages;
 pub mod worktree;
 
+pub use caller::Caller;
 pub use instances::{InstanceInfo, InstanceManager, InstanceSpec, Role};
 pub use rpc::{error_codes, Method};
 pub use server::{serve, serve_unix, serve_until, Cmd, ServerConfig, Shared};

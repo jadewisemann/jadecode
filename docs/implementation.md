@@ -184,8 +184,14 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 
 - 유닉스 소켓 연결은 상대 pid를 읽는다. 서버 자신(앱이 서버를 품은 경우)이거나 서버 프로세스의 자손이 아니면 사람, 자손이면 에이전트다. 에이전트가 띄운 셸·`jadecode` CLI·`jadecode-mcp`는 모두 서버의 자손이다. 부모는 리눅스에서 `/proc/<pid>/stat`, 그 밖에서 `ps -o ppid=`로 거슬러 올라가고 64단까지 본다(넘으면 에이전트로 본다). pid를 모르면 사람으로 보고 한 번 기록한다.
 - TCP 연결은 토큰을 냈으므로 사람으로 본다.
-- 분류는 사람만 하는 메서드를 처음 부를 때 한 번 하고 연결 동안 기억한다. 에이전트면 이유 `human_only`로 거절하고 `global` 주제에 `security.refused {method, pid}`를 남긴다.
-- `card.approved`·`card.exit_checked`·`security.refused`는 서버만 쓴다. `events.append`·`card.append_event`로 넣으면 `reserved`로 거절한다.
+- 분류는 사람·에이전트를 가려야 할 때(사람만 하는 메서드, 서버 등급 종류·자동 보고 append, `from`이 사람인 `instance.send`, 답장 대상이 있는 `intake.add`) 처음 한 번 하고 연결 동안 기억한다. 에이전트·자유 등급 append는 분류하지 않는다. 사람만 하는 메서드를 에이전트가 부르면 이유 `human_only`로 거절하고 `global` 주제에 `security.refused {method, pid}`를 남긴다.
+- 일지 종류마다 쓰는 쪽이 정해져 있다(`jc_core::proto::kind::writer`). `events.append`·`card.append_event`는 이 등급을 본다.
+  - 서버 전용(`card.approved`·`card.exit_checked`·`security.refused`): 누가 넣든 `reserved`로 거절한다. 사람 승인을 흉내 내지 못하게 하려는 것이다.
+  - 서버(`instance.*`, `card.stage_changed`·`card.status_changed` 등 `card.*` 상태, `permission.*`, `msg.human`, `intake.*`, `project.created`): 사람 연결은 넣을 수 있고(손으로 고치는 길), 에이전트 연결은 `reserved`로 거절한다. 그렇지 않으면 워커가 `instance.started {bot:"reviewer"}`를 꾸며 `review` 조건을 채울 수 있었다. 자동 보고(`msg.report`의 `auto:true`)도 서버가 쓰는 것이라 에이전트 연결이면 거절한다.
+  - 에이전트(`msg.report`·`msg.report_done`·`msg.ask` 등)와 자유 메모(`msg`, `card.note`): 누구나.
+- `instance.send`는 사람 연결이 보낼 때만(`from`이 없거나 `"human"`) `msg.human`을 남긴다. `from`은 부르는 쪽이 정하므로 에이전트 연결이면 무시하고 아무것도 남기지 않는다. 에이전트가 사람 말을 지어내 오케스트레이터를 움직이지 못하게 하려는 것이다.
+- 에이전트 연결의 `intake.add`는 `connector`·`raw_id`를 정할 수 없다(`human_only`). 이 둘이 `intake.reply`가 답을 보낼 곳을 정하기 때문이다.
+- 프로젝트 이름은 slug 규칙을 따른다: 영문·숫자로 시작하고 영문·숫자·`_`·`-`만, 128자 이내(`jc_core::names::check_project`). 이름이 주제·환경 변수·프롬프트로 흘러가므로 경로 칸보다 좁다. `project.add`는 이름을 `slugify`(영문·숫자는 소문자, 나머지는 `-`)한 뒤 맞지 않으면 거절하고, `project`를 받는 다른 메서드(`cards.list`, `card.add`, `intake.*`, `connectors.save`)는 바꾸지 않고 `-32602`로 거절한다.
 
 한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `report`·`review` 조건은 보고의 `actor`(인스턴스가 스스로 밝힌 값)를 믿는다. 서버가 강제하는 것은 `command`와 `human`이다. 서버가 꺼져 있을 때 CLI의 `card next`는 앞머리를 직접 고치므로 관문을 보지 않는다(그때는 에이전트도 돌지 않는다). claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
 

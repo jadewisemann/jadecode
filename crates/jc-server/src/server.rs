@@ -1,13 +1,20 @@
 //! 서버 본체: 쓰기 스레드, WebSocket JSON-RPC 연결, 일지 구독, `task.md` 감시.
 
-use crate::caller::{self, Caller, Peer};
+use crate::caller::{Caller, Peer};
 use crate::rpc::{self, error_codes, Error, Method, Request};
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::index::{self, CardRow};
+use jc_core::proto::body::{
+    Actor, CardAdded, CardApproved, CardCreated, CardExitChecked, CardStageChanged,
+    CardStatusChanged, MsgAsk, MsgHuman, PermissionRequested, ProjectCreated, SecurityRefused,
+};
+use jc_core::proto::kind::{self as k, Writer};
+use jc_core::proto::{CardStatus, Reason, Role, Source};
 use jc_core::store::{Fsync, Store};
-use jc_core::taskmd::{card_state, Front};
-use jc_core::topic::{card_topic, project_topic};
+use jc_core::taskmd::{card_state, read_card, Front, TASK_MD};
+use jc_core::topic::{card_topic, instance_topic, project_topic};
+use jc_core::workspace::{card_matches, pick_one, PickError};
 use jc_core::{NewEvent, Workspace};
 use notify::{RecursiveMode, Watcher};
 use serde_json::{json, Value};
@@ -102,6 +109,8 @@ pub struct Shared {
     pub instances: crate::instances::InstanceManager,
     /// 백엔드별 실행 파일 경로(설정에서 온 것).
     pub agent_bins: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// 연결 분류를 고정한다(시험용, `ServerConfig::peer_override`).
+    pub peer_override: Option<Caller>,
 }
 
 impl Shared {
@@ -133,6 +142,9 @@ pub struct ServerConfig {
     pub wake_interval: Duration,
     /// 백엔드별 실행 파일 경로(`jadecode.toml`의 `[agents]`).
     pub bins: std::collections::BTreeMap<String, String>,
+    /// 시험용: 모든 연결을 이 분류로 본다(프로세스 트리를 보지 않는다). 운영에서는 `None`.
+    #[doc(hidden)]
+    pub peer_override: Option<Caller>,
 }
 
 impl Default for ServerConfig {
@@ -146,6 +158,7 @@ impl Default for ServerConfig {
             claude_bin: None,
             wake_interval: Duration::from_secs(2),
             bins: Default::default(),
+            peer_override: None,
         }
     }
 }
@@ -411,10 +424,17 @@ pub enum Advanced {
     /// 옮겼다(같은 단계면 seq 없음).
     Moved { stage: String, seqs: Vec<u64> },
     /// 거절(경로 끝·경로 밖·예상 단계와 다름).
-    Refused {
-        message: String,
-        reason: &'static str,
-    },
+    Refused { message: String, reason: Reason },
+}
+
+/// `edit_front`에 넘길 종류 이름.
+fn body_kind<B: jc_core::proto::EventBody>(_: &B) -> String {
+    B::KIND.to_string()
+}
+
+/// `edit_front`에 넘길 본문(일지에 쓰는 모양).
+fn body_value<B: jc_core::proto::EventBody>(b: &B) -> Value {
+    serde_json::to_value(b).expect("event body serializes")
 }
 
 /// 상태 칸 바꾸기. 지금 파일을 쓰기 스레드 안에서 읽으므로 `from`이 정확하다.
@@ -423,11 +443,13 @@ fn set_status(st: &mut Store, card: &str, status: &str, source: &str) -> Result<
         let cur = cur.context("task.md front is unreadable")?;
         let mut f = cur.clone();
         let from = std::mem::replace(&mut f.status, status.to_string());
-        Ok(Some((
-            f,
-            "card.status_changed".into(),
-            json!({"from": from, "to": status, "source": source}),
-        )))
+        let body = CardStatusChanged {
+            from,
+            to: status.to_string(),
+            // 서버는 늘 `rpc`를 넘긴다(`Cmd::SetStatus`의 모양은 그대로 둔다).
+            source: Source::parse(source),
+        };
+        Ok(Some((f, body_kind(&body), body_value(&body))))
     })
 }
 
@@ -445,7 +467,7 @@ fn advance(
             if cur.stage != e {
                 out = Some(Advanced::Refused {
                     message: format!("card is at {} (expected {e})", cur.stage),
-                    reason: "stale",
+                    reason: Reason::Stale,
                 });
                 return Ok(None);
             }
@@ -457,7 +479,7 @@ fn advance(
                 None => {
                     out = Some(Advanced::Refused {
                         message: format!("stage {to} is not on this card's path"),
-                        reason: "not_on_path",
+                        reason: Reason::NotOnPath,
                     });
                     return Ok(None);
                 }
@@ -467,7 +489,7 @@ fn advance(
                 None => {
                     out = Some(Advanced::Refused {
                         message: format!("card at end of path ({})", cur.stage),
-                        reason: "path_end",
+                        reason: Reason::PathEnd,
                     });
                     return Ok(None);
                 }
@@ -484,12 +506,13 @@ fn advance(
         let mut f = cur.clone();
         f.path_index = index;
         f.stage = next.clone();
-        f.status = "idle".into();
-        Ok(Some((
-            f,
-            "card.stage_changed".into(),
-            json!({"from": from, "to": next, "source": "rpc"}),
-        )))
+        f.status = CardStatus::Idle.as_str().into();
+        let body = CardStageChanged {
+            from,
+            to: next,
+            source: Source::Rpc,
+        };
+        Ok(Some((f, body_kind(&body), body_value(&body))))
     })?;
     match out {
         Some(Advanced::Moved { stage, .. }) => Ok(Advanced::Moved { stage, seqs }),
@@ -714,6 +737,7 @@ where
         subs_live: AtomicU64::new(0),
         instances,
         agent_bins: std::sync::Mutex::new(config.bins.clone()),
+        peer_override: config.peer_override,
     });
 
     if std::env::var("JADECODE_NO_CONNECTORS").is_err() {
@@ -769,6 +793,9 @@ async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
                 {
                     Ok(ws) => {
                         let peer = Arc::new(Peer::tcp());
+                        if let Some(k) = sh.peer_override {
+                            peer.force(k);
+                        }
                         if let Err(e) = handle_ws(sh, ws, peer).await {
                             eprintln!("conn end: {e}");
                         }
@@ -786,8 +813,11 @@ async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
                     continue;
                 }
             };
-            // 상대 pid는 연결할 때 정해진다. 분류는 사람만 하는 메서드를 부를 때 한다(caller.rs).
+            // 상대 pid는 연결할 때 정해진다. 분류는 사람·에이전트를 가려야 할 때 처음 한 번 한다(caller.rs).
             let peer = Arc::new(Peer::unix(sock.peer_cred().ok().and_then(|c| c.pid())));
+            if let Some(k) = shared.peer_override {
+                peer.force(k);
+            }
             let sh = shared.clone();
             tokio::spawn(async move {
                 match tokio_tungstenite::accept_async_with_config(sock, Some(ws_config())).await {
@@ -1028,13 +1058,39 @@ fn check_body(body: &Value) -> Result<(), Error> {
 
 /// 서버만 쓰는 종류(`card.approved` 등)는 RPC로 넣을 수 없다. 사람 승인을 흉내 내지 못하게 한다.
 fn check_kind(kind: &str) -> Result<(), Error> {
-    if crate::stages::RESERVED_KINDS.contains(&kind) {
+    if crate::stages::is_reserved(kind) {
         return Err(Error::refused(
             format!("event kind {kind} is written only by the server"),
-            "reserved",
+            Reason::Reserved,
         ));
     }
     Ok(())
+}
+
+/// 쓰는 쪽 등급 검사(등록부의 `Writer`).
+/// - `ServerOnly`(`card.approved` 등)는 누구도 넣을 수 없다.
+/// - `Server`(`instance.started`·`permission.resolved`·`card.stage_changed`·`msg.human` 등)는
+///   에이전트 연결이 넣을 수 없다. 넣게 두면 리뷰 관문을 통과한 척하거나, 권한 요청을 닫거나,
+///   단계 진입 seq를 옮기거나, 사람 말인 척할 수 있다.
+/// - 자동 보고(`msg.report`의 `auto: true`)도 서버만 쓴다.
+///
+/// 연결 분류(프로세스 표 읽기)는 이 경우에만 한다. 사람·에이전트가 보통 쓰는 종류는 비용이 없다.
+async fn check_writer(peer: &Peer, kind: &str, body: &Value) -> Result<(), Error> {
+    check_kind(kind)?;
+    let server_tier = k::writer(kind) == Writer::Server;
+    let auto = k::is_auto_report(kind, body);
+    if !(server_tier || auto) || peer.kind().await != Caller::Agent {
+        return Ok(());
+    }
+    let what = if auto {
+        format!("automatic {kind} (auto: true)")
+    } else {
+        format!("event kind {kind}")
+    };
+    Err(Error::refused(
+        format!("{what} is written by the server; agent connections cannot append it"),
+        Reason::Reserved,
+    ))
 }
 
 /// 살아 있는 구독 수를 센다(작업이 끝나거나 중단되면 줄어든다).
@@ -1117,12 +1173,15 @@ where
             continue;
         };
         // 사람만 하는 일은 에이전트 연결에서 거절하고 기록을 남긴다(C2).
-        if caller::is_human_only(&req.method) && peer.kind().await == Caller::Agent {
+        if method.spec().human_only && peer.kind().await == Caller::Agent {
             let _ = sh
-                .append(vec![NewEvent::new(
+                .append(vec![NewEvent::typed(
                     "global",
-                    "security.refused",
-                    json!({"method": req.method, "pid": peer.pid, "reason": "human_only"}),
+                    &SecurityRefused {
+                        method: req.method.clone(),
+                        pid: peer.pid,
+                        reason: Reason::HumanOnly,
+                    },
                 )])
                 .await;
             let _ = out_tx
@@ -1136,7 +1195,7 @@ where
                             req.method,
                             peer.pid.unwrap_or(0)
                         ),
-                        "human_only",
+                        Reason::HumanOnly,
                     ),
                 ))
                 .await;
@@ -1168,7 +1227,7 @@ where
                             &id,
                             Error::refused(
                                 format!("too many subscriptions (max {MAX_SUBS_PER_CONN})"),
-                                "limit",
+                                Reason::Limit,
                             ),
                         ))
                         .await;
@@ -1204,8 +1263,13 @@ where
                 let topic = params["topic"].as_str().unwrap_or("").to_string();
                 let kind = params["kind"].as_str().unwrap_or("msg").to_string();
                 let body = params.get("body").cloned().unwrap_or(Value::Null);
+                let peer = peer.clone();
                 spawn_req(permit, async move {
-                    let resp = match check_body(&body).and_then(|_| check_kind(&kind)) {
+                    let checked = match check_body(&body) {
+                        Ok(()) => check_writer(&peer, &kind, &body).await,
+                        Err(e) => Err(e),
+                    };
+                    let resp = match checked {
                         Err(e) => rpc::err(&id, e),
                         Ok(()) => match append(sh2, vec![NewEvent::new(topic, kind, body)]).await {
                             Ok(seqs) => rpc::ok(&id, json!({"seqs": seqs, "seq": seqs.last()})),
@@ -1237,7 +1301,7 @@ where
                         json!({
                             "name": "jadecode",
                             "version": jc_core::version::VERSION,
-                            "methods": Method::names(),
+                            "methods": rpc::names(),
                             "workspace": sh.root.display().to_string(),
                             "transport": "websocket+jsonrpc2",
                         }),
@@ -1265,10 +1329,24 @@ where
                     let _ = out.send(resp).await;
                 });
             }
-            Method::Ext(name) => {
+            Method::IntakeAdd
+            | Method::IntakeList
+            | Method::IntakeGet
+            | Method::IntakeTriage
+            | Method::IntakeClose
+            | Method::IntakeReply
+            | Method::IntakeSyncGithub
+            | Method::ConnectorsList
+            | Method::ConnectorsPresets
+            | Method::ConnectorsSave
+            | Method::ConnectorsRemove
+            | Method::ConnectorsSync
+            | Method::ConnectorsTest => {
                 let sh2 = sh.clone();
+                let name = method.name();
+                let peer = peer.clone();
                 spawn_req(permit, async move {
-                    let resp = match ext_call(sh2, name, &params).await {
+                    let resp = match ext_call(sh2, &peer, name, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -1305,8 +1383,9 @@ where
             }
             Method::InstanceSend => {
                 let sh2 = sh.clone();
+                let peer = peer.clone();
                 spawn_req(permit, async move {
-                    let resp = match instance_send(&sh2, &params).await {
+                    let resp = match instance_send(&sh2, &peer, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -1325,7 +1404,7 @@ where
                     };
                     let resp = match sh2.instances.stop(&inst).await {
                         Ok(()) => rpc::ok(&id, json!({"instance": inst, "stopped": true})),
-                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), "instance")),
+                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), Reason::Instance)),
                     };
                     let _ = out.send(resp).await;
                 });
@@ -1348,7 +1427,7 @@ where
                     let msg = params["message"].as_str().unwrap_or("").to_string();
                     let resp = match sh2.instances.resolve_permission(seq, allow, &msg).await {
                         Ok(()) => rpc::ok(&id, json!({"request_seq": seq, "allow": allow})),
-                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), "permission")),
+                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), Reason::Permission)),
                     };
                     let _ = out.send(resp).await;
                 });
@@ -1425,8 +1504,9 @@ where
             }
             Method::CardAppendEvent => {
                 let sh2 = sh.clone();
+                let peer = peer.clone();
                 spawn_req(permit, async move {
-                    let resp = match card_append(sh2.clone(), &params).await {
+                    let resp = match card_append(sh2.clone(), &peer, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -1584,6 +1664,12 @@ fn check_name(what: &str, s: &str) -> Result<(), Error> {
     check_repo(s)
 }
 
+/// 프로젝트 이름 검사(slug 규칙: 영문·숫자로 시작하고 영문·숫자·`_`·`-`, 128자 이내).
+/// 주제·환경 변수·프롬프트로 흘러가므로 경로 한 칸 규칙보다 좁다. `project.add`가 만드는 slug는 늘 맞는다.
+pub(crate) fn check_project(s: &str) -> Result<(), Error> {
+    jc_core::names::check_project(s).map_err(|e| Error::invalid_params(e.to_string()))
+}
+
 /// 레포 이름 검사(카드 폴더 아래 한 칸).
 fn check_repo(s: &str) -> Result<(), Error> {
     crate::worktree::validate_name("name", s).map_err(|e| Error::invalid_params(e.to_string()))
@@ -1598,8 +1684,8 @@ fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
     if needle.is_empty() {
         return Err(Error::invalid_params("card required"));
     }
-    let has_task = |c: &str| sh.root.join(c).join("task.md").is_file();
-    if is_card_rel(needle) && has_task(needle) {
+    let has_task = |c: &str| sh.root.join(c).join(TASK_MD).is_file();
+    if jc_core::names::is_card_rel(needle) && has_task(needle) {
         return Ok(needle.to_string());
     }
     let indexed: Vec<(String, String)> = index::open_index_ro(&sh.root)
@@ -1624,33 +1710,13 @@ fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
             hits.push(c);
             continue;
         }
-        let p = sh.root.join(&c).join("task.md");
-        if let Ok(content) = std::fs::read_to_string(p) {
-            if let Ok(cs) = card_state(&content) {
-                if card_matches("", &cs.front.id, needle) {
-                    hits.push(c);
-                }
+        if let Ok(cs) = read_card(&sh.root, &c) {
+            if card_matches("", &cs.front.id, needle) {
+                hits.push(c);
             }
         }
     }
     pick_card(hits, needle)
-}
-
-/// 카드가 찾는 말에 맞는가(경로·폴더 이름·ULID·ULID 앞부분). 빈 칸은 보지 않는다.
-fn card_matches(path: &str, id: &str, needle: &str) -> bool {
-    let dir = path.rsplit('/').next().unwrap_or("");
-    (!path.is_empty() && (dir == needle || path == needle))
-        || (!id.is_empty() && id.starts_with(needle))
-}
-
-/// `work/<p>` 또는 `work/<p>/<c>` 모양의 카드 경로인가(`..` 등은 아니다).
-fn is_card_rel(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('/').collect();
-    (parts.len() == 2 || parts.len() == 3)
-        && parts[0] == "work"
-        && parts[1..]
-            .iter()
-            .all(|p| crate::worktree::validate_name("card", p).is_ok())
 }
 
 /// 색인에 든 카드 (경로, ULID) 전부.
@@ -1660,13 +1726,23 @@ fn index_card_ids(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, 
     rows.collect()
 }
 
-fn pick_card(mut hits: Vec<String>, needle: &str) -> Result<String, Error> {
-    match hits.len() {
-        1 => Ok(hits.remove(0)),
-        0 => Err(Error::invalid_params(format!("no card matches {needle:?}"))),
-        n => Err(Error::invalid_params(format!(
-            "{n} cards match {needle:?}; be more specific"
-        ))),
+/// 하나만 고른다. 없거나 여럿이면 -32602에 이유(`not_found`·`ambiguous`)를 실어 둘을 가른다.
+fn pick_card(hits: Vec<String>, needle: &str) -> Result<String, Error> {
+    pick_one(hits, needle).map_err(|e| {
+        let reason = match e {
+            PickError::NotFound { .. } => Reason::NotFound,
+            PickError::Ambiguous { .. } => Reason::Ambiguous,
+        };
+        Error::invalid_params(e.to_string()).with_reason(reason)
+    })
+}
+
+/// `card::materialize` 실패를 RPC 오류로. 디스크 오류는 서버 쪽 문제(-32603), 나머지는 인자 문제(-32602).
+fn materialize_error(e: anyhow::Error) -> Error {
+    if e.chain().any(|c| c.is::<std::io::Error>()) {
+        Error::internal(format!("{e:#}"))
+    } else {
+        Error::invalid_params(e.to_string())
     }
 }
 
@@ -1677,6 +1753,9 @@ fn card_rows(sh: &Shared) -> Result<Vec<CardRow>, Error> {
 
 fn cards_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let project = params.get("project").and_then(|v| v.as_str());
+    if let Some(p) = project {
+        check_project(p)?;
+    }
     let stage = params.get("stage").and_then(|v| v.as_str());
     let conn = index::open_index_ro(&sh.root).ok();
     let rows: Vec<Value> = card_rows(sh)?
@@ -1703,7 +1782,7 @@ fn cards_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
 fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let needle = require_str(params, "card")?;
     let rel = resolve_card(sh, &needle)?;
-    let content = std::fs::read_to_string(sh.root.join(&rel).join("task.md"))
+    let content = std::fs::read_to_string(sh.root.join(&rel).join(TASK_MD))
         .map_err(|e| Error::internal(e.to_string()))?;
     let cs = card_state(&content).map_err(|e| Error::internal(e.to_string()))?;
     let row: Option<(String, String, String)> = index::open_index_ro(&sh.root)
@@ -1730,7 +1809,7 @@ fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
     }))
 }
 
-async fn card_append(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
+async fn card_append(sh: Arc<Shared>, peer: &Peer, params: &Value) -> Result<Value, Error> {
     let needle = require_str(params, "card")?;
     let rel = resolve_card(&sh, &needle)?;
     let kind = params
@@ -1743,9 +1822,10 @@ async fn card_append(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             "kind must start with card./msg./instance.",
         ));
     }
-    check_kind(&kind)?;
     let body = params.get("body").cloned().unwrap_or(Value::Null);
     check_body(&body)?;
+    // 앞 글자 검사 뒤에 쓰는 쪽 등급을 본다.
+    check_writer(peer, &kind, &body).await?;
     let seqs = append(
         sh.clone(),
         vec![NewEvent::new(card_topic(&rel), kind.clone(), body)],
@@ -1772,17 +1852,10 @@ async fn writer_call<T>(
 async fn card_set_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let needle = require_str(params, "card")?;
     let status = require_str(params, "status")?;
-    const OK: &[&str] = &[
-        "idle",
-        "working",
-        "blocked",
-        "waiting_human",
-        "done",
-        "failed",
-    ];
-    if !OK.contains(&status.as_str()) {
+    if CardStatus::parse(&status).is_none() {
+        let ok: Vec<&str> = CardStatus::ALL.iter().map(|s| s.as_str()).collect();
         return Err(Error::invalid_params(format!(
-            "status must be one of {OK:?}"
+            "status must be one of {ok:?}"
         )));
     }
     let rel = resolve_card(sh, &needle)?;
@@ -1831,16 +1904,14 @@ async fn card_advance(sh: &Shared, params: &Value) -> Result<Value, Error> {
 
 /// 카드 앞머리를 읽는다.
 fn read_front(sh: &Shared, rel: &str) -> Result<Front, Error> {
-    let content = std::fs::read_to_string(sh.root.join(rel).join("task.md"))
-        .map_err(|e| Error::internal(e.to_string()))?;
-    card_state(&content)
+    read_card(&sh.root, rel)
         .map(|cs| cs.front)
         .map_err(|e| Error::internal(e.to_string()))
 }
 
 /// `work/<p>/<c>` → `<p>`
 fn project_of(rel: &str) -> String {
-    rel.split('/').nth(1).unwrap_or("").to_string()
+    jc_core::topic::project_of_rel(rel).to_string()
 }
 
 /// 종료 조건 확인. 확인한(조건이 있던) 단계 이름을 돌려준다. 조건이 없거나 앞으로 가는 이동이 아니면 `None`.
@@ -1865,7 +1936,7 @@ async fn exit_gate(
         return Ok(None);
     };
     let project = project_of(rel);
-    let config = |e: String| Error::refused(e, "exit_config");
+    let config = |e: String| Error::refused(e, Reason::ExitConfig);
     let conds = crate::stages::load(&sh.root, &project, &front.stage).map_err(config)?;
     let mut results: Vec<Value> = vec![];
     for skipped in &front.path[cur + 1..target] {
@@ -1886,10 +1957,14 @@ async fn exit_gate(
             .map_err(Error::internal)?,
     );
     let ok = results.iter().all(|r| r["ok"] == true);
-    sh.append(vec![NewEvent::new(
+    sh.append(vec![NewEvent::typed(
         card_topic(rel),
-        "card.exit_checked",
-        json!({"stage": front.stage, "to": front.path[target], "ok": ok, "results": results}),
+        &CardExitChecked {
+            stage: front.stage.clone(),
+            to: front.path[target].clone(),
+            ok,
+            results: results.clone(),
+        },
     )])
     .await?;
     if ok {
@@ -1909,15 +1984,18 @@ async fn exit_gate(
             format!("{what}: {}", r["detail"].as_str().unwrap_or(""))
         })
         .collect();
-    Err(Error {
-        code: error_codes::REFUSED,
-        message: format!(
+    let mut extra = serde_json::Map::new();
+    extra.insert("stage".into(), json!(front.stage));
+    extra.insert("results".into(), json!(results));
+    Err(Error::refused_with(
+        format!(
             "exit conditions of stage {} are not met: {}",
             front.stage,
             unmet.join("; ")
         ),
-        data: Some(json!({"reason": "exit_unmet", "stage": front.stage, "results": results})),
-    })
+        Reason::ExitUnmet,
+        extra,
+    ))
 }
 
 /// `card.approve {card, note?}` — 사람이 지금 단계를 승인한다. `human = true` 조건을 채운다.
@@ -1932,10 +2010,13 @@ async fn card_approve(sh: &Shared, params: &Value) -> Result<Value, Error> {
         .unwrap_or("")
         .to_string();
     let seqs = sh
-        .append(vec![NewEvent::new(
+        .append(vec![NewEvent::typed(
             card_topic(&rel),
-            "card.approved",
-            json!({"stage": front.stage, "note": note, "source": "human"}),
+            &CardApproved {
+                stage: front.stage.clone(),
+                note,
+                source: Source::Human,
+            },
         )])
         .await?;
     Ok(json!({"path": rel, "stage": front.stage, "seqs": seqs}))
@@ -2100,35 +2181,38 @@ async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error>
 
 /// `instance.send {instance, text, from?}` → `{instance, sent, topic}`
 /// `topic`은 받는 인스턴스의 주제(카드면 카드 주제). 봇은 자기 말을 그 주제에 남긴다.
-async fn instance_send(sh: &Shared, params: &Value) -> Result<Value, Error> {
+async fn instance_send(sh: &Shared, peer: &Peer, params: &Value) -> Result<Value, Error> {
     let inst = require_str(params, "instance")?;
     let text = require_str(params, "text")?;
     sh.instances
         .send(&inst, &text)
         .await
-        .map_err(|e| Error::refused(e.to_string(), "instance"))?;
+        .map_err(|e| Error::refused(e.to_string(), Reason::Instance))?;
     let topic = sh
         .instances
         .list()
         .await
         .into_iter()
         .find(|i| i.id == inst)
-        .map(|info| match &info.card {
-            Some(c) => card_topic(c),
-            None => format!("project/{}", info.project),
-        });
+        .map(|info| instance_topic(info.card.as_deref(), &info.project));
     // 사람이 보낸 말도 이력으로 남긴다(늦게 봐도 대화 앞뒤가 이어지도록).
     // 봇이 보낸 말(`from`이 사람이 아님)은 MCP 도구가 받는 쪽 주제에 `msg.instruction`·`msg.reply`로 남긴다.
-    let human = params
+    // `from`은 부르는 쪽이 정하므로, 에이전트 연결이면 `from`과 상관없이 사람 말로 남기지 않는다
+    // (에이전트가 `jadecode instance send`를 부르면 `from`이 없다). 서버는 다른 이벤트도 쓰지 않는다.
+    let says_human = params
         .get("from")
         .and_then(|v| v.as_str())
         .is_none_or(|f| f == "human");
+    let human = says_human && peer.kind().await == Caller::Human;
     if let (true, Some(t)) = (human, &topic) {
         let _ = sh
-            .append(vec![NewEvent::new(
+            .append(vec![NewEvent::typed(
                 t.clone(),
-                "msg.human",
-                json!({"instance": inst, "text": text, "from": "human"}),
+                &MsgHuman {
+                    instance: inst.clone(),
+                    text: text.clone(),
+                    from: "human".into(),
+                },
             )])
             .await;
     }
@@ -2173,10 +2257,22 @@ async fn permissions_pending(sh: Arc<Shared>) -> Result<Value, Error> {
     let head = *sh.head.borrow();
     blocking(move || {
         let conn = index::open_index_ro(&root).map_err(|e| Error::internal(e.to_string()))?;
-        let rows = index::pending_permissions(&conn).map_err(|e| Error::internal(e.to_string()))?;
+        let rows: Vec<Value> = index::pending_permissions(&conn)
+            .map_err(|e| Error::internal(e.to_string()))?
+            .into_iter()
+            .filter(needs_human)
+            .collect();
         Ok(json!({"events": rows, "head_seq": head}))
     })
     .await
+}
+
+/// 사람 답을 기다리는 요청 줄인가. 정책이 이미 허용한 요청(`mode: auto_allow`)은 빼서
+/// 어떤 클라이언트도 이미 답이 난 요청을 대기로 보이지 않게 한다. 모양을 못 읽으면 남긴다.
+fn needs_human(line: &Value) -> bool {
+    serde_json::from_value::<PermissionRequested>(line["body"].clone())
+        .map(|b| b.needs_human())
+        .unwrap_or(true)
 }
 
 /// AskUserQuestion → `msg.ask` 이벤트 → 사람/오케스트레이터가 `permission.resolve`로 답하면
@@ -2205,22 +2301,20 @@ async fn ask_user_question(sh: Arc<Shared>, inst: &str, input: &Value) -> Result
     let (topic, card) = {
         let list = sh.instances.list().await;
         match list.into_iter().find(|i| i.id == inst) {
-            Some(i) => (
-                match &i.card {
-                    Some(c) => jc_core::topic::card_topic(c),
-                    None => format!("project/{}", i.project),
-                },
-                i.card,
-            ),
+            Some(i) => (instance_topic(i.card.as_deref(), &i.project), i.card),
             None => ("global".to_string(), None),
         }
     };
     let seqs = sh
-        .append(vec![NewEvent::new(
+        .append(vec![NewEvent::typed(
             topic,
-            "msg.ask",
-            json!({"question": q, "options": options, "via":"AskUserQuestion","instance":inst,
-                   "actor":{"role":"worker","instance":inst,"card":card}}),
+            &MsgAsk {
+                question: q,
+                options: Some(json!(options)),
+                via: Some("AskUserQuestion".into()),
+                instance: Some(inst.to_string()),
+                actor: Actor::new(Role::Worker, inst, card),
+            },
         )])
         .await?;
     let seq = *seqs.first().unwrap_or(&0);
@@ -2266,15 +2360,15 @@ fn bots_list(sh: &Shared) -> Result<Value, Error> {
 
 /// `policy.get` — 사람이 정한 값(봇 수 상한·예산·사람 절차·권한 시간 상한).
 fn policy_get(sh: &Shared) -> Result<Value, Error> {
-    let p = sh.root.join("policy/policy.toml");
+    let p = sh.root.join(jc_core::policy::POLICY_FILE);
     let text = std::fs::read_to_string(&p).unwrap_or_default();
     let table: toml::Table = text.parse().unwrap_or_default();
     let v = serde_json::to_value(table).map_err(|e| Error::internal(e.to_string()))?;
     let mut out = json!({"policy": v, "path": p.display().to_string()});
     out["defaults"] = json!({
-        "permission_timeout_min": 25,
-        "human_procedures": ["merge_protected_branch","deploy","external_message","budget_exceeded","project_delete"],
-        "bots_max": 10,
+        "permission_timeout_min": jc_core::policy::PERMISSION_TIMEOUT_MIN,
+        "human_procedures": jc_core::policy::HUMAN_PROCEDURES,
+        "bots_max": jc_core::policy::BOTS_MAX,
     });
     Ok(out)
 }
@@ -2284,7 +2378,7 @@ fn policy_get(sh: &Shared) -> Result<Value, Error> {
 /// `card.add {project, title, path?, repos?, depends_on?, parent?, body?}`
 pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     let project = require_str(params, "project")?;
-    check_name("project", &project)?;
+    check_project(&project)?;
     let title = require_str(params, "title")?;
     let path: Vec<String> = params["path"]
         .as_array()
@@ -2293,12 +2387,7 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect()
         })
-        .unwrap_or_else(|| {
-            ["refine", "implement", "verify", "pr", "report"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-        });
+        .unwrap_or_else(jc_core::proto::status::default_path);
     let mut repos: Vec<jc_core::taskmd::RepoRef> = params["repos"]
         .as_array()
         .map(|a| {
@@ -2309,11 +2398,11 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
         .unwrap_or_default();
     for r in &repos {
         check_repo(&r.repo)?;
-        if r.branch.trim().starts_with('-') || r.base.trim().starts_with('-') {
-            return Err(Error::invalid_params(format!(
-                "bad branch/base for repo {}",
-                r.repo
-            )));
+        // git 인자로 넘어간다: 앞 `-`(옵션), NUL·줄바꿈을 막는다(워크트리를 열 때와 같은 규칙).
+        for (what, v) in [("branch", &r.branch), ("base", &r.base)] {
+            jc_core::names::check_git_ref(what, v).map_err(|e| {
+                Error::invalid_params(format!("bad {what} for repo {}: {e}", r.repo))
+            })?;
         }
     }
     // 레포를 안 정하면 프로젝트의 레포를 쓴다(브랜치는 워크트리를 열 때 카드 이름으로 정한다).
@@ -2357,7 +2446,7 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
         tokio::task::spawn_blocking(move || jc_core::card::materialize(&root, &nc))
             .await
             .map_err(|e| Error::internal(e.to_string()))?
-            .map_err(|e| Error::invalid_params(e.to_string()))?;
+            .map_err(materialize_error)?;
     let (rtx, rrx) = oneshot::channel();
     sh.cmd
         .send(Cmd::RegisterCard {
@@ -2369,16 +2458,25 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
     let _ = rrx.await;
     let seqs = sh
         .append(vec![
-            NewEvent::new(
+            NewEvent::typed(
                 card_topic(&rel),
-                "card.created",
-                json!({"id":id,"title":front.title,"project":front.project,"path":front.path,
-                       "repos":front.repos,"depends_on":front.depends_on,"parent":front.parent}),
+                &CardCreated {
+                    id: id.clone(),
+                    title: front.title.clone(),
+                    project: front.project.clone(),
+                    path: front.path.clone(),
+                    repos: front.repos.clone(),
+                    depends_on: front.depends_on.clone(),
+                    parent: front.parent.clone(),
+                },
             ),
-            NewEvent::new(
+            NewEvent::typed(
                 project_topic(&format!("work/{}", front.project)),
-                "card.added",
-                json!({"card":rel,"id":id,"title":front.title}),
+                &CardAdded {
+                    card: rel.clone(),
+                    id: id.clone(),
+                    title: front.title.clone(),
+                },
             ),
         ])
         .await?;
@@ -2425,68 +2523,66 @@ async fn project_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         check_repo(r)?;
     }
     let root = sh.root.clone();
-    let slug: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
+    // CLI(`Workspace::add_project`)와 같은 규칙이어야 같은 폴더를 가리킨다.
+    let slug = jc_core::workspace::slugify(&name);
     if slug.is_empty() {
         return Err(Error::invalid_params(
             "project name needs ascii letters or digits",
         ));
     }
+    // 너무 긴 이름은 폴더·주제로 쓰지 않는다(다른 메서드가 같은 규칙으로 프로젝트를 받는다).
+    check_project(&slug)?;
     let rel = format!("work/{slug}");
     let abs = root.join(&rel);
     if abs.exists() {
-        return Err(Error::refused(format!("project exists: {slug}"), "exists"));
+        return Err(Error::refused(
+            format!("project exists: {slug}"),
+            Reason::Exists,
+        ));
     }
-    tokio::fs::create_dir_all(&abs)
+    {
+        let (abs, name, slug, repo) = (abs.clone(), name.clone(), slug.clone(), repo.clone());
+        let repo_path = repo_path.as_ref().map(|p| p.display().to_string());
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            std::fs::create_dir_all(&abs)?;
+            jc_core::workspace::write_project_toml(
+                &abs,
+                &name,
+                &slug,
+                repo.as_deref(),
+                repo_path.as_deref(),
+            )
+        })
         .await
+        .map_err(|e| Error::internal(e.to_string()))?
         .map_err(|e| Error::internal(e.to_string()))?;
-    let repos = match (&repo, &repo_path) {
-        (Some(r), Some(p)) => format!(
-            "[[repos]]\nname = {}\npath = {}\n",
-            toml::Value::String(r.clone()),
-            toml::Value::String(p.display().to_string())
-        ),
-        (Some(r), None) => format!("[[repos]]\nname = {}\n", toml::Value::String(r.clone())),
-        _ => String::new(),
-    };
-    tokio::fs::write(
-        abs.join("project.toml"),
-        format!(
-            "# jadecode 프로젝트\nname = \"{}\"\nslug = \"{slug}\"\n{repos}",
-            name.replace('"', "'")
-        ),
-    )
-    .await
-    .map_err(|e| Error::internal(e.to_string()))?;
+    }
     let seqs = sh
-        .append(vec![NewEvent::new(
+        .append(vec![NewEvent::typed(
             project_topic(&rel),
-            "project.created",
-            json!({"name":name,"slug":slug,"repos":repo,
-                   "repo_path": repo_path.as_ref().map(|p| p.display().to_string())}),
+            &ProjectCreated {
+                name: name.clone(),
+                slug: slug.clone(),
+                repos: repo.clone(),
+                // 서버는 칸을 늘 쓴다(없으면 null).
+                repo_path: Some(repo_path.as_ref().map(|p| p.display().to_string())),
+            },
         )])
         .await?;
     Ok(json!({"path": rel, "slug": slug, "seqs": seqs}))
 }
 
 /// 외부 사이클(수집함·커넥터) RPC.
-async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, Error> {
+async fn ext_call(
+    sh: Arc<Shared>,
+    peer: &Peer,
+    name: &str,
+    params: &Value,
+) -> Result<Value, Error> {
     use crate::{connectors, intake};
     let internal = |e: anyhow::Error| Error::internal(format!("{e:#}"));
     match name {
-        "intake.add" => intake::add(sh, params).await,
+        "intake.add" => intake::add(sh, peer, params).await,
         "intake.list" => intake::list(&sh, params),
         "intake.get" => intake::get(&sh, params),
         "intake.triage" => intake::triage(sh, params).await,
@@ -2512,7 +2608,7 @@ async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, 
             let name = require_str(params, "name")?;
             let project = require_str(params, "project")?;
             let preset = require_str(params, "preset")?;
-            check_name("project", &project)?;
+            check_project(&project)?;
             if !sh.root.join("work").join(&project).is_dir() {
                 return Err(Error::invalid_params(format!("no project {project}")));
             }
@@ -2541,7 +2637,7 @@ async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, 
                 .ok_or_else(|| Error::invalid_params(format!("no connector {name}")))?;
             let tools = connectors::test(c)
                 .await
-                .map_err(|e| Error::refused(format!("{e:#}"), "test_failed"))?;
+                .map_err(|e| Error::refused(format!("{e:#}"), Reason::TestFailed))?;
             Ok(json!({"ok": true, "tools": tools}))
         }
         "connectors.sync" => {
@@ -2604,4 +2700,35 @@ fn agents_list(sh: &Shared) -> Result<Value, Error> {
         })
         .collect();
     Ok(json!({"agents": rows, "default": "claude"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_add_disk_errors_are_internal() {
+        // 디스크 오류(권한·공간·이름 길이)는 서버 쪽 문제다
+        let io =
+            anyhow::Error::from(std::io::Error::other("disk full")).context("create work/p1/c");
+        assert_eq!(materialize_error(io).code, rpc::error_codes::INTERNAL);
+        // 인자 문제(없는 프로젝트 등)는 그대로 -32602
+        let bad = anyhow::anyhow!("no such project: x");
+        assert_eq!(
+            materialize_error(bad).code,
+            rpc::error_codes::INVALID_PARAMS
+        );
+    }
+
+    #[test]
+    fn card_lookup_failures_carry_distinct_reasons() {
+        let none = pick_card(vec![], "x").unwrap_err();
+        assert_eq!(none.code, rpc::error_codes::INVALID_PARAMS);
+        assert_eq!(none.reason(), Some(Reason::NotFound));
+        let two = pick_card(vec!["a".into(), "b".into()], "x").unwrap_err();
+        assert_eq!(two.code, rpc::error_codes::INVALID_PARAMS);
+        assert_eq!(two.reason(), Some(Reason::Ambiguous));
+        assert!(two.message.contains("2 cards match"), "{two}");
+        assert_eq!(pick_card(vec!["a".into()], "x").unwrap(), "a");
+    }
 }
