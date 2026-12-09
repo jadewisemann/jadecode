@@ -227,11 +227,12 @@ pub fn last_chat_line(conn: &Connection, topic: &str) -> Result<Option<String>> 
 /// 최근 N개만 보면 바쁜 워커 출력에 밀려 사라지므로 색인 전체를 묻는다(`events_kind`를 탄다).
 /// 상관 서브쿼리는 요청마다 events 전체를 훑으므로, 해결된 seq 집합을 한 번만 만든다.
 /// NOT IN 안에 NULL 이 섞이면 결과가 비므로 request_seq 없는 행은 거른다.
+/// request_seq는 정수로 바꿔 비교한다(문자열 "5"도 seq 5를 닫는다. 예전 정리 질의와 같다).
 pub const PENDING_PERMS_SQL: &str = "SELECT r.line FROM events r
      WHERE r.kind = 'permission.requested'
        AND r.seq <= COALESCE((SELECT v FROM meta WHERE k = 'last_seq'), r.seq)
        AND r.seq NOT IN (
-         SELECT json_extract(x.line, '$.body.request_seq') FROM events x
+         SELECT CAST(json_extract(x.line, '$.body.request_seq') AS INTEGER) FROM events x
          WHERE x.kind = 'permission.resolved'
            AND json_extract(x.line, '$.body.request_seq') IS NOT NULL)
      ORDER BY r.seq";
@@ -365,6 +366,32 @@ mod tests {
         let open = pending_permissions(&c).unwrap();
         let seqs: Vec<u64> = open.iter().filter_map(|e| e["seq"].as_u64()).collect();
         assert_eq!(seqs, vec![1]);
+        drop(c);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `request_seq`가 문자열 "5"여도 seq 5 요청을 닫는다(예전 정리 질의의 CAST와 같게).
+    #[test]
+    fn pending_permissions_casts_string_request_seq() {
+        let root = crate::short_temp_root("jcis");
+        let c = open_index(&root).unwrap();
+        let row = |seq: i64, kind: &str, body: serde_json::Value| {
+            let line = json!({"seq": seq, "kind": kind, "body": body}).to_string();
+            c.execute(
+                "INSERT INTO events(seq,ts,topic,kind,journal,line) VALUES(?1,0,'t',?2,'j',?3)",
+                rusqlite::params![seq, kind, line],
+            )
+            .unwrap();
+        };
+        row(4, "permission.requested", json!({"instance": "a"}));
+        row(5, "permission.requested", json!({"instance": "b"}));
+        row(6, "permission.resolved", json!({"request_seq": "5"}));
+        row(7, "permission.resolved", json!({"decision": "deny"}));
+        c.execute("INSERT INTO meta(k,v) VALUES('last_seq',7)", [])
+            .unwrap();
+        let open = pending_permissions(&c).unwrap();
+        let seqs: Vec<u64> = open.iter().filter_map(|e| e["seq"].as_u64()).collect();
+        assert_eq!(seqs, vec![4]);
         drop(c);
         let _ = fs::remove_dir_all(&root);
     }
