@@ -1276,6 +1276,17 @@ pub fn bot_of(e: &EventRow, map: &std::collections::HashMap<String, String>) -> 
     }
 }
 
+/// 이벤트를 낸 봇: 말한 인스턴스(`actor.instance`·`instance`) → 떠 있는 인스턴스 목록 → 그 봇.
+/// 목록에 없으면 `bot_of`의 다른 단서(본문 `bot`, 역할, id 앞글자)를 쓴다. 사람·시스템이면 None.
+/// `msg.*`·`permission.requested`는 본문에 `bot`이 없으므로 인스턴스로 찾아야 한다.
+pub fn speaker_bot(e: &EventRow, live: &[crate::board::Instance]) -> Option<String> {
+    let inst = speaker_of(e)?;
+    if let Some(i) = live.iter().find(|i| i.id == inst && !i.bot.is_empty()) {
+        return Some(i.bot.clone());
+    }
+    Some(bot_of(e, &Default::default())).filter(|b| !b.is_empty())
+}
+
 /// 봇 말 묶음 안의 한 줄.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatEntry {
@@ -2149,6 +2160,35 @@ mod tests {
         assert_eq!(project_of_topic("instance/i1"), None);
         assert_eq!(short("  가  나다라 ", 3), "가 나…");
         assert_eq!(default_brief("", " 제목 "), "제목");
+    }
+
+    /// 카드 미리보기의 봇은 말한 인스턴스로 찾는다(질문·권한 요청에는 `bot`이 없다).
+    #[test]
+    fn speaker_bot_resolves_through_instances() {
+        let live = vec![Instance {
+            id: "w-1".into(),
+            bot: "reviewer".into(),
+            card: Some("work/p/c1".into()),
+            ..Default::default()
+        }];
+        let ask = ev(
+            1,
+            "project/p/card/c1",
+            "msg.ask",
+            json!({"question":"?","actor":{"role":"worker","instance":"w-1","card":"work/p/c1"}}),
+        );
+        assert_eq!(speaker_bot(&ask, &live).as_deref(), Some("reviewer"));
+        let perm = ev(
+            2,
+            "project/p/card/c1",
+            "permission.requested",
+            json!({"instance":"w-1","tool":"Bash","tool_use_id":"t","input":{},"mode":"ask_human"}),
+        );
+        assert_eq!(speaker_bot(&perm, &live).as_deref(), Some("reviewer"));
+        // 이미 끝난 인스턴스: id 앞글자로.
+        assert_eq!(speaker_bot(&ask, &[]).as_deref(), Some("worker"));
+        let human = ev(3, "project/p/card/c1", "msg.human", json!({"text":"go"}));
+        assert_eq!(speaker_bot(&human, &live), None);
     }
 
     /// 실패한 턴은 그 내용(`text`)을 보인다.

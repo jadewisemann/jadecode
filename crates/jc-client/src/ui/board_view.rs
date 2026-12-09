@@ -85,13 +85,14 @@ impl Workspace {
             })
             .collect();
         if v.is_empty() {
+            // 마지막 말에는 보통 `bot`이 없다: 말한 인스턴스로 찾는다(오케스트레이터는 카드 얼굴이 아니다).
             if let Some(b) = c
                 .last
                 .as_ref()
-                .and_then(|l| l.body["bot"].as_str())
-                .filter(|b| !b.is_empty())
+                .and_then(|l| vm::speaker_bot(l, &snap.instances))
+                .filter(|b| b != "orchestrator")
             {
-                v.push((vm::bot_look(b), vm::mood_of(&c.status, needs, None)));
+                v.push((vm::bot_look(&b), vm::mood_of(&c.status, needs, None)));
             }
         }
         v
