@@ -319,10 +319,12 @@ impl BoardSnapshot {
         // 카드 상태 칸은 서버가 task.md에 쓰는 규칙(`card_status_effect`)을 그대로 따른다.
         // 권한 해결은 `to`가 있으면 그 값, 없으면 허용·재시작이면 working이다.
         // 만들기는 아래에서 카드를 넣으며 정한다(다시 온 생성 줄이 상태를 되돌리지 않게).
+        // 본문 읽기는 비싸므로 카드를 먼저 찾고, 있을 때만 읽는다.
         if ev.kind.starts_with("card.") && ev.kind != kind::CARD_CREATED {
-            let effect = ev.decode().typed().and_then(|b| b.card_status_effect());
-            if let (Some(st), Some(c)) = (effect, self.card_mut(&ev.topic)) {
-                c.status = st.as_str().into();
+            if let Some(c) = self.card_mut(&ev.topic) {
+                if let Some(st) = ev.decode().typed().and_then(|b| b.card_status_effect()) {
+                    c.status = st.as_str().into();
+                }
             }
         }
         match ev.kind.as_str() {

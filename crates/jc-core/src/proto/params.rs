@@ -46,12 +46,14 @@ pub trait Rpc {
 pub fn from_params<P: serde::de::DeserializeOwned + ParamFields>(
     v: &Value,
 ) -> Result<P, super::error::RpcError> {
+    let empty;
     let v = if v.is_null() {
-        Value::Object(Map::new())
+        empty = Value::Object(Map::new());
+        &empty
     } else {
-        v.clone()
+        v
     };
-    serde_json::from_value(v.clone()).map_err(|e| {
+    P::deserialize(v).map_err(|e| {
         let m = e.to_string();
         let missing = m
             .strip_prefix("missing field `")

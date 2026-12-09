@@ -78,7 +78,7 @@ macro_rules! bodies {
         pub fn decode(kind: &str, body: &Value) -> Decoded {
             $(
                 if kind == <$V as EventBody>::KIND {
-                    return match serde_json::from_value::<$V>(body.clone()) {
+                    return match <$V as serde::Deserialize>::deserialize(body) {
                         Ok(b) => Decoded::Typed(Body::$V(b)),
                         Err(e) => Decoded::Malformed {
                             kind: kind.to_string(),
@@ -200,7 +200,7 @@ impl Event {
         if self.kind != B::KIND {
             return None;
         }
-        serde_json::from_value(self.body.clone()).ok()
+        B::deserialize(&self.body).ok()
     }
 
     /// 종류에 맞춰 본문을 읽는다.
