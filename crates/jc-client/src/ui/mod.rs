@@ -360,10 +360,11 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     );
     let conn = backend.conn.clone();
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()?;
+    // 연결은 만든 런타임에 묶이므로 이 런타임을 구독 스레드가 그대로 쓴다.
     let board = rt.block_on(conn.open())?;
-    drop(rt);
 
     let (tx, rx) = mpsc::channel::<Action>();
     let (res_tx, res_rx) = mpsc::channel::<Outcome>();
@@ -374,7 +375,7 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         version: AtomicU64::new(1),
         connected: AtomicBool::new(true),
     });
-    spawn_subscription_thread(board, conn.clone(), live.clone());
+    spawn_subscription_thread(rt, board, conn.clone(), live.clone());
 
     Application::new().run(move |cx: &mut App| {
         input::bind_keys(cx);
@@ -944,16 +945,15 @@ fn latest_release_tag() -> anyhow::Result<String> {
 }
 
 /// 이벤트를 받아 공유 스냅숏을 갱신한다. 연결이 끊기면 2초마다 다시 붙는다.
-fn spawn_subscription_thread(board: Board, conn: crate::board::Connection, live: Arc<Live>) {
+fn spawn_subscription_thread(
+    rt: tokio::runtime::Runtime,
+    board: Board,
+    conn: crate::board::Connection,
+    live: Arc<Live>,
+) {
     std::thread::Builder::new()
         .name("jadecode-client-sub".into())
         .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
             rt.block_on(async move {
                 let mut board = board;
                 loop {
