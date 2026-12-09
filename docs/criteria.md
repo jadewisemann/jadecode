@@ -20,7 +20,7 @@ jadecode를 고칠 때 맞춰 보는 기준이다. 근거는 [market.md](market.
 | # | 기준 | 임계값 | 도구 | 지금 |
 |---|---|---|---|---|
 | G1 | 빌드, 테스트, 서식 | `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`(`--features jc-client/ui` 포함), `cargo fmt --check` 모두 통과 | 있음(ci.yml) | 통과 |
-| G2 | 커버리지 | 줄 커버리지가 `docs/coverage-baseline.txt` 아래로 내려가지 않는다(래칫). 장기 목표 80% | `tools/coverage.sh`(e2e 자식 프로세스 포함), CI coverage 잡 | 75.00%(60.34%에서 올림) |
+| G2 | 커버리지 | 줄 커버리지가 `docs/coverage-baseline.txt` 아래로 내려가지 않는다(래칫). 장기 목표 80% | `tools/coverage.sh`(e2e 자식 프로세스 포함), CI coverage 잡 | 85.12%(60.34% → 75.00% → 85.12%, 기준선 84.5%) |
 | G3 | e2e 시나리오 | `crates/jc-e2e/scenarios/` 아래 모든 시나리오가 가짜 에이전트로 처음부터 끝까지 통과한다 | `cargo test -p jc-e2e`, CI server 잡 | 13개 통과 |
 | G4 | 응답한 seq의 내구성 | 서버를 쓰기 도중 kill -9로 끊는 동안 클라이언트가 받은 ack seq를 모두 기록하고, 재시작 뒤 일지에 전부 있는지 대조한다. 유실 0, `jadecode check` 어긋남 0 | 시나리오 `crash_ack`(12라운드) | 통과 |
 | G5 | 쓰기 경로 성능 | `jc-bench append`(batch 1, 100)와 `rebuild`, `check`, `subscribe`, `client`가 기준선 대비 +20% 이내 | `tools/gate.sh --bench`, `tools/bench-compare.py` | 통과. 기준선을 2026-12-09 값으로 갱신(첫 기준선 대비 모든 지표 6~37% 빠름) |
