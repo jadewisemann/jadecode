@@ -319,6 +319,8 @@ struct ChatCache {
     rows: Vec<vm::ChatRow>,
     md: HashMap<u64, Vec<MdBlock>>,
     idx: HashMap<u64, usize>,
+    /// 인스턴스 → 머리 이름(`워커 2`).
+    names: HashMap<String, String>,
 }
 
 impl ChatCache {
@@ -327,11 +329,13 @@ impl ChatCache {
         let rows = vm::chat_rows(&events, &map);
         let md = vm::chat_markdown(&rows);
         let idx = events.iter().enumerate().map(|(i, e)| (e.seq, i)).collect();
+        let names = vm::speaker_names(&rows);
         Self {
             events,
             rows,
             md,
             idx,
+            names,
         }
     }
 

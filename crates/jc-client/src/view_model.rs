@@ -1727,6 +1727,35 @@ pub fn display_blocks(md: &str) -> Vec<MdBlock> {
         .collect()
 }
 
+/// 대화에서 말한 인스턴스마다 머리 이름. 같은 봇이 여럿이면 처음 말한 순서로 번호를 붙인다
+/// (`워커`, `워커 2`). 인스턴스 id는 보이지 않는다.
+pub fn speaker_names(rows: &[ChatRow]) -> std::collections::HashMap<String, String> {
+    let mut by_bot: Vec<(String, Vec<String>)> = vec![];
+    for r in rows {
+        let ChatRow::Bot { instance, bot, .. } = r else {
+            continue;
+        };
+        match by_bot.iter_mut().find(|(b, _)| b == bot) {
+            Some((_, ids)) if !ids.contains(instance) => ids.push(instance.clone()),
+            Some(_) => {}
+            None => by_bot.push((bot.clone(), vec![instance.clone()])),
+        }
+    }
+    let mut m = std::collections::HashMap::new();
+    for (bot, ids) in by_bot {
+        let name = bot_look(&bot).name;
+        for (i, id) in ids.iter().enumerate() {
+            let n = if i == 0 {
+                name.clone()
+            } else {
+                format!("{name} {}", i + 1)
+            };
+            m.insert(id.clone(), n);
+        }
+    }
+    m
+}
+
 /// 채팅 칸에서 마크다운으로 그릴 글(봇 말, 권한 요청이 아닌 알림)을 seq별로 미리 나눈다.
 pub fn chat_markdown(rows: &[ChatRow]) -> std::collections::HashMap<u64, Vec<MdBlock>> {
     let mut m = std::collections::HashMap::new();
@@ -5161,5 +5190,31 @@ mod tests {
             "curl 종료 코드 3 · curl: (3) URL rejected"
         );
         assert_eq!(t(Some(3), ""), "curl 종료 코드 3");
+    }
+
+    /// 머리 이름에 인스턴스 id는 없다. 같은 봇이 여럿이면 번호로 가른다.
+    #[test]
+    fn speakers_are_named_without_ids() {
+        let bot = |instance: &str, bot: &str| ChatRow::Bot {
+            instance: instance.into(),
+            bot: bot.into(),
+            ts: 0,
+            entries: vec![],
+        };
+        let rows = vec![
+            bot("w-1a2b", "worker"),
+            bot("o-01", "orchestrator"),
+            bot("w-9z", "worker"),
+            bot("w-1a2b", "worker"),
+            bot("r-7", "reviewer"),
+            bot("x-1", "linter"),
+        ];
+        let n = speaker_names(&rows);
+        assert_eq!(n["w-1a2b"], "워커");
+        assert_eq!(n["w-9z"], "워커 2");
+        assert_eq!(n["o-01"], "오케스트레이터");
+        assert_eq!(n["r-7"], "리뷰어");
+        assert_eq!(n["x-1"], "linter");
+        assert_eq!(n.len(), 5);
     }
 }

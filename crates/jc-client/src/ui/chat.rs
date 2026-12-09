@@ -47,132 +47,129 @@ impl Workspace {
             .pb(px(12.));
 
         for row in &chat.rows {
-            col =
-                match row {
-                    vm::ChatRow::Human { seq, ts, text } => col.child(parts::rise_in(
+            col = match row {
+                vm::ChatRow::Human { seq, ts, text } => col.child(parts::rise_in(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .max_w(relative(0.78))
+                                .px(px(14.))
+                                .py(px(10.))
+                                .rounded(px(16.))
+                                .rounded_br(px(4.))
+                                .bg(rgb(HUMAN_BUBBLE))
+                                .border_1()
+                                .border_color(rgba(alpha(ACCENT, 0.3)))
+                                .text_size(px(FS_BODY))
+                                .line_height(px(22.))
+                                .text_color(rgb(TEXT))
+                                .child(text.clone()),
+                        )
+                        .child(txt(11., FAINT).child(format::ago(now, *ts))),
+                    ("h", *seq as usize),
+                )),
+                vm::ChatRow::System { seq, text, tone } => col.child(parts::rise_in(
+                    div().flex().flex_row().justify_center().child(
                         div()
                             .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .max_w(relative(0.78))
-                                    .px(px(14.))
-                                    .py(px(10.))
-                                    .rounded(px(16.))
-                                    .rounded_br(px(4.))
-                                    .bg(rgb(HUMAN_BUBBLE))
-                                    .border_1()
-                                    .border_color(rgba(alpha(ACCENT, 0.3)))
-                                    .text_size(px(FS_BODY))
-                                    .line_height(px(22.))
-                                    .text_color(rgb(TEXT))
-                                    .child(text.clone()),
-                            )
-                            .child(txt(11., FAINT).child(format::ago(now, *ts))),
-                        ("h", *seq as usize),
-                    )),
-                    vm::ChatRow::System { seq, text, tone } => col.child(parts::rise_in(
-                        div().flex().flex_row().justify_center().child(
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .max_w(relative(0.9))
+                            .px(px(12.))
+                            .py(px(4.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .text_size(px(12.))
+                            .text_color(rgb(if *tone == "err" { 0xffadae } else { FAINT }))
+                            .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(
+                                match *tone {
+                                    "err" => RED,
+                                    "warn" => AMBER,
+                                    "ok" => GREEN,
+                                    "muted" => LINE2,
+                                    _ => ACCENT,
+                                },
+                            )))
+                            .child(div().min_w(px(0.)).truncate().child(text.clone()))
+                            .children(
+                                chat.event(*seq)
+                                    .map(|e| div().flex_none().child(format::ago(now, e.ts))),
+                            ),
+                    ),
+                    ("s", *seq as usize),
+                )),
+                vm::ChatRow::Action(a) => {
+                    let key = a.seq as usize;
+                    col.child(parts::rise_in(
+                        div()
+                            .pl(px(42.))
+                            .child(self.action_card(snap, a.clone(), cx)),
+                        ("a", key),
+                    ))
+                }
+                vm::ChatRow::Bot {
+                    instance,
+                    bot,
+                    ts,
+                    entries,
+                } => {
+                    let look = vm::bot_look(bot);
+                    let first = entries
+                        .iter()
+                        .find_map(|e| match e {
+                            vm::ChatEntry::Text { seq, .. } | vm::ChatEntry::Notice { seq, .. } => {
+                                Some(*seq)
+                            }
+                            vm::ChatEntry::Tools { first_seq, .. } => Some(*first_seq),
+                            vm::ChatEntry::Action(a) => Some(a.seq),
+                            vm::ChatEntry::TurnEnd { .. } => None,
+                        })
+                        .unwrap_or(*ts);
+                    let mut body = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .items_center()
+                                .items_baseline()
                                 .gap(px(8.))
-                                .max_w(relative(0.9))
-                                .px(px(12.))
-                                .py(px(4.))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(rgb(LINE))
-                                .text_size(px(12.))
-                                .text_color(rgb(if *tone == "err" { 0xffadae } else { FAINT }))
-                                .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(
-                                    match *tone {
-                                        "err" => RED,
-                                        "warn" => AMBER,
-                                        "ok" => GREEN,
-                                        "muted" => LINE2,
-                                        _ => ACCENT,
-                                    },
-                                )))
-                                .child(div().min_w(px(0.)).truncate().child(text.clone()))
-                                .children(
-                                    chat.event(*seq)
-                                        .map(|e| div().flex_none().child(format::ago(now, e.ts))),
-                                ),
-                        ),
-                        ("s", *seq as usize),
-                    )),
-                    vm::ChatRow::Action(a) => {
-                        let key = a.seq as usize;
-                        col.child(parts::rise_in(
-                            div()
-                                .pl(px(42.))
-                                .child(self.action_card(snap, a.clone(), cx)),
-                            ("a", key),
-                        ))
-                    }
-                    vm::ChatRow::Bot {
-                        instance,
-                        bot,
-                        ts,
-                        entries,
-                    } => {
-                        let look = vm::bot_look(bot);
-                        let first = entries
-                            .iter()
-                            .find_map(|e| match e {
-                                vm::ChatEntry::Text { seq, .. }
-                                | vm::ChatEntry::Notice { seq, .. } => Some(*seq),
-                                vm::ChatEntry::Tools { first_seq, .. } => Some(*first_seq),
-                                vm::ChatEntry::Action(a) => Some(a.seq),
-                                vm::ChatEntry::TurnEnd { .. } => None,
-                            })
-                            .unwrap_or(*ts);
-                        let mut body =
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.))
-                                .flex_1()
-                                .min_w(px(0.))
                                 .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_baseline()
-                                        .gap(px(8.))
-                                        .child(
-                                            txt(FS_SM, TEXT)
-                                                .font_weight(W_SEMI)
-                                                .child(look.name.clone()),
-                                        )
-                                        .child(txt(12., FAINT).child(format::ago(now, *ts)))
-                                        .when(instance.len() > 2, |d| {
-                                            d.child(txt(11., LINE2).font_family(MONO).child(
-                                                instance.chars().take(6).collect::<String>(),
-                                            ))
-                                        }),
-                                );
-                        for en in entries {
-                            body = body.child(
-                                self.chat_entry(en, scope, &pending, &open_q, &chat, now, snap, cx),
-                            );
-                        }
-                        col.child(parts::rise_in(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_start()
-                                .gap(px(12.))
-                                .child(avatar(&look, 30.))
-                                .child(body),
-                            ("b", first as usize),
-                        ))
+                                    txt(FS_SM, TEXT).font_weight(W_SEMI).child(
+                                        chat.names
+                                            .get(instance)
+                                            .cloned()
+                                            .unwrap_or_else(|| look.name.clone()),
+                                    ),
+                                )
+                                .child(txt(12., FAINT).child(format::ago(now, *ts))),
+                        );
+                    for en in entries {
+                        body = body.child(
+                            self.chat_entry(en, scope, &pending, &open_q, &chat, now, snap, cx),
+                        );
                     }
-                };
+                    col.child(parts::rise_in(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(12.))
+                            .child(avatar(&look, 30.))
+                            .child(body),
+                        ("b", first as usize),
+                    ))
+                }
+            };
         }
 
         // 일하는 봇: 얼굴 옆에 입력 중 점.
