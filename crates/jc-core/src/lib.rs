@@ -9,6 +9,7 @@
 pub mod card;
 pub mod cli_args;
 pub mod event;
+pub mod inbox;
 pub mod index;
 pub mod names;
 pub mod policy;

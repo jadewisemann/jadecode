@@ -4,9 +4,7 @@
 //! 스냅숏을 받고, `events.subscribe`의 `from_seq`로 그 뒤를 이어 받는다(S5 계약).
 
 use anyhow::{Context, Result};
-use jc_core::proto::body::{
-    CardExitChecked, CardStageChanged, CardStatusChanged, InstanceStarted, PermissionRequested,
-};
+use jc_core::proto::body::{CardStageChanged, InstanceStarted, PermissionRequested};
 use jc_core::proto::method::m;
 use jc_core::proto::params::{
     CardAddParams, CardAdvanceParams, CardApproveParams, CardExitStatusResult, CardPrOpenParams,
@@ -170,29 +168,9 @@ fn keeps_recent(ev: &EventRow) -> bool {
 }
 
 /// 사람 승인을 기다리는 확인 목록을 이 이벤트로 고친다(`from_tail`·`apply`가 같이 쓴다).
-/// 새 확인은 그 카드의 앞 확인을 바꾸고, 승인·단계 이동·맞춤·완료는 지운다.
+/// 규칙은 `jc_core::inbox::note_gate`(원격 승인 페이지와 같다).
 fn note_gate(checks: &mut Vec<EventRow>, ev: &EventRow) {
-    let waits = match ev.kind.as_str() {
-        kind::CARD_EXIT_CHECKED => ev.body_as::<CardExitChecked>().is_some_and(|b| {
-            !b.ok
-                && b.results.iter().any(|r| {
-                    ExitCondition::deserialize(r).is_ok_and(|c| c.kind == "human" && !c.met())
-                })
-        }),
-        kind::CARD_APPROVED | kind::CARD_STAGE_CHANGED | kind::CARD_RECONCILED => false,
-        kind::CARD_STATUS_CHANGED
-            if ev
-                .body_as::<CardStatusChanged>()
-                .is_some_and(|b| b.to == CardStatus::Done.as_str()) =>
-        {
-            false
-        }
-        _ => return,
-    };
-    checks.retain(|e| e.topic != ev.topic);
-    if waits {
-        checks.push(ev.clone());
-    }
+    jc_core::inbox::note_gate(checks, ev)
 }
 
 /// 목록 끝 `cap`개만 남긴다.

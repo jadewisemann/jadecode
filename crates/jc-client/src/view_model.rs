@@ -4,11 +4,9 @@
 
 use crate::board::{BoardSnapshot, Card, EventRow};
 use jc_core::proto::body::{
-    CardExitChecked, CardFileInvalid, CardStatusChanged, CardWorktreePreserved,
-    CardWorktreeRemoved, CardWorktreeSetup, InstanceFailed, InstanceTurnError, MsgInstruction,
-    MsgReply, SetupStep, SharedLink,
+    CardExitChecked, CardFileInvalid, CardWorktreePreserved, CardWorktreeRemoved,
+    CardWorktreeSetup, InstanceFailed, InstanceTurnError, SetupStep, SharedLink,
 };
-use jc_core::proto::kind::Group;
 use jc_core::proto::params::{CardPrResult, ExitCondition, PrInfo};
 use jc_core::proto::{
     kind, CardStatus, CleanupTrigger, Decision, InstanceState, KeepReason, PrState, Role,
@@ -190,54 +188,17 @@ pub fn ordered_stages(s: &BoardSnapshot, project: Option<&str>) -> Vec<String> {
 }
 
 /// 사람의 답을 기다리는 질문·올림·오류(뒤에 사람 말이나 그 봇에게 간 답이 없는 것).
+/// 규칙은 `jc_core::inbox`에 있다(원격 승인 페이지와 같다).
 pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
-    let mut out: Vec<EventRow> = vec![];
     let mut all: Vec<&EventRow> = s.messages.iter().chain(s.recent.iter()).collect();
     all.sort_by_key(|e| e.seq);
     all.dedup_by_key(|e| e.seq);
-    for e in &all {
-        match e.kind.as_str() {
-            k if kind::group(k) == Group::Question => {
-                out.push((*e).clone());
-            }
-            // 사람이 직접 한 말은 그 주제의 질문을 모두 닫는다(봇이 보낸 예전 `msg.human`은 아니다).
-            kind::MSG_HUMAN => {
-                if is_human_msg(e) {
-                    out.retain(|q| q.topic != e.topic);
-                }
-            }
-            // 봇끼리의 답·지시는 받는 봇(`to`)이 물은 것만 닫는다.
-            // 오케스트레이터가 다른 봇에게 지시해도 자기 질문은 열려 있다.
-            // 오케스트레이터의 질문은 사람에게 한 것이라 워커의 답으로는 닫히지 않는다.
-            kind::MSG_REPLY | kind::MSG_INSTRUCTION => {
-                let to = e
-                    .body_as::<MsgReply>()
-                    .map(|m| m.0.to)
-                    .or_else(|| e.body_as::<MsgInstruction>().map(|m| m.0.to));
-                if let Some(to) = to {
-                    out.retain(|q| {
-                        q.topic != e.topic
-                            || speaker_of(q).as_deref() != Some(to.as_str())
-                            || asked_by_orchestrator(s, q)
-                    });
-                }
-            }
-            // 카드가 끝났으면 질문도 닫힌 것으로 본다.
-            kind::CARD_STATUS_CHANGED
-                if e.body_as::<CardStatusChanged>()
-                    .is_some_and(|b| b.to == CardStatus::Done.as_str()) =>
-            {
-                out.retain(|q| q.topic != e.topic);
-            }
-            _ => {}
-        }
-    }
-    out
+    jc_core::inbox::open_questions(all, |q| asked_by_orchestrator(s, q))
 }
 
 /// 오케스트레이터가 한 질문인가: 본문 `actor.role` → 떠 있는 인스턴스의 역할.
 fn asked_by_orchestrator(s: &BoardSnapshot, q: &EventRow) -> bool {
-    if q.body["actor"]["role"].as_str().map(Role::parse) == Some(Role::Orchestrator) {
+    if jc_core::inbox::actor_is_orchestrator(q) {
         return true;
     }
     speaker_of(q).is_some_and(|i| s.instances.iter().any(|x| x.id == i && x.is_orchestrator()))
@@ -974,21 +935,11 @@ pub fn checked_rows(e: &EventRow) -> Vec<ExitCondition> {
 /// 카드가 아직 그 단계에 있는 것. 연결한 뒤 받은 꼬리보다 오래된 확인은 모른다
 /// (한 번도 확인하지 않은 카드처럼 카드 패널에만 보인다).
 pub fn gate_waits(s: &BoardSnapshot) -> Vec<EventRow> {
-    let mut out: Vec<EventRow> = s
-        .gate_checks
-        .iter()
-        .filter(|e| {
-            let stage = e.body["stage"].as_str().unwrap_or("");
-            card_of_topic(&e.topic)
-                .and_then(|p| s.card_by_path(&p))
-                .is_some_and(|c| {
-                    c.stage == stage && CardStatus::parse(&c.status) != Some(CardStatus::Done)
-                })
-        })
-        .cloned()
-        .collect();
-    out.sort_by_key(|e| e.seq);
-    out
+    jc_core::inbox::gate_waits(&s.gate_checks, |topic| {
+        card_of_topic(topic)
+            .and_then(|p| s.card_by_path(&p))
+            .map(|c| (c.stage.clone(), c.status.clone()))
+    })
 }
 
 /// 승인 대기 한 줄: `검증 → PR`.
@@ -2147,19 +2098,12 @@ pub fn bot_look(bot: &str) -> BotLook {
 
 /// 사람이 직접 보낸 말인가. `from`이 없던 예전 기록은 사람 말로 본다.
 pub fn is_human_msg(e: &EventRow) -> bool {
-    e.kind == kind::MSG_HUMAN && e.body["from"].as_str().is_none_or(|f| f == "human")
+    jc_core::inbox::is_human_msg(e)
 }
 
 /// 이벤트를 낸 인스턴스 id(사람·시스템이면 None).
 pub fn speaker_of(e: &EventRow) -> Option<String> {
-    if e.kind == kind::MSG_HUMAN {
-        return None;
-    }
-    e.body["actor"]["instance"]
-        .as_str()
-        .or_else(|| e.body["instance"].as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
+    jc_core::inbox::speaker_of(e)
 }
 
 /// 인스턴스 id → 봇 이름. 대화 이벤트와 살아 있는 인스턴스에서 모은다.
