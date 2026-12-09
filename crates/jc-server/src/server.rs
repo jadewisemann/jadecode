@@ -869,17 +869,26 @@ fn new_token() -> String {
     format!("{}{}", jc_core::ulid::uuid4(), jc_core::ulid::uuid4()).replace('-', "")
 }
 
-/// 주인만 읽고 쓰는 파일로 쓴다(이미 있으면 지우고 새로 만든다).
+/// 주인만 읽고 쓰는 파일로 쓴다.
+/// 옆 임시 파일에 다 쓴 뒤 이름을 바꾼다. 읽는 쪽은 빈 파일이나 반쪽 내용을 보지 않는다.
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let _ = std::fs::remove_file(path);
-    let mut f = std::fs::OpenOptions::new()
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let _ = std::fs::remove_file(&tmp);
+    let res = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    f.write_all(text.as_bytes())
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Ctrl-C면 130, SIGTERM이면 143(셸 관례의 종료 코드).
@@ -2556,6 +2565,44 @@ pub(crate) fn agents_list(sh: &Shared, _: NoParams) -> Result<Value, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// server.json을 다시 쓰는 동안 읽는 쪽은 빈 파일이나 반쪽 내용을 보지 않는다.
+    #[test]
+    fn write_private_never_exposes_partial_file() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("jc-wp-{}", jc_core::ulid::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.json");
+        let text = json!({"pad": "x".repeat(64 * 1024)}).to_string();
+        write_private(&path, &text).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (path, text, stop) = (path.clone(), text.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut bad = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    match std::fs::read_to_string(&path) {
+                        Ok(t) if t == text => {}
+                        _ => bad += 1,
+                    }
+                }
+                bad
+            })
+        };
+        for _ in 0..500 {
+            write_private(&path, &text).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            reader.join().unwrap(),
+            0,
+            "reader saw a missing or partial file"
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn card_add_disk_errors_are_internal() {
