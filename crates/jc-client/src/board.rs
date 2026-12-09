@@ -242,19 +242,25 @@ impl Connection {
 
     /// 스냅숏 + 구독. 돌려주는 `Board`가 이벤트를 받아 스냅숏을 갱신한다.
     pub async fn open(&self) -> Result<Board> {
+        let mut board = self.open_rpc().await?;
+        board.refresh().await?;
+        board.subscribe().await?;
+        Ok(board)
+    }
+
+    /// RPC만 하는 연결(스냅숏·구독 없음). 동작 스레드가 쓴다.
+    pub async fn open_rpc(&self) -> Result<Board> {
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await
             .with_context(|| format!("서버에 붙을 수 없다: {}", self.socket.display()))?;
         let (ws, _) = tokio_tungstenite::client_async("ws://localhost/jadecode", stream).await?;
-        let mut board = Board {
+        Ok(Board {
             conn: self.clone(),
             snapshot: BoardSnapshot::default(),
             ws: Some(ws),
             next_id: 100,
-        };
-        board.refresh().await?;
-        board.subscribe().await?;
-        Ok(board)
+            rpc_timeout: RPC_TIMEOUT,
+        })
     }
 }
 
@@ -276,7 +282,12 @@ pub struct Board {
     pub snapshot: BoardSnapshot,
     ws: Option<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>>,
     next_id: u64,
+    /// RPC 한 번의 전체 기한(알림이 와도 늘지 않는다).
+    rpc_timeout: std::time::Duration,
 }
+
+/// RPC 응답 기한.
+pub const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Board {
     /// 연결 없이 스냅숏만 다루는 보드(성능 측정·시험용).
@@ -288,6 +299,7 @@ impl Board {
             snapshot: BoardSnapshot::default(),
             ws: None,
             next_id: 0,
+            rpc_timeout: RPC_TIMEOUT,
         }
     }
 
@@ -308,11 +320,27 @@ impl Board {
             json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
         ))
         .await?;
+        let deadline = tokio::time::Instant::now() + self.rpc_timeout;
         loop {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(30), ws.next())
-                .await
-                .context("응답 시간 초과")?
-                .context("연결 닫힘")??;
+            let next = match tokio::time::timeout_at(deadline, ws.next()).await {
+                Ok(n) => n,
+                Err(_) => {
+                    // 응답이 늦은 연결은 버린다(동작 스레드가 다시 연다).
+                    self.ws = None;
+                    anyhow::bail!("{method} 응답 시간 초과(연결을 다시 엽니다)");
+                }
+            };
+            let msg = match next {
+                Some(Ok(m)) => m,
+                Some(Err(e)) => {
+                    self.ws = None;
+                    return Err(anyhow::Error::new(e).context("연결 오류"));
+                }
+                None => {
+                    self.ws = None;
+                    anyhow::bail!("연결 닫힘");
+                }
+            };
             let Message::Text(t) = msg else { continue };
             let v: Value = serde_json::from_str(&t)?;
             if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
@@ -1079,6 +1107,7 @@ mod tests {
             snapshot: BoardSnapshot::default(),
             ws: None,
             next_id: 0,
+            rpc_timeout: RPC_TIMEOUT,
         }
     }
 
@@ -1257,6 +1286,44 @@ mod tests {
         }
         assert_eq!(b.snapshot.messages.len(), 500);
         assert_eq!(b.snapshot.messages.last().unwrap().seq, 600);
+    }
+
+    /// 알림만 보내고 답하지 않는 서버에서도 RPC는 기한 안에 끝난다.
+    #[test]
+    fn call_deadline_is_not_reset_by_notifications() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = jc_core::short_temp_root("jcd");
+            let sock = dir.join("s.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            tokio::spawn(async move {
+                let (st, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(st).await.unwrap();
+                loop {
+                    let n = json!({"jsonrpc":"2.0","method":"events.event","params":{"event":{}}});
+                    if ws.send(Message::text(n.to_string())).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            });
+            let conn = Connection { socket: sock };
+            let mut b = conn.open_rpc().await.unwrap();
+            b.rpc_timeout = std::time::Duration::from_millis(300);
+            let t0 = std::time::Instant::now();
+            let r = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                b.call("connectors.sync", json!({})),
+            )
+            .await
+            .expect("기한이 알림 때문에 늘어나면 안 된다");
+            assert!(r.is_err());
+            assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+            assert!(!b.is_connected(), "늦은 연결은 버려 다시 열게 한다");
+        });
     }
 
     #[test]

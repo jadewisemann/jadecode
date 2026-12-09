@@ -607,7 +607,8 @@ fn spawn_action_thread(
                     let c = crate::board::Connection {
                         socket: socket.clone(),
                     };
-                    board = match rt.block_on(c.open()) {
+                    // RPC만 쓴다: 구독하면 알림이 계속 밀려와 서버 일만 늘린다.
+                    board = match rt.block_on(c.open_rpc()) {
                         Ok(b) => Some(b),
                         Err(e) => {
                             let _ = out
