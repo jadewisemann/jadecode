@@ -34,7 +34,7 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 
 ### 사람을 기다리는 일은 한곳에
 
-규칙 밖 권한 요청과 질문이 오래 기다린 순으로 모인다. <kbd>J</kbd>/<kbd>K</kbd>로 옮기고 <kbd>A</kbd> 승인, <kbd>D</kbd> 거절.
+규칙 밖 권한 요청, 단계 승인, 질문이 오래 기다린 순으로 모인다. <kbd>J</kbd>/<kbd>K</kbd>로 옮기고 <kbd>A</kbd> 승인, <kbd>D</kbd> 거절.
 
 <img src="docs/screenshots/zoom/inbox.png" alt="확인 요청: 권한 요청과 승인·거절 단추" width="880">
 
@@ -51,6 +51,12 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 </tr>
 </table>
 
+### 단계를 넘기기 전에 조건을 확인한다
+
+`policy/stages.toml`에 단계마다 종료 조건(명령 · 완료 보고 · 리뷰 · 사람 승인)을 두면, 카드 패널의 단계 진행 아래에 점검표가 보인다. 사람 승인이 남았으면 그 줄의 "승인하기"로 바로 승인하고, 남은 조건이 있으면 "다음 단계"는 눌리지 않는다.
+
+<img src="docs/screenshots/zoom/gate.png" alt="카드 패널의 종료 조건 점검표와 승인 단추" width="440">
+
 ### 어디서든 <kbd>⌘J</kbd>로 맡기기
 
 <img src="docs/screenshots/zoom/quick-ask.png" alt="오케스트레이터에게 바로 맡기기" width="880">
@@ -60,7 +66,7 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 <img src="docs/screenshots/zoom/bots.png" alt="봇 목록: 오케스트레이터, 리서처, 리뷰어, 워커" width="880">
 
 <details>
-<summary><b>모든 화면 보기 (16장)</b></summary>
+<summary><b>모든 화면 보기 (17장)</b></summary>
 
 | | |
 |---|---|
@@ -72,6 +78,7 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 | <img src="docs/screenshots/latest/10-settings-general.png" alt="설정 일반"><br><sub>설정 · 일반</sub> | <img src="docs/screenshots/latest/11-settings-connectors.png" alt="설정 연결"><br><sub>설정 · 연결</sub> |
 | <img src="docs/screenshots/latest/12-settings-agents.png" alt="설정 에이전트"><br><sub>설정 · 에이전트와 봇</sub> | <img src="docs/screenshots/latest/13-new-card.png" alt="새 카드"><br><sub>새 카드</sub> |
 | <img src="docs/screenshots/latest/14-new-project.png" alt="새 프로젝트"><br><sub>새 프로젝트</sub> | <img src="docs/screenshots/latest/15-narrow.png" alt="좁은 창"><br><sub>좁은 창</sub> |
+| <img src="docs/screenshots/latest/16-card-gate.png" alt="카드 종료 조건"><br><sub>카드 · 종료 조건과 승인</sub> | |
 
 </details>
 
@@ -264,7 +271,7 @@ README와 랜딩 페이지의 그림은 스크립트 세 개로 다시 만든다
 ```sh
 sudo apt-get install -y xvfb openbox imagemagick mesa-vulkan-drivers fonts-noto-cjk python3-pil
 cargo build --release --workspace --features jc-client/ui --bins
-tools/screenshots.sh docs/screenshots/latest 2 1440x900   # 데모 데이터로 화면 16장(2880x1800)
+tools/screenshots.sh docs/screenshots/latest 2 1440x900   # 데모 데이터로 화면 17장(2880x1800)
 tools/crops.py docs/screenshots/latest docs/screenshots/zoom   # 요소 확대 조각
 tools/site-assets.py                                       # site/assets/ (WebP)
 ```
