@@ -403,9 +403,20 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         version: AtomicU64::new(1),
         connected: AtomicBool::new(true),
     });
-    spawn_subscription_thread(rt, board, conn.clone(), live.clone());
+    spawn_subscription_thread(rt, board, backend.clone(), live.clone());
 
     Application::new().run(move |cx: &mut App| {
+        // 로컬 백엔드는 앱과 함께 사라지므로 닫기 전에 에이전트를 멈춘다.
+        if backend.kind == crate::local::BackendKind::Embedded {
+            let b = backend.clone();
+            cx.on_app_quit(move |_| {
+                if let Err(e) = b.stop_instances(Duration::from_secs(5)) {
+                    eprintln!("종료 중 인스턴스 멈추기 실패: {e:#}");
+                }
+                async {}
+            })
+            .detach();
+        }
         input::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("secondary-q", Quit, None),
@@ -1010,9 +1021,10 @@ fn latest_release_tag() -> anyhow::Result<String> {
 fn spawn_subscription_thread(
     rt: tokio::runtime::Runtime,
     board: Board,
-    conn: crate::board::Connection,
+    backend: crate::local::Backend,
     live: Arc<Live>,
 ) {
+    let conn = backend.conn.clone();
     std::thread::Builder::new()
         .name("jadecode-client-sub".into())
         .spawn(move || {
@@ -1024,6 +1036,10 @@ fn spawn_subscription_thread(
                         live.version.fetch_add(1, Ordering::Relaxed);
                         loop {
                             tokio::time::sleep(Duration::from_secs(2)).await;
+                            // 로컬 백엔드가 죽었으면 다시 띄운다(안 그러면 영영 못 붙는다).
+                            if let Err(e) = backend.revive() {
+                                eprintln!("로컬 백엔드 다시 띄우기 실패: {e:#}");
+                            }
                             if let Ok(b) = conn.open().await {
                                 board = b;
                                 break;

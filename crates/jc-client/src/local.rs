@@ -17,6 +17,8 @@
 use crate::board::{find_workspace, Connection};
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// 어떤 백엔드에 붙었는가.
@@ -33,6 +35,8 @@ pub struct Backend {
     pub kind: BackendKind,
     pub workspace: Option<PathBuf>,
     pub conn: Connection,
+    /// 로컬 백엔드가 아직 도는가(외부 서버면 None).
+    pub alive: Option<Arc<AtomicBool>>,
 }
 
 impl Backend {
@@ -43,6 +47,57 @@ impl Backend {
             BackendKind::Embedded => "로컬 백엔드".to_string(),
         }
     }
+
+    /// 로컬 백엔드가 끝나 있으면 같은 소켓으로 다시 띄운다. 다시 띄웠으면 true.
+    pub fn revive(&self) -> Result<bool> {
+        let (Some(alive), Some(ws)) = (&self.alive, &self.workspace) else {
+            return Ok(false);
+        };
+        if alive.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        spawn_embedded(ws, self.conn.socket.clone(), alive.clone())?;
+        Ok(true)
+    }
+
+    /// 로컬 백엔드면 떠 있는 인스턴스를 모두 멈춘다(앱을 닫을 때).
+    /// 앱과 함께 백엔드가 사라지면 에이전트 프로세스를 거둘 쪽이 없다.
+    pub fn stop_instances(&self, within: Duration) -> Result<usize> {
+        if self.kind != BackendKind::Embedded {
+            return Ok(0);
+        }
+        stop_all_instances(&self.conn, within)
+    }
+}
+
+/// 서버의 인스턴스를 모두 멈춘다. 전체를 `within` 안에 끝낸다.
+pub fn stop_all_instances(conn: &Connection, within: Duration) -> Result<usize> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        tokio::time::timeout(within, async {
+            let mut b = conn.open_rpc().await?;
+            let list = b.call("instances.list", serde_json::json!({})).await?;
+            let ids: Vec<String> = list["instances"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|i| i["id"].as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut n = 0;
+            for id in ids {
+                if b.stop_instance(&id).await.is_ok() {
+                    n += 1;
+                }
+            }
+            anyhow::Ok(n)
+        })
+        .await
+        .map_err(|_| anyhow!("인스턴스를 멈추는 데 시간이 너무 걸렸다"))?
+    })
 }
 
 /// 소켓에 실제로 붙는지(파일만 남은 죽은 소켓을 거른다).
@@ -100,6 +155,7 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
                 kind: BackendKind::External,
                 workspace: None,
                 conn: Connection { socket: p },
+                alive: None,
             });
         }
     }
@@ -110,6 +166,7 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
             kind: BackendKind::External,
             workspace: Some(ws),
             conn: found,
+            alive: None,
         });
     }
     let fallback = jc_core::workspace::default_socket(&ws);
@@ -118,6 +175,7 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
             kind: BackendKind::External,
             workspace: Some(ws),
             conn: Connection { socket: fallback },
+            alive: None,
         });
     }
     if std::env::var("JADECODE_NO_EMBED").ok().as_deref() == Some("1") {
@@ -126,17 +184,24 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
             found.socket.display()
         );
     }
-    let socket = start_embedded(&ws, fallback)?;
+    let alive = Arc::new(AtomicBool::new(false));
+    let socket = spawn_embedded(&ws, fallback, alive.clone())?;
     Ok(Backend {
         kind: BackendKind::Embedded,
         workspace: Some(ws),
         conn: Connection { socket },
+        alive: Some(alive),
     })
 }
 
 /// 로컬 백엔드를 백그라운드 스레드에서 띄우고, 소켓이 준비될 때까지 기다린다.
 /// 백엔드는 프로세스가 끝날 때 함께 끝난다.
 pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
+    spawn_embedded(ws, socket, Arc::new(AtomicBool::new(false)))
+}
+
+/// `start_embedded`와 같고, 백엔드가 도는 동안 `alive`를 켜 둔다(끝나면 끈다).
+fn spawn_embedded(ws: &Path, socket: PathBuf, alive: Arc<AtomicBool>) -> Result<PathBuf> {
     augment_path();
     let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
     let root = ws.to_path_buf();
@@ -156,6 +221,7 @@ pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
                 }
             };
             let ready = tx.clone();
+            let up = alive.clone();
             let r = rt.block_on(jc_server::serve(
                 root,
                 jc_server::server::Bind::Unix(sock),
@@ -165,9 +231,11 @@ pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
                         jc_server::server::Bound::Unix { path, .. } => path.clone(),
                         _ => PathBuf::new(),
                     };
+                    up.store(true, Ordering::SeqCst);
                     let _ = ready.send(Ok(p));
                 },
             ));
+            alive.store(false, Ordering::SeqCst);
             // 준비 전에 끝났으면 오류를 알린다(준비 뒤라면 받는 쪽이 이미 없다).
             let msg = match r {
                 Ok(()) => "로컬 백엔드가 끝났다".to_string(),
