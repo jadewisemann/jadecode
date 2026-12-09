@@ -19,7 +19,7 @@ pub mod stream;
 pub mod sys;
 
 pub use acp::{AcpDriver, AcpHost, AcpPermission};
-pub use agent::{AgentKind, Protocol};
+pub use agent::{AcpLaunch, AgentKind, Protocol};
 pub use any::{resolve_bin, AgentDriver, SpawnHooks};
 pub use pi::PiDriver;
 pub use proc::{Driver, DriverConfig, DriverState, TurnOutcome};

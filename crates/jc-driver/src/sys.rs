@@ -166,8 +166,30 @@ where
     K: AsRef<OsStr>,
     V: AsRef<OsStr>,
 {
+    agent_env(parent, true, &[], extra)
+}
+
+/// 에이전트 환경의 본체: 화이트리스트 + (`auth`면 인증 변수, 아니면 프록시·CA만) + 적은 이름(`pass`) + `extra`.
+/// `pass`는 봇 정의의 `env`와 프리셋 목록이다. 부모 세션 변수는 적어도 넘기지 않는다.
+pub fn agent_env<I, K, V>(
+    parent: I,
+    auth: bool,
+    pass: &[String],
+    extra: &BTreeMap<String, String>,
+) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
     let env = pick(parent, |k| {
-        ENV_WHITELIST.contains(&k) || AUTH_ENV.contains(&k)
+        ENV_WHITELIST.contains(&k)
+            || if auth {
+                AUTH_ENV.contains(&k)
+            } else {
+                NETWORK_ENV.contains(&k)
+            }
+            || (pass.iter().any(|p| p == k) && !is_session_var(k))
     });
     finish(env, extra)
 }
@@ -380,7 +402,8 @@ fn find_bin(
     name.to_string()
 }
 
-fn is_executable(p: &Path) -> bool {
+/// 실행할 수 있는 파일인가(폴더·권한 없는 파일은 아니다).
+pub fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p)
         .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -442,6 +465,31 @@ mod tests {
         // 없던 기본값을 채운다.
         assert_eq!(e.get("LANG").map(String::as_str), Some("C.UTF-8"));
         assert_eq!(e.get("TERM").map(String::as_str), Some("dumb"));
+    }
+
+    #[test]
+    fn acp_env_passes_only_listed_keys() {
+        // 일반 ACP·Codex: 인증 변수는 적은 것만, 프록시·CA는 넘긴다.
+        let pass = vec![
+            "FOO_API_KEY".to_string(),
+            "CLAUDECODE".to_string(),
+            "MISSING".to_string(),
+        ];
+        let e = agent_env(parent(), false, &pass, &BTreeMap::new());
+        assert_eq!(e.get("FOO_API_KEY").map(String::as_str), Some("sk-foo"));
+        assert!(!e.contains_key("ANTHROPIC_API_KEY"));
+        assert!(
+            !e.contains_key("CLAUDECODE"),
+            "세션 변수는 적어도 넘기지 않는다"
+        );
+        assert!(!e.contains_key("MISSING"));
+        assert!(!e.contains_key("CARGO_HOME"));
+        assert!(e.contains_key("HTTPS_PROXY"));
+        assert!(e.contains_key("PATH"));
+        // 인증 변수를 넘기는 종류도 적은 것을 더 받는다.
+        let e = agent_env(parent(), true, &pass, &BTreeMap::new());
+        assert_eq!(e.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-a"));
+        assert_eq!(e.get("FOO_API_KEY").map(String::as_str), Some("sk-foo"));
     }
 
     #[test]

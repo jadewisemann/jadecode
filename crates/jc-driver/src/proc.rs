@@ -90,7 +90,8 @@ impl DriverConfig {
     pub fn bin(&self) -> &str {
         self.bin
             .as_deref()
-            .unwrap_or_else(|| self.agent.default_bin())
+            .or_else(|| self.agent.default_bin())
+            .unwrap_or("")
     }
 
     pub fn args(&self, f: &PreparedFiles) -> Vec<String> {
@@ -156,8 +157,14 @@ impl DriverConfig {
     }
 
     /// 자식 환경: 화이트리스트 + 인증 변수 + jadecode 변수.
+    /// Codex·일반 ACP는 인증 변수를 통째로 받지 않고 프리셋·봇 정의의 `env`에 적은 것만 받는다.
     pub fn env(&self) -> BTreeMap<String, String> {
-        sys::child_env(sys::parent_env(), &self.mcp_env)
+        sys::agent_env(
+            sys::parent_env(),
+            self.agent.passes_auth_env(),
+            &crate::agent::pass_env(self.agent, &self.bot),
+            &self.mcp_env,
+        )
     }
 }
 

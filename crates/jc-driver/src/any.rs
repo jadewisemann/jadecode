@@ -1,7 +1,7 @@
-//! 백엔드 공통 드라이버. Claude·OpenCode·omp·pi를 같은 인터페이스로 다룬다.
+//! 백엔드 공통 드라이버. Claude·ACP(OpenCode·omp·Codex·일반 ACP)·pi를 같은 인터페이스로 다룬다.
 
 use crate::acp::{AcpDriver, AcpHost, AcpPermission};
-use crate::agent::AgentKind;
+use crate::agent::{find_program, AcpLaunch, AgentKind};
 use crate::pi::PiDriver;
 use crate::proc::{Driver, DriverConfig, DriverState};
 use crate::spec::isolation_mcp_servers;
@@ -40,7 +40,8 @@ pub struct SpawnHooks {
 /// 실행 중인 에이전트 하나.
 pub enum AgentDriver {
     Claude(Box<Driver>),
-    Acp(Box<AcpDriver>),
+    /// ACP 드라이버와 어느 종류로 띄웠는지.
+    Acp(Box<AcpDriver>, AgentKind),
     Pi(Box<PiDriver>),
 }
 
@@ -49,11 +50,24 @@ impl AgentDriver {
     pub async fn spawn(mut config: DriverConfig, hooks: SpawnHooks) -> Result<Self> {
         match config.agent {
             AgentKind::Claude => Ok(AgentDriver::Claude(Box::new(Driver::spawn(config).await?))),
-            AgentKind::OpenCode | AgentKind::Omp => {
+            AgentKind::OpenCode | AgentKind::Omp | AgentKind::Codex | AgentKind::Acp => {
+                let kind = config.agent;
+                // 명령은 봇 정의의 `command` → 프리셋. `bin`은 프로그램만 바꾼다.
+                let launch = AcpLaunch::resolve(kind, &config.bot, config.bin.as_deref())?;
                 let files = config.prepare()?;
-                let bin = config.bin().to_string();
-                let args = vec!["acp".to_string()];
                 let env = config.env();
+                // 이름은 자식이 받을 PATH에서 찾는다(못 찾으면 not_found로 알린다). 경로는 그대로.
+                let bin = if launch.program.contains('/') {
+                    launch.program.clone()
+                } else {
+                    find_program(
+                        &launch.program,
+                        env.get("PATH").map(std::ffi::OsString::from),
+                    )?
+                    .display()
+                    .to_string()
+                };
+                let args = launch.args;
                 let cwd = config.cwd.clone();
                 let socket = config.socket.clone();
                 let instance = config.instance_id.clone();
@@ -80,7 +94,7 @@ impl AgentDriver {
                 let mcp = isolation_mcp_servers(&socket, &instance, &card, &project);
                 let d = AcpDriver::spawn(&bin, &args, &cwd, &env, host, mcp, stderr).await?;
                 config.bin = Some(bin);
-                Ok(AgentDriver::Acp(Box::new(d)))
+                Ok(AgentDriver::Acp(Box::new(d), kind))
             }
             AgentKind::Pi => {
                 let files = config.prepare()?;
@@ -116,7 +130,7 @@ impl AgentDriver {
     pub fn agent(&self) -> AgentKind {
         match self {
             AgentDriver::Claude(_) => AgentKind::Claude,
-            AgentDriver::Acp(_) => AgentKind::OpenCode,
+            AgentDriver::Acp(_, k) => *k,
             AgentDriver::Pi(_) => AgentKind::Pi,
         }
     }
@@ -124,7 +138,7 @@ impl AgentDriver {
     pub fn pid(&self) -> u32 {
         match self {
             AgentDriver::Claude(d) => d.pid,
-            AgentDriver::Acp(d) => d.pid,
+            AgentDriver::Acp(d, _) => d.pid,
             AgentDriver::Pi(d) => d.pid,
         }
     }
@@ -132,7 +146,7 @@ impl AgentDriver {
     pub async fn prompt(&mut self, text: &str) -> Result<()> {
         match self {
             AgentDriver::Claude(d) => d.prompt(text).await,
-            AgentDriver::Acp(d) => d.prompt(text).await,
+            AgentDriver::Acp(d, _) => d.prompt(text).await,
             AgentDriver::Pi(d) => d.prompt(text).await,
         }
     }
@@ -140,7 +154,7 @@ impl AgentDriver {
     pub async fn next_event(&mut self) -> Option<DriverEvent> {
         match self {
             AgentDriver::Claude(d) => d.next_event().await,
-            AgentDriver::Acp(d) => d.next_event().await,
+            AgentDriver::Acp(d, _) => d.next_event().await,
             AgentDriver::Pi(d) => d.next_event().await,
         }
     }
@@ -148,7 +162,7 @@ impl AgentDriver {
     pub async fn cancel(&mut self) -> Result<()> {
         match self {
             AgentDriver::Claude(d) => d.cancel().await,
-            AgentDriver::Acp(d) => d.cancel().await,
+            AgentDriver::Acp(d, _) => d.cancel().await,
             AgentDriver::Pi(d) => d.cancel().await,
         }
     }
@@ -156,7 +170,7 @@ impl AgentDriver {
     pub async fn terminate(self) -> Result<()> {
         match self {
             AgentDriver::Claude(d) => d.terminate().await,
-            AgentDriver::Acp(d) => d.terminate().await,
+            AgentDriver::Acp(d, _) => d.terminate().await,
             AgentDriver::Pi(d) => d.terminate().await,
         }
     }
@@ -165,7 +179,7 @@ impl AgentDriver {
     pub fn state(&mut self) -> DriverState {
         match self {
             AgentDriver::Claude(d) => d.try_state(),
-            AgentDriver::Acp(d) => d.try_state(),
+            AgentDriver::Acp(d, _) => d.try_state(),
             AgentDriver::Pi(d) => d.try_state(),
         }
     }
@@ -173,7 +187,7 @@ impl AgentDriver {
     pub fn stderr_path(&self) -> Option<PathBuf> {
         match self {
             AgentDriver::Claude(d) => d.stderr_path.clone(),
-            AgentDriver::Acp(d) => Some(d.stderr_path.clone()),
+            AgentDriver::Acp(d, _) => Some(d.stderr_path.clone()),
             AgentDriver::Pi(d) => Some(d.stderr_path.clone()),
         }
     }
@@ -181,7 +195,7 @@ impl AgentDriver {
     /// ACP의 세션 id(재시작 때 이어 붙이기).
     pub fn session_id(&self) -> Option<&str> {
         match self {
-            AgentDriver::Acp(d) => Some(&d.session_id),
+            AgentDriver::Acp(d, _) => Some(&d.session_id),
             _ => None,
         }
     }
@@ -210,24 +224,15 @@ pub fn resolve_bin(kind: AgentKind, explicit: Option<&str>) -> Result<String> {
     if let Some(p) = explicit {
         return Ok(p.to_string());
     }
-    let name = kind.default_bin();
-    match std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {name}"))
-        .output()
-    {
-        Ok(o) if o.status.success() => {
-            let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if p.is_empty() {
-                anyhow::bail!("{name} not found in PATH");
-            }
-            Ok(p)
-        }
-        _ => anyhow::bail!(
-            "{} 실행 파일을 찾을 수 없다. 설치했는지 확인하라(agents.list로 상태를 볼 수 있다).",
-            name
-        ),
-    }
+    let Some(name) = kind.default_bin() else {
+        anyhow::bail!(
+            "{}에는 기본 실행 파일이 없다(봇 정의의 command를 쓴다)",
+            kind.as_str()
+        );
+    };
+    Ok(find_program(name, std::env::var_os("PATH"))?
+        .display()
+        .to_string())
 }
 
 /// `--version` 대기 한도. 멈추는 실행 파일이 서버의 블로킹 스레드를 붙잡지 않게 한다.
@@ -290,16 +295,9 @@ fn read_ready<R: std::io::Read + std::os::fd::AsRawFd>(mut r: R) -> String {
 
 /// 설치 여부·버전을 본다(`agents.list` RPC).
 pub fn probe(kind: AgentKind, explicit: Option<&str>) -> Value {
-    let bin = explicit.map(String::from).or_else(|| {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("command -v {}", kind.default_bin()))
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-    });
+    let bin = explicit
+        .map(String::from)
+        .or_else(|| resolve_bin(kind, None).ok());
     let (available, version) = match &bin {
         Some(b) => {
             let env = sys::tool_env(sys::parent_env(), &BTreeMap::new());
@@ -314,6 +312,37 @@ pub fn probe(kind: AgentKind, explicit: Option<&str>) -> Value {
         "binary": bin,
         "available": available,
         "version": version,
+        "supports_mcp": kind.supports_mcp(),
+        "client_writes_files": kind.client_writes_files(),
+    })
+}
+
+/// 일반 ACP 봇 하나의 상태(`agents.list`). 실행 파일이 있는지만 본다.
+/// 명령의 뜻을 모르므로 `--version`처럼 다른 인자로 돌려 보지 않는다.
+pub fn probe_bot(bot: &crate::spec::BotSpec) -> Value {
+    let kind = AgentKind::Acp;
+    let (command, binary, error) = match AcpLaunch::resolve(kind, bot, bot.bin.as_deref()) {
+        Ok(l) => {
+            let found = find_program(&l.program, std::env::var_os("PATH"));
+            let mut argv = vec![l.program.clone()];
+            argv.extend(l.args);
+            match found {
+                Ok(p) => (argv, Some(p.display().to_string()), None),
+                Err(e) => (argv, None, Some(e.to_string())),
+            }
+        }
+        Err(e) => (vec![], None, Some(e.to_string())),
+    };
+    serde_json::json!({
+        "agent": kind.as_str(),
+        "protocol": kind.protocol().as_str(),
+        "bot": bot.name,
+        "name": bot.agent_name,
+        "command": command,
+        "binary": binary,
+        "available": binary.is_some(),
+        "version": "",
+        "error": error,
         "supports_mcp": kind.supports_mcp(),
         "client_writes_files": kind.client_writes_files(),
     })
@@ -448,5 +477,154 @@ mod tests {
     fn resolve_fails_for_missing() {
         let r = resolve_bin(AgentKind::Pi, Some("/definitely/missing"));
         assert!(r.is_ok(), "명시 경로는 그대로 쓴다(존재 확인은 spawn)");
+        assert!(resolve_bin(AgentKind::Acp, None).is_err());
+    }
+
+    fn bot(text: &str) -> crate::spec::BotSpec {
+        toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn probe_bot_reports_command_and_presence() {
+        let v = probe_bot(&bot(
+            "name = \"gem\"\nagent = \"acp\"\nagent_name = \"Gemini\"\ncommand = [\"sh\", \"-c\", \"x\"]\n",
+        ));
+        assert_eq!(v["agent"], "acp");
+        assert_eq!(v["bot"], "gem");
+        assert_eq!(v["name"], "Gemini");
+        assert_eq!(v["command"], serde_json::json!(["sh", "-c", "x"]));
+        assert_eq!(v["available"], true);
+        assert!(v["binary"].as_str().unwrap().ends_with("/sh"));
+        let v = probe_bot(&bot(
+            "name = \"x\"\nagent = \"acp\"\ncommand = [\"jc-no-such-acp-agent\"]\n",
+        ));
+        assert_eq!(v["available"], false);
+        assert!(v["error"].as_str().unwrap().contains("찾을 수 없다"));
+        let v = probe_bot(&bot("name = \"x\"\nagent = \"acp\"\n"));
+        assert_eq!(v["available"], false);
+        assert!(v["error"].as_str().unwrap().contains("command"));
+    }
+
+    /// 셸로 만든 가짜 ACP 에이전트를 `kind`로 띄워 한 턴을 돌린다. 에이전트가 받은 환경 두 값을
+    /// 답 글(`<통과 변수>-<적지 않은 인증 변수>`)로 돌려준다. (글, session/new 줄, 종류)
+    async fn run_fake_acp(
+        kind: AgentKind,
+        bot_toml: &str,
+        bin: Option<String>,
+    ) -> (String, Value, AgentKind) {
+        let (_t, d) = tmp_dir();
+        let new_line = d.join("new.json");
+        let script = format!(
+            r#"read l; echo '{{"jsonrpc":"2.0","id":1,"result":{{"agentInfo":{{"name":"fake-acp","version":"1"}}}}}}'
+read l; printf '%s\n' "$l" > '{new}'; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
+read l; echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"'"${{JC_ACP_T_PASS:-none}}-${{XAI_API_KEY:-none}}"'"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+read l"#,
+            new = new_line.display()
+        );
+        // 봇 정의의 command(또는 bin으로 바꾼 프리셋)에 스크립트를 넣는다.
+        let spec_text = bot_toml.replace(
+            "SCRIPT",
+            &script
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n"),
+        );
+        let bot_dir = d.join("bot");
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        std::fs::write(bot_dir.join("bot.toml"), &spec_text).unwrap();
+        std::fs::write(bot_dir.join("instructions.md"), "worker").unwrap();
+        let spec = crate::spec::BotSpec::load(&bot_dir).unwrap();
+        if bin.is_none() {
+            crate::agent::check_bot(kind, &spec, std::env::var_os("PATH")).unwrap();
+        }
+        let config = DriverConfig {
+            cwd: d.clone(),
+            session_id: "s".into(),
+            bot_dir,
+            bot: spec,
+            policy: crate::spec::PermissionPolicy::default_policy(),
+            mcp_command: sys::dud_cmd(),
+            mcp_args: vec![],
+            mcp_env: BTreeMap::new(),
+            add_dirs: vec![],
+            resume: false,
+            bin,
+            agent: kind,
+            socket: d.join("x.sock"),
+            instance_id: "w1".into(),
+            project: "p1".into(),
+            card: Some("work/p1/c1".into()),
+            workspace: d.clone(),
+            state_dir: Some(d.join("state")),
+            max_turns: None,
+            extra_args: vec![],
+        };
+        let mut drv = AgentDriver::spawn(config, SpawnHooks::default())
+            .await
+            .unwrap();
+        async fn next(drv: &mut AgentDriver) -> Option<DriverEvent> {
+            tokio::time::timeout(std::time::Duration::from_secs(10), drv.next_event())
+                .await
+                .expect("이벤트가 오지 않는다")
+        }
+        assert!(matches!(
+            next(&mut drv).await,
+            Some(DriverEvent::Init { .. })
+        ));
+        drv.prompt("hi").await.unwrap();
+        let text = match next(&mut drv).await {
+            Some(DriverEvent::Assistant { blocks, .. }) => match &blocks[0] {
+                crate::stream::AssistantBlock::Text { text } => text.clone(),
+                b => panic!("{b:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            next(&mut drv).await,
+            Some(DriverEvent::Result {
+                is_error: false,
+                ..
+            })
+        ));
+        let got = drv.agent();
+        drv.terminate().await.unwrap();
+        let new: Value =
+            serde_json::from_str(&std::fs::read_to_string(&new_line).unwrap()).unwrap();
+        (text, new, got)
+    }
+
+    #[tokio::test]
+    async fn generic_acp_runs_bot_command_with_listed_env_only() {
+        std::env::set_var("JC_ACP_T_PASS", "ok");
+        std::env::set_var("XAI_API_KEY", "leak");
+        let (text, new, kind) = run_fake_acp(
+            AgentKind::Acp,
+            "name = \"gen\"\nagent = \"acp\"\nagent_name = \"가짜\"\ncommand = [\"sh\", \"-c\", \"SCRIPT\"]\nenv = [\"JC_ACP_T_PASS\"]\n",
+            None,
+        )
+        .await;
+        // 적은 변수는 넘어가고, 적지 않은 인증 변수는 넘어가지 않는다.
+        assert_eq!(text, "ok-none");
+        assert_eq!(kind, AgentKind::Acp);
+        // 같은 ACP 호스트: jadecode MCP 서버를 mcpServers로 건넨다.
+        assert_eq!(new["method"], "session/new");
+        assert_eq!(new["params"]["mcpServers"][0]["name"], "jadecode");
+    }
+
+    #[tokio::test]
+    async fn codex_preset_runs_through_the_same_host() {
+        // 실제 codex-acp 대신 bin으로 프로그램만 바꾼다. 봇의 env가 없으면 통과 변수도 없다.
+        std::env::set_var("JC_ACP_T_PASS", "ok");
+        std::env::set_var("XAI_API_KEY", "leak");
+        // 프리셋 명령은 인자가 없으므로 스크립트를 봇의 command로 주고 프로그램은 bin이 바꾼다.
+        let (text, _new, kind) = run_fake_acp(
+            AgentKind::Codex,
+            "name = \"cx\"\nagent = \"codex\"\ncommand = [\"codex-acp\", \"-c\", \"SCRIPT\"]\n",
+            Some("/bin/sh".into()),
+        )
+        .await;
+        assert_eq!(text, "none-none");
+        assert_eq!(kind, AgentKind::Codex);
     }
 }

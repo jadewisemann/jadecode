@@ -39,6 +39,16 @@ pub struct BotSpec {
     /// 실행 파일 경로(비우면 백엔드 기본값을 PATH에서 찾는다).
     #[serde(default)]
     pub bin: Option<String>,
+    /// ACP 에이전트를 띄울 명령(argv, 셸을 거치지 않는다). `agent = "acp"`면 꼭 있어야 하고,
+    /// `codex`·`opencode`·`omp`는 프리셋 대신 쓴다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// 서버 환경에서 에이전트에 넘길 변수 이름. 값은 적지 않는다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    /// 에이전트의 화면 이름(일반 ACP). 봇 이름(`name`)과 다르다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
 }
 
 fn default_agent() -> String {
@@ -66,6 +76,9 @@ impl BotSpec {
             add_dirs: vec![],
             allowed_skills: vec![],
             bin: None,
+            command: vec![],
+            env: vec![],
+            agent_name: None,
         }
     }
 
@@ -75,7 +88,7 @@ impl BotSpec {
             .with_context(|| format!("bot.toml 없음: {}", p.display()))?;
         let spec: BotSpec =
             toml::from_str(&text).with_context(|| format!("parse {}", p.display()))?;
-        // 어떤 에이전트인지는 호출자가 `AgentKind::parse`로 확인한다(넷 다 지원).
+        // 어떤 에이전트인지·명령이 맞는지는 호출자가 `agent::check_bot`으로 확인한다.
         Ok(spec)
     }
 
