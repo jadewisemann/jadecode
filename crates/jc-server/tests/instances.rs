@@ -1433,6 +1433,25 @@ async fn auto_reports_do_not_crowd_out_a_wake() {
     t.abort();
 }
 
+/// 도구 없이 끝난 턴의 자동 보고는 보낸 인스턴스의 역할을 적는다(오케스트레이터를 워커로 적지 않는다).
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_report_actor_uses_instance_role() {
+    let (dir, socket, t, _card) = setup_with(|d| fake_claude(d, "or", "connected")).await;
+    let mut ws = connect(&socket).await;
+    start_orchestrator(&mut ws, &dir.join("or.log"), "o1").await;
+    let ev = wait_event_where(
+        &mut ws,
+        "project/p1",
+        "msg.report",
+        |e| e["body"]["actor"]["instance"] == "o1",
+        10,
+    )
+    .await;
+    assert_eq!(ev["body"]["auto"], true, "{ev}");
+    assert_eq!(ev["body"]["actor"]["role"], "orchestrator", "{ev}");
+    t.abort();
+}
+
 /// 재시작 정리가 남긴 `permission.resolved` 중 이 요청에 대한 것.
 async fn restart_answer(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,

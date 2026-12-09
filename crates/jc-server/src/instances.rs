@@ -1556,7 +1556,8 @@ async fn run_instance(
                                         emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &MsgReport {
                                             status: Some(ReportStatus::Progress), summary: t.clone(), evidence: None,
                                             auto: Some(true),
-                                            actor: Actor::new(Role::Worker, spec.id.clone(), spec.card.clone()) })]).await;
+                                            // 보낸 인스턴스의 역할 그대로(오케스트레이터의 자동 보고를 워커 말로 적지 않게).
+                                            actor: Actor::new(spec.role, spec.id.clone(), spec.card.clone()) })]).await;
                                     }
                                 } else if last_report_in_turn {
                                     _idle_turns_without_report = 0;
