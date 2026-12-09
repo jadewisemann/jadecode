@@ -12,6 +12,7 @@
 //! ```
 //!
 //! 단계 종류는 [`World::step`]에 있다. 문자열 안의 `${이름}`은 앞 단계가 저장한 값으로 바뀐다.
+//! `${ws}`(워크스페이스)와 `${fake_acp}`(가짜 ACP 에이전트 감싸개, 일반 ACP 봇의 command)는 처음부터 있다.
 //! 서버·MCP·CLI는 실제 바이너리를 띄운다. `cargo llvm-cov`로 돌리면 자식 프로세스 커버리지도 모인다.
 //!
 //! 맨 위 `env = { 이름 = "값" }`은 서버에만 넘긴다(예: `JADECODE_PR_POLL_SEC`).
@@ -33,6 +34,8 @@ pub struct Bins {
     pub jadecode: PathBuf,
     pub mcp: PathBuf,
     pub fake: PathBuf,
+    /// 가짜 ACP 에이전트(일반 ACP 봇의 command).
+    pub fake_acp: PathBuf,
 }
 
 impl Bins {
@@ -59,6 +62,7 @@ impl Bins {
             jadecode: pick("JC_E2E_JADECODE", "jadecode")?,
             mcp: pick("JC_E2E_MCP", "jadecode-mcp")?,
             fake: pick("JC_E2E_FAKE", "jc-fake-agent")?,
+            fake_acp: pick("JC_E2E_FAKE_ACP", "jc-fake-acp")?,
         })
     }
 }
@@ -184,27 +188,34 @@ impl World {
             serde_json::to_string_pretty(&json!({"bots": bots}))?,
         )?;
         // 서버는 자식 환경을 화이트리스트로 거른다. 필요한 값은 감싸개에 박아 둔다.
-        let mut wrapper = String::from("#!/bin/sh\n");
-        if let Ok(p) = std::env::var("LLVM_PROFILE_FILE") {
-            wrapper.push_str(&format!("export LLVM_PROFILE_FILE='{p}'\n"));
-        }
-        wrapper.push_str(&format!(
-            "exec '{}' --script '{}' \"$@\"\n",
-            bins.fake.display(),
-            script.display()
-        ));
+        let wrapper = |bin: &Path| {
+            let mut w = String::from("#!/bin/sh\n");
+            if let Ok(p) = std::env::var("LLVM_PROFILE_FILE") {
+                w.push_str(&format!("export LLVM_PROFILE_FILE='{p}'\n"));
+            }
+            w.push_str(&format!(
+                "exec '{}' --script '{}' \"$@\"\n",
+                bin.display(),
+                script.display()
+            ));
+            w
+        };
         let claude = e2e.join("claude");
-        std::fs::write(&claude, wrapper)?;
+        std::fs::write(&claude, wrapper(&bins.fake))?;
+        // 일반 ACP 봇은 이 감싸개를 command로 적는다(`${fake_acp}`).
+        let acp = e2e.join("acp");
+        std::fs::write(&acp, wrapper(&bins.fake_acp))?;
         std::fs::write(e2e.join("gh"), FAKE_GH)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for f in [&claude, &e2e.join("gh")] {
+            for f in [&claude, &acp, &e2e.join("gh")] {
                 std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755))?;
             }
         }
         let mut vars = BTreeMap::new();
         vars.insert("ws".into(), root.display().to_string());
+        vars.insert("fake_acp".into(), acp.display().to_string());
         Ok(World {
             name: name.to_string(),
             root,

@@ -28,3 +28,8 @@ jc-client.workspace = true
 [[bin]]
 name = "jc-fake-agent"
 path = "src/bin/jc-fake-agent.rs"
+
+# 일반 ACP 봇(`agent = "acp"`) 자리에 앉는 가짜 ACP 에이전트. 같은 대본을 쓴다.
+[[bin]]
+name = "jc-fake-acp"
+path = "src/bin/jc-fake-acp.rs"

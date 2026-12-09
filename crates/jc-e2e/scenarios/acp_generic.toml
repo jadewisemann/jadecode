@@ -1,0 +1,113 @@
+name = "일반 ACP 봇(agent = \"acp\", command) → 카드 → 클라이언트 fs 쓰기 → 권한 → 보고 → 멈춤"
+
+# 서버 환경. 봇 정의의 env에 적은 JC_E2E_ACP_PASS만 에이전트에 가고, 적지 않은 인증 변수(XAI_API_KEY)는 가지 않는다.
+env = { JC_E2E_ACP_PASS = "passed", XAI_API_KEY = "server-secret" }
+
+# 가짜 ACP 에이전트(jc-fake-acp)의 대본. 봇 이름은 command의 `--bot`으로 준다.
+[bots]
+acpworker = [
+  { on = "", once = true, do = [
+    { say = "ACP로 카드를 읽는다." },
+    { mcp = "read_card" },
+    { write = "hello.txt", content = "hello from acp\n" },
+    { bash = "echo \"${JC_E2E_ACP_PASS:-none}-${XAI_API_KEY:-none}\" > env.txt" },
+    { mcp = "report", args = { status = "done", summary = "hello.txt를 쓰고 환경을 남겼다", evidence = ["hello.txt", "env.txt"] } },
+  ] },
+  { on = "", do = [ { say = "추가 지시를 받았다." } ] },
+]
+
+# 봇 정의: 셸 문자열이 아니라 argv 배열이다.
+[[step]]
+write_file = { path = "bots/acpworker/bot.toml", content = """
+name = "acpworker"
+title = "ACP 워커"
+agent = "acp"
+agent_name = "가짜 ACP"
+command = ["${fake_acp}", "--bot", "acpworker"]
+env = ["JC_E2E_ACP_PASS"]
+policy = "default"
+""" }
+
+[[step]]
+write_file = { path = "bots/acpworker/instructions.md", content = "# ACP 워커\n\n카드를 읽고 보고한다.\n" }
+
+# 명령이 없는 일반 ACP 봇, PATH에 없는 실행 파일을 적은 봇: 띄우기 전에 거절한다.
+[[step]]
+write_file = { path = "bots/acpnocmd/bot.toml", content = "name = \"acpnocmd\"\nagent = \"acp\"\n" }
+
+[[step]]
+write_file = { path = "bots/acpnocmd/instructions.md", content = "x\n" }
+
+[[step]]
+write_file = { path = "bots/acpmissing/bot.toml", content = "name = \"acpmissing\"\nagent = \"acp\"\ncommand = [\"jc-no-such-acp-agent\", \"--stdio\"]\n" }
+
+[[step]]
+write_file = { path = "bots/acpmissing/instructions.md", content = "x\n" }
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "ACP로 hello.txt 쓰기", path = ["implement", "verify"] }
+save = { card = "/path" }
+
+# 에이전트 목록에 일반 ACP 봇이 봇마다 한 줄로 나온다.
+[[step]]
+rpc = "agents.list"
+expect = { agents = [ { agent = "codex", protocol = "acp" }, { agent = "acp", bot = "acpworker", name = "가짜 ACP", available = true }, { agent = "acp", bot = "acpmissing", available = false } ] }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "acpnocmd" }
+expect_error = "command"
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "acpmissing" }
+expect_error = "jc-no-such-acp-agent"
+
+[[step]]
+mark = "start"
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "acpworker" }
+save = { worker = "/instance/id" }
+
+[[step]]
+wait = { kind = "instance.started", topic = "${card_topic}", body = { instance = "${worker}", agent = "acp", protocol = "acp" } }
+
+[[step]]
+wait = { kind = "instance.init", topic = "${card_topic}", body = { instance = "${worker}", mcp_jadecode = "connected" } }
+
+# 셸 명령은 ACP 권한 요청(kind=execute)으로 사람에게 온다.
+[[step]]
+permission = { match = { tool = "execute" }, allow = true, message = "좋다" }
+
+[[step]]
+wait = { kind = "msg.report_done", topic = "${card_topic}", body = { status = "done" } }
+
+[[step]]
+span = { from = "start", name = "acp_start_to_report_ms" }
+
+# 쓰기는 서버(ACP 클라이언트)가 했다.
+[[step]]
+wait = { kind = "instance.file_written", topic = "${card_topic}", body = { instance = "${worker}", ok = true } }
+
+[[step]]
+file = { path = "${card}/hello.txt", contains = "hello from acp" }
+
+[[step]]
+file = { path = "${card}/env.txt", contains = "passed-none" }
+
+[[step]]
+rpc = "instance.stop"
+params = { instance = "${worker}" }
+
+[[step]]
+wait = { kind = "instance.exited", topic = "${card_topic}", body = { instance = "${worker}" } }
+
+[[step]]
+check = true

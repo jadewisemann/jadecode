@@ -53,4 +53,5 @@ scenarios!(
     agent_forgery,
     card_pr,
     card_pr_agent,
+    acp_generic,
 );
