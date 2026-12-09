@@ -219,9 +219,10 @@ enum Action {
     RemoveConnector(String),
     SyncConnectors(Option<String>),
     TestConnector(String),
-    /// 칸반에서 끌어 놓아 단계를 옮긴다.
+    /// 칸반에서 끌어 놓아 단계를 옮긴다. `from`은 끌기 시작할 때 본 단계.
     MoveStage {
         card: String,
+        from: String,
         stage: String,
     },
     /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
@@ -952,12 +953,14 @@ fn run_action(
             Ok(tools) => Outcome::Info(format!("{name} 정상 · 도구 {}개", tools.len())),
             Err(e) => fail("연결 시험 실패", e),
         },
-        Action::MoveStage { card, stage } => match rt.block_on(b.move_to_stage(&card, &stage)) {
-            Ok(stage) => {
-                Outcome::Info(format!("{} 단계로 옮겼습니다", format::stage_label(&stage)))
+        Action::MoveStage { card, from, stage } => {
+            match rt.block_on(b.move_to_stage(&card, &from, &stage)) {
+                Ok(stage) => {
+                    Outcome::Info(format!("{} 단계로 옮겼습니다", format::stage_label(&stage)))
+                }
+                Err(e) => fail("단계를 옮기지 못했습니다", e),
             }
-            Err(e) => fail("단계를 옮기지 못했습니다", e),
-        },
+        }
         a @ (Action::CheckUpdate(_)
         | Action::RunUpdate
         | Action::LoadDiff(_)

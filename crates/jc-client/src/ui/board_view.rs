@@ -272,6 +272,7 @@ impl Workspace {
                         if d.stage != target {
                             this.send(Action::MoveStage {
                                 card: d.path.clone(),
+                                from: d.stage.clone(),
                                 stage: target.clone(),
                             });
                         }

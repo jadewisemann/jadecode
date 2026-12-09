@@ -770,12 +770,13 @@ impl Board {
     }
 
     /// 카드를 경로 안의 다른 단계로 옮긴다(칸반 끌어 놓기).
-    pub async fn move_to_stage(&mut self, card: &str, stage: &str) -> Result<String> {
+    /// `from`은 화면이 본 지금 단계다. 그 사이 다른 쪽이 옮겼으면 서버가 `stale`로 거절한다.
+    pub async fn move_to_stage(&mut self, card: &str, from: &str, stage: &str) -> Result<String> {
         let r = self
             .rpc::<m::CardAdvance>(CardAdvanceParams {
                 card: card.into(),
                 to: Some(stage.into()),
-                ..Default::default()
+                expect_stage: Some(from.into()),
             })
             .await?;
         Ok(r.stage)
@@ -1796,6 +1797,51 @@ mod tests {
             let rows = b.poll().await.expect("쌓인 알림");
             assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![7]);
             assert_eq!(b.snapshot().messages.len(), 1);
+        });
+    }
+
+    /// 끌어 놓기는 화면이 본 단계를 함께 보낸다. 다른 쪽이 먼저 옮겼으면 `stale` 거절이 온다.
+    #[test]
+    fn stale_drag_is_refused() {
+        rt().block_on(async {
+            // 서버 쪽 카드는 이미 verify에 있다.
+            let (_dir, sock, seen) = fake_server(|req| {
+                let p = &req["params"];
+                let reply = if p["expect_stage"] == "verify" {
+                    json!({"result":{"path":p["card"],"stage":p["to"],"seqs":[3]}})
+                } else {
+                    json!({"error":{"code":4000,
+                        "message":format!("card is at verify (expected {})", p["expect_stage"]),
+                        "data":{"reason":"stale"}}})
+                };
+                let mut f = json!({"jsonrpc":"2.0","id":req["id"]});
+                f.as_object_mut()
+                    .unwrap()
+                    .extend(reply.as_object().unwrap().clone());
+                vec![f]
+            });
+            let mut b = Connection {
+                endpoint: Endpoint::Unix(sock),
+            }
+            .open_rpc()
+            .await
+            .unwrap();
+            let e = b
+                .move_to_stage("work/p/c1", "implement", "pr")
+                .await
+                .unwrap_err();
+            let ce = e
+                .downcast_ref::<jc_rpc::ClientError>()
+                .expect("ClientError");
+            assert_eq!(ce.reason(), Some(jc_core::proto::Reason::Stale), "{e:#}");
+            let sent = seen.lock().unwrap()[0]["params"].clone();
+            assert_eq!(
+                sent,
+                json!({"card":"work/p/c1","to":"pr","expect_stage":"implement"})
+            );
+            // 지금 단계를 맞게 알면 옮긴다.
+            let stage = b.move_to_stage("work/p/c1", "verify", "pr").await.unwrap();
+            assert_eq!(stage, "pr");
         });
     }
 
