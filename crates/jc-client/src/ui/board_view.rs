@@ -41,39 +41,77 @@ pub(super) fn gate_list(rows: &[vm::GateRow], mut approve: Option<AnyElement>) -
             })
             .child(glyph);
         let is_cmd = r.label == vm::gate_label("command");
-        list = list.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .h(px(22.))
-                .child(dot)
-                .child(
-                    txt(FS_SM, if filled { MUTED } else { TEXT })
-                        .flex_none()
-                        .child(r.label.clone()),
-                )
-                .children((!r.arg.is_empty()).then(|| {
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_color(rgb(FAINT))
-                        .when(is_cmd, |d| d.font_family(MONO).text_size(px(12.)))
-                        .when(!is_cmd, |d| d.text_size(px(FS_SM)))
-                        .child(r.arg.clone())
-                }))
-                .child(div().flex_1().min_w(px(8.)))
-                .child(
-                    txt(FS_XS, fg)
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .child(r.detail.clone()),
-                )
-                .children(act),
-        );
+        let row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .h(px(22.))
+            .child(dot)
+            .child(
+                txt(FS_SM, if filled { MUTED } else { TEXT })
+                    .flex_none()
+                    .child(r.label.clone()),
+            )
+            .children((!r.arg.is_empty()).then(|| {
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_color(rgb(FAINT))
+                    .when(is_cmd, |d| d.font_family(MONO).text_size(px(12.)))
+                    .when(!is_cmd, |d| d.text_size(px(FS_SM)))
+                    .child(r.arg.clone())
+            }))
+            .child(div().flex_1().min_w(px(8.)))
+            .child(
+                txt(FS_XS, fg)
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .child(r.detail.clone()),
+            )
+            .children(act);
+        list = list.child(row);
+        // 실패한 명령은 왜 실패했는지 한 줄(출력 마지막 줄).
+        if !r.output.is_empty() {
+            list = list.child(
+                div()
+                    .pl(px(23.))
+                    .truncate()
+                    .font_family(MONO)
+                    .text_size(px(11.5))
+                    .text_color(rgb(FAINT))
+                    .child(r.output.clone()),
+            );
+        }
     }
     list
+}
+
+/// 채운 조건을 접은 한 줄(`✓ 명령 · 완료 보고`). 조건 줄과 같은 들여쓰기.
+fn gate_folded(summary: String) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .h(px(22.))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(15.))
+                .rounded_full()
+                .text_size(px(9.5))
+                .font_weight(W_BOLD)
+                .text_color(rgb(GREEN))
+                .bg(rgba(alpha(GREEN, 0.2)))
+                .child("✓"),
+        )
+        .child(txt(FS_SM, MUTED).min_w(px(0.)).truncate().child(summary))
+        .child(div().flex_1().min_w(px(8.)))
+        .child(txt(FS_XS, 0x86e2b6).flex_none().child("채움"))
 }
 
 /// 조건 줄 안에 들어가는 작은 승인 단추.
@@ -973,7 +1011,7 @@ impl Workspace {
                 }))
                 .into_any_element()
         });
-        let left = total - met;
+        let (folded, rows) = vm::gate_lines(&g.conditions);
         Some(
             frame()
                 .child(
@@ -997,10 +1035,11 @@ impl Workspace {
                         .child(
                             div()
                                 .text_color(rgb(0xffd08a))
-                                .child(format!("{left}개 남음 · {met}/{total}")),
+                                .child(format!("{met}/{total} 채움")),
                         ),
                 )
-                .child(gate_list(&vm::gate_rows(&g.conditions), approve)),
+                .children(folded.map(gate_folded))
+                .child(gate_list(&rows, approve)),
         )
     }
 

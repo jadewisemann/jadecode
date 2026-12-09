@@ -293,6 +293,8 @@ pub struct GateRow {
     pub arg: String,
     /// 상태 설명. 서버 설명을 짧게 옮긴다.
     pub detail: String,
+    /// 실패한 명령이 남긴 마지막 줄(왜 실패했나). 없으면 빈 글.
+    pub output: String,
 }
 
 /// 조건 종류 이름.
@@ -315,6 +317,50 @@ fn seq_ref(detail: &str) -> Option<&str> {
         .filter(|w| w.len() > 1 && w.starts_with('#') && w[1..].bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// 명령 결과 설명(서버는 영어로 준다: `exit 1`, `timed out after 600s` 등).
+/// 모르는 모양이면 서버 글을 줄여 그대로 쓴다.
+fn command_detail(state: GateState, detail: &str) -> String {
+    let d = detail.trim();
+    match state {
+        GateState::NotRun => return "아직 돌리지 않음".into(),
+        GateState::Met => return "통과".into(),
+        _ => {}
+    }
+    if let Some(n) = d.strip_prefix("exit ").filter(|n| n.parse::<i64>().is_ok()) {
+        return format!("종료 코드 {n}");
+    }
+    if let Some(n) = d
+        .strip_prefix("timed out after ")
+        .and_then(|r| r.strip_suffix('s'))
+        .filter(|n| n.parse::<u64>().is_ok())
+    {
+        return format!("{n}초 넘어 멈춤");
+    }
+    if d.starts_with("failed to start") {
+        return "실행하지 못함".into();
+    }
+    if d.starts_with("wait failed") {
+        return "끝을 기다리지 못함".into();
+    }
+    if d == "killed by signal" {
+        return "신호로 멈춤".into();
+    }
+    ellipsize(d, 40)
+}
+
+/// 실패한 명령의 이유 한 줄: 출력의 마지막 줄, 없으면 서버 오류 글(`failed to start: …`).
+fn command_output(c: &ExitCondition) -> String {
+    let out = c.output.clone().flatten().unwrap_or_default();
+    let last = out.lines().rev().map(str::trim).find(|l| !l.is_empty());
+    let why = last.map(String::from).or_else(|| {
+        ["failed to start: ", "wait failed: "]
+            .iter()
+            .find_map(|p| c.detail.trim().strip_prefix(p))
+            .map(String::from)
+    });
+    why.map(|w| ellipsize(&w, 80)).unwrap_or_default()
+}
+
 /// 조건 한 줄을 화면 글로.
 pub fn gate_row(c: &ExitCondition) -> GateRow {
     let state = match c.ok {
@@ -332,11 +378,7 @@ pub fn gate_row(c: &ExitCondition) -> GateRow {
     let (arg, detail) = match c.kind.as_str() {
         "command" => (
             c.command.clone().unwrap_or_default(),
-            if state == GateState::NotRun {
-                "아직 돌리지 않음".to_string()
-            } else {
-                ellipsize(&c.detail, 40)
-            },
+            command_detail(state, &c.detail),
         ),
         "report" => {
             // 완료 보고가 아니면 상태를 적는다(진행·막힘 보고).
@@ -379,16 +421,51 @@ pub fn gate_row(c: &ExitCondition) -> GateRow {
         ),
         _ => (String::new(), ellipsize(&c.detail, 40)),
     };
+    let output = if state == GateState::Failed && c.kind == "command" {
+        command_output(c)
+    } else {
+        String::new()
+    };
     GateRow {
         state,
         label: gate_label(&c.kind),
         arg,
         detail,
+        output,
     }
 }
 
 pub fn gate_rows(conds: &[ExitCondition]) -> Vec<GateRow> {
     conds.iter().map(gate_row).collect()
+}
+
+/// 카드 패널에 보일 줄. 못 채운 조건이 있으면 채운 줄(둘 이상)은 한 줄 요약으로 접어
+/// 패널을 덜 차지한다(`✓ 명령 · 완료 보고`). 요약이 없으면 모든 줄을 그대로 보인다.
+pub fn gate_lines(conds: &[ExitCondition]) -> (Option<String>, Vec<GateRow>) {
+    let rows = gate_rows(conds);
+    let met = rows.iter().filter(|r| r.state == GateState::Met).count();
+    if met < 2 || met == rows.len() {
+        return (None, rows);
+    }
+    // 같은 종류는 한 번만 적고 수를 붙인다(`명령 2개`).
+    let mut kinds: Vec<(String, usize)> = vec![];
+    for r in rows.iter().filter(|r| r.state == GateState::Met) {
+        match kinds.iter_mut().find(|(l, _)| *l == r.label) {
+            Some((_, n)) => *n += 1,
+            None => kinds.push((r.label.clone(), 1)),
+        }
+    }
+    let summary = kinds
+        .into_iter()
+        .map(|(l, n)| if n > 1 { format!("{l} {n}개") } else { l })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    (
+        Some(summary),
+        rows.into_iter()
+            .filter(|r| r.state != GateState::Met)
+            .collect(),
+    )
 }
 
 /// (채운 조건 수, 전체).
@@ -2948,7 +3025,7 @@ mod tests {
         assert_eq!(
             flat,
             vec![
-                (GateState::Met, "명령", "git diff --check", "exit 0"),
+                (GateState::Met, "명령", "git diff --check", "통과"),
                 (GateState::Met, "완료 보고", "", "받음 #31"),
                 (GateState::Unmet, "리뷰", "리뷰어", "아직 없음"),
                 (GateState::Unmet, "사람 승인", "", "승인 대기"),
@@ -2968,7 +3045,7 @@ mod tests {
         assert_eq!(more[0].state, GateState::NotRun);
         assert_eq!(more[0].detail, "아직 돌리지 않음");
         assert_eq!(more[1].state, GateState::Failed);
-        assert_eq!(more[1].detail, "timed out after 600s");
+        assert_eq!(more[1].detail, "600초 넘어 멈춤");
         assert_eq!(more[2].detail, "승인됨 #52");
         assert_eq!(
             (more[3].arg.as_str(), more[3].detail.as_str()),
@@ -2979,6 +3056,64 @@ mod tests {
             ("단계 건너뛰기", "검증")
         );
         assert_eq!(gate_count(&sample_conds()), (2, 4));
+    }
+
+    #[test]
+    fn command_results_read_in_korean_with_the_reason() {
+        let row = |v| gate_row(&cond(v));
+        let r = row(
+            json!({"kind":"command","command":"cargo test","ok":false,"detail":"exit 101",
+            "exit_code":101,"output":"running 3 tests\ntest a ... FAILED\n\nerror: test failed\n  \n"}),
+        );
+        assert_eq!(r.state, GateState::Failed);
+        assert_eq!(r.detail, "종료 코드 101");
+        assert_eq!(r.output, "error: test failed");
+        let r = row(json!({"kind":"command","command":"x","ok":false,
+            "detail":"failed to start: No such file or directory (os error 2)"}));
+        assert_eq!(r.detail, "실행하지 못함");
+        assert_eq!(r.output, "No such file or directory (os error 2)");
+        let r = row(
+            json!({"kind":"command","command":"x","ok":false,"detail":"killed by signal",
+            "exit_code":null,"output":""}),
+        );
+        assert_eq!((r.detail.as_str(), r.output.as_str()), ("신호로 멈춤", ""));
+        let r =
+            row(json!({"kind":"command","command":"x","ok":false,"detail":"wait failed: boom"}));
+        assert_eq!(
+            (r.detail.as_str(), r.output.as_str()),
+            ("끝을 기다리지 못함", "boom")
+        );
+        // 모르는 모양은 서버 글 그대로, 통과한 명령은 이유를 적지 않는다.
+        let r = row(json!({"kind":"command","command":"x","ok":false,"detail":"exit later"}));
+        assert_eq!(r.detail, "exit later");
+        let r = row(
+            json!({"kind":"command","command":"x","ok":true,"detail":"exit 0",
+            "output":"ok\n"}),
+        );
+        assert_eq!((r.detail.as_str(), r.output.as_str()), ("통과", ""));
+    }
+
+    #[test]
+    fn met_rows_fold_into_one_summary_while_others_wait() {
+        let (sum, rows) = gate_lines(&sample_conds());
+        assert_eq!(sum.as_deref(), Some("명령 · 완료 보고"));
+        assert_eq!(
+            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            vec!["리뷰", "사람 승인"]
+        );
+        // 같은 종류는 수로 묶는다.
+        let mut two = sample_conds();
+        two.insert(0, two[0].clone());
+        assert_eq!(gate_lines(&two).0.as_deref(), Some("명령 2개 · 완료 보고"));
+        // 채운 줄이 하나뿐이면 접어도 줄지 않으니 그대로, 모두 채웠으면 접지 않는다.
+        let one = &sample_conds()[1..];
+        assert_eq!(gate_lines(one), (None, gate_rows(one)));
+        let mut all = sample_conds();
+        for c in &mut all {
+            c.ok = Some(true);
+        }
+        assert_eq!(gate_lines(&all).0, None);
+        assert_eq!(gate_lines(&all).1.len(), 4);
     }
 
     #[test]
