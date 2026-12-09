@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 /// 권한 콜백: 요청을 받아 (허용 여부, 메시지)를 돌려준다.
 pub type PermissionHook =
@@ -58,12 +58,6 @@ impl AgentDriver {
                 let project = config.project.clone();
                 let add_dirs = config.add_dirs.clone();
                 let stderr = files.dir.join("stderr.log");
-                let events = {
-                    // AcpHost의 events 채널: 드라이버 이벤트 흐름과 합치기 위해 별도 채널을 쓰고
-                    // 여기서는 더미 sink를 둔다(이벤트는 next_event로만 나간다).
-                    let (tx, _rx) = mpsc::channel::<DriverEvent>(16);
-                    tx
-                };
                 let perm: crate::acp::PermissionFn = hooks.permission.unwrap_or_else(|| {
                     Arc::new(|_p| {
                         let (_tx, rx) = oneshot::channel();
@@ -79,7 +73,6 @@ impl AgentDriver {
                     add_dirs,
                     permission: perm,
                     on_file,
-                    events,
                 };
                 let mcp = isolation_mcp_servers(&socket, &instance, &card, &project);
                 let d = AcpDriver::spawn(&bin, &args, &cwd, &env, host, mcp, stderr).await?;
@@ -113,6 +106,12 @@ impl AgentDriver {
                     &config.project,
                     &jc_bin,
                     &config.workspace,
+                    &crate::pi::PiGate {
+                        policy: config.policy.clone(),
+                        roots: std::iter::once(config.cwd.clone())
+                            .chain(config.add_dirs.iter().cloned())
+                            .collect(),
+                    },
                 )?;
                 let env = config.env();
                 let stderr = files.dir.join("stderr.log");
@@ -176,9 +175,8 @@ impl AgentDriver {
     pub fn state(&mut self) -> DriverState {
         match self {
             AgentDriver::Claude(d) => d.try_state(),
-            // ACP·Pi는 이벤트 흐름으로만 판단한다(별도 try_wait 없이 종료 이벤트가 온다).
-            AgentDriver::Acp(_) => DriverState::Busy,
-            AgentDriver::Pi(_) => DriverState::Busy,
+            AgentDriver::Acp(d) => d.try_state(),
+            AgentDriver::Pi(d) => d.try_state(),
         }
     }
 

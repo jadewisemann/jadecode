@@ -403,12 +403,16 @@ impl Tools {
                     "reply_to": args.get("reply_to").cloned().unwrap_or(Value::Null),
                     "actor": actor,
                 });
-                let seq = self.rpc(
+                // 먼저 전달한다. 실패(없는·끝난 인스턴스)는 도구 오류로 돌려 성공처럼 보이지 않게 한다.
+                // `from`을 넘겨 서버가 사람 말(`human`)로 남기지 않게 한다.
+                self.rpc(
+                    "instance.send",
+                    json!({"instance": inst, "text": text, "from": self.handle.role.as_str()}),
+                )?;
+                self.rpc(
                     "events.append",
                     json!({"topic": self.topic(), "kind": kind, "body": body}),
-                )?;
-                let _ = self.rpc("instance.send", json!({"instance": inst, "text": text}));
-                Ok(seq)
+                )
             }
             "escalate" => {
                 let body = json!({
@@ -587,5 +591,81 @@ mod tests {
         let t = worker();
         let r = t.call("nope", &json!({}));
         assert_eq!(r["isError"], true);
+    }
+
+    type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// 가짜 jadecode 서버: 받은 (method, params)를 적는다. `fail_send`면 instance.send에 오류로 답한다.
+    fn fake_server(fail_send: bool) -> (PathBuf, CallLog) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let dir = std::env::temp_dir().join(format!("jc-mcp-{}", jc_core::ulid::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let log: CallLog = Arc::default();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (l2, s2) = (log.clone(), sock.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let lis = tokio::net::UnixListener::bind(&s2).unwrap();
+                ready_tx.send(()).unwrap();
+                loop {
+                    let (st, _) = lis.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(st).await.unwrap();
+                    if let Some(Ok(Message::Text(t))) = ws.next().await {
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        let m = v["method"].as_str().unwrap().to_string();
+                        l2.lock().unwrap().push((m.clone(), v["params"].clone()));
+                        let resp = if m == "instance.send" && fail_send {
+                            json!({"jsonrpc":"2.0","id":1,
+                                   "error":{"code":-32001,"message":"unknown instance"}})
+                        } else {
+                            json!({"jsonrpc":"2.0","id":1,"result":{"seq":5}})
+                        };
+                        let _ = ws.send(Message::text(resp.to_string())).await;
+                    }
+                }
+            });
+        });
+        ready_rx.recv().unwrap();
+        (sock, log)
+    }
+
+    fn orchestrator(socket: PathBuf) -> Tools {
+        Tools::new(Handle {
+            role: Role::Orchestrator,
+            instance_id: "o1".into(),
+            card: None,
+            project: "p1".into(),
+            socket,
+        })
+    }
+
+    #[test]
+    fn send_failure_is_reported_and_not_journaled() {
+        let (sock, log) = fake_server(true);
+        let t = orchestrator(sock);
+        let r = t.call("send", &json!({"instance": "gone", "text": "do it"}));
+        assert_eq!(r["isError"], true, "{r}");
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].0, "instance.send");
+    }
+
+    #[test]
+    fn send_is_attributed_to_the_orchestrator() {
+        let (sock, log) = fake_server(false);
+        let t = orchestrator(sock);
+        let r = t.call("reply", &json!({"instance": "w1", "text": "yes"}));
+        assert_eq!(r["isError"], false, "{r}");
+        let log = log.lock().unwrap();
+        let methods: Vec<&str> = log.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["instance.send", "events.append"]);
+        assert_eq!(log[0].1["from"], "orchestrator");
+        assert_eq!(log[1].1["kind"], "msg.reply");
     }
 }
