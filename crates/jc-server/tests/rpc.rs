@@ -963,7 +963,11 @@ async fn card_lookup_sees_cards_not_yet_indexed() {
 
     // 같은 폴더 이름, 같은 ULID 앞 20자를 가진 카드를 디스크에만 만든다.
     let md = std::fs::read_to_string(h.ws.root.join(&rel0).join("task.md")).unwrap();
-    let tail = if id0.ends_with("ZZZZZZ") { "YYYYYY" } else { "ZZZZZZ" };
+    let tail = if id0.ends_with("ZZZZZZ") {
+        "YYYYYY"
+    } else {
+        "ZZZZZZ"
+    };
     let twin_id = format!("{}{tail}", &id0[..20]);
     let twin = format!("work/p2/{dir0}");
     std::fs::create_dir_all(h.ws.root.join(&twin)).unwrap();
