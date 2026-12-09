@@ -2,7 +2,7 @@
 //!
 //! 본문은 누구나 고친다. 앞머리의 `jadecode:` 묶음만 서버가 쓴다(아키텍처 ② B2 쓰기 규칙).
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
 pub const FRONT_KEY: &str = "jadecode";
@@ -68,19 +68,61 @@ pub struct TaskDoc {
     pub body: String,
 }
 
+/// 앞머리를 읽지 못한 까닭. 글은 예전과 같고(`no frontmatter` 등), 일지에는 이름·줄 번호도 남긴다.
+#[derive(Debug)]
+pub enum FrontError {
+    NoFrontmatter,
+    NotClosed,
+    NotMapping,
+    Yaml(serde_yaml::Error),
+}
+
+impl FrontError {
+    /// 까닭 이름(`card.file_invalid`의 `code`).
+    pub fn code(&self) -> &'static str {
+        match self {
+            FrontError::NoFrontmatter => "no_frontmatter",
+            FrontError::NotClosed => "not_closed",
+            FrontError::NotMapping => "not_mapping",
+            FrontError::Yaml(_) => "yaml",
+        }
+    }
+
+    /// YAML 오류의 (줄, 칸). 줄은 파일 기준(첫 `---` 줄이 1)이다.
+    pub fn location(&self) -> Option<(u64, u64)> {
+        match self {
+            FrontError::Yaml(e) => e
+                .location()
+                .map(|l| (l.line() as u64 + 1, l.column() as u64)),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for FrontError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FrontError::NoFrontmatter => f.write_str("no frontmatter"),
+            FrontError::NotClosed => f.write_str("frontmatter not closed"),
+            FrontError::NotMapping => f.write_str("frontmatter not a mapping"),
+            FrontError::Yaml(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for FrontError {}
+
 pub fn split_task(content: &str) -> Result<TaskDoc> {
     let rest = content
         .strip_prefix("---\n")
-        .ok_or_else(|| anyhow!("no frontmatter"))?;
-    let end = rest
-        .find("\n---\n")
-        .ok_or_else(|| anyhow!("frontmatter not closed"))?;
+        .ok_or(FrontError::NoFrontmatter)?;
+    let end = rest.find("\n---\n").ok_or(FrontError::NotClosed)?;
     let yaml = &rest[..end + 1];
     let body = rest[end + 5..].to_string();
-    let v: serde_yaml::Value = serde_yaml::from_str(yaml)?;
+    let v: serde_yaml::Value = serde_yaml::from_str(yaml).map_err(FrontError::Yaml)?;
     let front = match v {
         serde_yaml::Value::Mapping(m) => m,
-        _ => bail!("frontmatter not a mapping"),
+        _ => return Err(FrontError::NotMapping.into()),
     };
     Ok(TaskDoc { front, body })
 }
@@ -257,5 +299,32 @@ mod tests {
     fn invalid_doc_is_error() {
         assert!(card_state("no frontmatter").is_err());
         assert!(card_state("---\nfoo: [\n---\n").is_err());
+    }
+
+    /// 앞머리 오류는 이름과 파일 기준 줄 번호를 준다(글은 예전과 같다).
+    #[test]
+    fn front_errors_carry_code_and_line() {
+        let why = |s: &str| {
+            let e = card_state(s).err().unwrap();
+            let f = e.downcast_ref::<FrontError>().unwrap();
+            (f.code(), f.location(), e.to_string())
+        };
+        assert_eq!(
+            why("no frontmatter"),
+            ("no_frontmatter", None, "no frontmatter".to_string())
+        );
+        assert_eq!(
+            why("---\na: 1\n"),
+            ("not_closed", None, "frontmatter not closed".to_string())
+        );
+        assert_eq!(
+            why("---\n- a\n---\n"),
+            ("not_mapping", None, "frontmatter not a mapping".to_string())
+        );
+        let (code, at, text) = why("---\na: 1\nb: c: d\n---\n");
+        assert_eq!(code, "yaml");
+        // 셋째 줄(`b: c: d`)이 틀렸다. 첫 줄은 `---`.
+        assert_eq!(at.map(|a| a.0), Some(3), "{text}");
+        assert!(at.unwrap().1 > 0);
     }
 }

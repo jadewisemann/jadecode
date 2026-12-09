@@ -764,12 +764,17 @@ impl Store {
             Ok(c) => c,
             Err(e) => {
                 // 반쯤 쓴 파일이거나 앞머리가 깨짐. 다음 알림에서 다시 본다. 사건은 남긴다.
+                let why = e.downcast_ref::<crate::taskmd::FrontError>();
+                let at = why.and_then(|w| w.location());
                 let seqs = self.append(vec![NewEvent::typed(
                     card_topic(card),
                     &body::CardFileInvalid {
                         hash: h.clone(),
                         error: e.to_string(),
                         source: source.into(),
+                        code: why.map(|w| w.code().to_string()),
+                        line: at.map(|a| a.0),
+                        column: at.map(|a| a.1),
                     },
                 )])?;
                 let mut k = prev.unwrap_or_default();
@@ -1430,7 +1435,9 @@ mod tests {
         let err = card_state(broken).unwrap_err().to_string();
         assert_eq!(
             body_text(root, &rel, "card.file_invalid"),
-            json!({"hash": sha(broken.as_bytes()), "error": err, "source": "watch"}).to_string()
+            json!({"hash": sha(broken.as_bytes()), "error": err, "source": "watch",
+                "code": "not_closed"})
+            .to_string()
         );
         drop(store);
 

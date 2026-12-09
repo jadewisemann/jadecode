@@ -126,11 +126,19 @@ pub struct CardReconciled {
 }
 
 /// `card.file_invalid` — `task.md`를 읽지 못했다(반쯤 쓴 파일일 수 있다).
+/// `error`는 파서의 영어 글이다. 새로 더한 `code`(`no_frontmatter`·`not_closed`·`not_mapping`·`yaml`)와
+/// `line`·`column`(YAML 오류, 파일 기준)으로 클라이언트가 글을 만든다.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardFileInvalid {
     pub hash: String,
     pub error: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u64>,
 }
 
 /// `card.file_changed` — 본문이 바뀌었다.

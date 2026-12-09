@@ -4,8 +4,9 @@
 
 use crate::board::{BoardSnapshot, Card, EventRow};
 use jc_core::proto::body::{
-    CardExitChecked, CardStatusChanged, CardWorktreePreserved, CardWorktreeRemoved,
-    CardWorktreeSetup, InstanceTurnError, MsgInstruction, MsgReply, SetupStep, SharedLink,
+    CardExitChecked, CardFileInvalid, CardStatusChanged, CardWorktreePreserved,
+    CardWorktreeRemoved, CardWorktreeSetup, InstanceTurnError, MsgInstruction, MsgReply, SetupStep,
+    SharedLink,
 };
 use jc_core::proto::kind::Group;
 use jc_core::proto::params::{CardPrResult, ExitCondition, PrInfo};
@@ -1066,6 +1067,36 @@ fn short(s: &str, n: usize) -> String {
     ellipsize(&one, n)
 }
 
+/// `task.md`를 읽지 못한 까닭. `code`(새 칸)로 만들고, 없는 예전 일지는 파서 글을 읽는다.
+/// YAML 오류는 파서 글을 괄호에 덧붙인다(줄·칸 꼬리는 뗀다).
+pub fn file_invalid_text(b: &CardFileInvalid) -> String {
+    let raw = b.error.trim();
+    let code = b.code.as_deref().or(match raw {
+        "no frontmatter" => Some("no_frontmatter"),
+        "frontmatter not closed" => Some("not_closed"),
+        "frontmatter not a mapping" => Some("not_mapping"),
+        _ => None,
+    });
+    match code {
+        Some("no_frontmatter") => "앞머리(---)가 없습니다".into(),
+        Some("not_closed") => "앞머리가 닫히지 않았습니다(--- 줄이 없습니다)".into(),
+        Some("not_mapping") => "앞머리가 `이름: 값` 모양이 아닙니다".into(),
+        Some("yaml") => {
+            let head = match b.line {
+                Some(l) => format!("{l}번째 줄 YAML 오류"),
+                None => "앞머리 YAML 오류".into(),
+            };
+            let why = raw.split(" at line ").next().unwrap_or("").trim();
+            if why.is_empty() {
+                head
+            } else {
+                format!("{head} ({})", ellipsize(why, 80))
+            }
+        }
+        _ => ellipsize(raw, 120),
+    }
+}
+
 /// 도구 호출 입력에서 사람이 알아볼 한 줄을 뽑는다.
 pub fn tool_summary(tool: &str, input: &serde_json::Value) -> String {
     let detail = input["command"]
@@ -1212,9 +1243,11 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             Bubble::System,
             String::new(),
             format!(
-                "{}: {}",
+                "{} · {}",
                 kind::label(kind::CARD_FILE_INVALID).unwrap_or(kind::CARD_FILE_INVALID),
-                txt("error")
+                e.body_as::<CardFileInvalid>()
+                    .map(|b| file_invalid_text(&b))
+                    .unwrap_or_else(|| txt("error"))
             ),
             "warn",
         ),
@@ -3335,7 +3368,46 @@ mod tests {
         assert!(is_thread_event(&e.kind));
         let it = thread_item(&e);
         assert_eq!(it.bubble, Bubble::System);
-        assert_eq!(it.text, "task.md 오류: 앞머리 YAML 오류");
+        assert_eq!(it.text, "task.md 오류 · 앞머리 YAML 오류");
+        let text = |b: serde_json::Value| {
+            thread_item(&ev(5, "project/a/card/1", "card.file_invalid", b)).text
+        };
+        // 새 칸으로 만든다.
+        assert_eq!(
+            text(
+                json!({"hash":"h","error":"no frontmatter","source":"watch","code":"no_frontmatter"})
+            ),
+            "task.md 오류 · 앞머리(---)가 없습니다"
+        );
+        assert_eq!(
+            text(
+                json!({"hash":"h","error":"mapping values are not allowed in this context at line 2 column 7",
+                "source":"watch","code":"yaml","line":3,"column":7})
+            ),
+            "task.md 오류 · 3번째 줄 YAML 오류 (mapping values are not allowed in this context)"
+        );
+        assert_eq!(
+            text(json!({"hash":"h","error":"","source":"watch","code":"yaml"})),
+            "task.md 오류 · 앞머리 YAML 오류"
+        );
+        // 예전 일지는 파서 글로 까닭을 찾는다.
+        for (raw, want) in [
+            ("no frontmatter", "앞머리(---)가 없습니다"),
+            (
+                "frontmatter not closed",
+                "앞머리가 닫히지 않았습니다(--- 줄이 없습니다)",
+            ),
+            (
+                "frontmatter not a mapping",
+                "앞머리가 `이름: 값` 모양이 아닙니다",
+            ),
+            ("something else", "something else"),
+        ] {
+            assert_eq!(
+                text(json!({"hash":"h","error":raw,"source":"watch"})),
+                format!("task.md 오류 · {want}")
+            );
+        }
         // 예전 목록과 같은 것은 그대로 보인다.
         assert!(is_thread_event("msg.ack") && is_thread_event("msg.anything"));
         assert!(!is_thread_event("card.file_changed"));

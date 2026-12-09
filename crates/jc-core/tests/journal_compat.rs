@@ -87,8 +87,22 @@ fn core_store_producers() {
             hash: h.into(),
             error: e.into(),
             source: source.into(),
+            ..Default::default()
         },
         serde_json::json!({"hash":h,"error":e.to_string(),"source":source}),
+    );
+    // 새 칸은 있을 때만 끝에 붙는다.
+    same(
+        &CardFileInvalid {
+            hash: h.into(),
+            error: "x at line 3 column 7".into(),
+            source: source.into(),
+            code: Some("yaml".into()),
+            line: Some(4),
+            column: Some(7),
+        },
+        serde_json::json!({"hash":h,"error":"x at line 3 column 7","source":source,
+            "code":"yaml","line":4,"column":7}),
     );
     // store.rs check_card card.file_changed (이전 해시 있음·없음)
     for prev in [Some("p0"), None] {
