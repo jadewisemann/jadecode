@@ -189,3 +189,67 @@ fn torn_line_inside_indexed_region_is_detected() {
     assert!(!r.ok, "{r:?}");
     assert_eq!(r.journal_offset_mismatch, 1, "{r:?}");
 }
+
+#[test]
+fn check_stays_clean_while_card_fronts_change() {
+    // 카드 파일을 먼저 바꾸고 색인의 카드 줄은 사건 커밋 뒤에 고친다. 그 사이에 검사가 끼어도 통과해야 한다.
+    let (ws, tmp, cards) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
+    let rel = cards[0].rel.clone();
+    let front = cards[0].state.front.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = stop.clone();
+    let writer = std::thread::spawn(move || {
+        let mut s = ws.store_with(Fsync::Off).unwrap();
+        let mut i = 0usize;
+        while !st.load(Ordering::Relaxed) {
+            let mut f = front.clone();
+            f.status = if i.is_multiple_of(2) {
+                "working"
+            } else {
+                "idle"
+            }
+            .into();
+            s.set_front(&rel, &f, "test.front", serde_json::json!({"i": i}))
+                .unwrap();
+            i += 1;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        i
+    });
+    let mut checks = 0;
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < std::time::Duration::from_millis(1500) {
+        let r = full_check(&d).unwrap();
+        assert!(r.ok, "검사 {checks}번째: {r:?}");
+        checks += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(writer.join().unwrap() > 0);
+    assert!(checks > 0);
+    let r = full_check(&d).unwrap();
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        r.cards_in_flight, 0,
+        "멈춘 뒤에는 쓰는 중인 카드가 없다: {r:?}"
+    );
+}
+
+#[test]
+fn stale_card_row_is_still_detected() {
+    // 아무도 쓰지 않는데 색인의 카드 줄이 파일과 다르면 어긋남이다(다시 봐도 그대로).
+    let (ws, tmp, cards) = workspace_with_cards(2);
+    let d = tmp.to_path_buf();
+    drop(ws);
+    let conn = jc_core::index::open_index(&d).unwrap();
+    conn.execute(
+        "UPDATE cards SET status='done' WHERE path=?1",
+        [&cards[0].rel],
+    )
+    .unwrap();
+    drop(conn);
+    let r = full_check(&d).unwrap();
+    assert!(!r.ok, "{r:?}");
+    assert_eq!(r.card_projection_mismatch, 1, "{r:?}");
+    assert_eq!(r.cards_in_flight, 0, "{r:?}");
+}

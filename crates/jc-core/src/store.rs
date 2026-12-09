@@ -1058,6 +1058,8 @@ pub struct CheckReport {
     pub card_projection_mismatch: usize,
     /// 색인 끝 뒤에 있는 일지 줄(쓰는 중이거나 다음 시작 때 복구할 꼬리). 오류가 아니다.
     pub unindexed_tail: usize,
+    /// 다시 볼 때마다 바뀌어 맞는지 가리지 못한 카드(쓰는 중). 오류가 아니다.
+    pub cards_in_flight: usize,
     pub ok: bool,
 }
 
@@ -1069,6 +1071,8 @@ pub struct CheckReport {
 pub fn full_check(root: &Path) -> Result<CheckReport> {
     let mut r = CheckReport::default();
     let mut conn = index::open_index(root)?;
+    // (카드, 마지막으로 본 모습, 그 앞과 달랐는지)
+    let mut card_suspects: Vec<(String, Option<CardLook>, bool)> = vec![];
     {
         // 트랜잭션 안의 첫 읽기가 스냅숏을 정한다. 끝날 때까지 같은 색인을 본다.
         let tx = conn.transaction()?;
@@ -1124,9 +1128,43 @@ pub fn full_check(root: &Path) -> Result<CheckReport> {
             }
         }
         for c in &layout.cards {
-            if !card_matches(&tx, root, c)? {
-                r.card_projection_mismatch += 1;
+            match look_card(&tx, root, c) {
+                Ok(l) if l.ok => {}
+                l => card_suspects.push((c.clone(), l.ok(), true)),
             }
+        }
+    }
+    // 카드 파일 쓰기와 색인의 카드 줄 갱신은 한 번에 일어나지 않는다(바깥 편집은 감시가 조금 늦게 본다).
+    // 어긋난 카드만 잠깐씩 기다리며 다시 본다. 마지막 두 번이 똑같이 어긋나면 진짜 어긋남,
+    // 그 사이에도 바뀌고 있으면(파일·카드 줄·카드 주제의 최고 seq) 쓰는 중으로만 센다.
+    let waits = [20u64, 50, 100, 200, 400];
+    for (i, ms) in waits.iter().enumerate() {
+        if card_suspects.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(*ms));
+        let last = i + 1 == waits.len();
+        let mut still = vec![];
+        for (c, prev, _) in card_suspects {
+            let l = match look_card(&conn, root, &c) {
+                Ok(l) => Some(l),
+                // 마지막 판에서도 못 읽으면 예전처럼 오류로 돌려준다.
+                Err(e) if last => return Err(e),
+                Err(_) => None,
+            };
+            if l.as_ref().is_some_and(|l| l.ok) {
+                continue;
+            }
+            let moved = l.is_none() || prev != l;
+            still.push((c, l, moved));
+        }
+        card_suspects = still;
+    }
+    for (_, _, moved) in &card_suspects {
+        if *moved {
+            r.cards_in_flight += 1;
+        } else {
+            r.card_projection_mismatch += 1;
         }
     }
     r.ok = r.seq_gaps == 0
@@ -1205,9 +1243,18 @@ fn check_journal(
     }
 }
 
-/// 카드 파일과 색인의 카드 줄이 맞는지.
-fn card_matches(conn: &Connection, root: &Path, c: &str) -> Result<bool> {
-    let cs = read_card(root, c)?;
+/// 카드 한 장을 한 번 본 모습.
+#[derive(PartialEq)]
+struct CardLook {
+    /// 파일과 색인의 카드 줄이 맞는지
+    ok: bool,
+    file: (String, String, String),
+    row: Option<(String, String, String)>,
+    /// 카드 주제의 최고 seq(서버가 카드를 바꾸면 사건도 남으므로 늘어난다)
+    seq: i64,
+}
+
+fn look_card(conn: &Connection, root: &Path, c: &str) -> Result<CardLook> {
     let row: Option<(String, String, String)> = conn
         .query_row(
             "SELECT file_hash, stage, status FROM cards WHERE path=?1",
@@ -1215,7 +1262,19 @@ fn card_matches(conn: &Connection, root: &Path, c: &str) -> Result<bool> {
             |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
         )
         .ok();
-    Ok(row == Some((cs.file_hash, cs.front.stage, cs.front.status)))
+    let seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq),0) FROM events WHERE topic=?1",
+        [card_topic(c)],
+        |x| x.get(0),
+    )?;
+    let cs = read_card(root, c)?;
+    let file = (cs.file_hash, cs.front.stage, cs.front.status);
+    Ok(CardLook {
+        ok: row.as_ref() == Some(&file),
+        file,
+        row,
+        seq,
+    })
 }
 
 pub fn card_topic_of(rel: &str) -> String {
