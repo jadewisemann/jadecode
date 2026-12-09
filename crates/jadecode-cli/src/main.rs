@@ -907,13 +907,15 @@ fn first_seq(seqs: &[u64]) -> u64 {
     seqs.first().copied().unwrap_or(0)
 }
 
-/// 서버로 다음 단계에 옮긴다.
+/// 서버로 다음 단계에 옮긴다. 읽은 단계를 `expect_stage`로 보내서, 그사이 다른 쪽이
+/// 카드를 옮겼으면 한 단계 더 가지 않고 `stale`로 거절받는다.
 fn card_next_online(c: &BlockingClient, card: &CardEntry) -> Result<CardStageResult> {
     call::<m::CardAdvance>(
         c,
         &CardAdvanceParams {
             card: card.rel.clone(),
-            ..Default::default()
+            to: None,
+            expect_stage: Some(card.state.front.stage.clone()),
         },
     )
 }
@@ -1658,6 +1660,45 @@ mod tests {
             Timeout::Infinite
         );
         assert_eq!(rpc_timeout("events.head", Some("7")), secs(7));
+    }
+
+    /// `card next`는 읽은 단계를 `expect_stage`로 보내고, 낡았으면 `stale` 이유를 보인다.
+    /// (예전에는 단계를 보내지 않아, 다른 쪽이 먼저 옮긴 카드를 한 단계 더 옮겼다.)
+    #[test]
+    fn card_next_sends_expect_stage() {
+        let (_ws, _tmp, cards) = jc_core::testkit::workspace_with_cards(1);
+        let c = &cards[0];
+        assert_eq!(c.state.front.stage, "refine");
+        let fake = fake_server(|r| {
+            Some(if r["params"]["expect_stage"] == "refine" {
+                ok_frame(
+                    r,
+                    json!({"path": r["params"]["card"], "stage": "implement", "seqs": [9]}),
+                )
+            } else {
+                json!({"jsonrpc": "2.0", "id": r["id"], "error": {
+                    "code": 4000,
+                    "message": "card is at implement (expected verify)",
+                    "data": {"reason": "stale"}}})
+                .to_string()
+            })
+        });
+        let cl = BlockingClient::new(Endpoint::Unix(fake.sock.clone()));
+        let out = card_next_online(&cl, c).unwrap();
+        assert_eq!((out.stage.as_str(), first_seq(&out.seqs)), ("implement", 9));
+        let seen = fake.seen();
+        assert_eq!(seen[0]["method"], "card.advance");
+        assert_eq!(
+            seen[0]["params"],
+            json!({"card": c.rel, "expect_stage": "refine"})
+        );
+
+        // 다른 쪽이 이미 옮긴 뒤의 낡은 카드.
+        let mut stale = c.clone();
+        stale.state.front.stage = "verify".into();
+        let e = card_next_online(&cl, &stale).unwrap_err().to_string();
+        assert_eq!(e, "4000: card is at implement (expected verify) (stale)");
+        assert_eq!(fake.seen()[1]["params"]["expect_stage"], "verify");
     }
 
     /// 한 연결로 줄마다 보내고, 응답 id는 줄의 id로 돌려놓는다.
