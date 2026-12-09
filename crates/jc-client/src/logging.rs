@@ -37,13 +37,6 @@ fn stderr_is_tty() -> bool {
     false
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// 터미널에서 띄우지 않았거나 `JADECODE_LOG=1`이면 표준 오류를 로그 파일로 돌린다.
 /// 돌렸으면 그 경로를 돌려준다.
 pub fn init() -> Option<PathBuf> {
@@ -75,7 +68,7 @@ pub fn init() -> Option<PathBuf> {
     eprintln!(
         "\n=== jadecode {} 시작 (unix {}) pid {} ===",
         jc_core::version::VERSION,
-        now_secs(),
+        jc_core::time::now_secs(),
         std::process::id()
     );
     Some(path)

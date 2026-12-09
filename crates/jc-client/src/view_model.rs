@@ -3,11 +3,12 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
+use jc_core::proto::body::{CardStatusChanged, InstanceTurnError, MsgInstruction, MsgReply};
+use jc_core::proto::kind::Group;
+use jc_core::proto::{kind, CardStatus, Decision, InstanceState, Role, DEFAULT_PATH};
+use jc_core::text::ellipsize;
 use std::collections::HashSet;
 use std::path::Path;
-
-/// 기본 단계 순서. 프로젝트가 다른 단계를 쓰면 그 뒤에 등장 순서대로 붙는다.
-pub const DEFAULT_STAGES: [&str; 5] = ["refine", "implement", "verify", "pr", "report"];
 
 /// 카드가 사람에게 얼마나 급한가(목록 묶음 순서).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -82,15 +83,18 @@ impl<'a> AttentionCtx<'a> {
     }
 
     fn of(&self, c: &Card) -> Attention {
-        if c.status == "done" {
+        let status = CardStatus::parse(&c.status);
+        if status == Some(CardStatus::Done) {
             return Attention::Done;
         }
-        if matches!(c.status.as_str(), "blocked" | "waiting_human" | "failed")
-            || self.need.contains(card_topic(&c.path).as_str())
+        if matches!(
+            status,
+            Some(CardStatus::Blocked | CardStatus::WaitingHuman | CardStatus::Failed)
+        ) || self.need.contains(card_topic(&c.path).as_str())
         {
             return Attention::NeedsYou;
         }
-        if c.status == "working" || self.busy.contains(c.path.as_str()) {
+        if status == Some(CardStatus::Working) || self.busy.contains(c.path.as_str()) {
             return Attention::Running;
         }
         Attention::Idle
@@ -156,23 +160,23 @@ pub fn group_cards(s: &BoardSnapshot, project: Option<&str>) -> Vec<(Attention, 
     groups
 }
 
-/// 칸반 열: 기본 단계 순서를 먼저, 그 밖의 단계는 등장 순서대로.
+/// 칸반 열: 기본 단계 순서(`DEFAULT_PATH`)를 먼저, 그 밖의 단계는 등장 순서대로.
 pub fn ordered_stages(s: &BoardSnapshot, project: Option<&str>) -> Vec<String> {
     let seen = s.stages(project);
     // 기본 단계는 비어 있어도 열을 보인다(칸반에서 끌어다 놓을 자리).
-    let mut out: Vec<String> = DEFAULT_STAGES.iter().map(|x| x.to_string()).collect();
+    let mut out: Vec<String> = DEFAULT_PATH.iter().map(|x| x.to_string()).collect();
     for st in seen {
         if !out.contains(&st) {
             out.push(st);
         }
     }
     if out.is_empty() {
-        out = DEFAULT_STAGES.iter().map(|x| x.to_string()).collect();
+        out = DEFAULT_PATH.iter().map(|x| x.to_string()).collect();
     }
     out
 }
 
-/// 사람의 답을 기다리는 질문·올림·오류(뒤에 사람 말이나 답이 없는 것).
+/// 사람의 답을 기다리는 질문·올림·오류(뒤에 사람 말이나 그 봇에게 간 답이 없는 것).
 pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
     let mut out: Vec<EventRow> = vec![];
     let mut all: Vec<&EventRow> = s.messages.iter().chain(s.recent.iter()).collect();
@@ -180,20 +184,50 @@ pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
     all.dedup_by_key(|e| e.seq);
     for e in &all {
         match e.kind.as_str() {
-            "msg.ask" | "msg.escalation" | "msg.error" | "msg.propose" => {
+            k if kind::group(k) == Group::Question => {
                 out.push((*e).clone());
             }
-            "msg.human" | "msg.reply" | "msg.instruction" => {
-                out.retain(|q| q.topic != e.topic);
+            // 사람이 직접 한 말은 그 주제의 질문을 모두 닫는다(봇이 보낸 예전 `msg.human`은 아니다).
+            kind::MSG_HUMAN => {
+                if is_human_msg(e) {
+                    out.retain(|q| q.topic != e.topic);
+                }
+            }
+            // 봇끼리의 답·지시는 받는 봇(`to`)이 물은 것만 닫는다.
+            // 오케스트레이터가 다른 봇에게 지시해도 자기 질문은 열려 있다.
+            // 오케스트레이터의 질문은 사람에게 한 것이라 워커의 답으로는 닫히지 않는다.
+            kind::MSG_REPLY | kind::MSG_INSTRUCTION => {
+                let to = e
+                    .body_as::<MsgReply>()
+                    .map(|m| m.0.to)
+                    .or_else(|| e.body_as::<MsgInstruction>().map(|m| m.0.to));
+                if let Some(to) = to {
+                    out.retain(|q| {
+                        q.topic != e.topic
+                            || speaker_of(q).as_deref() != Some(to.as_str())
+                            || asked_by_orchestrator(s, q)
+                    });
+                }
             }
             // 카드가 끝났으면 질문도 닫힌 것으로 본다.
-            "card.status_changed" if e.body["to"].as_str() == Some("done") => {
+            kind::CARD_STATUS_CHANGED
+                if e.body_as::<CardStatusChanged>()
+                    .is_some_and(|b| b.to == CardStatus::Done.as_str()) =>
+            {
                 out.retain(|q| q.topic != e.topic);
             }
             _ => {}
         }
     }
     out
+}
+
+/// 오케스트레이터가 한 질문인가: 본문 `actor.role` → 떠 있는 인스턴스의 역할.
+fn asked_by_orchestrator(s: &BoardSnapshot, q: &EventRow) -> bool {
+    if q.body["actor"]["role"].as_str().map(Role::parse) == Some(Role::Orchestrator) {
+        return true;
+    }
+    speaker_of(q).is_some_and(|i| s.instances.iter().any(|x| x.id == i && x.is_orchestrator()))
 }
 
 /// 받은편지함 한 줄.
@@ -211,11 +245,12 @@ impl InboxItem {
     }
 }
 
-/// 받은편지함: 권한 승인 먼저, 그다음 질문(최근 것이 위).
+/// 받은편지함: 권한 승인 먼저, 그다음 질문(최근 것이 위). 정책이 바로 허용한 요청은 뺀다.
 pub fn inbox(s: &BoardSnapshot) -> Vec<InboxItem> {
     let mut v: Vec<InboxItem> = s
         .pending_permissions
         .iter()
+        .filter(|e| crate::board::needs_human(e))
         .cloned()
         .map(InboxItem::Permission)
         .collect();
@@ -264,48 +299,27 @@ pub fn answer_target(e: &EventRow, live: &[crate::board::Instance]) -> Option<An
             instance: inst,
         });
     }
-    let seg: Vec<&str> = e.topic.split('/').collect();
-    match seg.as_slice() {
-        ["project", p, ..] => Some(AnswerTo::Orchestrator {
-            project: p.to_string(),
-        }),
-        _ => None,
-    }
+    project_of_topic(&e.topic).map(|project| AnswerTo::Orchestrator { project })
 }
 
 /// 주제의 카드 경로(`project/p/card/c/...` → `work/p/c`). 카드 주제가 아니면 `None`.
 pub fn card_of_topic(topic: &str) -> Option<String> {
-    let seg: Vec<&str> = topic.split('/').collect();
-    match seg.as_slice() {
-        ["project", p, "card", c, ..] => Some(format!("work/{p}/{c}")),
-        _ => None,
-    }
+    jc_core::topic::card_rel_from_topic(topic)
 }
 
-/// 스레드에 보이는 이벤트 종류인가.
+/// 주제의 프로젝트(`project/<p>/...` → `<p>`). 프로젝트 아래 주제가 아니면 `None`.
+pub fn project_of_topic(topic: &str) -> Option<String> {
+    if let Some(rel) = card_of_topic(topic) {
+        return Some(jc_core::topic::project_of_rel(&rel).to_string());
+    }
+    // 카드 밖: `project/<p>`, `project/<p>/intake`
+    let p = topic.strip_prefix("project/")?.split('/').next()?;
+    (!p.is_empty()).then(|| p.to_string())
+}
+
+/// 스레드에 보이는 이벤트 종류인가(등록부의 `thread` 표시).
 pub fn is_thread_event(kind: &str) -> bool {
-    kind.starts_with("msg.")
-        || matches!(
-            kind,
-            "instance.output"
-                | "instance.tool_use"
-                | "instance.turn_end"
-                | "instance.turn_error"
-                | "instance.started"
-                | "instance.exited"
-                | "instance.failed"
-                | "instance.restarted"
-                | "card.created"
-                | "card.stage_changed"
-                | "card.status_changed"
-                | "permission.requested"
-                | "permission.resolved"
-                | "instance.file_written"
-                | "card.from_intake"
-                | "card.added"
-                | "intake.received"
-                | "intake.triaged"
-        )
+    kind::is_thread(kind)
 }
 
 /// 여러 주제를 정확히 맞춰 모은 스레드(오케스트레이터 대화: 프로젝트 주제 + 들어온 일 주제).
@@ -315,7 +329,7 @@ pub fn thread_topics(
     topics: &[String],
 ) -> Vec<EventRow> {
     let hit = |e: &EventRow| topics.iter().any(|t| t == &e.topic) && is_thread_event(&e.kind);
-    let auto = |e: &EventRow| e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true);
+    let auto = |e: &EventRow| kind::is_auto_report(&e.kind, &e.body);
     let last = history.iter().map(|e| e.seq).max().unwrap_or(0);
     let mut out: Vec<EventRow> = history
         .iter()
@@ -443,14 +457,14 @@ pub fn thread(
     let mut out: Vec<EventRow> = history
         .iter()
         .filter(|e| matches(e) && is_thread_event(&e.kind))
-        .filter(|e| !(e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true)))
+        .filter(|e| !kind::is_auto_report(&e.kind, &e.body))
         .cloned()
         .collect();
     for e in recent {
         if e.seq > last
             && matches(e)
             && is_thread_event(&e.kind)
-            && !(e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true))
+            && !kind::is_auto_report(&e.kind, &e.body)
         {
             out.push(e.clone());
         }
@@ -486,15 +500,10 @@ pub struct ThreadItem {
     pub tone: &'static str,
 }
 
+/// 공백을 한 칸으로 줄이고 `n`글자에서 자른다.
 fn short(s: &str, n: usize) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() <= n {
-        one
-    } else {
-        let mut t: String = one.chars().take(n).collect();
-        t.push('…');
-        t
-    }
+    ellipsize(&one, n)
 }
 
 /// 도구 호출 입력에서 사람이 알아볼 한 줄을 뽑는다.
@@ -529,23 +538,25 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
         .unwrap_or("")
         .to_string();
     let (bubble, head, text, tone) = match e.kind.as_str() {
-        "msg.human" if is_human_msg(e) => (Bubble::Human, "나".to_string(), txt("text"), "info"),
+        kind::MSG_HUMAN if is_human_msg(e) => {
+            (Bubble::Human, "나".to_string(), txt("text"), "info")
+        }
         // 예전 일지: 오케스트레이터가 보낸 말도 `msg.human`(`from`으로 가른다). 지금은 `msg.instruction`.
-        "msg.human" => (Bubble::Notice, "지시".to_string(), txt("text"), "info"),
-        "instance.output" => (Bubble::Agent, who.clone(), txt("text"), "muted"),
-        "instance.tool_use" => (
+        kind::MSG_HUMAN => (Bubble::Notice, "지시".to_string(), txt("text"), "info"),
+        kind::INSTANCE_OUTPUT => (Bubble::Agent, who.clone(), txt("text"), "muted"),
+        kind::INSTANCE_TOOL_USE => (
             Bubble::Tool,
             String::new(),
             tool_summary(b["tool"].as_str().unwrap_or(""), &b["input"]),
             "muted",
         ),
-        "instance.file_written" => (
+        kind::INSTANCE_FILE_WRITTEN => (
             Bubble::Tool,
             String::new(),
             format!("파일 씀 · {}", b["path"].as_str().unwrap_or("")),
             "muted",
         ),
-        "instance.turn_end" => {
+        kind::INSTANCE_TURN_END => {
             let u = &b["usage"];
             let tokens = u["input"].as_u64().unwrap_or(0) + u["output"].as_u64().unwrap_or(0);
             let cost = u["cost_usd"].as_f64().unwrap_or(0.0);
@@ -563,13 +574,19 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             };
             (Bubble::System, String::new(), t, tone)
         }
-        "instance.turn_error" => (
+        // 실패 내용은 `text`에 있다.
+        kind::INSTANCE_TURN_ERROR => (
             Bubble::System,
             String::new(),
-            format!("턴 오류: {}", txt("error")),
+            format!(
+                "턴 오류: {}",
+                e.body_as::<InstanceTurnError>()
+                    .and_then(|t| t.text)
+                    .unwrap_or_default()
+            ),
             "err",
         ),
-        "instance.started" => (
+        kind::INSTANCE_STARTED => (
             Bubble::System,
             String::new(),
             format!(
@@ -579,13 +596,13 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             ),
             "info",
         ),
-        "card.added" => (
+        kind::CARD_ADDED => (
             Bubble::System,
             String::new(),
             format!("카드를 만들었습니다 · {}", txt("title")),
             "info",
         ),
-        "intake.received" => {
+        kind::INTAKE_RECEIVED => {
             let src = if txt("connector").is_empty() {
                 txt("source")
             } else {
@@ -607,7 +624,7 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
                 "info",
             )
         }
-        "intake.triaged" => (
+        kind::INTAKE_TRIAGED => (
             Bubble::System,
             String::new(),
             match b["decision"].as_str() {
@@ -617,26 +634,37 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             },
             "muted",
         ),
-        "instance.exited" => (
+        kind::INSTANCE_EXITED => (
             Bubble::System,
             String::new(),
             "인스턴스 끝남".into(),
             "muted",
         ),
-        "instance.failed" => (
+        kind::INSTANCE_FAILED => (
             Bubble::System,
             String::new(),
             format!("인스턴스 실패: {}", txt("error")),
             "err",
         ),
-        "instance.restarted" => (Bubble::System, String::new(), "다시 띄움".into(), "warn"),
-        "card.created" => (
+        kind::INSTANCE_RESTARTED => (Bubble::System, String::new(), "다시 띄움".into(), "warn"),
+        // 반쯤 쓴 파일에서도 나온다. 고친 사람이 무엇이 틀렸는지 본다.
+        kind::CARD_FILE_INVALID => (
+            Bubble::System,
+            String::new(),
+            format!(
+                "{}: {}",
+                kind::label(kind::CARD_FILE_INVALID).unwrap_or(kind::CARD_FILE_INVALID),
+                txt("error")
+            ),
+            "warn",
+        ),
+        kind::CARD_CREATED => (
             Bubble::System,
             String::new(),
             format!("카드 생성 · {}", txt("title")),
             "muted",
         ),
-        "card.from_intake" => (
+        kind::CARD_FROM_INTAKE => (
             Bubble::System,
             String::new(),
             format!(
@@ -655,7 +683,7 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             ),
             "info",
         ),
-        "card.stage_changed" => (
+        kind::CARD_STAGE_CHANGED => (
             Bubble::System,
             String::new(),
             format!(
@@ -665,7 +693,7 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             ),
             "info",
         ),
-        "card.status_changed" => (
+        kind::CARD_STATUS_CHANGED => (
             Bubble::System,
             String::new(),
             format!(
@@ -674,32 +702,36 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             ),
             "muted",
         ),
-        "permission.requested" => (
+        kind::PERMISSION_REQUESTED => (
             Bubble::Notice,
             "권한 요청".to_string(),
             crate::format::permission_line(e),
             "warn",
         ),
-        "permission.resolved" => (
-            Bubble::System,
-            String::new(),
-            format!(
-                "권한 #{} {}",
-                b["request_seq"].as_u64().unwrap_or(0),
-                if b["allow"].as_bool() == Some(true) {
-                    "승인됨"
-                } else {
-                    "거절됨"
-                }
-            ),
-            "muted",
-        ),
+        // 생산자는 `allow`가 아니라 `decision`을 쓴다.
+        // `instance`·`tool`이 없는 예전 줄(데모 시드·옛 일지)도 있으니 `decision`만 본다.
+        kind::PERMISSION_RESOLVED => {
+            let allowed = b["decision"]
+                .as_str()
+                .and_then(Decision::parse)
+                .is_some_and(|d| d.is_allow());
+            (
+                Bubble::System,
+                String::new(),
+                format!(
+                    "권한 #{} {}",
+                    b["request_seq"].as_u64().unwrap_or(0),
+                    if allowed { "승인됨" } else { "거절됨" }
+                ),
+                "muted",
+            )
+        }
         k => {
             let (head, text) = crate::format::event_line(e);
             let tone = match k {
-                "msg.ask" | "msg.propose" | "msg.escalation" => "warn",
-                "msg.error" => "err",
-                "msg.report_done" => "ok",
+                kind::MSG_ASK | kind::MSG_PROPOSE | kind::MSG_ESCALATION => "warn",
+                kind::MSG_ERROR => "err",
+                kind::MSG_REPORT_DONE => "ok",
                 _ => "info",
             };
             (Bubble::Notice, head, text, tone)
@@ -758,12 +790,7 @@ pub fn intake_attention(items: &[crate::board::IntakeItem]) -> usize {
 pub fn default_brief(body: &str, title: &str) -> String {
     let t = body.trim();
     let base = if t.is_empty() { title.trim() } else { t };
-    let one: String = base.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() > 400 {
-        one.chars().take(400).collect::<String>() + "…"
-    } else {
-        one
-    }
+    short(base, 400)
 }
 
 /// 마크다운 블록(화면이 쓰는 최소 집합).
@@ -931,7 +958,7 @@ pub fn chat_markdown(rows: &[ChatRow]) -> std::collections::HashMap<u64, Vec<MdB
                 }
                 ChatEntry::Notice {
                     seq, kind, text, ..
-                } if kind != "permission.requested" => {
+                } if kind != kind::PERMISSION_REQUESTED => {
                     m.insert(*seq, display_blocks(text));
                 }
                 _ => {}
@@ -1198,12 +1225,12 @@ pub fn bot_look(bot: &str) -> BotLook {
 
 /// 사람이 직접 보낸 말인가. `from`이 없던 예전 기록은 사람 말로 본다.
 pub fn is_human_msg(e: &EventRow) -> bool {
-    e.kind == "msg.human" && e.body["from"].as_str().is_none_or(|f| f == "human")
+    e.kind == kind::MSG_HUMAN && e.body["from"].as_str().is_none_or(|f| f == "human")
 }
 
 /// 이벤트를 낸 인스턴스 id(사람·시스템이면 None).
 pub fn speaker_of(e: &EventRow) -> Option<String> {
-    if e.kind == "msg.human" {
+    if e.kind == kind::MSG_HUMAN {
         return None;
     }
     e.body["actor"]["instance"]
@@ -1239,11 +1266,11 @@ pub fn bot_of(e: &EventRow, map: &std::collections::HashMap<String, String>) -> 
     if let Some(b) = e.body["bot"].as_str().filter(|b| !b.is_empty()) {
         return b.to_string();
     }
-    if e.body["actor"]["role"].as_str() == Some("orchestrator") {
+    if e.body["actor"]["role"].as_str().map(Role::parse) == Some(Role::Orchestrator) {
         return "orchestrator".into();
     }
     // 예전 일지: `instance.send`에 `from`을 넘긴 봇의 말이 `msg.human`으로 남았다.
-    if e.kind == "msg.human" && !is_human_msg(e) {
+    if e.kind == kind::MSG_HUMAN && !is_human_msg(e) {
         return e.body["from"].as_str().unwrap_or("").to_string();
     }
     let Some(i) = speaker_of(e) else {
@@ -1259,6 +1286,17 @@ pub fn bot_of(e: &EventRow, map: &std::collections::HashMap<String, String>) -> 
     } else {
         String::new()
     }
+}
+
+/// 이벤트를 낸 봇: 말한 인스턴스(`actor.instance`·`instance`) → 떠 있는 인스턴스 목록 → 그 봇.
+/// 목록에 없으면 `bot_of`의 다른 단서(본문 `bot`, 역할, id 앞글자)를 쓴다. 사람·시스템이면 None.
+/// `msg.*`·`permission.requested`는 본문에 `bot`이 없으므로 인스턴스로 찾아야 한다.
+pub fn speaker_bot(e: &EventRow, live: &[crate::board::Instance]) -> Option<String> {
+    let inst = speaker_of(e)?;
+    if let Some(i) = live.iter().find(|i| i.id == inst && !i.bot.is_empty()) {
+        return Some(i.bot.clone());
+    }
+    Some(bot_of(e, &Default::default())).filter(|b| !b.is_empty())
 }
 
 /// 봇 말 묶음 안의 한 줄.
@@ -1301,14 +1339,14 @@ pub fn action_of(e: &EventRow) -> Option<ChatAction> {
     let b = &e.body;
     let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     match e.kind.as_str() {
-        "card.added" => Some(ChatAction {
+        kind::CARD_ADDED => Some(ChatAction {
             seq: e.seq,
             verb: "카드를 만들었습니다".into(),
             title: s(&b["title"]),
             card: b["card"].as_str().map(String::from),
             icon: "card",
         }),
-        "instance.tool_use" => {
+        kind::INSTANCE_TOOL_USE => {
             let tool = b["tool"].as_str().unwrap_or("");
             let name = tool
                 .strip_prefix("mcp__jadecode__")
@@ -1422,7 +1460,7 @@ pub fn chat_rows(
             continue;
         }
         // 예전 일지의 봇이 보낸 `msg.human`: 보낸 봇을 밝힌 시스템 줄로.
-        if e.kind == "msg.human" {
+        if e.kind == kind::MSG_HUMAN {
             out.push(ChatRow::System {
                 seq: e.seq,
                 text: format!(
@@ -1437,8 +1475,8 @@ pub fn chat_rows(
         }
         let who = speaker_of(e);
         let speaking = matches!(it.bubble, Bubble::Agent | Bubble::Tool | Bubble::Notice)
-            || e.kind == "instance.turn_end"
-            || e.kind == "instance.turn_error";
+            || e.kind == kind::INSTANCE_TURN_END
+            || e.kind == kind::INSTANCE_TURN_ERROR;
         let Some(inst) = who.filter(|_| speaking) else {
             out.push(ChatRow::System {
                 seq: e.seq,
@@ -1456,7 +1494,7 @@ pub fn chat_rows(
                 first_seq: e.seq,
                 lines: vec![it.text],
             },
-            (_, "instance.turn_end") | (_, "instance.turn_error") => ChatEntry::TurnEnd {
+            (_, kind::INSTANCE_TURN_END) | (_, kind::INSTANCE_TURN_ERROR) => ChatEntry::TurnEnd {
                 text: it.text,
                 tone: it.tone,
             },
@@ -1515,7 +1553,7 @@ pub fn card_members(
     let mut out: Vec<(String, Option<crate::board::Instance>)> = vec![];
     for i in live
         .iter()
-        .filter(|i| i.card.as_deref() == Some(card) && i.role != "orchestrator")
+        .filter(|i| i.card.as_deref() == Some(card) && !i.is_orchestrator())
     {
         if !out.iter().any(|(b, _)| b == &i.bot) {
             out.push((i.bot.clone(), Some(i.clone())));
@@ -1549,7 +1587,7 @@ pub fn chat_preview(e: &EventRow) -> (String, String) {
     }
     let who = bot_look(&bot_of(e, &Default::default())).name;
     let text = match e.kind.as_str() {
-        "instance.output" => it.text,
+        kind::INSTANCE_OUTPUT => it.text,
         _ if it.head.is_empty() => it.text,
         _ => format!(
             "{} · {}",
@@ -1620,14 +1658,14 @@ pub fn mood_of(card_status: &str, needs_you: bool, instance_state: Option<&str>)
     if needs_you {
         return Mood::Wait;
     }
-    match card_status {
-        "blocked" | "failed" => return Mood::Stuck,
-        "done" => return Mood::Done,
-        "waiting_human" => return Mood::Wait,
+    match CardStatus::parse(card_status) {
+        Some(CardStatus::Blocked | CardStatus::Failed) => return Mood::Stuck,
+        Some(CardStatus::Done) => return Mood::Done,
+        Some(CardStatus::WaitingHuman) => return Mood::Wait,
         _ => {}
     }
-    match instance_state {
-        Some("busy" | "starting") => Mood::Work,
+    match instance_state.and_then(InstanceState::parse) {
+        Some(InstanceState::Busy | InstanceState::Starting) => Mood::Work,
         _ => Mood::Rest,
     }
 }
@@ -2006,6 +2044,136 @@ mod tests {
         assert_eq!(inbox(&s).len(), 1);
     }
 
+    fn actor(role: &str, inst: &str, card: Option<&str>) -> serde_json::Value {
+        json!({"role":role,"instance":inst,"card":card})
+    }
+
+    fn direct(to: &str, from: serde_json::Value) -> serde_json::Value {
+        json!({"to":to,"text":"이렇게 해","reply_to":null,"actor":from})
+    }
+
+    /// 오케스트레이터가 워커에게 지시하면 그 워커의 질문은 닫힌다.
+    #[test]
+    fn instruction_to_the_asker_closes_its_question() {
+        let card = "project/p/card/c1";
+        let mut s = BoardSnapshot::default();
+        s.messages.push(ev(
+            1,
+            card,
+            "msg.ask",
+            json!({"question":"어느 쪽?","actor":actor("worker","w-1",Some("work/p/c1"))}),
+        ));
+        assert_eq!(open_questions(&s).len(), 1);
+        s.messages.push(ev(
+            2,
+            card,
+            "msg.instruction",
+            direct("w-1", actor("orchestrator", "o-1", None)),
+        ));
+        assert!(open_questions(&s).is_empty());
+    }
+
+    /// 오케스트레이터가 카드 없는 워커에게 지시해도(같은 프로젝트 주제) 자기 질문은 열려 있다.
+    #[test]
+    fn instruction_to_another_bot_keeps_own_question() {
+        let topic = "project/p";
+        let mut s = BoardSnapshot::default();
+        s.messages.push(ev(
+            1,
+            topic,
+            "msg.ask",
+            json!({"question":"배포할까요?","actor":actor("orchestrator","o-1",None)}),
+        ));
+        s.messages.push(ev(
+            2,
+            topic,
+            "msg.instruction",
+            direct("w-2", actor("orchestrator", "o-1", None)),
+        ));
+        s.messages.push(ev(
+            3,
+            topic,
+            "msg.reply",
+            direct("w-2", actor("orchestrator", "o-1", None)),
+        ));
+        let q = open_questions(&s);
+        assert_eq!(q.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(inbox(&s).len(), 1);
+    }
+
+    /// 워커가 오케스트레이터에게 답해도(오케스트레이터 주제에 남는다) 사람에게 한 질문은 열려 있다.
+    #[test]
+    fn worker_reply_to_orchestrator_keeps_its_question() {
+        let topic = "project/p";
+        let mut s = BoardSnapshot::default();
+        s.messages.push(ev(
+            1,
+            topic,
+            "msg.ask",
+            json!({"question":"배포할까요?","actor":actor("orchestrator","o-1",None)}),
+        ));
+        s.messages.push(ev(
+            2,
+            topic,
+            "msg.reply",
+            direct("o-1", actor("worker", "w-1", Some("work/p/c1"))),
+        ));
+        let q = open_questions(&s);
+        assert_eq!(q.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(inbox(&s).len(), 1);
+        // 본문에 역할이 없는 예전 질문은 떠 있는 인스턴스의 역할로 안다.
+        let mut s = BoardSnapshot::default();
+        s.instances.push(crate::board::Instance {
+            id: "o-1".into(),
+            role: "orchestrator".into(),
+            ..Default::default()
+        });
+        s.messages.push(ev(
+            1,
+            topic,
+            "msg.ask",
+            json!({"question":"배포할까요?","instance":"o-1"}),
+        ));
+        s.messages.push(ev(
+            2,
+            topic,
+            "msg.instruction",
+            direct("o-1", actor("worker", "w-1", None)),
+        ));
+        assert_eq!(open_questions(&s).len(), 1);
+        // 사람이 답하면 닫힌다.
+        s.recent
+            .push(ev(3, topic, "msg.human", json!({"text":"네"})));
+        assert!(open_questions(&s).is_empty());
+    }
+
+    /// 사람이 직접 답하면 닫힌다. 봇이 보낸 예전 `msg.human`(`from`이 사람이 아님)은 닫지 않는다.
+    #[test]
+    fn human_message_closes_worker_question() {
+        let card = "project/p/card/c1";
+        let mut s = BoardSnapshot::default();
+        s.messages.push(ev(
+            1,
+            card,
+            "msg.ask",
+            json!({"question":"어느 쪽?","actor":actor("worker","w-1",Some("work/p/c1"))}),
+        ));
+        s.recent.push(ev(
+            2,
+            card,
+            "msg.human",
+            json!({"instance":"w-1","text":"계속","from":"orchestrator"}),
+        ));
+        assert_eq!(open_questions(&s).len(), 1);
+        s.recent.push(ev(
+            3,
+            card,
+            "msg.human",
+            json!({"instance":"w-1","text":"A로","from":"human"}),
+        ));
+        assert!(open_questions(&s).is_empty());
+    }
+
     #[test]
     fn thread_merges_history_and_live() {
         let hist = vec![
@@ -2034,6 +2202,117 @@ mod tests {
         let o = thread(&[], &recent, "project/a", true);
         assert_eq!(o.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![6]);
         assert_eq!(thread_item(&t[2]).bubble, Bubble::Human);
+    }
+
+    #[test]
+    fn topics_name_their_card_and_project() {
+        assert_eq!(
+            card_of_topic("project/a/card/1/instance/i").as_deref(),
+            Some("work/a/1")
+        );
+        assert_eq!(card_of_topic("project/a"), None);
+        assert_eq!(project_of_topic("project/a/card/1").as_deref(), Some("a"));
+        assert_eq!(project_of_topic("project/a/intake").as_deref(), Some("a"));
+        assert_eq!(project_of_topic("project/a").as_deref(), Some("a"));
+        assert_eq!(project_of_topic("global"), None);
+        assert_eq!(project_of_topic("instance/i1"), None);
+        assert_eq!(short("  가  나다라 ", 3), "가 나…");
+        assert_eq!(default_brief("", " 제목 "), "제목");
+    }
+
+    /// 카드 미리보기의 봇은 말한 인스턴스로 찾는다(질문·권한 요청에는 `bot`이 없다).
+    #[test]
+    fn speaker_bot_resolves_through_instances() {
+        let live = vec![Instance {
+            id: "w-1".into(),
+            bot: "reviewer".into(),
+            card: Some("work/p/c1".into()),
+            ..Default::default()
+        }];
+        let ask = ev(
+            1,
+            "project/p/card/c1",
+            "msg.ask",
+            json!({"question":"?","actor":{"role":"worker","instance":"w-1","card":"work/p/c1"}}),
+        );
+        assert_eq!(speaker_bot(&ask, &live).as_deref(), Some("reviewer"));
+        let perm = ev(
+            2,
+            "project/p/card/c1",
+            "permission.requested",
+            json!({"instance":"w-1","tool":"Bash","tool_use_id":"t","input":{},"mode":"ask_human"}),
+        );
+        assert_eq!(speaker_bot(&perm, &live).as_deref(), Some("reviewer"));
+        // 이미 끝난 인스턴스: id 앞글자로.
+        assert_eq!(speaker_bot(&ask, &[]).as_deref(), Some("worker"));
+        let human = ev(3, "project/p/card/c1", "msg.human", json!({"text":"go"}));
+        assert_eq!(speaker_bot(&human, &live), None);
+    }
+
+    /// 실패한 턴은 그 내용(`text`)을 보인다.
+    #[test]
+    fn turn_error_shows_its_text() {
+        let e = ev(
+            3,
+            "project/a/card/1",
+            "instance.turn_error",
+            json!({"instance":"w-1","turn":2,"text":"rate limited"}),
+        );
+        let it = thread_item(&e);
+        assert_eq!(it.text, "턴 오류: rate limited");
+        assert_eq!(it.tone, "err");
+        // 채팅에서도 그 봇의 턴 끝 줄로 보인다.
+        let rows = chat_rows(&[e], &Default::default());
+        assert!(
+            matches!(&rows[0], ChatRow::System { text, .. } if text == "턴 오류: rate limited"),
+            "{rows:?}"
+        );
+    }
+
+    /// 권한 결정은 `decision`에 있다. 허용이 거절로 보이면 안 된다.
+    #[test]
+    fn resolved_permission_shows_decision() {
+        let body = |d: &str| json!({"instance":"w-1","tool":"Bash","decision":d,"source":"human","request_seq":7,"message":"사람"});
+        let ok = thread_item(&ev(
+            8,
+            "project/a/card/1",
+            "permission.resolved",
+            body("allow"),
+        ));
+        assert_eq!(ok.text, "권한 #7 승인됨");
+        let no = thread_item(&ev(
+            9,
+            "project/a/card/1",
+            "permission.resolved",
+            body("deny"),
+        ));
+        assert_eq!(no.text, "권한 #7 거절됨");
+        // 정책 허용은 `message`가 없다.
+        let policy = json!({"instance":"w-1","tool":"Read","decision":"allow","source":"policy","request_seq":3});
+        let p = thread_item(&ev(4, "project/a/card/1", "permission.resolved", policy));
+        assert_eq!(p.text, "권한 #3 승인됨");
+        // 데모 시드·옛 일지의 줄에는 `instance`·`tool`이 없다.
+        let legacy = json!({"decision":"allow","source":"human","message":"","request_seq":3});
+        let l = thread_item(&ev(5, "project/a/card/1", "permission.resolved", legacy));
+        assert_eq!(l.text, "권한 #3 승인됨");
+    }
+
+    /// task.md를 읽지 못하면 스레드에 그 까닭이 보인다.
+    #[test]
+    fn file_invalid_shows_its_error() {
+        let e = ev(
+            5,
+            "project/a/card/1",
+            "card.file_invalid",
+            json!({"hash":"h1","error":"앞머리 YAML 오류","source":"watch"}),
+        );
+        assert!(is_thread_event(&e.kind));
+        let it = thread_item(&e);
+        assert_eq!(it.bubble, Bubble::System);
+        assert_eq!(it.text, "task.md 오류: 앞머리 YAML 오류");
+        // 예전 목록과 같은 것은 그대로 보인다.
+        assert!(is_thread_event("msg.ack") && is_thread_event("msg.anything"));
+        assert!(!is_thread_event("card.file_changed"));
     }
 
     #[test]
@@ -2103,8 +2382,8 @@ mod tests {
 
     #[test]
     fn collect_diff_in_card_repo() {
-        let root = std::env::temp_dir().join(format!("jc-vm-diff-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let tmp = jc_core::testkit::TempRoot::new("jcvd");
+        let root = tmp.path();
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let g = |args: &[&str]| {
@@ -2129,12 +2408,11 @@ mod tests {
             ]);
             std::fs::write(repo.join("a.txt"), "two\n").unwrap();
             std::fs::write(repo.join("b.txt"), "new\n").unwrap();
-            let d = collect_diff(&root, 1000);
+            let d = collect_diff(root, 1000);
             assert!(d.contains("## repo"), "{d}");
             assert!(d.contains("+two"), "{d}");
             assert!(d.contains("?? b.txt"), "{d}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

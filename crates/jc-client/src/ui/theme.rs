@@ -3,6 +3,8 @@
 //! 어두운 테마 하나만 둔다. 값은 디자인 산출물(jc.css)과 같다.
 //! 색 이름은 쓰임새로 짓는다(배경 → 면 → 올린 면 → 마우스 올림 순으로 밝아진다).
 
+use jc_core::proto::{CardStatus, InstanceState};
+
 /// 창 배경.
 pub const BG: u32 = 0x0b0c0e;
 /// 사이드바.
@@ -89,13 +91,13 @@ pub const MS_PANEL: u64 = 200;
 pub const MS_OVERLAY: u64 = 160;
 
 pub fn status_color(status: &str) -> u32 {
-    match status {
-        "working" => BLUE,
-        "blocked" => RED,
-        "waiting_human" => AMBER,
-        "done" => GREEN,
-        "failed" => RED,
-        _ => FAINT,
+    match CardStatus::parse(status) {
+        Some(CardStatus::Working) => BLUE,
+        Some(CardStatus::Blocked) => RED,
+        Some(CardStatus::WaitingHuman) => AMBER,
+        Some(CardStatus::Done) => GREEN,
+        Some(CardStatus::Failed) => RED,
+        Some(CardStatus::Idle) | None => FAINT,
     }
 }
 
@@ -110,11 +112,11 @@ pub fn tone_color(tone: &str) -> u32 {
 }
 
 pub fn instance_color(state: &str) -> u32 {
-    match state {
-        "busy" => BLUE,
-        "starting" => AMBER,
-        "idle" => GREEN,
-        _ => FAINT,
+    match InstanceState::parse(state) {
+        Some(InstanceState::Busy) => BLUE,
+        Some(InstanceState::Starting) => AMBER,
+        Some(InstanceState::Idle) => GREEN,
+        Some(InstanceState::Exited) | None => FAINT,
     }
 }
 

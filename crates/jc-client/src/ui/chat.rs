@@ -7,6 +7,7 @@
 //! - 새 말은 살짝 떠오르며 나타나고, 봇이 일하는 동안 입력 중 점이 움직인다.
 
 use super::*;
+use jc_core::proto::InstanceState;
 use parts::{btn_sm, txt, W_MEDIUM, W_SEMI};
 
 /// 어느 대화인가.
@@ -178,10 +179,10 @@ impl Workspace {
         let busy: Vec<&crate::board::Instance> = snap
             .instances
             .iter()
-            .filter(|i| i.state == "busy" || i.state == "starting")
+            .filter(|i| i.is_active())
             .filter(|i| match scope {
                 Scope::Card(c) => i.card.as_deref() == Some(c),
-                Scope::Orchestrator(p) => i.role == "orchestrator" && i.project == p,
+                Scope::Orchestrator(p) => i.is_orchestrator() && i.project == p,
             })
             .collect();
         for i in busy {
@@ -194,11 +195,13 @@ impl Workspace {
                     .gap(px(12.))
                     .child(avatar_mood(&look, vm::Mood::Work, 30.))
                     .child(parts::typing_dots(&format!("typing-{}", i.id)))
-                    .child(txt(12., FAINT).child(if i.state == "starting" {
-                        format!("{}가 들어오는 중입니다", look.name)
-                    } else {
-                        format!("{}가 일하는 중입니다", look.name)
-                    })),
+                    .child(txt(12., FAINT).child(
+                        if i.live_state() == Some(InstanceState::Starting) {
+                            format!("{}가 들어오는 중입니다", look.name)
+                        } else {
+                            format!("{}가 일하는 중입니다", look.name)
+                        },
+                    )),
                 ElementId::Name(format!("busy-{}", i.id).into()),
             ));
         }
@@ -314,7 +317,7 @@ impl Workspace {
                 tone,
             } => {
                 let (seq, tone) = (*seq, *tone);
-                let is_perm = kind == "permission.requested";
+                let is_perm = kind == kind::PERMISSION_REQUESTED;
                 let live =
                     (is_perm && pending.contains(&seq)) || (!is_perm && open_q.contains(&seq));
                 let accent = tone_color(tone);
@@ -347,7 +350,7 @@ impl Workspace {
                                     .child(head.clone()),
                             )
                             .children(when.map(|w| div().text_color(rgb(FAINT)).child(w)))
-                            .when(!live && (is_perm || kind == "msg.ask"), |d| {
+                            .when(!live && (is_perm || kind == kind::MSG_ASK), |d| {
                                 d.child(div().text_color(rgb(FAINT)).child("· 처리됨"))
                             }),
                     );
@@ -390,7 +393,7 @@ impl Workspace {
                                 }),
                             )),
                     );
-                } else if live && kind == "msg.ask" {
+                } else if live && kind == kind::MSG_ASK {
                     if let Some(e) = chat.event(seq) {
                         let opts = vm::ask_options(e);
                         if !opts.is_empty() {

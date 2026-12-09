@@ -2,6 +2,7 @@
 
 use super::chat::{md_view, Scope};
 use super::*;
+use jc_core::proto::InstanceState;
 use parts::{btn, btn_sm, kbd, pill, seg, seg_item, txt, W_BOLD, W_MEDIUM, W_SEMI};
 
 /// 오케스트레이터에게 처음 말할 때 보여 줄 예시.
@@ -58,11 +59,9 @@ impl Workspace {
         let orch = snap
             .instances
             .iter()
-            .find(|i| i.role == "orchestrator" && i.project == project)
+            .find(|i| i.is_orchestrator() && i.project == project)
             .cloned();
-        let busy = orch
-            .as_ref()
-            .is_some_and(|o| o.state == "busy" || o.state == "starting");
+        let busy = orch.as_ref().is_some_and(|o| o.is_active());
         let mood = vm::mood_of("", false, orch.as_ref().map(|o| o.state.as_str()));
         let events = self.orch_events(&project);
         let empty = events.is_empty();
@@ -83,9 +82,9 @@ impl Workspace {
                 })),
             );
         }
-        let status = match &orch {
-            Some(o) if o.state == "busy" => "일하는 중".to_string(),
-            Some(o) if o.state == "starting" => "깨어나는 중".to_string(),
+        let status = match orch.as_ref().map(|o| o.live_state()) {
+            Some(Some(InstanceState::Busy)) => "일하는 중".to_string(),
+            Some(Some(InstanceState::Starting)) => "깨어나는 중".to_string(),
             Some(_) => "기다리는 중 · 말을 보내면 바로 답합니다".to_string(),
             None => "쉬는 중 · 말을 보내면 깨어납니다".to_string(),
         };
@@ -392,7 +391,7 @@ impl Workspace {
                 .unwrap_or_else(|| "오케스트레이터".to_string());
             let project = card
                 .map(|c| c.project.clone())
-                .or_else(|| e.topic.split('/').nth(1).map(String::from))
+                .or_else(|| vm::project_of_topic(&e.topic))
                 .unwrap_or_default();
             let who = vm::bot_look(&vm::bot_of(&e, &vm::bot_map(&[], &snap.instances))).name;
             let (kind_label, text) = match it {

@@ -5,6 +5,10 @@
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use jc_core::proto::body::{
+    self as proto_body, CardStageChanged, Decoded, EventBody, InstanceStarted, PermissionRequested,
+};
+use jc_core::proto::{kind, CardStatus, InstanceState, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -35,6 +39,30 @@ pub struct Instance {
     pub turns: u64,
 }
 
+impl Instance {
+    /// 역할. `orchestrator`가 아니면 워커다.
+    pub fn role_of(&self) -> Role {
+        Role::parse(&self.role)
+    }
+
+    pub fn is_orchestrator(&self) -> bool {
+        self.role_of() == Role::Orchestrator
+    }
+
+    /// 상태. 모르는 값이면 `None`.
+    pub fn live_state(&self) -> Option<InstanceState> {
+        InstanceState::parse(&self.state)
+    }
+
+    /// 일하는 중인가(띄우는 중 포함).
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.live_state(),
+            Some(InstanceState::Busy | InstanceState::Starting)
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
     pub slug: String,
@@ -49,6 +77,22 @@ pub struct EventRow {
     pub topic: String,
     pub kind: String,
     pub body: Value,
+}
+
+impl EventRow {
+    /// 이 줄이 `B`의 종류면 그 모양으로 읽는다. 종류가 다르거나 모양이 어긋나면 `None`
+    /// (`jc_core::Event::body_as`와 같다).
+    pub fn body_as<B: EventBody>(&self) -> Option<B> {
+        if self.kind != B::KIND {
+            return None;
+        }
+        serde_json::from_value(self.body.clone()).ok()
+    }
+
+    /// 종류에 맞춰 본문을 읽는다.
+    pub fn decode(&self) -> Decoded {
+        proto_body::decode(&self.kind, &self.body)
+    }
 }
 
 /// 화면이 그리는 한 장면.
@@ -69,6 +113,34 @@ pub struct BoardSnapshot {
 
 /// `recent`에 남기는 최대 이벤트 수.
 pub const RECENT_CAP: usize = 1000;
+/// `messages`에 남기는 최대 이벤트 수.
+pub const MESSAGES_CAP: usize = 500;
+
+/// 최근 목록에 넣나(본문 변경 알림은 많고 화면이 쓰지 않는다).
+fn keeps_recent(ev: &EventRow) -> bool {
+    ev.kind != kind::CARD_FILE_CHANGED
+}
+
+/// 목록 끝 `cap`개만 남긴다.
+fn keep_last<T>(v: &mut Vec<T>, cap: usize) {
+    if v.len() > cap {
+        let cut = v.len() - cap;
+        v.drain(0..cut);
+    }
+}
+
+/// 카드 미리보기(마지막 말)를 이 이벤트로 바꾼다. 미리보기 종류이고 더 새것일 때만.
+fn note_last(cards: &mut [Card], ev: &EventRow) {
+    if !kind::chat_preview(&ev.kind, &ev.body) {
+        return;
+    }
+    let path = card_path_from_topic(&ev.topic);
+    if let Some(c) = cards.iter_mut().find(|c| c.path == path) {
+        if c.last.as_ref().is_none_or(|l| l.seq < ev.seq) {
+            c.last = Some(ev.clone());
+        }
+    }
+}
 
 /// 스냅숏 사본을 값싸게 만든다.
 ///
@@ -99,6 +171,53 @@ impl std::ops::Deref for SnapshotHandle {
 }
 
 impl BoardSnapshot {
+    /// 서버 목록과 head까지의 이벤트 꼬리로 만든 스냅숏(`Board::refresh`).
+    ///
+    /// 대화(`messages`)·카드 미리보기(`last`)·최근 목록은 실시간 `apply`와 같은 규칙으로 고른다:
+    /// 대화는 `kind::is_conversation`, 미리보기는 `kind::chat_preview`(자동 보고는 둘 다 뺀다).
+    pub fn from_tail(
+        projects: Vec<Project>,
+        mut cards: Vec<Card>,
+        instances: Vec<Instance>,
+        head_seq: u64,
+        mut rows: Vec<EventRow>,
+        older_pending: Vec<EventRow>,
+    ) -> Self {
+        rows.sort_by_key(|r| r.seq);
+        rows.dedup_by_key(|r| r.seq);
+        // 서버 미리보기도 같은 규칙으로 거른다. 꼬리에 더 새 말이 있으면 그것으로 바꾼다.
+        for c in &mut cards {
+            if c.last
+                .as_ref()
+                .is_some_and(|l| !kind::chat_preview(&l.kind, &l.body))
+            {
+                c.last = None;
+            }
+        }
+        for r in &rows {
+            note_last(&mut cards, r);
+        }
+        let older: Vec<EventRow> = older_pending.into_iter().filter(needs_human).collect();
+        let pending = merge_pending(pending_from_rows(&rows), older);
+        let mut messages: Vec<EventRow> = rows
+            .iter()
+            .filter(|r| kind::is_conversation(&r.kind, &r.body))
+            .cloned()
+            .collect();
+        keep_last(&mut messages, MESSAGES_CAP);
+        let mut recent: Vec<EventRow> = rows.into_iter().filter(keeps_recent).collect();
+        keep_last(&mut recent, RECENT_CAP);
+        Self {
+            projects,
+            cards,
+            instances,
+            head_seq,
+            messages,
+            pending_permissions: pending,
+            recent,
+        }
+    }
+
     /// 단계 목록(보드 열). 프로젝트별로 다를 수 있으므로 등장 순서를 보존한다.
     pub fn stages(&self, project: Option<&str>) -> Vec<String> {
         let mut out: Vec<String> = vec![];
@@ -143,32 +262,34 @@ impl BoardSnapshot {
         // 스냅숏 꼬리와 구독 재전송이 겹친 이벤트는 목록에 다시 넣지 않는다.
         let dup = self.recent.last().is_some_and(|r| ev.seq <= r.seq);
         self.head_seq = self.head_seq.max(ev.seq);
-        if !dup && ev.kind != "card.file_changed" {
+        if !dup && keeps_recent(ev) {
             self.recent.push(ev.clone());
-            if self.recent.len() > RECENT_CAP {
-                let cut = self.recent.len() - RECENT_CAP;
-                self.recent.drain(0..cut);
-            }
+            keep_last(&mut self.recent, RECENT_CAP);
         }
-        if jc_core::index::CHAT_KINDS.contains(&ev.kind.as_str())
-            && !(ev.kind == "msg.report" && ev.body["auto"].as_bool() == Some(true))
-        {
-            let path = card_path_from_topic(&ev.topic);
-            if let Some(c) = self.cards.iter_mut().find(|c| c.path == path) {
-                if c.last.as_ref().map(|l| l.seq < ev.seq).unwrap_or(true) {
-                    c.last = Some(ev.clone());
-                }
-            }
+        // 대화·미리보기는 `from_tail`과 같은 규칙이다.
+        if !dup && kind::is_conversation(&ev.kind, &ev.body) {
+            self.messages.push(ev.clone());
+            keep_last(&mut self.messages, MESSAGES_CAP);
         }
-        if ev.kind == "instance.output" || ev.kind == "instance.tool_use" {
+        note_last(&mut self.cards, ev);
+        if ev.kind == kind::INSTANCE_OUTPUT || ev.kind == kind::INSTANCE_TOOL_USE {
             if let Some(id) = ev.body["instance"].as_str() {
                 if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
-                    i.state = "busy".into();
+                    i.state = InstanceState::Busy.as_str().into();
                 }
+            }
+        }
+        // 카드 상태 칸은 서버가 task.md에 쓰는 규칙(`card_status_effect`)을 그대로 따른다.
+        // 권한 해결은 `to`가 있으면 그 값, 없으면 허용·재시작이면 working이다.
+        // 만들기는 아래에서 카드를 넣으며 정한다(다시 온 생성 줄이 상태를 되돌리지 않게).
+        if ev.kind.starts_with("card.") && ev.kind != kind::CARD_CREATED {
+            let effect = ev.decode().typed().and_then(|b| b.card_status_effect());
+            if let (Some(st), Some(c)) = (effect, self.card_mut(&ev.topic)) {
+                c.status = st.as_str().into();
             }
         }
         match ev.kind.as_str() {
-            "card.created" => {
+            kind::CARD_CREATED => {
                 let id = ev.body["id"].as_str().unwrap_or("").to_string();
                 if id.is_empty() {
                     return;
@@ -191,90 +312,78 @@ impl BoardSnapshot {
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
                         .to_string(),
-                    status: "idle".into(),
+                    status: CardStatus::Idle.as_str().into(),
                     last: None,
                 });
             }
-            "card.stage_changed" => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    c.stage = ev.body["to"].as_str().unwrap_or(&c.stage).to_string();
-                    c.status = "idle".into();
+            kind::CARD_STAGE_CHANGED => {
+                if let (Some(b), Some(c)) =
+                    (ev.body_as::<CardStageChanged>(), self.card_mut(&ev.topic))
+                {
+                    c.stage = b.to;
                 }
             }
-            "card.status_changed" => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    c.status = ev.body["to"].as_str().unwrap_or(&c.status).to_string();
-                }
-            }
-            // 권한 관문이 앞머리 상태를 바꾼다(본문에 `to`가 없다).
-            "card.blocked_on_permission" => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    c.status = "waiting_human".into();
-                }
-            }
-            "card.permission_resolved" => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    let allow = ev.body["allow"].as_bool() == Some(true);
-                    c.status = if allow { "working" } else { "blocked" }.into();
-                }
-            }
-            "card.file_changed" | "card.reconciled" => {
-                // 본문 변경은 보드에 영향 없다(상세 화면이 다시 읽는다).
-            }
-            "card.state_change_rejected" => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    if let Some(k) = ev.body["kept"]["status"].as_str() {
-                        c.status = k.to_string();
-                    }
-                }
-            }
-            "instance.started" => {
-                let id = ev.body["instance"].as_str().unwrap_or("").to_string();
-                if id.is_empty() || self.instances.iter().any(|i| i.id == id) {
+            kind::INSTANCE_STARTED => {
+                let Some(b) = ev.body_as::<InstanceStarted>() else {
+                    return;
+                };
+                if b.instance.is_empty() || self.instances.iter().any(|i| i.id == b.instance) {
                     return;
                 }
+                // 예전 줄에는 `project`가 없다: 카드 경로, 없으면(오케스트레이터) 주제에서 읽는다.
+                let project = b
+                    .project
+                    .filter(|p| !p.is_empty())
+                    .or_else(|| {
+                        b.card
+                            .as_deref()
+                            .map(|c| jc_core::topic::project_of_rel(c).to_string())
+                            .filter(|p| !p.is_empty())
+                    })
+                    .or_else(|| crate::view_model::project_of_topic(&ev.topic))
+                    .unwrap_or_default();
                 self.instances.push(Instance {
-                    id,
-                    role: ev.body["role"].as_str().unwrap_or("worker").into(),
-                    agent: ev.body["agent"].as_str().unwrap_or("claude").into(),
-                    state: "starting".into(),
-                    bot: ev.body["bot"].as_str().unwrap_or("").into(),
-                    card: ev.body["card"].as_str().map(String::from),
-                    project: ev.body["project"].as_str().unwrap_or("").into(),
+                    id: b.instance,
+                    role: b.role.as_str().into(),
+                    agent: b.agent,
+                    state: InstanceState::Starting.as_str().into(),
+                    bot: b.bot,
+                    card: b.card,
+                    project,
                     turns: 0,
                 });
             }
-            "instance.exited" => {
+            kind::INSTANCE_EXITED => {
                 if let Some(id) = ev.body["instance"].as_str() {
                     self.instances.retain(|i| i.id != id);
                 }
             }
-            "instance.init" => {
+            kind::INSTANCE_INIT => {
                 if let Some(id) = ev.body["instance"].as_str() {
                     if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
-                        i.state = "idle".into();
+                        i.state = InstanceState::Idle.as_str().into();
                     }
                 }
             }
-            "instance.turn_end" => {
+            kind::INSTANCE_TURN_END => {
                 if let Some(id) = ev.body["instance"].as_str() {
                     if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
-                        i.state = "idle".into();
+                        i.state = InstanceState::Idle.as_str().into();
                         i.turns = ev.body["turn"].as_u64().unwrap_or(i.turns);
                     }
                 }
             }
-            "permission.requested" => {
-                if !self.pending_permissions.iter().any(|p| p.seq == ev.seq) {
+            kind::PERMISSION_REQUESTED => {
+                if needs_human(ev) && !self.pending_permissions.iter().any(|p| p.seq == ev.seq) {
                     self.pending_permissions.push(ev.clone());
                 }
             }
-            "permission.resolved" => {
+            kind::PERMISSION_RESOLVED => {
                 if let Some(s) = ev.body["request_seq"].as_u64() {
                     self.pending_permissions.retain(|p| p.seq != s);
                 }
             }
-            "project.created" => {
+            kind::PROJECT_CREATED => {
                 let slug = ev.body["slug"].as_str().unwrap_or("").to_string();
                 if !slug.is_empty() && !self.projects.iter().any(|p| p.slug == slug) {
                     self.projects.push(Project {
@@ -282,16 +391,6 @@ impl BoardSnapshot {
                         slug,
                         cards: 0,
                     });
-                }
-            }
-            k if k.starts_with("msg.") || k == "instance.output" => {
-                if dup || (k == "msg.report" && ev.body["auto"].as_bool() == Some(true)) {
-                    return;
-                }
-                self.messages.push(ev.clone());
-                if self.messages.len() > 500 {
-                    let cut = self.messages.len() - 500;
-                    self.messages.drain(0..cut);
                 }
             }
             _ => {}
@@ -589,7 +688,10 @@ impl Board {
                     title: v["title"].as_str().unwrap_or("").to_string(),
                     project: v["project"].as_str().unwrap_or("").to_string(),
                     stage: v["stage"].as_str().unwrap_or("").to_string(),
-                    status: v["status"].as_str().unwrap_or("idle").to_string(),
+                    status: v["status"]
+                        .as_str()
+                        .unwrap_or(CardStatus::Idle.as_str())
+                        .to_string(),
                     last: serde_json::from_value(v["last"].clone()).ok(),
                 })
             })
@@ -617,31 +719,9 @@ impl Board {
             .await
             .unwrap_or(json!({"events":[]}));
         let rows = event_rows(&tail);
-        let mut pending = pending_from_rows(&rows);
         // 꼬리 밖으로 밀려난 권한 요청도 되살린다(재시작·재연결 뒤 받은함이 비지 않게).
         let older = self.older_pending(&cards, head).await;
-        pending = merge_pending(pending, older);
-        let mut recent: Vec<EventRow> = rows.clone();
-        recent.sort_by_key(|r| r.seq);
-        let messages: Vec<EventRow> = rows
-            .into_iter()
-            .filter(|r| {
-                r.kind.starts_with("msg.")
-                    || r.kind.starts_with("instance.output")
-                    || r.kind == "instance.wake_digest"
-            })
-            .filter(|r| !(r.kind == "msg.report" && r.body["auto"].as_bool() == Some(true)))
-            .collect();
-
-        self.snapshot = BoardSnapshot {
-            projects,
-            cards,
-            instances,
-            head_seq: head,
-            messages,
-            pending_permissions: pending,
-            recent,
-        };
+        self.snapshot = BoardSnapshot::from_tail(projects, cards, instances, head, rows, older);
         Ok(())
     }
 
@@ -651,12 +731,12 @@ impl Board {
         if let Ok(v) = self.call("permissions.pending", json!({})).await {
             return event_rows(&v)
                 .into_iter()
-                .filter(|r| r.kind == "permission.requested")
+                .filter(|r| r.kind == kind::PERMISSION_REQUESTED)
                 .collect();
         }
         let waiting: Vec<String> = cards
             .iter()
-            .filter(|c| c.status == "waiting_human")
+            .filter(|c| c.status == CardStatus::WaitingHuman.as_str())
             .map(|c| jc_core::topic::card_topic(&c.path))
             .collect();
         let mut out = vec![];
@@ -1150,15 +1230,24 @@ fn event_rows(v: &Value) -> Vec<EventRow> {
         .unwrap_or_default()
 }
 
-/// 이벤트 묶음에서 아직 답이 없는 권한 요청.
+/// 사람 답을 기다리는 권한 요청인가. 정책이 바로 허용한 요청(`mode: auto_allow`)은 아니다:
+/// 서버가 요청과 해결을 따로 남기므로 그 사이에 잠깐 받은함에 보일 수 있었다.
+/// 모양이 어긋난 옛 줄은 사람에게 보인다(놓치는 것보다 낫다).
+pub fn needs_human(e: &EventRow) -> bool {
+    e.kind == kind::PERMISSION_REQUESTED
+        && e.body_as::<PermissionRequested>()
+            .is_none_or(|p| p.needs_human())
+}
+
+/// 이벤트 묶음에서 아직 답이 없고 사람을 기다리는 권한 요청.
 pub fn pending_from_rows(rows: &[EventRow]) -> Vec<EventRow> {
     let resolved: std::collections::HashSet<u64> = rows
         .iter()
-        .filter(|r| r.kind == "permission.resolved")
+        .filter(|r| r.kind == kind::PERMISSION_RESOLVED)
         .filter_map(|r| r.body["request_seq"].as_u64())
         .collect();
     rows.iter()
-        .filter(|r| r.kind == "permission.requested" && !resolved.contains(&r.seq))
+        .filter(|r| needs_human(r) && !resolved.contains(&r.seq))
         .cloned()
         .collect()
 }
@@ -1174,13 +1263,9 @@ pub fn merge_pending(mut a: Vec<EventRow>, b: Vec<EventRow>) -> Vec<EventRow> {
     a
 }
 
-/// `project/p/card/c` → `work/p/c`
+/// `project/p/card/c` → `work/p/c`. 카드 주제가 아니면 주제 그대로.
 pub fn card_path_from_topic(topic: &str) -> String {
-    let seg: Vec<&str> = topic.split('/').collect();
-    match seg.as_slice() {
-        ["project", p, "card", c, ..] => format!("work/{p}/{c}"),
-        _ => topic.to_string(),
-    }
+    jc_core::topic::card_rel_from_topic(topic).unwrap_or_else(|| topic.to_string())
 }
 
 #[cfg(test)]
@@ -1236,7 +1321,7 @@ mod tests {
             3,
             "project/api/card/c1",
             "card.stage_changed",
-            json!({"from":"refine","to":"implement"}),
+            json!({"from":"refine","to":"implement","source":"rpc"}),
         ));
         assert_eq!(b.snapshot.cards[0].stage, "implement");
         b.apply(&ev(
@@ -1273,13 +1358,64 @@ mod tests {
         assert!(s.card_by_path("work/api/a").is_some());
     }
 
+    /// 서버가 쓰는 `instance.started` 본문. `project`는 새로 더한 칸이다(예전 줄에는 없다).
+    fn started(id: &str, role: &str, card: Option<&str>, project: Option<&str>) -> Value {
+        let mut b = json!({"instance":id,"role":role,"bot":role,"bot_model":null,
+            "session_id":"s","pid":1,"agent":"omp","protocol":"acp","cwd":"/w",
+            "card":card,"policy":null});
+        if let Some(p) = project {
+            b["project"] = json!(p);
+        }
+        b
+    }
+
+    /// 실시간 `instance.started`가 프로젝트를 채운다. 예전 줄은 카드 경로나 주제에서 읽는다.
+    #[test]
+    fn started_instances_know_their_project() {
+        let mut b = board();
+        b.apply(&ev(
+            1,
+            "project/api",
+            "instance.started",
+            started("o-1", "orchestrator", None, Some("api")),
+        ));
+        b.apply(&ev(
+            2,
+            "project/web/card/c1",
+            "instance.started",
+            started("w-1", "worker", Some("work/web/c1"), None),
+        ));
+        b.apply(&ev(
+            3,
+            "project/docs",
+            "instance.started",
+            started("o-2", "orchestrator", None, None),
+        ));
+        let p = |id: &str| {
+            b.snapshot
+                .instances
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| (i.project.clone(), i.is_orchestrator()))
+        };
+        assert_eq!(p("o-1"), Some(("api".into(), true)));
+        assert_eq!(p("w-1"), Some(("web".into(), false)));
+        assert_eq!(p("o-2"), Some(("docs".into(), true)));
+    }
+
     #[test]
     fn instances_track_state() {
         let mut b = board();
-        b.apply(&ev(1, "instance/i1", "instance.started",
-            json!({"instance":"i1","role":"worker","agent":"omp","bot":"worker","card":"work/api/c1","project":"api"})));
+        b.apply(&ev(
+            1,
+            "project/api/card/c1",
+            "instance.started",
+            started("i1", "worker", Some("work/api/c1"), Some("api")),
+        ));
         assert_eq!(b.snapshot.instances[0].agent, "omp");
         assert_eq!(b.snapshot.instances[0].state, "starting");
+        assert!(b.snapshot.instances[0].is_active());
+        assert!(!b.snapshot.instances[0].is_orchestrator());
         b.apply(&ev(
             2,
             "instance/i1",
@@ -1339,16 +1475,78 @@ mod tests {
             3,
             "project/api/card/c1",
             "card.permission_resolved",
-            json!({"instance":"i1","allow":false,"request_seq":9}),
+            json!({"instance":"i1","allow":false,"request_seq":9,"restarted":false}),
         ));
         assert_eq!(b.snapshot.cards[0].status, "blocked");
         b.apply(&ev(
             4,
             "project/api/card/c1",
             "card.permission_resolved",
-            json!({"instance":"i1","allow":true,"request_seq":10}),
+            json!({"instance":"i1","allow":true,"request_seq":10,"restarted":false}),
         ));
         assert_eq!(b.snapshot.cards[0].status, "working");
+    }
+
+    /// 서버와 같은 규칙: 거절이어도 인스턴스를 다시 띄웠으면 working, `to`가 있으면 그 값.
+    #[test]
+    fn permission_resolved_follows_server_status_rule() {
+        let mut b = board();
+        b.apply(&ev(
+            1,
+            "project/api/card/c1",
+            "card.created",
+            json!({"id":"01A","title":"t","project":"api","path":["implement"]}),
+        ));
+        b.apply(&ev(
+            2,
+            "project/api/card/c1",
+            "card.permission_resolved",
+            json!({"instance":"i1","allow":false,"request_seq":9,"restarted":true}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "working");
+        b.apply(&ev(
+            3,
+            "project/api/card/c1",
+            "card.permission_resolved",
+            json!({"instance":"i1","allow":true,"request_seq":10,"restarted":false,"to":"blocked"}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "blocked");
+        // 재시작 정리 줄(`{allow:false, source:restart}`)은 blocked.
+        b.apply(&ev(
+            4,
+            "project/api/card/c1",
+            "card.permission_resolved",
+            json!({"allow":false,"source":"restart"}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "blocked");
+        // 다시 온 생성 줄은 상태를 되돌리지 않는다.
+        b.apply(&ev(
+            5,
+            "project/api/card/c1",
+            "card.status_changed",
+            json!({"from":"blocked","to":"working"}),
+        ));
+        b.apply(&ev(
+            6,
+            "project/api/card/c1",
+            "card.created",
+            json!({"id":"01A","title":"t","project":"api","path":["implement"]}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "working");
+        // 단계를 옮기면 idle.
+        b.apply(&ev(
+            7,
+            "project/api/card/c1",
+            "card.stage_changed",
+            json!({"from":"implement","to":"verify","source":"rpc"}),
+        ));
+        assert_eq!(
+            (
+                b.snapshot.cards[0].stage.as_str(),
+                b.snapshot.cards[0].status.as_str()
+            ),
+            ("verify", "idle")
+        );
     }
 
     #[test]
@@ -1369,6 +1567,36 @@ mod tests {
         assert_eq!(b.snapshot.pending_permissions.len(), 1);
         assert_eq!(b.snapshot.messages.len(), 1);
         assert_eq!(b.snapshot.recent.len(), 2);
+    }
+
+    /// 정책이 바로 허용한 요청은 받은함·권한 대기에 들어가지 않는다.
+    #[test]
+    fn auto_allowed_requests_never_wait() {
+        let req = |seq: u64, mode: &str| {
+            ev(
+                seq,
+                "project/api/card/c1",
+                "permission.requested",
+                json!({"instance":"w-1","tool":"Read","tool_use_id":"t","input":{},"mode":mode}),
+            )
+        };
+        let mut b = board();
+        b.apply(&req(1, "auto_allow"));
+        b.apply(&req(2, "ask_human"));
+        let seqs = |v: &[EventRow]| v.iter().map(|r| r.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&b.snapshot.pending_permissions), vec![2]);
+        let rows = vec![req(1, "auto_allow"), req(2, "ask_human")];
+        assert_eq!(seqs(&pending_from_rows(&rows)), vec![2]);
+        let snap = BoardSnapshot::from_tail(vec![], vec![], vec![], 2, vec![], rows);
+        assert_eq!(seqs(&snap.pending_permissions), vec![2]);
+        // 어디서 들어왔든 받은함은 사람을 기다리는 것만 보인다.
+        let s = BoardSnapshot {
+            pending_permissions: vec![req(1, "auto_allow"), req(2, "ask_human")],
+            ..Default::default()
+        };
+        let inbox = crate::view_model::inbox(&s);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].event().seq, 2);
     }
 
     #[test]
@@ -1403,6 +1631,85 @@ mod tests {
             json!({"status":"done","summary":"ok"}),
         ));
         assert_eq!(b.snapshot.messages.len(), 2);
+    }
+
+    /// 같은 이벤트를 스냅숏(`from_tail`)으로 받든 실시간(`apply`)으로 받든 대화·미리보기가 같다.
+    #[test]
+    fn snapshot_and_live_agree() {
+        let card = Card {
+            path: "work/p/c1".into(),
+            id: "c1".into(),
+            title: "t".into(),
+            project: "p".into(),
+            stage: "implement".into(),
+            status: "working".into(),
+            last: None,
+        };
+        let ct = "project/p/card/c1";
+        let rows = vec![
+            ev(
+                1,
+                ct,
+                "msg.ask",
+                json!({"question":"?","actor":{"instance":"w-1"}}),
+            ),
+            ev(
+                2,
+                "project/p",
+                "instance.wake_digest",
+                json!({"events":1,"upto":1}),
+            ),
+            ev(
+                3,
+                ct,
+                "instance.output",
+                json!({"instance":"w-1","bot":"worker","kind":"text","text":"하는 중"}),
+            ),
+            ev(
+                4,
+                ct,
+                "msg.report",
+                json!({"summary":"턴 끝","auto":true,"actor":{"instance":"w-1"}}),
+            ),
+            ev(
+                5,
+                ct,
+                "card.file_changed",
+                json!({"prev_hash":null,"hash":"h","source":"watch"}),
+            ),
+            ev(
+                6,
+                "project/p",
+                "msg.human",
+                json!({"instance":"o-1","text":"봐 줘","from":"human"}),
+            ),
+        ];
+        let snap = BoardSnapshot::from_tail(
+            vec![],
+            vec![card.clone()],
+            vec![],
+            6,
+            rows.iter().rev().cloned().collect(),
+            vec![],
+        );
+        let mut live = BoardSnapshot {
+            cards: vec![card],
+            ..Default::default()
+        };
+        for r in &rows {
+            live.apply(r);
+        }
+        let seqs = |v: &[EventRow]| v.iter().map(|r| r.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&snap.messages), vec![1, 2, 3, 6]);
+        assert_eq!(snap.messages, live.messages);
+        assert_eq!(snap.cards[0].last.as_ref().map(|l| l.seq), Some(3));
+        assert_eq!(snap.cards[0].last, live.cards[0].last);
+        assert_eq!(seqs(&snap.recent), seqs(&live.recent));
+        // 서버가 준 미리보기가 자동 보고면(예전 서버) 쓰지 않는다.
+        let mut auto_last = snap.cards[0].clone();
+        auto_last.last = Some(rows[3].clone());
+        let s2 = BoardSnapshot::from_tail(vec![], vec![auto_last], vec![], 6, vec![], vec![]);
+        assert_eq!(s2.cards[0].last, None);
     }
 
     #[test]
