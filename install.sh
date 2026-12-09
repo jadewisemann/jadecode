@@ -80,13 +80,12 @@ if have sha256sum; then
 elif have shasum; then
   actual=$(shasum -a 256 "$TMP/a.tgz" | awk '{print $1}')
 else
-  actual=""
-  say "경고: sha256sum/shasum 이 없어 체크섬 검증을 건너뛴다"
+  die "sha256sum 또는 shasum 이 필요하다(체크섬 검증 없이 설치하지 않는다)"
 fi
-if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
+if [ "$actual" != "$expected" ]; then
   die "체크섬 불일치(받은 파일이 손상됐거나 변조됐다)"
 fi
-[ -n "$actual" ] && say "체크섬 OK"
+say "체크섬 OK"
 
 # ---------- 풀기 ----------
 tar -xzf "$TMP/a.tgz" -C "$TMP"

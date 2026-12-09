@@ -22,6 +22,8 @@ trap 'pkill -f "jadecode server --socket $WS" 2>/dev/null; rm -rf "$WS"' EXIT
 CARD=$( cd "$WS" && "$BIN" card list | head -1 | cut -f1 )
 
 start_server() {
+  # kill -9 가 남긴 소켓을 먼저 치운다(남아 있으면 새 서버가 뜨기 전에 "떴다"고 본다).
+  rm -f "$WS/.jadecode/jadecode.sock"
   ( cd "$WS" && exec "$BIN" server >"$WS/.server.log" 2>&1 ) &
   SRV=$!
   for _ in $(seq 1 200); do

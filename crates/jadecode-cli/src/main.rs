@@ -13,14 +13,15 @@
 //! jadecode check
 //! ```
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::store::Fsync;
 use jc_core::taskmd::RepoRef;
 use jc_core::workspace::Workspace;
 use jc_core::NewCard;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
 fn usage() -> &'static str {
@@ -200,6 +201,7 @@ fn main() -> Result<()> {
                 Some("status") => {
                     let needle = args.get(2).context("card status <card> <status>")?;
                     let status = args.get(3).context("card status <card> <status>")?;
+                    check_status(status)?;
                     let c = ws.find_card(needle)?;
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
@@ -282,96 +284,56 @@ fn main() -> Result<()> {
                 let dir = format!("jadecode-{tag}-{plat}");
                 let base =
                     format!("https://github.com/jadewisemann/jadecode/releases/download/{tag}");
-                let tmp = std::env::temp_dir().join(format!("jc-update-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&tmp);
-                std::fs::create_dir_all(&tmp)?;
+                // 다른 사용자가 미리 만들어 둘 수 없게 새 폴더를 0700 으로 배타 생성한다.
+                let guard = TempDir(make_private_dir(&std::env::temp_dir(), "jc-update")?);
+                let tmp = guard.0.as_path();
                 println!("내려받는 중: {dir}.tar.gz");
                 rt_download(&format!("{base}/{dir}.tar.gz"), &tmp.join("a.tgz")).await?;
-                // 체크섬이 있으면 검증한다(깨진 파일로 갈아 끼우지 않게).
+                // 체크섬은 반드시 검증한다(없거나 깨졌으면 갈아 끼우지 않는다).
                 let sha_url = format!("{base}/{dir}.tar.gz.sha256");
-                if rt_download(&sha_url, &tmp.join("a.sha")).await.is_ok() {
-                    let expected = std::fs::read_to_string(tmp.join("a.sha"))?
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
-                    let actual = jc_core::index::sha_file(&tmp.join("a.tgz"))?;
-                    if !expected.is_empty() && !actual.eq_ignore_ascii_case(&expected) {
-                        anyhow::bail!("체크섬 불일치: 받은 파일이 손상됐다");
-                    }
-                    println!("체크섬 OK");
+                rt_download(&sha_url, &tmp.join("a.sha"))
+                    .await
+                    .context("체크섬 파일을 받을 수 없다")?;
+                let expected = parse_sha256(&std::fs::read_to_string(tmp.join("a.sha"))?)?;
+                let actual = jc_core::index::sha_file(&tmp.join("a.tgz"))?;
+                if !actual.eq_ignore_ascii_case(&expected) {
+                    anyhow::bail!("체크섬 불일치: 받은 파일이 손상됐다");
                 }
+                println!("체크섬 OK");
                 // 풀기
                 let st = std::process::Command::new("tar")
                     .arg("-xzf")
                     .arg(tmp.join("a.tgz"))
                     .arg("-C")
-                    .arg(&tmp)
+                    .arg(tmp)
                     .status()?;
                 if !st.success() {
                     anyhow::bail!("압축 해제 실패");
                 }
                 let src = tmp.join(&dir);
-                // 갈아 끼우기: 현재 실행 파일이 있는 폴더에 복사한다.
+                // 갈아 끼우기: 현재 실행 파일이 있는 폴더에 둔다.
                 let exe = std::env::current_exe()?;
                 let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
                 let bindir = exe
                     .parent()
                     .unwrap_or(std::path::Path::new("/usr/local/bin"))
                     .to_path_buf();
-                let mut replaced = 0;
-                for b in ["jadecode", "jadecode-mcp", "jadecode-client", "jc-bench"] {
-                    let s = src.join(b);
-                    if !s.exists() {
-                        continue;
-                    }
-                    let d = bindir.join(b);
-                    // 실행 중인 자기 자신은 나중에(맥은 실행 중 파일 교체가 가능하다).
-                    match std::fs::copy(&s, &d) {
-                        Ok(_) => {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ = std::fs::set_permissions(
-                                    &d,
-                                    std::fs::Permissions::from_mode(0o755),
-                                );
-                            }
-                            replaced += 1;
-                            println!("갱신: {}", d.display());
-                        }
-                        Err(e) => {
-                            println!("경고: {} 갱신 실패({e}) — 권한을 확인하라", d.display())
-                        }
-                    }
+                let replaced = install_binaries(&src, &bindir, UPDATE_BINARIES)?;
+                for d in &replaced {
+                    println!("갱신: {}", d.display());
                 }
-                let _ = std::fs::remove_dir_all(&tmp);
-                println!("{replaced}개 갱신 완료. 다음 실행부터 새 버전이다.");
+                println!("{}개 갱신 완료. 다음 실행부터 새 버전이다.", replaced.len());
 
-                // 맥 앱이 있으면 번들도 교체하고 ad-hoc 서명을 다시 붙인다.
+                // 맥 앱이 있으면 번들도 교체하고 ad-hoc 서명을 다시 붙인다(tmp 를 지우기 전에).
                 #[cfg(target_os = "macos")]
                 {
                     let app = std::env::var("JADECODE_APP")
                         .unwrap_or_else(|_| "/Applications/jadecode.app".into());
+                    let app = PathBuf::from(app);
                     let new_app = src.join("jadecode.app");
-                    if new_app.is_dir() && std::path::Path::new(&app).is_dir() {
-                        let _ = std::process::Command::new("rm")
-                            .arg("-rf")
-                            .arg(&app)
-                            .status();
-                        let _ = std::process::Command::new("ditto")
-                            .arg(&new_app)
-                            .arg(&app)
-                            .status();
-                        let _ = std::process::Command::new("xattr")
-                            .args(["-dr", "com.apple.quarantine"])
-                            .arg(&app)
-                            .status();
-                        let _ = std::process::Command::new("codesign")
-                            .args(["--force", "--deep", "--timestamp=none", "--sign", "-"])
-                            .arg(&app)
-                            .status();
-                        println!("앱 갱신: {app}");
+                    if new_app.is_dir() && app.is_dir() {
+                        update_mac_app(&new_app, &app)?;
+                        println!("앱 갱신: {}", app.display());
                     }
                 }
                 Ok(())
@@ -688,27 +650,14 @@ fn main() -> Result<()> {
             let sock = socket_path(&ws, &args);
             match args.get(1).map(|s| s.as_str()) {
                 Some("list") => {
-                    // 대기 중인 요청은 일지에서 `permission.requested` 뒤 `permission.resolved`가 없는 것.
-                    let evs = jc_core::store::read_tail(&ws.root, &[], 500)?;
-                    let mut open: std::collections::BTreeMap<u64, Value> = Default::default();
-                    for e in evs {
-                        let kind = e["kind"].as_str().unwrap_or("");
-                        let seq = e["seq"].as_u64().unwrap_or(0);
-                        if kind == "permission.requested" {
-                            open.insert(seq, e);
-                        } else if kind == "permission.resolved" {
-                            if let Some(s) = e["body"]["request_seq"].as_u64() {
-                                open.remove(&s);
-                            }
-                        }
-                    }
+                    let open = pending_permissions(&ws.root)?;
                     if open.is_empty() {
                         println!("(대기 중인 권한 요청 없음)");
                     }
-                    for (seq, e) in open {
+                    for e in open {
                         println!(
                             "{}\t{}\t{}\t{}",
-                            seq,
+                            e["seq"].as_u64().unwrap_or(0),
                             e["body"]["instance"].as_str().unwrap_or(""),
                             e["body"]["tool"].as_str().unwrap_or(""),
                             serde_json::to_string(&e["body"]["input"]).unwrap_or_default()
@@ -761,24 +710,13 @@ fn main() -> Result<()> {
                 .transpose()?
                 .unwrap_or(json!({}));
             let sock = socket_path(&ws, &args);
-            rt().block_on(async move {
-                let stream = tokio::net::UnixStream::connect(&sock).await?;
-                let (ws, _resp) =
-                    tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
-                let (mut w, mut r) = ws.split();
-                w.send(Message::text(
-                    json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
-                ))
-                .await?;
-                while let Some(m) = r.next().await {
-                    let m = m?;
-                    if let Message::Text(t) = m {
-                        println!("{t}");
-                        return Ok(());
-                    }
-                }
-                bail!("no response")
-            })
+            let t = rt().block_on(rpc_raw(&sock, method, params))?;
+            println!("{t}");
+            // 오류 응답이면 실패 종료 코드로 알린다(스크립트가 `&&`로 이어 쓸 수 있게).
+            if frame_is_error(&t) {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         // stdin의 JSON-RPC 줄을 한 연결로 보내고 응답을 그대로 찍는다(스크립트·부하 시험용).
         Some("rpc-stream") => {
@@ -795,15 +733,32 @@ fn main() -> Result<()> {
                 }
             }
             let wait_all = !has_flag(&args, "--no-wait");
+            // 서버는 줄마다(알림·깨진 줄도 id:null 로) 한 번 답한다.
+            let n = lines.len();
+            let timeout = rpc_timeout();
             rt().block_on(async move {
-                let stream = tokio::net::UnixStream::connect(&sock).await?;
-                let (ws, _resp) =
-                    tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
-                let (mut w, mut r) = ws.split();
-                let n = lines.len();
+                let stream = with_timeout(timeout, async {
+                    let stream = tokio::net::UnixStream::connect(&sock)
+                        .await
+                        .with_context(|| format!("서버에 붙을 수 없다: {}", sock.display()))?;
+                    let (ws, _resp) =
+                        tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
+                    Ok(ws)
+                })
+                .await?;
+                let (mut w, mut r) = stream.split();
                 let reader = tokio::spawn(async move {
                     let mut got = 0usize;
-                    while let Some(Ok(m)) = r.next().await {
+                    while got < n {
+                        // 응답 사이 간격에 한도를 둔다(서버가 멈춰도 끝나게).
+                        let next = match timeout {
+                            Some(d) => match tokio::time::timeout(d, r.next()).await {
+                                Ok(x) => x,
+                                Err(_) => break,
+                            },
+                            None => r.next().await,
+                        };
+                        let Some(Ok(m)) = next else { break };
                         if let Message::Text(t) = m {
                             println!("{t}");
                             let is_resp = serde_json::from_str::<Value>(&t)
@@ -811,9 +766,6 @@ fn main() -> Result<()> {
                                 .unwrap_or(false);
                             if is_resp {
                                 got += 1;
-                                if got >= n {
-                                    break;
-                                }
                             }
                         }
                     }
@@ -824,7 +776,10 @@ fn main() -> Result<()> {
                     tokio::task::yield_now().await;
                 }
                 if wait_all {
-                    let _ = reader.await;
+                    let got = reader.await.unwrap_or(0);
+                    if got < n {
+                        bail!("응답 {got}/{n}개만 받았다(연결 끊김 또는 시간 초과)");
+                    }
                 }
                 Ok::<(), anyhow::Error>(())
             })
@@ -833,8 +788,26 @@ fn main() -> Result<()> {
     }
 }
 
+/// 서버 `card.set_status`가 받는 값과 같아야 한다(오프라인 쓰기도 같은 규칙).
+const VALID_STATUSES: &[&str] = &[
+    "idle",
+    "working",
+    "blocked",
+    "waiting_human",
+    "done",
+    "failed",
+];
+
+fn check_status(status: &str) -> Result<()> {
+    if !VALID_STATUSES.contains(&status) {
+        bail!("status must be one of {VALID_STATUSES:?}");
+    }
+    Ok(())
+}
+
+/// 서버 `card.add` 기본 경로와 같아야 한다(보드 칸이 갈라지지 않게).
 fn default_path() -> Vec<String> {
-    ["구체화", "구현", "검증", "PR", "보고"]
+    ["refine", "implement", "verify", "pr", "report"]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -860,40 +833,281 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-async fn rpc_call(socket: &PathBuf, method: &str, params: Value) -> Result<Value> {
-    let stream = tokio::net::UnixStream::connect(socket)
-        .await
-        .with_context(|| format!("서버에 붙을 수 없다: {}", socket.display()))?;
-    let (ws, _resp) = tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
-    let (mut w, mut r) = ws.split();
-    w.send(Message::text(
-        json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
-    ))
-    .await?;
-    while let Some(m) = r.next().await {
-        let m = m?;
-        if let Message::Text(t) = m {
-            let v: Value = serde_json::from_str(&t)?;
-            if let Some(e) = v.get("error") {
-                bail!(
-                    "{}: {}",
-                    e["code"],
-                    e["message"].as_str().unwrap_or("error")
-                );
+/// 사람 답을 기다리는 권한 요청: `permission.requested` 중 짝 `permission.resolved`가 없는 것.
+/// 최근 N개만 보면 바쁜 워커 출력에 밀려 사라지므로 색인 전체를 묻는다.
+fn pending_permissions(root: &Path) -> Result<Vec<Value>> {
+    let conn = jc_core::index::open_index_ro(root)?;
+    let mut st = conn.prepare(
+        "SELECT r.line FROM events r
+         WHERE r.kind = 'permission.requested'
+           AND r.seq <= COALESCE((SELECT v FROM meta WHERE k = 'last_seq'), r.seq)
+           AND NOT EXISTS (
+             SELECT 1 FROM events x
+             WHERE x.kind = 'permission.resolved'
+               AND json_extract(x.line, '$.body.request_seq') = r.seq)
+         ORDER BY r.seq",
+    )?;
+    let out = st
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|x| x.ok())
+        .filter_map(|l| serde_json::from_str(&l).ok())
+        .collect();
+    Ok(out)
+}
+
+/// RPC 응답 대기 한도. `JADECODE_RPC_TIMEOUT`(초), 0 이면 끝없이 기다린다.
+fn rpc_timeout() -> Option<Duration> {
+    parse_rpc_timeout(std::env::var("JADECODE_RPC_TIMEOUT").ok().as_deref())
+}
+
+fn parse_rpc_timeout(v: Option<&str>) -> Option<Duration> {
+    match v.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(Duration::from_secs(n)),
+        None => Some(Duration::from_secs(30)),
+    }
+}
+
+async fn with_timeout<T>(
+    limit: Option<Duration>,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match limit {
+        None => fut.await,
+        Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| {
+            anyhow!(
+                "RPC 응답 시간 초과({}초). JADECODE_RPC_TIMEOUT 으로 늘릴 수 있다",
+                d.as_secs()
+            )
+        })?,
+    }
+}
+
+/// 요청 하나를 보내고 첫 텍스트 프레임을 그대로 돌려준다.
+async fn rpc_raw(socket: &Path, method: &str, params: Value) -> Result<String> {
+    rpc_raw_with(rpc_timeout(), socket, method, params).await
+}
+
+async fn rpc_raw_with(
+    limit: Option<Duration>,
+    socket: &Path,
+    method: &str,
+    params: Value,
+) -> Result<String> {
+    with_timeout(limit, async {
+        let stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .with_context(|| format!("서버에 붙을 수 없다: {}", socket.display()))?;
+        let (ws, _resp) = tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
+        let (mut w, mut r) = ws.split();
+        w.send(Message::text(
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+        ))
+        .await?;
+        while let Some(m) = r.next().await {
+            if let Message::Text(t) = m? {
+                return Ok(t.to_string());
             }
-            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        }
+        bail!("no response")
+    })
+    .await
+}
+
+/// JSON-RPC 오류 응답인가.
+fn frame_is_error(t: &str) -> bool {
+    serde_json::from_str::<Value>(t)
+        .map(|v| v.get("error").is_some())
+        .unwrap_or(false)
+}
+
+async fn rpc_call(socket: &Path, method: &str, params: Value) -> Result<Value> {
+    let t = rpc_raw(socket, method, params).await?;
+    let v: Value = serde_json::from_str(&t)?;
+    if let Some(e) = v.get("error") {
+        bail!(
+            "{}: {}",
+            e["code"],
+            e["message"].as_str().unwrap_or("error")
+        );
+    }
+    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// `update`가 갈아 끼우는 실행 파일.
+const UPDATE_BINARIES: &[&str] = &["jadecode", "jadecode-mcp", "jadecode-client", "jc-bench"];
+
+/// 지우면서 끝나는 임시 폴더.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `parent` 아래에 이름을 예측할 수 없는 0700 폴더를 배타적으로 만든다.
+fn make_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    for _ in 0..64 {
+        // ULID 뒤 80비트는 난수다.
+        let p = parent.join(format!(
+            "{prefix}-{}",
+            jc_core::ulid::new_id().to_ascii_lowercase()
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("임시 폴더 생성: {}", p.display())),
         }
     }
-    bail!("no response")
+    bail!("임시 폴더를 만들 수 없다: {}", parent.display())
+}
+
+/// `.sha256` 파일의 첫 낱말이 64자리 16진수여야 한다.
+fn parse_sha256(text: &str) -> Result<String> {
+    let h = text.split_whitespace().next().unwrap_or("");
+    if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("체크섬 파일 형식이 이상하다");
+    }
+    Ok(h.to_ascii_lowercase())
+}
+
+/// 새 실행 파일을 모두 `bindir/.<name>.new-<pid>`로 옮겨 둔 뒤 rename 으로 바꾼다.
+/// 덮어쓰기(O_TRUNC)는 실행 중인 파일에서 ETXTBSY 로 실패하고, 맥에서는 서명 캐시가 어긋난다.
+/// rename 은 새 inode 라 둘 다 피한다. 하나라도 못 옮기면 아무것도 바꾸지 않는다.
+fn install_binaries(src: &Path, bindir: &Path, names: &[&str]) -> Result<Vec<PathBuf>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf)> = vec![];
+    let mut errors: Vec<String> = vec![];
+    for b in names {
+        let s = src.join(b);
+        if !s.exists() {
+            continue;
+        }
+        let tmp = bindir.join(format!(".{b}.new-{pid}"));
+        let _ = std::fs::remove_file(&tmp);
+        let r = (|| -> std::io::Result<()> {
+            let mut from = std::fs::File::open(&s)?;
+            let mut to = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .open(&tmp)?;
+            std::io::copy(&mut from, &mut to)?;
+            to.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            to.sync_all()
+        })();
+        match r {
+            Ok(()) => staged.push((tmp, bindir.join(b))),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                errors.push(format!("{}: {e}", bindir.join(b).display()));
+            }
+        }
+    }
+    if staged.is_empty() && errors.is_empty() {
+        bail!("아카이브에 실행 파일이 없다: {}", src.display());
+    }
+    if !errors.is_empty() {
+        for (t, _) in &staged {
+            let _ = std::fs::remove_file(t);
+        }
+        bail!(
+            "갱신 실패(아무것도 바꾸지 않았다. 권한을 확인하라): {}",
+            errors.join("; ")
+        );
+    }
+    let mut done = vec![];
+    for (t, d) in &staged {
+        match std::fs::rename(t, d) {
+            Ok(()) => done.push(d.clone()),
+            Err(e) => {
+                let _ = std::fs::remove_file(t);
+                errors.push(format!("{}: {e}", d.display()));
+            }
+        }
+    }
+    if let Ok(f) = std::fs::File::open(bindir) {
+        let _ = f.sync_all();
+    }
+    if !errors.is_empty() {
+        bail!(
+            "일부만 갱신됐다({}개). 실패: {}",
+            done.len(),
+            errors.join("; ")
+        );
+    }
+    Ok(done)
+}
+
+/// 준비된 `staged` 폴더를 `target` 자리로 바꾼다. 실패하면 원래 것을 되돌린다.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn swap_dir(staged: &Path, target: &Path) -> Result<()> {
+    let mut old = target.as_os_str().to_owned();
+    old.push(".old");
+    let old = PathBuf::from(old);
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::rename(target, &old)
+        .with_context(|| format!("{} 를 옮길 수 없다", target.display()))?;
+    if let Err(e) = std::fs::rename(staged, target) {
+        let _ = std::fs::rename(&old, target);
+        return Err(e).with_context(|| format!("{} 교체 실패", target.display()));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// 맥 앱 번들 교체: 옆에 복사·서명까지 끝낸 뒤 바꾼다(중간에 실패해도 앱이 사라지지 않게).
+#[cfg(target_os = "macos")]
+fn update_mac_app(new_app: &Path, app: &Path) -> Result<()> {
+    let mut staged = app.as_os_str().to_owned();
+    staged.push(".new");
+    let staged = PathBuf::from(staged);
+    let _ = std::fs::remove_dir_all(&staged);
+    let ok =
+        |st: std::io::Result<std::process::ExitStatus>| st.map(|s| s.success()).unwrap_or(false);
+    if !ok(std::process::Command::new("ditto")
+        .arg(new_app)
+        .arg(&staged)
+        .status())
+    {
+        let _ = std::fs::remove_dir_all(&staged);
+        bail!("앱 복사 실패(ditto): {}", staged.display());
+    }
+    let _ = std::process::Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&staged)
+        .status();
+    if !ok(std::process::Command::new("codesign")
+        .args(["--force", "--deep", "--timestamp=none", "--sign", "-"])
+        .arg(&staged)
+        .status())
+    {
+        let _ = std::fs::remove_dir_all(&staged);
+        bail!("앱 서명 실패(codesign): {}", staged.display());
+    }
+    swap_dir(&staged, app)
 }
 
 /// 서버가 살아 있으면 RPC를 쓴다(쓰기 프로세스는 하나여야 한다).
+/// 소켓 파일만 보지 않고 실제로 붙어 본다(SIGTERM·크래시 뒤 남은 소켓이면 오프라인으로).
 fn server_up(ws: &Workspace, args: &[String]) -> Option<PathBuf> {
     let p = socket_path(ws, args);
-    if p.exists() {
-        Some(p)
-    } else {
-        None
+    match std::os::unix::net::UnixStream::connect(&p) {
+        Ok(_) => Some(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            // 쓰기 잠금을 잡을 수 있을 때만 지운다(막 뜨는 서버의 소켓을 지우지 않게).
+            if let Ok(lock) = jc_core::store::acquire_writer_lock(&ws.root) {
+                let _ = std::fs::remove_file(&p);
+                drop(lock);
+            }
+            None
+        }
+        // 권한 등 그 밖의 오류는 RPC 경로에서 그대로 보이게 한다.
+        Err(_) => Some(p),
     }
 }
 
@@ -988,4 +1202,228 @@ fn all_values(args: &[String], name: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_whitelist_matches_server() {
+        for s in VALID_STATUSES {
+            check_status(s).unwrap();
+        }
+        assert!(check_status("bogus_zzz").is_err());
+        assert!(check_status("").is_err());
+    }
+
+    #[test]
+    fn default_path_matches_server() {
+        assert_eq!(
+            default_path(),
+            vec!["refine", "implement", "verify", "pr", "report"]
+        );
+    }
+
+    #[test]
+    fn rpc_error_frame_detected() {
+        assert!(frame_is_error(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"x"}}"#
+        ));
+        assert!(!frame_is_error(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
+        assert!(!frame_is_error("not json"));
+    }
+
+    #[test]
+    fn rpc_timeout_env_parsing() {
+        assert_eq!(parse_rpc_timeout(None), Some(Duration::from_secs(30)));
+        assert_eq!(parse_rpc_timeout(Some("5")), Some(Duration::from_secs(5)));
+        assert_eq!(parse_rpc_timeout(Some("0")), None);
+        assert_eq!(parse_rpc_timeout(Some("x")), Some(Duration::from_secs(30)));
+    }
+
+    /// 응답을 안 주는 서버에 붙어도 한도 안에 끝난다.
+    #[test]
+    fn rpc_times_out_on_silent_server() {
+        let dir = test_dir("rpc-timeout");
+        let sock = dir.join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // 연결은 받지만 아무 말도 하지 않는다(웹소켓 핸드셰이크도 하지 않는다).
+        let h = std::thread::spawn(move || {
+            let c = l.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            drop(c);
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let r = rt.block_on(rpc_raw_with(
+            Some(Duration::from_millis(300)),
+            &sock,
+            "ping",
+            json!({}),
+        ));
+        assert!(r.is_err());
+        assert!(t0.elapsed() < Duration::from_millis(900));
+        h.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_socket_falls_back_to_offline() {
+        let dir = test_dir("stale-sock");
+        let (ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
+        let sock = dir.join("s.sock");
+        let args: Vec<String> = vec!["--socket".into(), sock.display().to_string()];
+        // 소켓 없음
+        assert_eq!(server_up(&ws, &args), None);
+        // 살아 있는 서버
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert_eq!(server_up(&ws, &args), Some(sock.clone()));
+        // 죽은 서버가 남긴 소켓: 오프라인으로 가고 소켓은 치운다
+        drop(l);
+        assert!(sock.exists());
+        assert_eq!(server_up(&ws, &args), None);
+        assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_permission_survives_busy_journal() {
+        use jc_core::NewEvent;
+        let dir = test_dir("perm");
+        let (ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
+        let mut store = ws.store().unwrap();
+        let topic = "project/p1/card/c1";
+        let req = |i: &str| {
+            NewEvent::new(
+                topic,
+                "permission.requested",
+                json!({"instance": i, "tool": "Bash", "input": {}}),
+            )
+        };
+        let a = store.append(vec![req("w-a")]).unwrap()[0];
+        let b = store.append(vec![req("w-b")]).unwrap()[0];
+        store
+            .append(vec![NewEvent::new(
+                topic,
+                "permission.resolved",
+                json!({"decision": "allow", "request_seq": b}),
+            )])
+            .unwrap();
+        // 다른 카드의 출력이 잔뜩 쌓여도 대기 요청은 남아 있어야 한다.
+        let noise: Vec<NewEvent> = (0..600)
+            .map(|i| NewEvent::new("project/p1/card/c2", "instance.output", json!({"i": i})))
+            .collect();
+        store.append(noise).unwrap();
+        drop(store);
+        let open = pending_permissions(&ws.root).unwrap();
+        let seqs: Vec<u64> = open.iter().filter_map(|e| e["seq"].as_u64()).collect();
+        assert_eq!(seqs, vec![a]);
+        assert_eq!(open[0]["body"]["instance"], "w-a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_file_must_be_well_formed() {
+        let h = "AB".repeat(32);
+        assert_eq!(
+            parse_sha256(&format!("{h}  jadecode.tar.gz\n")).unwrap(),
+            h.to_ascii_lowercase()
+        );
+        assert!(parse_sha256("").is_err());
+        assert!(parse_sha256("<html>Not Found</html>").is_err());
+        assert!(parse_sha256(&"z".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn private_dir_is_fresh_and_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("private");
+        let a = make_private_dir(&dir, "jc-update").unwrap();
+        let b = make_private_dir(&dir, "jc-update").unwrap();
+        assert_ne!(a, b);
+        let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 실행 중인 파일도 갈아 끼운다(덮어쓰기는 리눅스에서 ETXTBSY).
+    #[test]
+    fn install_replaces_running_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("install");
+        let (src, bin) = (dir.join("src"), dir.join("bin"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let target = bin.join("jadecode");
+        std::fs::copy("/bin/sleep", &target).unwrap();
+        let mut child = std::process::Command::new(&target)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::fs::write(src.join("jadecode"), b"new-jadecode").unwrap();
+        std::fs::write(src.join("jadecode-mcp"), b"new-mcp").unwrap();
+        let r = install_binaries(&src, &bin, UPDATE_BINARIES);
+        let _ = child.kill();
+        let _ = child.wait();
+        let done = r.unwrap();
+        assert_eq!(done.len(), 2);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-jadecode");
+        assert_eq!(std::fs::read(bin.join("jadecode-mcp")).unwrap(), b"new-mcp");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        // 임시 파일이 남지 않는다.
+        let left: Vec<_> = std::fs::read_dir(&bin)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(left.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_fails_loudly_and_changes_nothing() {
+        let dir = test_dir("install-fail");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // 빈 아카이브
+        assert!(install_binaries(&src, &dir, UPDATE_BINARIES).is_err());
+        // 쓸 수 없는 대상 폴더(없는 폴더)
+        std::fs::write(src.join("jadecode"), b"x").unwrap();
+        assert!(install_binaries(&src, &dir.join("missing"), UPDATE_BINARIES).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_dir_replaces_and_rolls_back() {
+        let dir = test_dir("swap");
+        let (app, new) = (dir.join("x.app"), dir.join("x.app.new"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("v"), "old").unwrap();
+        // 준비된 폴더가 없으면 원래 앱을 되돌린다.
+        assert!(swap_dir(&new, &app).is_err());
+        assert_eq!(std::fs::read_to_string(app.join("v")).unwrap(), "old");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("v"), "new").unwrap();
+        swap_dir(&new, &app).unwrap();
+        assert_eq!(std::fs::read_to_string(app.join("v")).unwrap(), "new");
+        assert!(!new.exists());
+        assert!(!dir.join("x.app.old").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    pub(super) fn test_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "jc-cli-test-{tag}-{}-{}",
+            std::process::id(),
+            jc_core::event::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
 }
