@@ -422,6 +422,8 @@ pub struct Workspace {
     card_body: Entity<TextInput>,
     thread_scroll: ScrollHandle,
     orch_scroll: ScrollHandle,
+    /// 확인 요청 목록(고른 요청이 보이게 굴린다).
+    inbox_scroll: ScrollHandle,
     last_thread_len: usize,
     last_orch_len: usize,
     /// 펼친 도구 호출 묶음(첫 seq).
@@ -1643,6 +1645,7 @@ impl Workspace {
             conn_channel,
             thread_scroll: ScrollHandle::new(),
             orch_scroll: ScrollHandle::new(),
+            inbox_scroll: ScrollHandle::new(),
             last_thread_len: 0,
             last_orch_len: 0,
             open_tools: Default::default(),
@@ -2942,7 +2945,7 @@ impl Workspace {
             wait(2500).await;
             // 이름은 그대로 둔다(문서·잘라 내기 표가 이름으로 찾는다). 새 화면은 번호를 이어 붙이고,
             // 창을 줄이는 15번은 늘 마지막에 찍는다.
-            const STEPS: [&str; 16] = [
+            const STEPS: [&str; 17] = [
                 "01-orchestrator",
                 "02-quick-ask",
                 "03-inbox",
@@ -2958,6 +2961,7 @@ impl Workspace {
                 "13-new-card",
                 "14-new-project",
                 "16-card-gate",
+                "17-inbox-gate",
                 "15-narrow",
             ];
             // 수집함에 데모 항목을 넣는다.
@@ -3062,6 +3066,19 @@ impl Workspace {
                                 if let Some(p) = gated {
                                     this.card_tab = CardTab::Thread;
                                     this.open_card(p, cx);
+                                }
+                            }
+                            15 => {
+                                // 확인 요청의 단계 승인 항목을 골라 보이게 굴린다.
+                                this.close_side();
+                                this.go(Nav::Inbox, window, cx);
+                                if let Some(n) = this
+                                    .inbox_items()
+                                    .iter()
+                                    .position(|it| matches!(it, InboxItem::Gate(_)))
+                                {
+                                    this.inbox_sel = n;
+                                    this.inbox_scroll.scroll_to_item(n);
                                 }
                             }
                             _ => {

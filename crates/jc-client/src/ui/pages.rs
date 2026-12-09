@@ -351,17 +351,20 @@ impl Workspace {
         let sel = self.inbox_sel.min(items.len() - 1);
         let mut list = div()
             .id("inbox-list")
+            .track_scroll(&self.inbox_scroll)
             .key_context("Inbox")
             .track_focus(&self.inbox_focus)
             .on_action(cx.listener(|this, _: &InboxNext, _w, cx| {
                 let n = this.inbox_items().len();
                 if n > 0 {
                     this.inbox_sel = (this.inbox_sel + 1).min(n - 1);
+                    this.inbox_scroll.scroll_to_item(this.inbox_sel);
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &InboxPrev, _w, cx| {
                 this.inbox_sel = this.inbox_sel.saturating_sub(1);
+                this.inbox_scroll.scroll_to_item(this.inbox_sel);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &InboxAllow, window, cx| {
@@ -374,7 +377,13 @@ impl Workspace {
                     None => {}
                 }
             }))
-            .on_action(cx.listener(|this, _: &InboxDeny, _w, cx| this.resolve_selected(false, cx)))
+            .on_action(cx.listener(|this, _: &InboxDeny, window, cx| {
+                match this.inbox_items().get(this.inbox_sel) {
+                    // 단계 승인은 거절이 따로 없다: 승인하지 않고 봇에게 말하는 칸으로 간다.
+                    Some(InboxItem::Gate(_)) => window.focus(&this.answer_input.focus_handle(cx)),
+                    _ => this.resolve_selected(false, cx),
+                }
+            }))
             .flex()
             .flex_col()
             .flex_1()
@@ -519,12 +528,22 @@ impl Workspace {
                 InboxItem::Gate(_) => {
                     let card = card_path.clone().unwrap_or_default();
                     let open = card.clone();
+                    // 카드 패널이 같은 카드·단계의 목록을 읽어 두었으면 그것(지금 상태)을,
+                    // 아니면 마지막 확인 결과를 그때 기준이라고 적어 보인다.
+                    let live = self.gate.as_ref().filter(|g| {
+                        g.path == card && Some(g.stage.as_str()) == e.body["stage"].as_str()
+                    });
+                    let (rows, when) = match live {
+                        Some(g) => (vm::gate_rows(&g.conditions), None),
+                        None => (
+                            vm::gate_rows(&vm::checked_rows(&e)),
+                            Some(format!("{} 확인한 결과", format::ago(now, e.ts))),
+                        ),
+                    };
                     let busy = self.approving.as_deref() == Some(card.as_str());
                     row = row
-                        .child(super::board_view::gate_list(
-                            &vm::gate_rows(&vm::checked_rows(&e)),
-                            None,
-                        ))
+                        .children(when.map(|w| txt(FS_XS, FAINT).child(w)))
+                        .child(super::board_view::gate_list(&rows, None))
                         .child(
                             div()
                                 .flex()
