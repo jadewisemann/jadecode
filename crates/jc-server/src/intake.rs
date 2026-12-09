@@ -17,7 +17,7 @@ use crate::server::Shared;
 use jc_core::index;
 use jc_core::proto::body::{CardFromIntake, IntakeClosed, IntakeReceived, IntakeTriaged};
 use jc_core::proto::kind as k;
-use jc_core::proto::CardStatus;
+use jc_core::proto::{CardStatus, Reason};
 use jc_core::text::ellipsize;
 pub use jc_core::topic::intake_topic;
 use jc_core::NewEvent;
@@ -346,7 +346,7 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     if item.state != "new" {
         return Err(Error::refused(
             format!("intake {id} is already {}", item.state),
-            "state",
+            Reason::State,
         ));
     }
     let decision = params["decision"].as_str().unwrap_or("card");
@@ -455,7 +455,7 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         if item.state != "reply_pending" && item.state != "carded" {
             return Err(Error::refused(
                 format!("intake {id} is {}; 회신할 수 없다", item.state),
-                "state",
+                Reason::State,
             ));
         }
         if !replying()
@@ -465,7 +465,7 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         {
             return Err(Error::refused(
                 format!("intake {id}: 이미 회신을 보내는 중이다"),
-                "state",
+                Reason::State,
             ));
         }
         let guard = ReplyingGuard(sh.root.clone(), id.clone());
@@ -474,7 +474,7 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     if item.connector.is_empty() {
         return Err(Error::refused(
             "직접 넣은 항목이라 보낼 곳이 없다",
-            "no_connector",
+            Reason::NoConnector,
         ));
     }
     let list = crate::connectors::load(&sh.root).map_err(|e| Error::internal(e.to_string()))?;
@@ -482,11 +482,14 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         .iter()
         .find(|c| c.name == item.connector)
         .ok_or_else(|| {
-            Error::refused(format!("커넥터 {}가 없다", item.connector), "no_connector")
+            Error::refused(
+                format!("커넥터 {}가 없다", item.connector),
+                Reason::NoConnector,
+            )
         })?;
     crate::connectors::reply(c, &item.raw_id, &text)
         .await
-        .map_err(|e| Error::refused(format!("{e:#}"), "reply_failed"))?;
+        .map_err(|e| Error::refused(format!("{e:#}"), Reason::ReplyFailed))?;
     let _g = lock.lock().await;
     let seqs = sh
         .append(vec![NewEvent::typed(
@@ -509,7 +512,7 @@ pub async fn sync_connector(
 ) -> Result<usize, Error> {
     let fetched = crate::connectors::fetch(c)
         .await
-        .map_err(|e| Error::refused(format!("{e:#}"), "fetch_failed"))?;
+        .map_err(|e| Error::refused(format!("{e:#}"), Reason::FetchFailed))?;
     let params: Vec<Value> = fetched
         .into_iter()
         .map(|f| {
@@ -567,7 +570,7 @@ pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error
                 format!(
                     "gh CLI를 실행하지 못했다({e}). `brew install gh && gh auth login`이 필요하다"
                 ),
-                "gh_missing",
+                Reason::GhMissing,
             )
         })?;
     if !out.status.success() {
@@ -576,7 +579,7 @@ pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error
                 "gh issue list 실패: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
-            "gh_failed",
+            Reason::GhFailed,
         ));
     }
     let issues: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();

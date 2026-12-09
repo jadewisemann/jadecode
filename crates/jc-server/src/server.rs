@@ -423,10 +423,7 @@ pub enum Advanced {
     /// 옮겼다(같은 단계면 seq 없음).
     Moved { stage: String, seqs: Vec<u64> },
     /// 거절(경로 끝·경로 밖·예상 단계와 다름).
-    Refused {
-        message: String,
-        reason: &'static str,
-    },
+    Refused { message: String, reason: Reason },
 }
 
 /// `edit_front`에 넘길 종류 이름.
@@ -469,7 +466,7 @@ fn advance(
             if cur.stage != e {
                 out = Some(Advanced::Refused {
                     message: format!("card is at {} (expected {e})", cur.stage),
-                    reason: "stale",
+                    reason: Reason::Stale,
                 });
                 return Ok(None);
             }
@@ -481,7 +478,7 @@ fn advance(
                 None => {
                     out = Some(Advanced::Refused {
                         message: format!("stage {to} is not on this card's path"),
-                        reason: "not_on_path",
+                        reason: Reason::NotOnPath,
                     });
                     return Ok(None);
                 }
@@ -491,7 +488,7 @@ fn advance(
                 None => {
                     out = Some(Advanced::Refused {
                         message: format!("card at end of path ({})", cur.stage),
-                        reason: "path_end",
+                        reason: Reason::PathEnd,
                     });
                     return Ok(None);
                 }
@@ -1063,7 +1060,7 @@ fn check_kind(kind: &str) -> Result<(), Error> {
     if crate::stages::is_reserved(kind) {
         return Err(Error::refused(
             format!("event kind {kind} is written only by the server"),
-            "reserved",
+            Reason::Reserved,
         ));
     }
     Ok(())
@@ -1171,7 +1168,7 @@ where
                             req.method,
                             peer.pid.unwrap_or(0)
                         ),
-                        "human_only",
+                        Reason::HumanOnly,
                     ),
                 ))
                 .await;
@@ -1203,7 +1200,7 @@ where
                             &id,
                             Error::refused(
                                 format!("too many subscriptions (max {MAX_SUBS_PER_CONN})"),
-                                "limit",
+                                Reason::Limit,
                             ),
                         ))
                         .await;
@@ -1373,7 +1370,7 @@ where
                     };
                     let resp = match sh2.instances.stop(&inst).await {
                         Ok(()) => rpc::ok(&id, json!({"instance": inst, "stopped": true})),
-                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), "instance")),
+                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), Reason::Instance)),
                     };
                     let _ = out.send(resp).await;
                 });
@@ -1396,7 +1393,7 @@ where
                     let msg = params["message"].as_str().unwrap_or("").to_string();
                     let resp = match sh2.instances.resolve_permission(seq, allow, &msg).await {
                         Ok(()) => rpc::ok(&id, json!({"request_seq": seq, "allow": allow})),
-                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), "permission")),
+                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), Reason::Permission)),
                     };
                     let _ = out.send(resp).await;
                 });
@@ -1878,7 +1875,7 @@ async fn exit_gate(
         return Ok(None);
     };
     let project = project_of(rel);
-    let config = |e: String| Error::refused(e, "exit_config");
+    let config = |e: String| Error::refused(e, Reason::ExitConfig);
     let conds = crate::stages::load(&sh.root, &project, &front.stage).map_err(config)?;
     let mut results: Vec<Value> = vec![];
     for skipped in &front.path[cur + 1..target] {
@@ -1926,15 +1923,18 @@ async fn exit_gate(
             format!("{what}: {}", r["detail"].as_str().unwrap_or(""))
         })
         .collect();
-    Err(Error {
-        code: error_codes::REFUSED,
-        message: format!(
+    let mut extra = serde_json::Map::new();
+    extra.insert("stage".into(), json!(front.stage));
+    extra.insert("results".into(), json!(results));
+    Err(Error::refused_with(
+        format!(
             "exit conditions of stage {} are not met: {}",
             front.stage,
             unmet.join("; ")
         ),
-        data: Some(json!({"reason": "exit_unmet", "stage": front.stage, "results": results})),
-    })
+        Reason::ExitUnmet,
+        extra,
+    ))
 }
 
 /// `card.approve {card, note?}` — 사람이 지금 단계를 승인한다. `human = true` 조건을 채운다.
@@ -2126,7 +2126,7 @@ async fn instance_send(sh: &Shared, params: &Value) -> Result<Value, Error> {
     sh.instances
         .send(&inst, &text)
         .await
-        .map_err(|e| Error::refused(e.to_string(), "instance"))?;
+        .map_err(|e| Error::refused(e.to_string(), Reason::Instance))?;
     let topic = sh
         .instances
         .list()
@@ -2457,7 +2457,10 @@ async fn project_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     let rel = format!("work/{slug}");
     let abs = root.join(&rel);
     if abs.exists() {
-        return Err(Error::refused(format!("project exists: {slug}"), "exists"));
+        return Err(Error::refused(
+            format!("project exists: {slug}"),
+            Reason::Exists,
+        ));
     }
     {
         let (abs, name, slug, repo) = (abs.clone(), name.clone(), slug.clone(), repo.clone());
@@ -2551,7 +2554,7 @@ async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, 
                 .ok_or_else(|| Error::invalid_params(format!("no connector {name}")))?;
             let tools = connectors::test(c)
                 .await
-                .map_err(|e| Error::refused(format!("{e:#}"), "test_failed"))?;
+                .map_err(|e| Error::refused(format!("{e:#}"), Reason::TestFailed))?;
             Ok(json!({"ok": true, "tools": tools}))
         }
         "connectors.sync" => {

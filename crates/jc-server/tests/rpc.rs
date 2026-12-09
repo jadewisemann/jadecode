@@ -1279,3 +1279,124 @@ async fn server_written_bodies_keep_their_shape() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 거절 이유(`data.reason`) 문자열은 계약이다. 클라이언트·스크립트·pi 확장이 이 값을 본다.
+#[tokio::test(flavor = "multi_thread")]
+async fn refusal_reasons_are_unchanged() {
+    let (h, cards) = setup(&["refine", "implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    let (a, b) = (cards[0].rel.clone(), cards[1].rel.clone());
+    let mut got: Vec<(&str, Value)> = vec![];
+    let mut id = 0u64;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    let r = call(
+        &mut ws,
+        next(),
+        "card.advance",
+        json!({"card": a, "expect_stage": "implement"}),
+    )
+    .await;
+    got.push(("stale", r));
+    let r = call(
+        &mut ws,
+        next(),
+        "card.advance",
+        json!({"card": a, "to": "nope"}),
+    )
+    .await;
+    got.push(("not_on_path", r));
+    call(&mut ws, next(), "card.advance", json!({"card": a})).await;
+    let r = call(&mut ws, next(), "card.advance", json!({"card": a})).await;
+    got.push(("path_end", r));
+    let r = call(
+        &mut ws,
+        next(),
+        "events.append",
+        json!({"topic": "global", "kind": "card.approved", "body": {}}),
+    )
+    .await;
+    got.push(("reserved", r));
+    call(&mut ws, next(), "project.add", json!({"name": "dup"})).await;
+    let r = call(&mut ws, next(), "project.add", json!({"name": "dup"})).await;
+    got.push(("exists", r));
+    let r = call(
+        &mut ws,
+        next(),
+        "instance.send",
+        json!({"instance": "nope", "text": "x"}),
+    )
+    .await;
+    got.push(("instance", r));
+    let r = call(
+        &mut ws,
+        next(),
+        "permission.resolve",
+        json!({"request_seq": 999_999, "allow": true}),
+    )
+    .await;
+    got.push(("permission", r));
+    let m = call(
+        &mut ws,
+        next(),
+        "intake.add",
+        json!({"project": "p1", "title": "보관"}),
+    )
+    .await;
+    let mid = m["result"]["id"].as_str().unwrap().to_string();
+    let t = json!({"id": mid, "decision": "archive"});
+    call(&mut ws, next(), "intake.triage", t.clone()).await;
+    let r = call(&mut ws, next(), "intake.triage", t).await;
+    got.push(("state", r));
+    let m = call(
+        &mut ws,
+        next(),
+        "intake.add",
+        json!({"project": "p1", "title": "메모"}),
+    )
+    .await;
+    let mid = m["result"]["id"].as_str().unwrap().to_string();
+    call(
+        &mut ws,
+        next(),
+        "intake.triage",
+        json!({"id": mid, "decision": "card"}),
+    )
+    .await;
+    let r = call(
+        &mut ws,
+        next(),
+        "intake.reply",
+        json!({"id": mid, "text": "답"}),
+    )
+    .await;
+    got.push(("no_connector", r));
+    std::fs::write(h.ws.root.join("policy/stages.toml"), "[stage.refine\n").unwrap();
+    let r = call(&mut ws, next(), "card.advance", json!({"card": b})).await;
+    got.push(("exit_config", r));
+    std::fs::write(
+        h.ws.root.join("policy/stages.toml"),
+        "[stage.refine]\nexit = [ { human = true } ]\n",
+    )
+    .unwrap();
+    let r = call(&mut ws, next(), "card.advance", json!({"card": b})).await;
+    // 단계 종료 조건 거절은 이유와 함께 단계·결과를 싣는다(앱·e2e가 읽는다).
+    assert_eq!(r["error"]["data"]["stage"], "refine", "{r}");
+    assert_eq!(r["error"]["data"]["results"][0]["kind"], "human", "{r}");
+    assert_eq!(r["error"]["data"]["results"][0]["ok"], false, "{r}");
+    got.push(("exit_unmet", r));
+    for (want, r) in &got {
+        assert_eq!(r["error"]["code"], 4000, "{want}: {r}");
+        assert_eq!(r["error"]["data"]["reason"], *want, "{r}");
+        let reason = jc_core::proto::Reason::from(*want);
+        assert!(
+            !matches!(reason, jc_core::proto::Reason::Other(_)),
+            "{want}"
+        );
+        assert_eq!(reason.as_str(), *want);
+    }
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
