@@ -2382,6 +2382,10 @@ async fn project_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().to_string())
         });
+    // 레포 이름은 카드 폴더 아래 한 칸이 된다. 잘못된 이름을 적으면 모든 카드가 워크트리를 못 연다.
+    if let Some(r) = &repo {
+        check_repo(r)?;
+    }
     let root = sh.root.clone();
     let slug: String = name
         .chars()

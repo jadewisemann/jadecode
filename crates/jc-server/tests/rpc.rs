@@ -1026,3 +1026,56 @@ async fn startup_reconcile_is_indexed_before_head_batch_group() {
     assert_eq!(max, head, "head는 색인에 있는 seq여야 한다");
     client.abort();
 }
+
+/// 프로젝트의 레포 이름도 경로 한 칸이어야 한다(잘못 적히면 모든 카드가 워크트리를 못 연다).
+#[tokio::test(flavor = "multi_thread")]
+async fn project_add_rejects_path_like_repo_names() {
+    let (h, _cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    for (i, repo) in ["org/app", "..", ".", "-x", "a\\b"].iter().enumerate() {
+        let name = format!("bad{i}");
+        let r = call(
+            &mut ws,
+            1 + i as u64,
+            "project.add",
+            json!({"name": name, "repo": repo}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], -32602, "{repo}: {r}");
+        assert!(
+            !h.ws.root.join("work").join(&name).exists(),
+            "{repo}: 거절하면 폴더도 남기지 않는다"
+        );
+    }
+    // 레포 폴더 이름에서 얻은 이름도 같은 검사를 받는다.
+    let src = h.ws.root.join("-app");
+    std::fs::create_dir_all(&src).unwrap();
+    let st = std::process::Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let r = call(
+        &mut ws,
+        10,
+        "project.add",
+        json!({"name": "dash", "repo_path": src.display().to_string()}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(!h.ws.root.join("work/dash").exists());
+    let ok = call(
+        &mut ws,
+        11,
+        "project.add",
+        json!({"name": "good", "repo": "app"}),
+    )
+    .await;
+    assert_eq!(ok["result"]["slug"], "good", "{ok}");
+    let toml = std::fs::read_to_string(h.ws.root.join("work/good/project.toml")).unwrap();
+    assert!(toml.contains("name = \"app\""), "{toml}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
