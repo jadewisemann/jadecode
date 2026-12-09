@@ -16,7 +16,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_tungstenite::tungstenite::handshake::server::{
+    ErrorResponse as HsErrorResponse, Request as HsRequest, Response as HsResponse,
+};
+use tokio_tungstenite::tungstenite::http::{header, StatusCode};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
+
+/// WebSocket 메시지·프레임 한도.
+const MAX_WS_MESSAGE: usize = 8 << 20;
+/// 사건 본문 한도(`events.append`, `card.append_event`).
+const MAX_EVENT_BODY: usize = 1 << 20;
+/// 연결당 구독 수 한도.
+const MAX_SUBS_PER_CONN: usize = 64;
+/// 연결당 동시에 처리하는 요청 수 한도.
+const MAX_INFLIGHT_PER_CONN: usize = 64;
+/// 막히는 작업(백엔드 확인 등)의 응답 시간 한도.
+const BLOCKING_LIMIT: Duration = Duration::from_secs(20);
 
 /// 쓰기 스레드에 보내는 명령.
 pub enum Cmd {
@@ -76,6 +92,8 @@ pub struct Shared {
     pub cmd: mpsc::Sender<Cmd>,
     pub started: Instant,
     pub sent: AtomicU64,
+    /// 살아 있는 구독 작업 수(`server.stats`의 `subscriptions`).
+    pub subs_live: AtomicU64,
     pub instances: crate::instances::InstanceManager,
     /// 백엔드별 실행 파일 경로(설정에서 온 것).
     pub agent_bins: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
@@ -474,19 +492,24 @@ fn start_watcher(root: PathBuf, cmd: mpsc::Sender<Cmd>, debounce: Duration) -> R
     let mut w = notify::recommended_watcher(tx)?;
     let layout = index::scan_layout(&root)?;
     let work = root.join("work");
+    // work/ 자체도 본다: 나중에 생긴 프로젝트 폴더를 알아야 그 안의 카드를 볼 수 있다.
+    std::fs::create_dir_all(&work)?;
     let mut nwatch = 0;
-    if work.exists() {
-        for p in std::fs::read_dir(&work)? {
-            let p = p?;
-            if p.file_type()?.is_dir() {
-                w.watch(&p.path(), RecursiveMode::NonRecursive)?;
-                nwatch += 1;
-            }
+    // 폴더 하나가 시작 중에 사라져도 서버는 뜬다(기록만 남긴다).
+    let mut add = |w: &mut notify::RecommendedWatcher, p: &std::path::Path| match w
+        .watch(p, RecursiveMode::NonRecursive)
+    {
+        Ok(()) => nwatch += 1,
+        Err(e) => eprintln!("watch {}: {e}", p.display()),
+    };
+    add(&mut w, &work);
+    for p in std::fs::read_dir(&work)?.flatten() {
+        if p.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            add(&mut w, &p.path());
         }
     }
     for c in &layout.cards {
-        w.watch(&root.join(c), RecursiveMode::NonRecursive)?;
-        nwatch += 1;
+        add(&mut w, &root.join(c));
     }
     eprintln!("watcher: {nwatch} dirs");
     std::thread::spawn(move || {
@@ -514,6 +537,25 @@ fn start_watcher(root: PathBuf, cmd: mpsc::Sender<Cmd>, debounce: Duration) -> R
                             .iter()
                             .map(|s| s.to_string_lossy().to_string())
                             .collect();
+                        // work/<p> 새 프로젝트 폴더: 그 폴더와 이미 생긴 카드 폴더를 본다.
+                        if parts.len() == 2
+                            && parts[0] == "work"
+                            && ev.kind.is_create()
+                            && p.is_dir()
+                        {
+                            let _ = w.watch(&p, RecursiveMode::NonRecursive);
+                            for c in std::fs::read_dir(&p).into_iter().flatten().flatten() {
+                                if c.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                                    let _ = w.watch(&c.path(), RecursiveMode::NonRecursive);
+                                    let name = c.file_name().to_string_lossy().to_string();
+                                    due.insert(
+                                        format!("work/{}/{name}", parts[1]),
+                                        Instant::now() + debounce,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                         // work/<p>/<c> 새 카드 폴더
                         if parts.len() == 3
                             && parts[0] == "work"
@@ -584,12 +626,17 @@ where
         t0.elapsed().as_millis()
     );
     let _ = std::fs::create_dir_all(root.join(".jadecode"));
-    let _ = std::fs::write(
-        root.join(".jadecode/server.json"),
-        json!({"pid": std::process::id(), "endpoint": bound.endpoint(), "started": jc_core::event::now_ms(),
+    // TCP 토큰이 들어 있으므로 주인만 읽게 쓴다(0600).
+    let _ = write_private(
+        &root.join(".jadecode/server.json"),
+        &json!({"pid": std::process::id(), "endpoint": bound.endpoint(), "started": jc_core::event::now_ms(),
                "socket": match &bound { Bound::Unix{path,..} => path.display().to_string(), _ => String::new() }})
             .to_string(),
     );
+    let unix_path = match &bound {
+        Bound::Unix { path, .. } => Some(path.clone()),
+        Bound::Tcp { .. } => None,
+    };
 
     // MCP 소켓은 인스턴스가 붙을 곳이다. 지정이 없으면 연 소켓을 그대로 쓴다(Unix일 때).
     let socket_for_mcp = if config.mcp_socket.as_os_str().is_empty() {
@@ -624,6 +671,7 @@ where
         cmd: cmd_tx,
         started: t0,
         sent: AtomicU64::new(0),
+        subs_live: AtomicU64::new(0),
         instances,
         agent_bins: std::sync::Mutex::new(config.bins.clone()),
     });
@@ -632,13 +680,49 @@ where
         spawn_connector_loop(shared.clone());
     }
 
+    // Ctrl-C·SIGTERM: 인스턴스를 멈추고 쓰기 줄을 비우고 server.json·소켓을 지운 뒤
+    // 시그널의 기본 동작처럼 프로세스를 끝낸다(앱에 묻힌 서버도 같은 동작).
+    tokio::select! {
+        r = accept_loop(bound, shared.clone()) => r,
+        code = shutdown_signal() => {
+            eprintln!("jadecode server: shutting down");
+            shutdown(&shared, unix_path.as_deref()).await;
+            std::process::exit(code);
+        }
+    }
+}
+
+/// 받기 루프. `accept` 오류(EMFILE 등)는 기록하고 잠깐 쉰 뒤 계속한다(서버 전체를 끝내지 않는다).
+async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
     match bound {
-        Bound::Tcp { listener, .. } => loop {
-            let (sock, _) = listener.accept().await?;
+        Bound::Tcp {
+            listener, token, ..
+        } => loop {
+            let sock = match listener.accept().await {
+                Ok((sock, _)) => sock,
+                Err(e) => {
+                    eprintln!("accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             let _ = sock.set_nodelay(true);
             let sh = shared.clone();
+            let token = token.clone();
             tokio::spawn(async move {
-                match tokio_tungstenite::accept_async(sock).await {
+                // 오류 응답 모양은 tungstenite가 정한다.
+                #[allow(clippy::result_large_err)]
+                let cb = move |req: &HsRequest, resp: HsResponse| match authorize_tcp(req, &token) {
+                    Ok(()) => Ok(resp),
+                    Err((code, msg)) => {
+                        let mut r = HsErrorResponse::new(Some(msg.to_string()));
+                        *r.status_mut() = code;
+                        Err(r)
+                    }
+                };
+                match tokio_tungstenite::accept_hdr_async_with_config(sock, cb, Some(ws_config()))
+                    .await
+                {
                     Ok(ws) => {
                         if let Err(e) = handle_ws(sh, ws).await {
                             eprintln!("conn end: {e}");
@@ -649,10 +733,17 @@ where
             });
         },
         Bound::Unix { listener, .. } => loop {
-            let (sock, _) = listener.accept().await?;
+            let sock = match listener.accept().await {
+                Ok((sock, _)) => sock,
+                Err(e) => {
+                    eprintln!("accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             let sh = shared.clone();
             tokio::spawn(async move {
-                match tokio_tungstenite::accept_async(sock).await {
+                match tokio_tungstenite::accept_async_with_config(sock, Some(ws_config())).await {
                     Ok(ws) => {
                         if let Err(e) = handle_ws(sh, ws).await {
                             eprintln!("conn end: {e}");
@@ -662,6 +753,107 @@ where
                 }
             });
         },
+    }
+}
+
+/// WebSocket 크기 한도(기본 64 MiB 메시지를 줄인다).
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE))
+        .max_frame_size(Some(MAX_WS_MESSAGE))
+}
+
+/// TCP 연결 검사: 브라우저(`Origin` 헤더)는 막고 토큰(`Authorization: Bearer` 또는 `?token=`)을 요구한다.
+/// 브라우저는 WebSocket에 CORS를 걸지 않으므로 아무 웹 페이지나 127.0.0.1에 붙을 수 있다.
+fn authorize_tcp(req: &HsRequest, token: &str) -> Result<(), (StatusCode, &'static str)> {
+    if req.headers().contains_key(header::ORIGIN) {
+        return Err((StatusCode::FORBIDDEN, "browser origins are not allowed"));
+    }
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim);
+    let query = req
+        .uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("token="));
+    match bearer.or(query) {
+        Some(t) if !token.is_empty() && ct_eq(t.as_bytes(), token.as_bytes()) => Ok(()),
+        _ => Err((
+            StatusCode::UNAUTHORIZED,
+            "token required (see .jadecode/server.json)",
+        )),
+    }
+}
+
+/// 길이가 같으면 끝까지 비교한다(시간으로 토큰을 알아내지 못하게).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// 새 TCP 토큰(무작위).
+fn new_token() -> String {
+    format!("{}{}", jc_core::ulid::uuid4(), jc_core::ulid::uuid4()).replace('-', "")
+}
+
+/// 주인만 읽고 쓰는 파일로 쓴다(이미 있으면 지우고 새로 만든다).
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(text.as_bytes())
+}
+
+/// Ctrl-C면 130, SIGTERM이면 143(셸 관례의 종료 코드).
+async fn shutdown_signal() -> i32 {
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(mut term) = signal(SignalKind::terminate()) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => match r {
+            Ok(()) => 130,
+            Err(_) => std::future::pending().await,
+        },
+        _ = term.recv() => 143,
+    }
+}
+
+/// 끝내기 전 정리: 인스턴스(프로세스 그룹) 멈춤 → 쓰기 줄 비우기 → server.json·소켓 지우기.
+async fn shutdown(sh: &Shared, socket: Option<&std::path::Path>) {
+    let list = sh.instances.list().await;
+    let stops = list.iter().map(|i| sh.instances.stop(&i.id));
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures_util::future::join_all(stops),
+    )
+    .await;
+    // `Stats`는 앞선 명령을 모두 커밋한 뒤에 답한다.
+    let (tx, rx) = oneshot::channel();
+    if sh.cmd.send(Cmd::Stats { reply: tx }).await.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+    }
+    // 다른 서버가 덮어쓴 server.json은 건드리지 않는다.
+    let sj = sh.root.join(".jadecode/server.json");
+    let ours = std::fs::read_to_string(&sj)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|v| v["pid"].as_u64() == Some(std::process::id() as u64))
+        .unwrap_or(false);
+    if ours {
+        let _ = std::fs::remove_file(&sj);
+        if let Some(p) = socket {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -677,6 +869,8 @@ pub enum Bound {
     Tcp {
         listener: tokio::net::TcpListener,
         addr: std::net::SocketAddr,
+        /// 연결할 때 내야 하는 토큰(`server.json`의 `endpoint.token`).
+        token: String,
     },
     Unix {
         listener: tokio::net::UnixListener,
@@ -692,7 +886,11 @@ impl Bind {
                     .await
                     .with_context(|| format!("bind {host}:{port}"))?;
                 let addr = l.local_addr()?;
-                Bound::Tcp { listener: l, addr }
+                Bound::Tcp {
+                    listener: l,
+                    addr,
+                    token: new_token(),
+                }
             }
             Bind::Unix(path) => {
                 // macOS의 유닉스 소켓 경로 한도(sun_path 104바이트)를 넘으면 bind가
@@ -729,7 +927,9 @@ impl Bound {
     }
     pub fn endpoint(&self) -> Value {
         match self {
-            Bound::Tcp { addr, .. } => json!({"transport":"tcp","addr":addr.to_string()}),
+            Bound::Tcp { addr, token, .. } => {
+                json!({"transport":"tcp","addr":addr.to_string(),"token":token})
+            }
             Bound::Unix { path, .. } => {
                 json!({"transport":"unix","path":path.display().to_string()})
             }
@@ -740,6 +940,59 @@ impl Bound {
 /// 편의 함수: 유닉스 소켓 하나로 서버를 띄운다(첫 버전 기본).
 pub async fn serve_unix(root: PathBuf, socket: PathBuf, config: ServerConfig) -> Result<()> {
     serve(root, Bind::Unix(socket), config, |_| {}).await
+}
+
+/// 요청 작업을 띄운다. 끝날 때까지 연결의 동시 요청 허가를 쥔다.
+fn spawn_req<F>(permit: tokio::sync::OwnedSemaphorePermit, f: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        f.await;
+        drop(permit);
+    });
+}
+
+/// 막히는 일(파일 읽기·자식 프로세스)을 블로킹 풀에서 돌린다. 오래 걸리면 기다리지 않고 오류로 답한다.
+async fn blocking<F>(f: F) -> Result<Value, Error>
+where
+    F: FnOnce() -> Result<Value, Error> + Send + 'static,
+{
+    match tokio::time::timeout(BLOCKING_LIMIT, tokio::task::spawn_blocking(f)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => Err(Error::internal(e.to_string())),
+        Err(_) => Err(Error::internal(format!(
+            "timed out after {}s",
+            BLOCKING_LIMIT.as_secs()
+        ))),
+    }
+}
+
+/// 사건 본문 크기 검사.
+fn check_body(body: &Value) -> Result<(), Error> {
+    let n = serde_json::to_string(body).map(|s| s.len()).unwrap_or(0);
+    if n > MAX_EVENT_BODY {
+        return Err(Error::invalid_params(format!(
+            "body too large: {n} bytes (max {MAX_EVENT_BODY})"
+        )));
+    }
+    Ok(())
+}
+
+/// 살아 있는 구독 수를 센다(작업이 끝나거나 중단되면 줄어든다).
+struct LiveSub(Arc<Shared>);
+
+impl LiveSub {
+    fn new(sh: Arc<Shared>) -> Self {
+        sh.subs_live.fetch_add(1, Ordering::Relaxed);
+        Self(sh)
+    }
+}
+
+impl Drop for LiveSub {
+    fn drop(&mut self) {
+        self.0.subs_live.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 async fn handle_ws<S>(sh: Arc<Shared>, ws: tokio_tungstenite::WebSocketStream<S>) -> Result<()>
@@ -759,8 +1012,17 @@ where
 
     let mut subs: Vec<tokio::task::JoinHandle<()>> = vec![];
     let mut next_sub = 1u64;
+    let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_PER_CONN));
+    let mut end: Result<()> = Ok(());
     while let Some(msg) = stream.next().await {
-        let msg = msg?;
+        // 닫기 프레임 없이 끊긴 연결도 아래 정리(구독 중단)를 거치게 한다.
+        let msg = match msg {
+            Ok(m) => m,
+            Err(e) => {
+                end = Err(e.into());
+                break;
+            }
+        };
         let Message::Text(t) = msg else {
             if let Message::Close(_) = msg {
                 break;
@@ -796,6 +1058,9 @@ where
         let params = req.params.clone();
         let sh2 = sh.clone();
         let out = out_tx.clone();
+        let Ok(permit) = inflight.clone().acquire_owned().await else {
+            break;
+        };
 
         match method {
             Method::EventsSubscribe => {
@@ -808,6 +1073,19 @@ where
                     })
                     .unwrap_or_default();
                 let from_seq = params["from_seq"].as_u64().unwrap_or(0);
+                subs.retain(|h| !h.is_finished());
+                if subs.len() >= MAX_SUBS_PER_CONN {
+                    let _ = out
+                        .send(rpc::err(
+                            &id,
+                            Error::refused(
+                                format!("too many subscriptions (max {MAX_SUBS_PER_CONN})"),
+                                "limit",
+                            ),
+                        ))
+                        .await;
+                    continue;
+                }
                 let sid = next_sub;
                 next_sub += 1;
                 let head = *sh.head.borrow();
@@ -826,7 +1104,9 @@ where
                         json!({"subscription": sid, "head_seq": head, "from_seq": from_seq}),
                     ))
                     .await;
+                let live = LiveSub::new(sh2.clone());
                 subs.push(tokio::spawn(async move {
+                    let _live = live;
                     if let Err(e) = subscription(sh2, sid, topics, from_seq, out).await {
                         eprintln!("sub {sid} end: {e}");
                     }
@@ -836,10 +1116,13 @@ where
                 let topic = params["topic"].as_str().unwrap_or("").to_string();
                 let kind = params["kind"].as_str().unwrap_or("msg").to_string();
                 let body = params.get("body").cloned().unwrap_or(Value::Null);
-                tokio::spawn(async move {
-                    let resp = match append(sh2, vec![NewEvent::new(topic, kind, body)]).await {
-                        Ok(seqs) => rpc::ok(&id, json!({"seqs": seqs, "seq": seqs.last()})),
+                spawn_req(permit, async move {
+                    let resp = match check_body(&body) {
                         Err(e) => rpc::err(&id, e),
+                        Ok(()) => match append(sh2, vec![NewEvent::new(topic, kind, body)]).await {
+                            Ok(seqs) => rpc::ok(&id, json!({"seqs": seqs, "seq": seqs.last()})),
+                            Err(e) => rpc::err(&id, e),
+                        },
                     };
                     let _ = out.send(resp).await;
                 });
@@ -851,7 +1134,7 @@ where
             }
             Method::EventsTail => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let resp = match events_tail(&sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -874,18 +1157,19 @@ where
                     .await;
             }
             Method::ServerStats => {
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let (tx, rx) = oneshot::channel();
                     let _ = sh2.cmd.send(Cmd::Stats { reply: tx }).await;
                     let mut v = rx.await.unwrap_or(json!({}));
                     v["sent_notifications"] = json!(sh2.sent.load(Ordering::Relaxed));
                     v["uptime_ms"] = json!(sh2.started.elapsed().as_millis() as u64);
+                    v["subscriptions"] = json!(sh2.subs_live.load(Ordering::Relaxed));
                     let _ = out.send(rpc::ok(&id, v)).await;
                 });
             }
             Method::CardAdd => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let resp = match card_add(sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -895,7 +1179,7 @@ where
             }
             Method::Ext(name) => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let resp = match ext_call(sh2, name, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -905,7 +1189,7 @@ where
             }
             Method::ProjectAdd => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let resp = match project_add(sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -915,7 +1199,7 @@ where
             }
             Method::InstancesList => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let mut v = json!({"instances": sh2.instances.list().await});
                     v["head_seq"] = json!(*sh2.head.borrow());
                     let _ = out.send(rpc::ok(&id, v)).await;
@@ -923,7 +1207,7 @@ where
             }
             Method::InstanceStart => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let resp = match instance_start(sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -933,7 +1217,7 @@ where
             }
             Method::InstanceSend => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let resp = match instance_send(&sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -943,7 +1227,7 @@ where
             }
             Method::InstanceStop => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let inst = match require_str(&params, "instance") {
                         Ok(x) => x,
                         Err(e) => {
@@ -960,7 +1244,7 @@ where
             }
             Method::PermissionRequest => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let resp = match permission_request(sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -970,7 +1254,7 @@ where
             }
             Method::PermissionResolve => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let seq = params["request_seq"].as_u64().unwrap_or(0);
                     let allow = params["allow"].as_bool().unwrap_or(false);
                     let msg = params["message"].as_str().unwrap_or("").to_string();
@@ -983,30 +1267,38 @@ where
             }
             Method::BotsList => {
                 let sh2 = sh.clone();
-                let resp = bots_list(&sh2)
-                    .map(|v| rpc::ok(&id, v))
-                    .unwrap_or_else(|e| rpc::err(&id, e));
-                let _ = out.send(resp).await;
+                spawn_req(permit, async move {
+                    let resp = match blocking(move || bots_list(&sh2)).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
             }
             Method::AgentsList => {
                 let sh2 = sh.clone();
-                let resp = agents_list(&sh2)
-                    .map(|v| rpc::ok(&id, v))
-                    .unwrap_or_else(|e| rpc::err(&id, e));
-                let _ = out.send(resp).await;
+                spawn_req(permit, async move {
+                    let resp = match blocking(move || agents_list(&sh2)).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
             }
             Method::PolicyGet => {
                 let sh2 = sh.clone();
-                let resp = match policy_get(&sh2) {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
+                spawn_req(permit, async move {
+                    let resp = match blocking(move || policy_get(&sh2)).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
             }
             Method::ProjectsList => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
-                    let resp = match projects_list(&sh2) {
+                spawn_req(permit, async move {
+                    let resp = match blocking(move || projects_list(&sh2)).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -1015,8 +1307,8 @@ where
             }
             Method::CardsList => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
-                    let resp = match cards_list(&sh2, &params) {
+                spawn_req(permit, async move {
+                    let resp = match blocking(move || cards_list(&sh2, &params)).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -1025,8 +1317,8 @@ where
             }
             Method::CardGet => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
-                    let resp = match card_get(&sh2, &params) {
+                spawn_req(permit, async move {
+                    let resp = match blocking(move || card_get(&sh2, &params)).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -1035,7 +1327,7 @@ where
             }
             Method::CardAppendEvent => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let resp = match card_append(sh2.clone(), &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1045,7 +1337,7 @@ where
             }
             Method::CardSetStatus => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let resp = match card_set_status(&sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1055,7 +1347,7 @@ where
             }
             Method::CardAdvance => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                spawn_req(permit, async move {
                     let resp = match card_advance(&sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1069,7 +1361,7 @@ where
         s.abort();
     }
     sender.abort();
-    Ok(())
+    end
 }
 
 /// 카드 상태·단계 칸을 바꾸고 사건을 남긴다. 인스턴스 관리자·권한 처리에서 쓴다.
@@ -1166,11 +1458,37 @@ fn require_str(params: &Value, key: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::invalid_params(format!("params.{key} required")))
 }
 
+/// 봇·프로젝트 이름을 경로 칸으로 쓸 수 있는지 검사한다(숨은 폴더 이름도 막는다).
+fn check_name(what: &str, s: &str) -> Result<(), Error> {
+    if s.starts_with('.') {
+        return Err(Error::invalid_params(format!("bad {what} name: {s:?}")));
+    }
+    check_repo(s)
+}
+
+/// 레포 이름 검사(카드 폴더 아래 한 칸).
+fn check_repo(s: &str) -> Result<(), Error> {
+    crate::worktree::validate_name("name", s).map_err(|e| Error::invalid_params(e.to_string()))
+}
+
 /// 카드 폴더를 찾는다(상대 경로·폴더 이름·ULID·ULID 앞부분).
+/// 정확한 경로면 바로, 아니면 색인으로 찾는다. 색인에 없을 때만 모든 `task.md`를 읽는다.
 fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
     let needle = needle.trim_end_matches('/');
     if needle.is_empty() {
         return Err(Error::invalid_params("card required"));
+    }
+    let has_task = |c: &str| sh.root.join(c).join("task.md").is_file();
+    if is_card_rel(needle) && has_task(needle) {
+        return Ok(needle.to_string());
+    }
+    if let Ok(conn) = index::open_index_ro(&sh.root) {
+        if let Ok(hits) = index_card_hits(&conn, needle) {
+            let hits: Vec<String> = hits.into_iter().filter(|c| has_task(c)).collect();
+            if !hits.is_empty() {
+                return pick_card(hits, needle);
+            }
+        }
     }
     let layout = index::scan_layout(&sh.root).map_err(|e| Error::internal(e.to_string()))?;
     let mut hits: Vec<String> = vec![];
@@ -1189,6 +1507,35 @@ fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
             }
         }
     }
+    pick_card(hits, needle)
+}
+
+/// `work/<p>` 또는 `work/<p>/<c>` 모양의 카드 경로인가(`..` 등은 아니다).
+fn is_card_rel(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('/').collect();
+    (parts.len() == 2 || parts.len() == 3)
+        && parts[0] == "work"
+        && parts[1..]
+            .iter()
+            .all(|p| crate::worktree::validate_name("card", p).is_ok())
+}
+
+/// 색인에서 카드 찾기(폴더 이름·경로·ULID·ULID 앞부분). 폴더 훑기와 같은 규칙이다.
+fn index_card_hits(conn: &rusqlite::Connection, needle: &str) -> rusqlite::Result<Vec<String>> {
+    let mut st = conn.prepare_cached("SELECT path, COALESCE(id,'') FROM cards ORDER BY path")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut hits = vec![];
+    for row in rows {
+        let (path, id) = row?;
+        let dir = path.rsplit('/').next().unwrap_or("");
+        if dir == needle || path == needle || id == needle || id.starts_with(needle) {
+            hits.push(path);
+        }
+    }
+    Ok(hits)
+}
+
+fn pick_card(mut hits: Vec<String>, needle: &str) -> Result<String, Error> {
     match hits.len() {
         1 => Ok(hits.remove(0)),
         0 => Err(Error::invalid_params(format!("no card matches {needle:?}"))),
@@ -1234,7 +1581,16 @@ fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let content = std::fs::read_to_string(sh.root.join(&rel).join("task.md"))
         .map_err(|e| Error::internal(e.to_string()))?;
     let cs = card_state(&content).map_err(|e| Error::internal(e.to_string()))?;
-    let row = card_rows(sh)?.into_iter().find(|r| r.path == rel);
+    let row: Option<(String, String, String)> = index::open_index_ro(&sh.root)
+        .ok()
+        .and_then(|c| {
+            c.query_row(
+                "SELECT COALESCE(stage,''), COALESCE(status,''), COALESCE(file_hash,'') FROM cards WHERE path=?1",
+                [&rel],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok()
+        });
     Ok(json!({
         "path": rel,
         "id": cs.front.id,
@@ -1243,7 +1599,7 @@ fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
         "front": cs.front,
         "stage": cs.front.stage,
         "status": cs.front.status,
-        "indexed": row.map(|r| json!({"stage":r.stage,"status":r.status,"file_hash":r.file_hash})),
+        "indexed": row.map(|(stage, status, file_hash)| json!({"stage":stage,"status":status,"file_hash":file_hash})),
         "markdown": content,
         "head_seq": *sh.head.borrow(),
     }))
@@ -1263,6 +1619,7 @@ async fn card_append(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         ));
     }
     let body = params.get("body").cloned().unwrap_or(Value::Null);
+    check_body(&body)?;
     let seqs = append(
         sh.clone(),
         vec![NewEvent::new(card_topic(&rel), kind.clone(), body)],
@@ -1435,6 +1792,8 @@ async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error>
         .and_then(|v| v.as_str())
         .unwrap_or("worker")
         .to_string();
+    check_name("project", &project)?;
+    check_name("bot", &bot)?;
     let card = match role {
         crate::instances::Role::Worker => Some(resolve_card(&sh, &require_str(params, "card")?)?),
         crate::instances::Role::Orchestrator => None,
@@ -1634,6 +1993,7 @@ fn policy_get(sh: &Shared) -> Result<Value, Error> {
 /// `card.add {project, title, path?, repos?, depends_on?, parent?, body?}`
 pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     let project = require_str(params, "project")?;
+    check_name("project", &project)?;
     let title = require_str(params, "title")?;
     let path: Vec<String> = params["path"]
         .as_array()
@@ -1656,6 +2016,15 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
                 .collect()
         })
         .unwrap_or_default();
+    for r in &repos {
+        check_repo(&r.repo)?;
+        if r.branch.trim().starts_with('-') || r.base.trim().starts_with('-') {
+            return Err(Error::invalid_params(format!(
+                "bad branch/base for repo {}",
+                r.repo
+            )));
+        }
+    }
     // 레포를 안 정하면 프로젝트의 레포를 쓴다(브랜치는 워크트리를 열 때 카드 이름으로 정한다).
     if repos.is_empty() {
         repos = crate::worktree::project_repos(&sh.root, &project)
@@ -1848,6 +2217,7 @@ async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, 
             let name = require_str(params, "name")?;
             let project = require_str(params, "project")?;
             let preset = require_str(params, "preset")?;
+            check_name("project", &project)?;
             if !sh.root.join("work").join(&project).is_dir() {
                 return Err(Error::invalid_params(format!("no project {project}")));
             }
