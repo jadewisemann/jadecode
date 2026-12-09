@@ -1215,20 +1215,18 @@ impl Workspace {
                             .child(
                                 txt(FS_BODY, TEXT)
                                     .font_weight(W_MEDIUM)
-                                    .child(format::agent_label(&a.name)),
+                                    .child(format::bot_agent_label(&a.name, &a.title)),
                             )
-                            .child(txt(FS_SUB, FAINT).truncate().child(if a.installed {
+                            .child(txt(FS_SUB, FAINT).truncate().child(if !a.bot.is_empty() {
+                                // 일반 ACP 봇: 버전 대신 어느 봇이 어떤 명령으로 띄우는지.
+                                format::acp_row_detail(&a.bot, &a.command, a.installed)
+                            } else if a.installed {
                                 match format::agent_version(&a.version) {
                                     v if v.is_empty() => "버전을 읽지 못했습니다".to_string(),
                                     v => format!("버전 {v}"),
                                 }
                             } else {
-                                match a.name.as_str() {
-                                    "claude" => "npm i -g @anthropic-ai/claude-code 로 설치합니다"
-                                        .to_string(),
-                                    "opencode" => "npm i -g opencode-ai 로 설치합니다".to_string(),
-                                    _ => "PATH에서 실행 파일을 찾지 못했습니다".to_string(),
-                                }
+                                format::agent_install_hint(&a.name)
                             }))
                             // 실행 파일 경로는 흐린 줄로 따로.
                             .when(a.installed && !a.detail.is_empty(), |d| {
@@ -1248,6 +1246,9 @@ impl Workspace {
             );
         }
         col = col
+            .child(txt(FS_SUB, FAINT).child(
+                "다른 ACP 에이전트는 봇 정의에 agent = \"acp\"와 command = [\"실행 파일\", …]를 적어 붙입니다.",
+            ))
             .child(
                 txt(FS_BODY, TEXT)
                     .font_weight(W_SEMI)
@@ -1255,7 +1256,7 @@ impl Workspace {
                     .child("봇"),
             )
             .child(txt(FS_SUB, FAINT).child(
-                "봇마다 맡는 일과 쓰는 에이전트·모델입니다. 바꾸려면 프로젝트의 .jadecode/bots.toml을 고치세요.",
+                "봇마다 맡는 일과 쓰는 에이전트·모델입니다. 바꾸려면 워크스페이스의 bots/<봇>/bot.toml을 고치세요.",
             ));
         for b in &self.bots {
             let look = vm::bot_look(&b.name);
@@ -1270,7 +1271,7 @@ impl Workspace {
                         .child(txt(FS_BODY, TEXT).font_weight(W_MEDIUM).child(look.name))
                         .child(txt(FS_SUB, FAINT).child(format!(
                             "{}{}",
-                            format::agent_label(&b.agent),
+                            format::bot_agent_label(&b.agent, &b.agent_name),
                             if b.model.is_empty() {
                                 String::new()
                             } else {

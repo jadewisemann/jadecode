@@ -370,8 +370,12 @@ impl Workspace {
                 }
                 let mut agents = div().flex().flex_row().flex_wrap().gap(px(6.)).items_center();
                 if self.new_card_start {
-                    let installed: Vec<&AgentInfo> =
-                        self.agents.iter().filter(|a| a.installed).collect();
+                    // 일반 ACP 줄(봇마다 한 줄)은 그 봇의 명령이라 다른 봇에 고를 수 없다.
+                    let installed: Vec<&AgentInfo> = self
+                        .agents
+                        .iter()
+                        .filter(|a| a.installed && a.bot.is_empty())
+                        .collect();
                     if installed.len() > 1 {
                         let mut s = seg();
                         s = s.child(

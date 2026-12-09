@@ -539,6 +539,12 @@ pub struct AgentInfo {
     pub installed: bool,
     pub version: String,
     pub detail: String,
+    /// 일반 ACP 줄이면 그 봇 이름(봇마다 한 줄). 아니면 빈 값.
+    pub bot: String,
+    /// 봇 정의의 화면 이름(`agent_name`).
+    pub title: String,
+    /// 일반 ACP 명령(argv를 띄어 쓴 것).
+    pub command: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -546,6 +552,8 @@ pub struct BotInfo {
     pub name: String,
     pub agent: String,
     pub model: String,
+    /// 에이전트 화면 이름(일반 ACP 봇의 `agent_name`).
+    pub agent_name: String,
 }
 
 /// 수집 항목(외부 사이클).
@@ -1090,23 +1098,7 @@ impl Board {
     /// 에이전트 백엔드 설치 상태.
     pub async fn agents(&mut self) -> Result<Vec<AgentInfo>> {
         let v = self.rpc::<m::AgentsList>(NoParams {}).await?;
-        Ok(list_of(&v, "agents")
-            .iter()
-            .map(|a| AgentInfo {
-                name: a["agent"]
-                    .as_str()
-                    .or_else(|| a["name"].as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                installed: a["available"].as_bool().unwrap_or(false),
-                version: a["version"].as_str().unwrap_or("").to_string(),
-                detail: a["binary"]
-                    .as_str()
-                    .or_else(|| a["error"].as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            })
-            .collect())
+        Ok(list_of(&v, "agents").iter().map(agent_info).collect())
     }
 
     /// 봇 정의 목록(이름·에이전트).
@@ -1118,6 +1110,7 @@ impl Board {
                 name: b["name"].as_str().unwrap_or("").to_string(),
                 agent: b["agent"].as_str().unwrap_or("").to_string(),
                 model: b["model"].as_str().unwrap_or("").to_string(),
+                agent_name: b["agent_name"].as_str().unwrap_or("").to_string(),
             })
             .collect())
     }
@@ -1357,6 +1350,36 @@ fn list_of<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().map(Vec::as_slice).unwrap_or(&[])
 }
 
+/// `agents.list`의 한 줄. 일반 ACP 줄은 봇·화면 이름·명령을 함께 가진다.
+pub fn agent_info(a: &Value) -> AgentInfo {
+    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    AgentInfo {
+        name: a["agent"]
+            .as_str()
+            .or_else(|| a["name"].as_str())
+            .unwrap_or("")
+            .to_string(),
+        installed: a["available"].as_bool().unwrap_or(false),
+        version: s("version"),
+        detail: a["binary"]
+            .as_str()
+            .or_else(|| a["error"].as_str())
+            .unwrap_or("")
+            .to_string(),
+        bot: s("bot"),
+        title: s("name"),
+        command: a["command"]
+            .as_array()
+            .map(|c| {
+                c.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default(),
+    }
+}
+
 /// 연결이 끊겨 난 오류인가(다시 붙어 볼 만한가). 서버 거절·시간 초과는 아니다.
 /// 오류 글이 아니라 사슬 안의 `jc_rpc::ClientError`를 본다.
 pub fn connection_lost(e: &anyhow::Error) -> bool {
@@ -1477,6 +1500,28 @@ mod tests {
 
     fn board() -> Board {
         Board::new_for_bench()
+    }
+
+    #[test]
+    fn agent_rows_keep_acp_bot_fields() {
+        let a = agent_info(
+            &json!({"agent":"codex","protocol":"acp","binary":"/u/codex-acp",
+            "available":true,"version":"codex-acp 0.1.0"}),
+        );
+        assert_eq!(
+            (a.name.as_str(), a.installed, a.bot.as_str()),
+            ("codex", true, "")
+        );
+        assert_eq!(a.detail, "/u/codex-acp");
+        let g = agent_info(&json!({"agent":"acp","bot":"gem","name":"Gemini CLI",
+            "command":["gemini","--experimental-acp"],"binary":null,"available":false,
+            "error":"gemini 실행 파일을 찾을 수 없다"}));
+        assert_eq!(g.name, "acp");
+        assert_eq!(g.bot, "gem");
+        assert_eq!(g.title, "Gemini CLI");
+        assert_eq!(g.command, "gemini --experimental-acp");
+        assert!(!g.installed);
+        assert!(g.detail.contains("찾을 수 없다"));
     }
 
     #[test]

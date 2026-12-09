@@ -61,7 +61,42 @@ pub fn agent_label(a: &str) -> String {
         "opencode" => "OpenCode".into(),
         "omp" => "omp".into(),
         "pi" => "pi".into(),
+        "codex" => "Codex".into(),
+        "acp" => "ACP 에이전트".into(),
         other => other.to_string(),
+    }
+}
+
+/// 설치되지 않은 에이전트의 안내 한 줄.
+pub fn agent_install_hint(a: &str) -> String {
+    match a {
+        "claude" => "npm i -g @anthropic-ai/claude-code 로 설치합니다".into(),
+        "opencode" => "npm i -g opencode-ai 로 설치합니다".into(),
+        "codex" => "npm i -g @agentclientprotocol/codex-acp 로 설치합니다".into(),
+        _ => "PATH에서 실행 파일을 찾지 못했습니다".into(),
+    }
+}
+
+/// 봇이 쓰는 에이전트 이름. 봇 정의에 화면 이름(`agent_name`)이 있으면 그것을 쓴다.
+pub fn bot_agent_label(agent: &str, agent_name: &str) -> String {
+    if agent_name.trim().is_empty() {
+        agent_label(agent)
+    } else {
+        agent_name.trim().to_string()
+    }
+}
+
+/// 일반 ACP 봇 줄의 아랫줄: 어느 봇이 어떤 명령으로 띄우는지. 없으면 그 까닭을 앞에 둔다.
+pub fn acp_row_detail(bot: &str, command: &str, installed: bool) -> String {
+    let cmd = if command.is_empty() {
+        "명령 없음".to_string()
+    } else {
+        command.to_string()
+    };
+    if installed {
+        format!("봇 {bot} · {cmd}")
+    } else {
+        format!("실행 파일을 찾지 못했습니다 · 봇 {bot} · {cmd}")
     }
 }
 
@@ -249,6 +284,27 @@ mod tests {
         assert_eq!(stage_label("custom"), "custom");
         assert_eq!(status_label("waiting_human"), "사람 대기");
         assert_eq!(agent_label("opencode"), "OpenCode");
+        assert_eq!(agent_label("codex"), "Codex");
+        assert_eq!(agent_label("acp"), "ACP 에이전트");
+        assert_eq!(
+            agent_install_hint("codex"),
+            "npm i -g @agentclientprotocol/codex-acp 로 설치합니다"
+        );
+        assert_eq!(
+            agent_install_hint("omp"),
+            "PATH에서 실행 파일을 찾지 못했습니다"
+        );
+        assert_eq!(bot_agent_label("acp", "Gemini CLI"), "Gemini CLI");
+        assert_eq!(bot_agent_label("acp", " "), "ACP 에이전트");
+        assert_eq!(bot_agent_label("codex", ""), "Codex");
+        assert_eq!(
+            acp_row_detail("gem", "gemini --experimental-acp", true),
+            "봇 gem · gemini --experimental-acp"
+        );
+        assert_eq!(
+            acp_row_detail("x", "", false),
+            "실행 파일을 찾지 못했습니다 · 봇 x · 명령 없음"
+        );
         assert_eq!(status_badge("blocked").0, "■");
         assert_eq!(status_badge("unknown").1, "idle");
         // 카드 상태가 아닌 값(인스턴스 상태)은 그대로.
