@@ -522,7 +522,94 @@ async fn agent_cannot_forge_server_events() {
     for (kind, _) in &forged {
         assert!(h.card_events(kind).await.is_empty(), "{kind} was written");
     }
-    // 에이전트의 보고는 된다. 하지만 리뷰 봇으로 띄운 인스턴스가 없으니 관문은 닫혀 있다.
+    // 남의 인스턴스로 적은 보고도 거절된다(이 연결은 인스턴스가 아니다). `actor` 없는 보고는 된다.
+    let r = h
+        .append_card(
+            "msg.report_done",
+            json!({"status":"done","summary":"끝","actor":{"role":"worker","instance":"r-1","card":c}}),
+        )
+        .await;
+    assert_eq!(reason(&r), "reserved", "{r}");
+    let r = h
+        .append_card("msg.report_done", json!({"status":"done","summary":"끝"}))
+        .await;
+    assert!(r["result"]["seq"].is_u64(), "{r}");
+    // 리뷰 봇으로 띄운 인스턴스의 보고가 없으니 관문은 닫혀 있다.
+    let r = h.advance().await;
+    assert_eq!(reason(&r), "exit_unmet", "{r}");
+    let g = h.call("card.get", json!({"card": c})).await;
+    assert_eq!(g["result"]["stage"], "implement", "{g}");
+}
+
+/// 리뷰 봇의 id는 `instances.list`·`events.tail`로 누구나 본다. 에이전트가 그 id를 `actor`에 적어
+/// `msg.report_done`을 지어 넣으면 거절되고(`security.refused`가 남는다) 관문은 닫혀 있다.
+/// 리뷰 봇이 이 카드에서 이 단계에 들어온 뒤 떴어도(관문 조회로는 막히지 않는 경우) 마찬가지다.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_cannot_report_as_a_real_reviewer() {
+    let srv = TestServer::start(
+        Opts::new(&["implement", "verify"])
+            .cards(2)
+            .stages(Some(
+                "[project.p1.stage.implement]\nexit = [ { review = \"reviewer\" } ]\n",
+            ))
+            .watch(false),
+    )
+    .await;
+    let other = srv.cards[1].rel.clone();
+    let ws = srv.client().await;
+    let mut h = H {
+        card: srv.cards[0].rel.clone(),
+        srv,
+        ws,
+    };
+    let c = h.card.clone();
+    // 서버가 남기는 것과 같은 instance.started(이 연결은 사람이라 넣을 수 있다):
+    // 이 카드의 리뷰 봇 r-1, 다른 카드의 리뷰 봇 r-other.
+    for (id, card) in [("r-1", c.as_str()), ("r-other", other.as_str())] {
+        let r = h
+            .call(
+                "events.append",
+                json!({"topic": card_topic(card), "kind": "instance.started",
+                       "body": {"instance": id, "bot": "reviewer", "role": "worker", "card": card}}),
+            )
+            .await;
+        assert!(r["result"]["seq"].is_u64(), "{r}");
+    }
+    let sock = h.srv.socket.clone();
+    let topic = card_topic(&c);
+    let mut expected = Vec::new();
+    for id in ["r-1", "r-other"] {
+        let body = json!({"status":"done","summary":"리뷰 끝",
+                          "actor":{"role":"worker","instance":id,"card":c}});
+        for (method, params) in [
+            (
+                "events.append",
+                json!({"topic": topic, "kind": "msg.report_done", "body": body}),
+            ),
+            (
+                "card.append_event",
+                json!({"card": c, "kind": "msg.report_done", "body": body}),
+            ),
+        ] {
+            let s = sock.clone();
+            let v = tokio::task::spawn_blocking(move || call_as_child(&s, method, params))
+                .await
+                .unwrap();
+            assert_eq!(reason(&v), "reserved", "{method} as {id}: {v}");
+            expected.push(method);
+        }
+    }
+    assert!(h.card_events("msg.report_done").await.is_empty());
+    let refused = h.events("global", "security.refused").await;
+    let methods: Vec<&str> = refused
+        .iter()
+        .map(|e| e["body"]["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(methods, expected);
+    assert!(refused.iter().all(|e| e["body"]["reason"] == "reserved"));
+    let r = h.advance().await;
+    assert_eq!(reason(&r), "exit_unmet", "{r}");
+    // 사람 연결은 그대로 넣을 수 있다(손으로 고치는 길)
     let r = h
         .append_card(
             "msg.report_done",
@@ -531,9 +618,7 @@ async fn agent_cannot_forge_server_events() {
         .await;
     assert!(r["result"]["seq"].is_u64(), "{r}");
     let r = h.advance().await;
-    assert_eq!(reason(&r), "exit_unmet", "{r}");
-    let g = h.call("card.get", json!({"card": c})).await;
-    assert_eq!(g["result"]["stage"], "implement", "{g}");
+    assert_eq!(r["result"]["stage"], "verify", "{r}");
 }
 
 /// 자동 보고(`auto: true`)는 서버가 턴마다 남긴다. 에이전트가 흉내 낼 수 없다.
@@ -557,12 +642,9 @@ async fn agent_cannot_append_automatic_reports() {
         )
         .await;
     assert_eq!(reason(&r), "reserved", "{r}");
-    // 보통 보고와 자유 메모는 된다
+    // 보통 보고와 자유 메모는 된다(`actor`는 서버가 연결로 정하므로 날것으로는 적지 않는다)
     let r = h
-        .append_card(
-            "msg.report",
-            json!({"status":"progress","summary":"x","actor":actor}),
-        )
+        .append_card("msg.report", json!({"status":"progress","summary":"x"}))
         .await;
     assert!(r["result"]["seq"].is_u64(), "{r}");
     let r = h.append_card("card.note", json!({"t":"x"})).await;

@@ -24,8 +24,8 @@
 //! - `human`: 지금 단계에 들어온 뒤 그 단계의 `card.approved`가 있으면 통과. `card.approved`는
 //!   사람만 부를 수 있는 `card.approve`로만 생긴다(`events.append`로는 넣을 수 없다).
 //!
-//! `report`·`review`는 보고 본문의 `actor`(인스턴스가 스스로 밝힌 값)를 믿는다. 서버가 강제하는 것은
-//! `command`와 `human`이고, 나머지 둘은 협조하는 봇 사이의 약속이다.
+//! `review`는 보고 본문의 `actor`로 리뷰 봇을 찾는다. 에이전트 연결이 넣는 `actor`는 부른 인스턴스여야 한다
+//! (`server::check_actor`). `report`는 누가 보고했는지 보지 않는다.
 
 use jc_core::proto::kind::{self as k, Writer};
 use jc_core::proto::ReportStatus;
