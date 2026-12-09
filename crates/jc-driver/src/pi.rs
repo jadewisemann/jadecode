@@ -149,10 +149,11 @@ function isBlank(v: unknown): boolean {
   return typeof v !== "string" || v === "";
 }
 
-// 도구 결과. CLI 호출이 실패했으면("error: ") isError로 알린다.
+// 도구 결과. CLI 호출이 실패했으면("error: ") 던진다.
+// pi는 돌려준 값의 isError를 보지 않고, execute가 던져야 실패(isError)로 친다.
 function toolResult(label: string, out: string) {
-  const failed = out.startsWith("error: ");
-  return { content: [{ type: "text" as const, text: failed ? out : label + out }], details: {}, isError: failed };
+  if (out.startsWith("error: ")) throw new Error(out);
+  return { content: [{ type: "text" as const, text: label + out }], details: {} };
 }
 
 function rpcAsync(method: string, params: unknown, limitS: number = RPC_TIMEOUT_S): Promise<string> {
@@ -424,7 +425,7 @@ export default function (pi: ExtensionAPI) {{
     }}),
     async execute(_id, params) {{
       const rs = REPORT_STATUS[params.status];
-      if (!rs) return toolResult("", "error: status must be " + Object.keys(REPORT_STATUS).join("|"));
+      if (!rs) throw new Error("error: status must be " + Object.keys(REPORT_STATUS).join("|"));
       if (CARD) {{
         rpc(METHOD.CARD_SET_STATUS, {{ card: CARD, status: rs.card }});
       }}
@@ -444,7 +445,7 @@ export default function (pi: ExtensionAPI) {{
     promptGuidelines: ["Use jadecode_ask when you need a decision you cannot make yourself."],
     parameters: Type.Object({{ question: Type.String() }}),
     async execute(_id, params) {{
-      if (isBlank(params.question)) return toolResult("", "error: question required");
+      if (isBlank(params.question)) throw new Error("error: question required");
       const out = rpc(METHOD.EVENTS_APPEND, {{
         topic: TOPIC,
         kind: KIND.MSG_ASK,
@@ -461,7 +462,7 @@ export default function (pi: ExtensionAPI) {{
     promptGuidelines: ["Use jadecode_propose instead of merging to a protected branch, deploying, or sending anything outside."],
     parameters: Type.Object({{ summary: Type.String(), detail: Type.Optional(Type.String()) }}),
     async execute(_id, params) {{
-      if (isBlank(params.summary)) return toolResult("", "error: summary required");
+      if (isBlank(params.summary)) throw new Error("error: summary required");
       const out = rpc(METHOD.EVENTS_APPEND, {{
         topic: TOPIC,
         kind: KIND.MSG_PROPOSE,
@@ -1185,22 +1186,21 @@ for (const [n, i] of [
 ]) {
   gated.push(await handler({ toolName: n, input: i, toolCallId: "t" }) ?? null);
 }
-const text = (r: any) => r.content[0].text;
+// pi처럼 execute를 부른다: 던지면 실패(isError), 값을 돌려주면 성공이다.
+const call = (p: Promise<any>) =>
+  p.then((r: any) => ({ ok: r.content[0].text }), (e: any) => ({ err: e.message }));
 const t0 = Date.now();
-const askR = await tools.jadecode_ask.execute("t", { question: "q" });
-const asked = text(askR);
+const askR = await call(tools.jadecode_ask.execute("t", { question: "q" }));
 const askMs = Date.now() - t0;
-const cardR = await tools.jadecode_read_card.execute();
-const card = text(cardR);
-const proposeR = await tools.jadecode_propose.execute("t", { summary: "merge" });
-const failed = { ask: askR.isError === true, card: cardR.isError === true, propose: proposeR.isError === true };
+const cardR = await call(tools.jadecode_read_card.execute());
+const proposeR = await call(tools.jadecode_propose.execute("t", { summary: "merge" }));
 // 빈 질문·요약, 모르는 보고 상태는 서버에 묻기 전에 도구 오류다.
 const invalid = [
-  await tools.jadecode_ask.execute("t", { question: "" }),
-  await tools.jadecode_propose.execute("t", { summary: "" }),
-  await tools.jadecode_report.execute("t", { status: "nope", summary: "s" }),
-].map((r: any) => [r.isError === true, text(r)]);
-console.log(JSON.stringify({ local, gated, asked, askMs, card, failed, proposed: text(proposeR), invalid }));
+  await call(tools.jadecode_ask.execute("t", { question: "" })),
+  await call(tools.jadecode_propose.execute("t", { summary: "" })),
+  await call(tools.jadecode_report.execute("t", { status: "nope", summary: "s" })),
+];
+console.log(JSON.stringify({ local, gated, askR, askMs, cardR, proposeR, invalid }));
 "#;
         let src = src.replace(
             "export default function",
@@ -1245,29 +1245,31 @@ console.log(JSON.stringify({ local, gated, asked, askMs, card, failed, proposed:
             "{}",
             v["gated"][5]
         );
-        // 도구 쪽 동기 호출도 한도가 있고, 실패 종료를 오류로 돌려준다.
-        let asked = v["asked"].as_str().unwrap();
-        assert!(asked.contains("시간 초과(1초)"), "{asked}");
+        // 도구 쪽 동기 호출도 한도가 있고, 실패하면 execute가 던진다(pi는 그래야 isError로 친다).
+        let asked = v["askR"]["err"].as_str().unwrap();
+        assert!(asked.contains("시간 초과(1초)"), "{}", v["askR"]);
         assert!(v["askMs"].as_u64().unwrap() < 10_000);
-        let card = v["card"].as_str().unwrap();
+        let card = v["cardR"]["err"].as_str().unwrap();
         assert!(
             card.starts_with("error: ")
                 && card.contains("종료 코드 1")
                 && card.contains("-32602: no card (not_found)"),
-            "{card}"
+            "{}",
+            v["cardR"]
         );
-        // 실패한 CLI 호출은 도구 결과에 isError로 드러난다. 성공한 호출은 아니다.
-        assert_eq!(
-            v["failed"],
-            json!({"ask": true, "card": true, "propose": false})
+        // 성공한 호출은 던지지 않고 값을 돌려준다.
+        let proposed = v["proposeR"]["ok"].as_str().unwrap();
+        assert!(
+            proposed.starts_with("proposed: ") && proposed.contains("\"seq\":7"),
+            "{}",
+            v["proposeR"]
         );
-        assert!(v["proposed"].as_str().unwrap().contains("\"seq\":7"));
         assert_eq!(
             v["invalid"],
             json!([
-                [true, "error: question required"],
-                [true, "error: summary required"],
-                [true, "error: status must be done|progress|blocked"]
+                {"err": "error: question required"},
+                {"err": "error: summary required"},
+                {"err": "error: status must be done|progress|blocked"}
             ])
         );
         // 서버 거절의 이유(data.reason)가 거절 사유에 남는다(error_text와 같은 모양).
