@@ -243,6 +243,62 @@ async fn review_counts_only_reviewers_started_on_this_card_in_this_stage() {
     assert_eq!(r["result"]["stage"], "verify", "{r}");
 }
 
+/// 같은 id를 다시 띄워도 리뷰 관문은 보고 바로 앞의 마지막 `instance.started`로 봇을 정한다.
+/// 리뷰 봇이 아닌 인스턴스가 보고한 뒤 같은 id로 리뷰 봇을 띄우거나,
+/// 리뷰 봇이 끝난 뒤 같은 id로 다른 봇을 띄워 보고해도 넘지 못한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_uses_the_start_in_effect_when_the_report_was_written() {
+    let mut h = setup(
+        &["implement", "verify"],
+        Some("[project.p1.stage.implement]\nexit = [ { review = \"reviewer\" } ]\n"),
+    )
+    .await;
+    let c = h.card.clone();
+    let started =
+        |id: &str, bot: &str| json!({"instance": id, "bot": bot, "role": "worker", "card": c});
+    let done = |id: &str| json!({"status":"done","summary":"끝","actor":{"role":"worker","instance":id,"card":c}});
+
+    // 워커가 띄운 도우미 x가 보고하고, 그 뒤 같은 id로 리뷰 봇을 띄운다
+    for (kind, body) in [
+        ("instance.started", started("x", "worker")),
+        ("msg.report_done", done("x")),
+        ("instance.started", started("x", "reviewer")),
+    ] {
+        let r = h.append_card(kind, body).await;
+        assert!(r["result"]["seq"].is_u64(), "{r}");
+    }
+    let r = h.advance().await;
+    assert_eq!(
+        reason(&r),
+        "exit_unmet",
+        "report before reviewer start: {r}"
+    );
+
+    // 리뷰 봇 y가 끝난 뒤 같은 id로 다른 봇을 띄워 보고한다
+    for (kind, body) in [
+        ("instance.started", started("y", "reviewer")),
+        ("instance.started", started("y", "worker")),
+        ("msg.report_done", done("y")),
+    ] {
+        let r = h.append_card(kind, body).await;
+        assert!(r["result"]["seq"].is_u64(), "{r}");
+    }
+    let r = h.advance().await;
+    assert_eq!(reason(&r), "exit_unmet", "report after id reuse: {r}");
+
+    // 다시 띄운 것이 리뷰 봇이고 그 뒤에 보고했으면 센다
+    for (kind, body) in [
+        ("instance.started", started("z", "worker")),
+        ("instance.started", started("z", "reviewer")),
+        ("msg.report_done", done("z")),
+    ] {
+        let r = h.append_card(kind, body).await;
+        assert!(r["result"]["seq"].is_u64(), "{r}");
+    }
+    let r = h.advance().await;
+    assert_eq!(r["result"]["stage"], "verify", "{r}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn human_condition_needs_card_approve() {
     let mut h = setup(

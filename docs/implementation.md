@@ -245,7 +245,7 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 - `command` — 카드 작업 폴더(첫 레포 워크트리, 없으면 카드 폴더)에서 `sh -c`로 돌린다. 종료 코드 0이면 통과. 시간 상한 기본 600초, 넘기면 프로세스 그룹째 죽인다. 출력 끝 2KB를 남긴다. stdin은 비어 있고, 환경은 도구 환경과 그 단계의 `env` 목록뿐이다([자식 환경](#자식-환경)).
 - `env = ["이름", …]` — 단계 항목에 두는 선택 칸. 서버 환경에서 명령에 더 넘길 변수 이름이다(`DATABASE_URL`, 테스트용 토큰 등). 프로젝트 항목(`[project.<p>.stage.<s>]`)이 전역 항목을 대신하면 `env`도 그 항목의 것만 쓴다. 이름이 아닌 값(`A=B`, 빈 글, 배열이 아님)과 부모 Claude Code 세션 변수(`CLAUDECODE*`·`CLAUDE_CODE_*`, 인증 변수는 빼고)는 `exit_config`로 거절한다. 서버에 없는 변수는 그냥 빠진다.
 - `report` — 카드가 지금 단계에 들어온 뒤(마지막 `card.stage_changed`, 없으면 `card.created`) 그 상태의 보고가 있으면 통과.
-- `review = "<봇>"` — 같은 기간에 이 카드에서 그 봇으로 띄운 인스턴스(카드 주제의 `instance.started`, 그 `bot`)가 `msg.report_done`을 남겼으면 통과. 다른 카드나 앞 단계에서 띄운 리뷰 봇은 세지 않는다.
+- `review = "<봇>"` — 같은 기간에 이 카드에서 그 봇으로 띄운 인스턴스(카드 주제의 `instance.started`, 그 `bot`)가 `msg.report_done`을 남겼으면 통과. 다른 카드나 앞 단계에서 띄운 리뷰 봇은 세지 않는다. 같은 id를 다시 띄울 수 있으므로 보고 바로 앞의 마지막 `instance.started`로 봇을 정한다(보고 뒤에 같은 id로 띄운 리뷰 봇, 리뷰 봇이 끝난 뒤 같은 id로 띄운 다른 봇의 보고는 세지 않는다).
 - `human = true` — 같은 기간에 그 단계의 `card.approved`가 있으면 통과. `card.approved`는 사람만 부를 수 있는 `card.approve`로만 생긴다.
 
 `card.advance`는 앞으로 옮길 때만 확인한다. 하나라도 못 채우면 옮기지 않고 `card.exit_checked {stage, ok:false, results}`를 남긴 뒤 이유 `exit_unmet`으로 거절한다. 메시지에 못 채운 조건이 적히고, 오류 `data.results`에 조건별 결과가 있다. 통과하면 `card.exit_checked(ok:true)`를 남기고 확인한 단계에서만 옮긴다(그새 다른 이동이 있었으면 `stale`). 조건이 있는 단계를 `to`로 건너뛰는 이동은 거절하고, 뒤로 옮기는 것은 막지 않는다. `stages.toml`이 깨져 있으면 관문을 여는 대신 `exit_config`로 거절한다. `card.exit_status`는 명령을 돌리지 않고 조건 목록과 지금 상태를 돌려준다(명령은 이 단계의 마지막 `card.exit_checked` 결과, 없으면 "not run"). CLI는 `jadecode card approve <card> [note]`, `jadecode card gates <card>`.
@@ -270,7 +270,7 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 - `msg.post`는 말한 인스턴스를 연결의 프로세스로 정한다. 상대 pid부터 부모를 거슬러 올라가(`Peer::ancestor_pids`) 살아 있는 인스턴스의 pid(`instances.list`의 `pid`)를 찾고, 서버가 `actor {role, instance, card}`와 주제를 붙인다. 찾지 못하면 `instance`로 거절한다.
 - 프로젝트 이름은 slug 규칙을 따른다: 영문·숫자로 시작하고 영문·숫자·`_`·`-`만, 128자 이내(`jc_core::names::check_project`). 이름이 주제·환경 변수·프롬프트로 흘러가므로 경로 칸보다 좁다. `project.add`는 이름을 `slugify`(영문·숫자는 소문자, 나머지는 `-`)한 뒤 맞지 않으면 거절하고, `project`를 받는 다른 메서드(`cards.list`, `card.add`, `intake.*`, `connectors.save`)는 바꾸지 않고 `-32602`로 거절한다.
 
-한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `review` 조건은 보고의 `actor`로 리뷰 봇을 찾는다. 에이전트 연결이 넣는 `actor`는 부른 인스턴스로 강제하므로(위) 워커가 리뷰 봇인 척할 수 없다. `report` 조건은 누가 보고했는지 보지 않으므로 카드의 어느 에이전트든 채울 수 있다. 서버가 꺼져 있을 때 CLI의 `card next`는 지금 단계에 종료 조건이 있으면(또는 `stages.toml`을 읽지 못하면) 옮기지 않는다. 조건을 확인할 서버가 없기 때문이다. claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
+한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `review` 조건은 보고의 `actor`로 리뷰 봇을 찾는다. 에이전트 연결이 넣는 `actor`는 부른 인스턴스로 강제하므로(위) 워커가 리뷰 봇인 척할 수 없다. 다만 에이전트도 `instance.start`로 리뷰 봇을 띄우고 `instance.send`로 말을 걸 수 있으므로, 리뷰가 독립적인지는 리뷰 봇이 워커의 지시를 따르지 않는 데 달려 있다. `report` 조건은 누가 보고했는지 보지 않으므로 카드의 어느 에이전트든 채울 수 있다. 서버가 꺼져 있을 때 CLI의 `card next`는 지금 단계에 종료 조건이 있으면(또는 `stages.toml`을 읽지 못하면) 옮기지 않는다. 조건을 확인할 서버가 없기 때문이다. claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
 
 ## 명세 대비 남은 것
 

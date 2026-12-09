@@ -273,15 +273,20 @@ pub fn check_event(
         }
         Cond::Review { bot } => {
             // 보고한 인스턴스의 봇 이름은 그 인스턴스의 `instance.started`에 있다.
-            // 이 카드 주제에서, 이 단계에 들어온 뒤 띄운 인스턴스만 센다(다른 카드·앞 단계의 리뷰 봇은 안 된다).
+            // 같은 id를 다시 띄울 수 있으므로 보고 바로 앞의 마지막 `instance.started`(어느 주제든)를 본다.
+            // 그것이 이 카드 주제에서, 이 단계에 들어온 뒤 그 봇으로 띄운 것이어야 한다
+            // (다른 카드·앞 단계의 리뷰 봇, 보고 뒤에 같은 id로 띄운 리뷰 봇은 안 된다).
             let hit: Option<i64> = conn
                 .query_row(
                     "SELECT r.seq FROM events r
                      WHERE r.topic = ?1 AND r.seq > ?2 AND r.kind = ?4
                        AND EXISTS (
                          SELECT 1 FROM events s
-                         WHERE s.topic = ?1 AND s.seq > ?2 AND s.kind = ?5
-                           AND json_extract(s.line, '$.body.instance') = json_extract(r.line, '$.body.actor.instance')
+                         WHERE s.seq = (
+                             SELECT MAX(l.seq) FROM events l
+                             WHERE l.kind = ?5 AND l.seq < r.seq
+                               AND json_extract(l.line, '$.body.instance') = json_extract(r.line, '$.body.actor.instance'))
+                           AND s.topic = ?1 AND s.seq > ?2
                            AND json_extract(s.line, '$.body.bot') = ?3)
                      ORDER BY r.seq DESC LIMIT 1",
                     rusqlite::params![topic, since, bot, k::MSG_REPORT_DONE, k::INSTANCE_STARTED],
