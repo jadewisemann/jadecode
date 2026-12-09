@@ -1537,6 +1537,70 @@ async fn restart_sweep_ignores_resolved_without_request_seq() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 문자열로 적힌 `request_seq` 답도 요청을 닫은 것으로 본다. 재시작 정리가 같은 요청에
+/// 답을 한 번 더 쓰면 안 된다(옛 정리 질의의 CAST와 같게).
+/// "N"은 친화성만으로도 닫히지만 "Nx"는 CAST가 있어야 닫힌다.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_sweep_treats_string_request_seq_as_resolved() {
+    let (dir, card) = init_workspace();
+    let topic = format!("project/p1/card/{card}");
+    let server = Stoppable::start(&dir).await;
+    let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
+    let mut id = 0;
+    for tail in ["", "x"] {
+        id += 1;
+        let r = call(
+            &mut ws,
+            id,
+            "events.append",
+            json!({"topic": topic, "kind":"permission.requested",
+                   "body":{"instance":"gone","tool":"Bash","tool_use_id":"t","input":{},"mode":"ask_human"}}),
+        )
+        .await;
+        let seq = r["result"]["seqs"][0].as_u64().expect("seq");
+        id += 1;
+        let r = call(
+            &mut ws,
+            id,
+            "events.append",
+            json!({"topic": topic, "kind":"permission.resolved",
+                   "body":{"instance":"gone","tool":"Bash","decision":"allow","source":"human",
+                           "request_seq": format!("{seq}{tail}")}}),
+        )
+        .await;
+        assert!(r.get("result").is_some(), "{r}");
+    }
+    assert!(pending_seqs(&mut ws, 10).await.is_empty());
+    drop(ws);
+    server.stop().await;
+
+    // 정리는 소켓을 열기 전에 끝나므로 연결된 뒤 꼬리에 없으면 쓰지 않은 것이다.
+    let server = Stoppable::start(&dir).await;
+    let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
+    let tail = call(
+        &mut ws,
+        11,
+        "events.tail",
+        json!({"topics":[topic],"limit":200}),
+    )
+    .await;
+    let answers: Vec<&Value> = tail["result"]["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["kind"] == "permission.resolved")
+        .collect();
+    assert_eq!(answers.len(), 2, "{tail}");
+    assert!(
+        answers.iter().all(|e| e["body"]["source"] == "human"),
+        "{tail}"
+    );
+    assert!(pending_seqs(&mut ws, 12).await.is_empty());
+    drop(ws);
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 죽기 직전 일지에만 들어가고 색인에는 아직 없던 요청도 재시작 정리가 닫는다
 /// (복구가 색인을 채운 뒤에 정리한다).
 #[tokio::test(flavor = "multi_thread")]
