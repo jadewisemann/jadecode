@@ -2067,15 +2067,21 @@ async fn decide_permission_task(
     let touch = !stopped && !(restarted && pending.has_waiters(&instance));
     if let Some(card) = info.card.as_ref().filter(|_| touch) {
         if card_status(&root, card).as_deref() == Some(CardStatus::WaitingHuman.as_str()) {
+            let to = if allow || restarted {
+                CardStatus::Working
+            } else {
+                CardStatus::Blocked
+            };
+            // `to`는 바꾼 상태 그대로다(읽는 쪽이 allow·restarted로 다시 짐작하지 않게).
             let body = CardPermissionResolved {
                 instance: Some(instance.clone()),
                 allow,
                 request_seq: Some(seq),
                 restarted: Some(restarted),
                 source: None,
-                to: None,
+                to: Some(to),
             };
-            set_status(&store_cmd, card.clone(), body.status(), &body).await;
+            set_status(&store_cmd, card.clone(), to, &body).await;
         }
     }
     PermissionDecision {
@@ -2165,11 +2171,12 @@ pub(crate) async fn sweep_orphans(
             let body = CardPermissionResolved {
                 allow: false,
                 source: Some(Source::Restart),
+                to: Some(CardStatus::Blocked),
                 ..Default::default()
             };
             let (tx, rx) = oneshot::channel();
             let _ = store_cmd
-                .send(set_front_cmd(card, body.status(), &body, tx))
+                .send(set_front_cmd(card, CardStatus::Blocked, &body, tx))
                 .await;
             let _ = rx.await;
         }

@@ -50,9 +50,8 @@ done
     script.display().to_string()
 }
 
-async fn setup_with(
-    bin: impl FnOnce(&std::path::Path) -> String,
-) -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
+/// 워크스페이스(프로젝트 p1, 카드 하나)를 만든다. 카드 폴더 이름을 돌려준다.
+fn init_workspace() -> (PathBuf, String) {
     // macOS 유닉스 소켓 경로 한도(104) 때문에 짧은 경로를 쓴다.
     let dir = jc_core::short_temp_root("jci");
     let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
@@ -66,29 +65,76 @@ async fn setup_with(
         })
         .unwrap();
     let card_dir = card.file_name().unwrap().to_string_lossy().to_string();
-    let socket = dir.join(".jadecode/s.sock");
-    let root = dir.clone();
-    let claude = bin(&dir);
-    let sock = socket.clone();
-    let cfg = ServerConfig {
+    (dir, card_dir)
+}
+
+fn server_config(socket: &std::path::Path, claude: String) -> ServerConfig {
+    ServerConfig {
         watch: true,
         debounce: Duration::from_millis(20),
-        mcp_socket: socket.clone(),
+        mcp_socket: socket.to_path_buf(),
         // 실제 claude를 띄우지 않도록 "아무것도 안 하는" 바이너리를 준다.
         // `/bin/false`는 macOS에 없으므로 이식 가능한 쪽을 쓴다.
         claude_bin: Some(claude),
         ..Default::default()
-    };
-    let t = tokio::spawn(async move {
-        let _ = serve(root, Bind::Unix(sock), cfg, |_| {}).await;
-    });
+    }
+}
+
+async fn wait_socket(socket: &std::path::Path) {
     for _ in 0..300 {
         if socket.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+async fn setup_with(
+    bin: impl FnOnce(&std::path::Path) -> String,
+) -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
+    let (dir, card_dir) = init_workspace();
+    let socket = dir.join(".jadecode/s.sock");
+    let root = dir.clone();
+    let cfg = server_config(&socket, bin(&dir));
+    let sock = socket.clone();
+    let t = tokio::spawn(async move {
+        let _ = serve(root, Bind::Unix(sock), cfg, |_| {}).await;
+    });
+    wait_socket(&socket).await;
     (dir, socket, t, card_dir)
+}
+
+/// 정상 종료할 수 있는 서버(재시작 시험용).
+struct Stoppable {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Stoppable {
+    async fn start(dir: &std::path::Path) -> Self {
+        let socket = dir.join(".jadecode/s.sock");
+        let cfg = server_config(&socket, dud_bin());
+        let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+        let (root, sock) = (dir.to_path_buf(), socket.clone());
+        let task = tokio::spawn(async move {
+            jc_server::serve_until(root, Bind::Unix(sock), cfg, |_| {}, async {
+                let _ = rx.await;
+            })
+            .await
+        });
+        wait_socket(&socket).await;
+        Self { stop, task }
+    }
+
+    /// 남은 줄을 확정하고 저장소를 닫을 때까지 기다린다.
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), self.task)
+            .await
+            .expect("server did not stop")
+            .unwrap()
+            .unwrap();
+    }
 }
 
 async fn connect(
@@ -721,6 +767,10 @@ async fn restart_cancels_pending_permission_and_resumes_work() {
     assert_eq!(d["result"]["message"], "instance restarted", "{d}");
     let ev = wait_event(&mut ws, &topic, "permission.resolved", 10).await;
     assert_eq!(ev["body"]["source"], "instance", "{ev}");
+    // 거절이어도 다시 띄웠으면 작업 중이다. 카드 이벤트가 바뀐 상태를 그대로 적는다.
+    let ev = wait_event(&mut ws, &topic, "card.permission_resolved", 10).await;
+    assert_eq!(ev["body"]["allow"], false, "{ev}");
+    assert_eq!(ev["body"]["to"], "working", "{ev}");
     // 카드는 막힘이 아니라 다시 작업 중이다.
     let t0 = std::time::Instant::now();
     loop {
@@ -1153,4 +1203,101 @@ async fn instance_started_records_project() {
         assert_eq!(ev["body"]["project"], "p1", "{ev}");
     }
     t.abort();
+}
+
+/// 사람이 답하면 `card.permission_resolved`가 바뀐 카드 상태(`to`)를 적는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_resolved_card_event_records_new_status() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "pr", "connected")).await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w11"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let path = format!("work/p1/{card}");
+    let topic = format!("project/p1/card/{card}");
+    wait_for_file(&dir.join("pr.log"), "[jadecode]", 10).await;
+    let s2 = socket.clone();
+    let asker = tokio::spawn(async move {
+        let mut c = connect(&s2).await;
+        call(
+            &mut c,
+            1,
+            "permission.request",
+            json!({"instance":"w11","tool_name":"Bash","input":{"command":"rm -rf x"},"tool_use_id":"t1"}),
+        )
+        .await
+    });
+    let t0 = std::time::Instant::now();
+    while card_status(&mut ws, &path).await != "waiting_human" {
+        assert!(t0.elapsed() < Duration::from_secs(10), "card never waited");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ev = wait_event(&mut ws, &topic, "permission.requested", 10).await;
+    let seq = ev["seq"].as_u64().unwrap();
+    let r = call(
+        &mut ws,
+        2,
+        "permission.resolve",
+        json!({"request_seq": seq, "allow": false, "message": "no"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), asker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "deny", "{d}");
+    let ev = wait_event(&mut ws, &topic, "card.permission_resolved", 10).await;
+    assert_eq!(ev["body"]["request_seq"], seq, "{ev}");
+    assert_eq!(ev["body"]["to"], "blocked", "{ev}");
+    assert_eq!(card_status(&mut ws, &path).await, "blocked");
+    let r = call(&mut ws, 3, "instance.stop", json!({"instance":"w11"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    t.abort();
+}
+
+/// 재시작 정리가 사람 대기 카드를 막힘으로 돌릴 때도 `to`를 적는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_sweep_card_event_records_new_status() {
+    let (dir, card) = init_workspace();
+    let path = format!("work/p1/{card}");
+    let topic = format!("project/p1/card/{card}");
+    let server = Stoppable::start(&dir).await;
+    let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
+    // 지난 실행이 남긴 모양: 카드에서 일하던 인스턴스와 답이 없는 요청, 사람 대기 카드.
+    let appends = [
+        json!({"topic": topic, "kind":"instance.started",
+               "body":{"instance":"wz","role":"worker","card":path}}),
+        json!({"topic": topic, "kind":"permission.requested",
+               "body":{"instance":"wz","tool":"Bash","tool_use_id":"t","input":{},"mode":"ask_human"}}),
+    ];
+    for (i, p) in appends.iter().enumerate() {
+        let r = call(&mut ws, 1 + i as u64, "events.append", p.clone()).await;
+        assert!(r.get("result").is_some(), "{r}");
+    }
+    let r = call(
+        &mut ws,
+        5,
+        "card.set_status",
+        json!({"card": path, "status": "waiting_human"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    drop(ws);
+    server.stop().await;
+
+    let server = Stoppable::start(&dir).await;
+    let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
+    let ev = wait_event(&mut ws, &topic, "card.permission_resolved", 10).await;
+    assert_eq!(ev["body"]["source"], "restart", "{ev}");
+    assert_eq!(ev["body"]["to"], "blocked", "{ev}");
+    assert_eq!(card_status(&mut ws, &path).await, "blocked");
+    drop(ws);
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
