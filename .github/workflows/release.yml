@@ -19,9 +19,27 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # 시험을 통과한 커밋만 배포한다(CI 결과와 따로 돈다).
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-test
+      - name: test (client 제외)
+        run: cargo test --locked --workspace --exclude jc-client
+      - name: crash test
+        run: |
+          cargo build --locked --workspace --exclude jc-client --bins
+          tools/crash-test.sh 8 2000
+
   # ---------- Linux ----------
   linux-x86_64:
     name: linux-x86_64
+    needs: [test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,14 +56,16 @@ jobs:
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxcb-randr0-dev libxcb-xkb-dev libssl-dev pkg-config
       - name: build
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           export JADECODE_VERSION="${TAG#v}"
-          cargo build --release --workspace --features jc-client/ui --bins
+          cargo build --locked --release --workspace --features jc-client/ui --bins
       - name: package
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           DIR="jadecode-${TAG}-linux-x86_64"
           mkdir -p "$DIR"
           cp target/release/jadecode target/release/jadecode-mcp \
@@ -82,6 +102,7 @@ jobs:
   # ---------- macOS (Apple Silicon) ----------
   macos-aarch64:
     name: macos-aarch64
+    needs: [test]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -90,18 +111,19 @@ jobs:
         with:
           key: release-macos
       - name: build
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           export JADECODE_VERSION="${TAG#v}"
-          cargo build --release --workspace --features jc-client/ui --bins
+          cargo build --locked --release --workspace --features jc-client/ui --bins
       - name: package
         env:
           # 저장소 비밀에 인증서를 두면 서명한다. 없으면 make-app.sh 가 건너뛴다.
           CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
           NOTARY_PROFILE: ${{ secrets.NOTARY_PROFILE }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           DIR="jadecode-${TAG}-macos-aarch64"
           mkdir -p "$DIR"
           cp target/release/jadecode target/release/jadecode-mcp \
