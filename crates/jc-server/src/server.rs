@@ -141,12 +141,12 @@ fn default_mcp_bin() -> PathBuf {
     PathBuf::from("jadecode-mcp")
 }
 
+/// seq 응답을 받을 쪽.
+type SeqReply = oneshot::Sender<Result<Vec<u64>, String>>;
+
 /// 쓰기 스레드가 미뤄 두었다가 보내는 응답.
 enum Reply {
-    Seqs(
-        oneshot::Sender<Result<Vec<u64>, String>>,
-        Result<Vec<u64>, String>,
-    ),
+    Seqs(SeqReply, Result<Vec<u64>, String>),
     Unit(oneshot::Sender<Result<(), String>>, Result<(), String>),
     Advance(
         oneshot::Sender<Result<Advanced, String>>,
@@ -188,7 +188,7 @@ impl Reply {
 /// `Store::append`는 실패한 묶음을 일지에서 되돌리므로 다시 넣어도 중복이 생기지 않는다.
 fn flush_appends(
     st: &mut Store,
-    pend: &mut Vec<(Vec<NewEvent>, oneshot::Sender<Result<Vec<u64>, String>>)>,
+    pend: &mut Vec<(Vec<NewEvent>, SeqReply)>,
     replies: &mut Vec<Reply>,
     batches: &mut u64,
     appended: &mut u64,
@@ -198,7 +198,7 @@ fn flush_appends(
     }
     let reqs = std::mem::take(pend);
     let mut all: Vec<NewEvent> = vec![];
-    let mut parts: Vec<(usize, oneshot::Sender<Result<Vec<u64>, String>>)> = vec![];
+    let mut parts: Vec<(usize, SeqReply)> = vec![];
     for (ev, r) in reqs {
         parts.push((ev.len(), r));
         all.extend(ev);
@@ -249,7 +249,7 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                 Err(_) => break,
             }
         }
-        let mut pend: Vec<(Vec<NewEvent>, oneshot::Sender<Result<Vec<u64>, String>>)> = vec![];
+        let mut pend: Vec<(Vec<NewEvent>, SeqReply)> = vec![];
         let mut replies: Vec<Reply> = vec![];
         for c in cmds {
             if let Cmd::Append { events, reply } = c {
