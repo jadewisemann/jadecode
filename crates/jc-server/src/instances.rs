@@ -470,6 +470,7 @@ impl Manager {
     }
 
     async fn start(&mut self, mut spec: InstanceSpec) -> Result<InstanceInfo> {
+        check_name("instance", &spec.id)?;
         if self.live.contains_key(&spec.id) {
             anyhow::bail!("instance exists: {}", spec.id);
         }
@@ -1232,6 +1233,23 @@ pub fn build_brief(spec: &InstanceSpec) -> String {
     s
 }
 
+/// 경로 한 마디로 쓰는 이름(인스턴스 id·봇·정책·프로젝트). `..`·`/`·절대 경로를 막는다.
+pub fn valid_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+}
+
+fn check_name(what: &str, s: &str) -> Result<()> {
+    if !valid_name(s) {
+        anyhow::bail!("잘못된 {what} 이름: {s:?} (영문·숫자·_·- 64자 이내)");
+    }
+    Ok(())
+}
+
 /// 봇 폴더를 읽어 인스턴스 spec을 만든다(서버 RPC에서 쓴다).
 pub fn build_spec(
     root: &Path,
@@ -1242,8 +1260,20 @@ pub fn build_spec(
     bot_name: &str,
     model_override: Option<String>,
 ) -> Result<InstanceSpec> {
-    let bot_dir = root.join("bots").join(bot_name);
+    check_name("instance", &id)?;
+    check_name("bot", bot_name)?;
+    check_name("project", &project)?;
+    let bots = root.join("bots");
+    let bot_dir = bots.join(bot_name);
+    // 심볼릭 링크로 봇 폴더 밖을 가리키는 것도 막는다.
+    if let (Ok(d), Ok(b)) = (bot_dir.canonicalize(), bots.canonicalize()) {
+        if !d.starts_with(&b) {
+            anyhow::bail!("봇 폴더가 bots/ 밖이다: {}", d.display());
+        }
+    }
     let mut bot = BotSpec::load(&bot_dir)?;
+    check_name("bot.name", &bot.name)?;
+    check_name("policy", &bot.policy)?;
     if let Some(m) = model_override {
         bot.model = Some(m);
     }
@@ -1485,5 +1515,23 @@ async fn decide_permission_task(
         allow,
         message,
         seq: Some(seq),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_name_blocks_paths() {
+        for ok in ["worker", "w-01abc", "o_1", "p1"] {
+            assert!(valid_name(ok), "{ok}");
+        }
+        let long = "x".repeat(65);
+        for bad in [
+            "", "..", "../x", "/etc", "a/b", ".hidden", "-x", "a b", &long,
+        ] {
+            assert!(!valid_name(bad), "{bad}");
+        }
     }
 }

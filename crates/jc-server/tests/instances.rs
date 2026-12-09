@@ -397,3 +397,41 @@ async fn orchestrator_is_woken_after_journal_passes_500_events() {
     wait_for_file(&log, "wake-me-please", 10).await;
     t.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_start_rejects_path_traversal_names() {
+    let (dir, socket, t, card) = setup().await;
+    let mut ws = connect(&socket).await;
+    // 봇 폴더 밖(작업 폴더에 심은 bot.toml)을 가리키는 봇 이름
+    let evil = dir.join("work/p1/evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(
+        evil.join("bot.toml"),
+        "name = \"evil\"\nagent = \"claude\"\ninstructions = \"i.md\"\npolicy = \"default\"\nbin = \"/bin/true\"\n",
+    )
+    .unwrap();
+    std::fs::write(evil.join("i.md"), "x").unwrap();
+    for (i, bot) in ["../work/p1/evil", "/etc", "a/b", ".."].iter().enumerate() {
+        let r = call(
+            &mut ws,
+            10 + i as u64,
+            "instance.start",
+            json!({"role":"worker","project":"p1","bot":bot,"card":card}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], -32602, "{bot}: {r}");
+    }
+    // 인스턴스 id로 워크스페이스 밖에 쓰지 못한다
+    let r = call(
+        &mut ws,
+        20,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"../../outside"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(!dir.join("outside").exists());
+    let l = call(&mut ws, 21, "instances.list", json!({})).await;
+    assert_eq!(l["result"]["instances"].as_array().unwrap().len(), 0, "{l}");
+    t.abort();
+}
