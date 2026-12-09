@@ -95,6 +95,14 @@ pub const SESSION_ENV: &[&str] = &[
     "CLAUDE_CODE_MESSAGING_SOCKET",
 ];
 
+/// 부모 Claude Code 세션 변수인가: [`SESSION_ENV`]와, `CLAUDECODE`·`CLAUDE_CODE_`로 시작하되
+/// 인증 변수([`AUTH_ENV`])가 아닌 것. 사람이 적는 통과 목록(단계 `env`)이 이것을 넘기지 않게 한다.
+pub fn is_session_var(name: &str) -> bool {
+    SESSION_ENV.contains(&name)
+        || ((name.starts_with("CLAUDECODE") || name.starts_with("CLAUDE_CODE_"))
+            && !AUTH_ENV.contains(&name))
+}
+
 /// 이 프로세스의 환경. 빌더에 넘기는 기본 입력이다.
 pub fn parent_env() -> std::env::VarsOs {
     std::env::vars_os()
@@ -352,6 +360,27 @@ mod tests {
             ("CLAUDECODE", "1"),
             ("CLAUDE_CODE_SESSION_ID", "s"),
         ]
+    }
+
+    #[test]
+    fn session_var_covers_the_prefixes_but_not_auth() {
+        for n in [
+            "CLAUDECODE",
+            "CLAUDECODE_X",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_ENTRYPOINT",
+        ] {
+            assert!(is_session_var(n), "{n}");
+        }
+        for n in [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE",
+            "MY_TOKEN",
+        ] {
+            assert!(!is_session_var(n), "{n}");
+        }
     }
 
     #[test]

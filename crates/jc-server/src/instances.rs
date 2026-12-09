@@ -27,6 +27,7 @@ use jc_driver::proc::{instance_dir, DriverConfig};
 use jc_driver::spec::{BotSpec, PermissionPolicy};
 use jc_driver::stream::AssistantBlock;
 use jc_driver::stream::DriverEvent;
+use jc_driver::sys::{self, TERMINATE_GRACE};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -539,12 +540,7 @@ impl Manager {
                     waits.push(rx);
                 }
             }
-            // terminate는 SIGTERM 뒤 5초를 기다리고 SIGKILL한다. 그보다 조금 넉넉히 기다린다.
-            let _ = tokio::time::timeout(
-                Duration::from_secs(7),
-                futures_util::future::join_all(waits),
-            )
-            .await;
+            let _ = tokio::time::timeout(STOP_WAIT, futures_util::future::join_all(waits)).await;
         }
     }
 
@@ -1259,6 +1255,10 @@ async fn prompt_instance(tx: &mpsc::Sender<InstMsg>, text: String) -> Result<()>
         .unwrap_or_else(|_| Err(anyhow::anyhow!("instance gone")))
 }
 
+/// 서버 종료 때 인스턴스가 끝나기를 기다리는 상한. terminate는 SIGTERM 뒤
+/// [`sys::TERMINATE_GRACE`]를 기다리고 SIGKILL한다. 그보다 조금 넉넉히 둔다.
+const STOP_WAIT: Duration = TERMINATE_GRACE.saturating_add(Duration::from_secs(2));
+
 /// 재시작 한도(건강한 턴이 끝나면 다시 센다).
 const MAX_RESTARTS: u32 = 5;
 
@@ -1269,12 +1269,8 @@ fn restart_delay(attempt: u32) -> Duration {
 
 /// 프로세스 그룹에 남은 자손(빌드·개발 서버 등)까지 끝낸다. 리더가 이미 죽었어도 그룹은 남을 수 있다.
 fn kill_group(pid: u32) {
-    if pid > 1 {
-        // SAFETY: 음수 pid는 프로세스 그룹에 신호를 보낸다. 실패(ESRCH)는 무시한다.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
-    }
+    // 실패(ESRCH)는 무시한다. 1 이하는 `sys::kill_group`이 거절한다.
+    sys::kill_group(pid as i32, libc::SIGKILL);
 }
 
 /// 옛 프로세스를 그룹째 끝내고, 잠깐 쉬었다가 같은 세션(`--resume`)으로 다시 띄운다.
@@ -2179,9 +2175,7 @@ mod tests {
     use super::*;
 
     fn alive(pid: &str) -> bool {
-        let pid: i32 = pid.trim().parse().unwrap();
-        // SAFETY: 신호 0은 존재 확인만 한다.
-        unsafe { libc::kill(pid, 0) == 0 }
+        sys::pid_alive(pid.trim().parse().unwrap())
     }
 
     #[tokio::test]
