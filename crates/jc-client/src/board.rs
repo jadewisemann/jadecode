@@ -687,38 +687,18 @@ impl Board {
             .unwrap_or(json!({"events":[]}));
         let rows = event_rows(&tail);
         // 꼬리 밖으로 밀려난 권한 요청도 되살린다(재시작·재연결 뒤 받은함이 비지 않게).
-        let older = self.older_pending(&cards, head).await;
+        let older = self.older_pending().await?;
         self.snapshot = BoardSnapshot::from_tail(projects, cards, instances, head, rows, older);
         Ok(())
     }
 
-    /// 꼬리에 없는 오래된 권한 대기. 서버가 `permissions.pending`을 알면 그것을 쓰고,
-    /// 모르면 사람을 기다리는 카드의 주제 꼬리에서 찾는다.
-    async fn older_pending(&mut self, cards: &[Card], head: u64) -> Vec<EventRow> {
-        if let Ok(v) = self.call("permissions.pending", json!({})).await {
-            return event_rows(&v)
-                .into_iter()
-                .filter(|r| r.kind == kind::PERMISSION_REQUESTED)
-                .collect();
-        }
-        let waiting: Vec<String> = cards
-            .iter()
-            .filter(|c| c.status == CardStatus::WaitingHuman.as_str())
-            .map(|c| jc_core::topic::card_topic(&c.path))
-            .collect();
-        let mut out = vec![];
-        for t in waiting.into_iter().take(MAX_WAITING_SCAN) {
-            let v = self
-                .call(
-                    "events.tail",
-                    json!({"topics": [t], "limit": 200, "before_seq": head + 1}),
-                )
-                .await;
-            if let Ok(v) = v {
-                out.extend(pending_from_rows(&event_rows(&v)));
-            }
-        }
-        out
+    /// 꼬리에 없는 오래된 권한 대기(`permissions.pending`). 서버는 늘 이 메서드를 안다.
+    async fn older_pending(&mut self) -> Result<Vec<EventRow>> {
+        let v = self.call("permissions.pending", json!({})).await?;
+        Ok(event_rows(&v)
+            .into_iter()
+            .filter(|r| r.kind == kind::PERMISSION_REQUESTED)
+            .collect())
     }
 
     /// 이후 이벤트를 구독한다(현재 head부터).
@@ -1167,9 +1147,6 @@ impl Board {
         Ok(v["markdown"].as_str().unwrap_or("").to_string())
     }
 }
-
-/// 되살릴 때 주제 꼬리를 읽어 볼 사람 대기 카드 수의 상한.
-const MAX_WAITING_SCAN: usize = 50;
 
 /// 구독 알림에서 이벤트를 꺼낸다. 다른 알림이면 `None`.
 fn event_of_note(n: &Value) -> Option<EventRow> {
