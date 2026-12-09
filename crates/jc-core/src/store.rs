@@ -1047,6 +1047,7 @@ fn save_recovery(root: &Path, j: &str, bytes: &[u8], why: &str) -> Result<()> {
 pub struct CheckReport {
     pub journal_events: usize,
     pub index_events: usize,
+    /// 색인 최고 seq. 일지는 이 seq까지만 대조한다.
     pub last_seq: u64,
     pub seq_gaps: usize,
     pub seq_dups: usize,
@@ -1055,98 +1056,77 @@ pub struct CheckReport {
     pub line_mismatch: usize,
     pub journal_offset_mismatch: usize,
     pub card_projection_mismatch: usize,
+    /// 색인 끝 뒤에 있는 일지 줄(쓰는 중이거나 다음 시작 때 복구할 꼬리). 오류가 아니다.
+    pub unindexed_tail: usize,
     pub ok: bool,
 }
 
 /// 일지를 처음부터 따로 읽어 색인과 줄 단위로 대조한다.
+///
+/// 서버가 쓰는 중이어도 맞게 본다. 쓰기 순서가 일지 → fsync → 색인이라 일지는 색인보다 늦지 않다.
+/// 그래서 색인을 한 읽기 트랜잭션으로 먼저 찍고(최고 seq = hw), 그 뒤 일지를 읽어
+/// hw 이하만 엄격히 대조한다. 색인 끝(`journals.off`) 뒤의 hw 초과 줄은 `unindexed_tail`로만 센다.
 pub fn full_check(root: &Path) -> Result<CheckReport> {
     let mut r = CheckReport::default();
-    let conn = index::open_index(root)?;
-    let layout = index::scan_layout(root)?;
-    let mut jmap: HashMap<u64, (String, String)> = HashMap::new();
-    for j in &layout.journals {
-        let text = fs::read(root.join(j))?;
-        if !text.is_empty() && !text.ends_with(b"\n") {
-            r.line_mismatch += 1; // 찢긴 줄이 남음
+    let mut conn = index::open_index(root)?;
+    {
+        // 트랜잭션 안의 첫 읽기가 스냅숏을 정한다. 끝날 때까지 같은 색인을 본다.
+        let tx = conn.transaction()?;
+        let hw = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |x| {
+            x.get::<_, i64>(0)
+        })? as u64;
+        let offs: HashMap<String, u64> = {
+            let mut st = tx.prepare("SELECT path, off FROM journals")?;
+            let rows = st.query_map([], |x| {
+                Ok((x.get::<_, String>(0)?, x.get::<_, i64>(1)? as u64))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let layout = index::scan_layout(root)?;
+        let mut jmap: HashMap<u64, (String, String)> = HashMap::new();
+        for j in &layout.journals {
+            let text = fs::read(root.join(j))?;
+            let off = offs.get(j).copied().unwrap_or(0);
+            check_journal(&mut r, &mut jmap, j, &text, off, hw);
         }
-        for raw in text.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            // 읽을 수 없는 줄은 멈추지 않고 어긋남으로 센다.
-            let Some((line, seq)) = std::str::from_utf8(raw)
-                .ok()
-                .and_then(|l| parse_line_head(l).ok().map(|h| (l, h.0)))
-            else {
-                r.line_mismatch += 1;
-                continue;
-            };
-            if jmap.insert(seq, (j.clone(), line.to_string())).is_some() {
-                r.seq_dups += 1;
+        r.journal_events = jmap.len();
+        r.last_seq = hw;
+        for s in 1..=hw {
+            if !jmap.contains_key(&s) {
+                r.seq_gaps += 1;
             }
         }
-        let off: Option<i64> = conn
-            .query_row("SELECT off FROM journals WHERE path=?1", [j], |x| x.get(0))
-            .ok();
-        if off != Some(text.len() as i64) {
-            r.journal_offset_mismatch += 1;
-        }
-    }
-    r.journal_events = jmap.len();
-    let max = jmap.keys().max().copied().unwrap_or(0);
-    r.last_seq = max;
-    for s in 1..=max {
-        if !jmap.contains_key(&s) {
-            r.seq_gaps += 1;
-        }
-    }
-    let mut s = conn.prepare("SELECT seq, journal, line FROM events")?;
-    for row in s.query_map([], |x| {
-        Ok((
-            x.get::<_, i64>(0)? as u64,
-            x.get::<_, String>(1)?,
-            x.get::<_, String>(2)?,
-        ))
-    })? {
-        let (seq, j, line) = row?;
-        r.index_events += 1;
-        match jmap.get(&seq) {
-            None => r.extra_in_index += 1,
-            Some((jj, l)) => {
-                if *jj != j || *l != line {
-                    r.line_mismatch += 1;
+        let mut have = std::collections::HashSet::new();
+        let mut s = tx.prepare("SELECT seq, journal, line FROM events")?;
+        for row in s.query_map([], |x| {
+            Ok((
+                x.get::<_, i64>(0)? as u64,
+                x.get::<_, String>(1)?,
+                x.get::<_, String>(2)?,
+            ))
+        })? {
+            let (seq, j, line) = row?;
+            r.index_events += 1;
+            have.insert(seq);
+            match jmap.get(&seq) {
+                None => r.extra_in_index += 1,
+                Some((jj, l)) => {
+                    if *jj != j || *l != line {
+                        r.line_mismatch += 1;
+                    }
                 }
             }
         }
-    }
-    let have: std::collections::HashSet<u64> = {
-        let mut st = conn.prepare("SELECT seq FROM events")?;
-        let rows: Vec<u64> = st
-            .query_map([], |x| x.get::<_, i64>(0))?
-            .filter_map(|x| x.ok())
-            .map(|x| x as u64)
-            .collect();
-        rows.into_iter().collect()
-    };
-    for k in jmap.keys() {
-        if !have.contains(k) {
-            r.missing_in_index += 1;
+        drop(s);
+        for k in jmap.keys() {
+            if !have.contains(k) {
+                r.missing_in_index += 1;
+            }
         }
-    }
-    for c in &layout.cards {
-        let cs = read_card(root, c)?;
-        let row: Option<(String, String, String)> = conn
-            .query_row(
-                "SELECT file_hash, stage, status FROM cards WHERE path=?1",
-                [c],
-                |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
-            )
-            .ok();
-        if row
-            != Some((
-                cs.file_hash.clone(),
-                cs.front.stage.clone(),
-                cs.front.status.clone(),
-            ))
-        {
-            r.card_projection_mismatch += 1;
+        for c in &layout.cards {
+            if !card_matches(&tx, root, c)? {
+                r.card_projection_mismatch += 1;
+            }
         }
     }
     r.ok = r.seq_gaps == 0
@@ -1157,6 +1137,85 @@ pub fn full_check(root: &Path) -> Result<CheckReport> {
         && r.journal_offset_mismatch == 0
         && r.card_projection_mismatch == 0;
     Ok(r)
+}
+
+/// 일지 하나를 줄 단위로 본다. `off`(색인이 아는 일지 끝)까지는 색인된 구역, 그 뒤는 꼬리다.
+/// hw 이하 줄은 `jmap`에 모으고, 어긋남은 `r`에 센다.
+fn check_journal(
+    r: &mut CheckReport,
+    jmap: &mut HashMap<u64, (String, String)>,
+    j: &str,
+    text: &[u8],
+    off: u64,
+    hw: u64,
+) {
+    // 일지가 색인이 아는 것보다 짧으면 승인된 줄이 잘린 것이다.
+    let mut bad_off = off > text.len() as u64;
+    let off = off as usize;
+    let mut start = 0usize;
+    while start < text.len() {
+        let tail = start >= off;
+        let Some(n) = text[start..].iter().position(|&b| b == b'\n') else {
+            // 줄 끝이 없는 조각: 꼬리면 쓰는 중, 색인된 구역이면 찢긴 줄.
+            if tail {
+                r.unindexed_tail += 1;
+            } else {
+                r.line_mismatch += 1;
+                bad_off = true;
+            }
+            break;
+        };
+        let end = start + n + 1;
+        if !tail && end > off {
+            bad_off = true; // 색인 끝이 줄 가운데에 걸림
+        }
+        let raw = &text[start..end - 1];
+        start = end;
+        if raw.is_empty() {
+            continue;
+        }
+        // 읽을 수 없는 줄은 멈추지 않고 어긋남으로 센다(쓰는 쪽은 온전한 줄만 쓴다).
+        let Some((line, seq)) = std::str::from_utf8(raw)
+            .ok()
+            .and_then(|l| parse_line_head(l).ok().map(|h| (l, h.0)))
+        else {
+            r.line_mismatch += 1;
+            continue;
+        };
+        if seq > hw {
+            if tail {
+                r.unindexed_tail += 1;
+            } else {
+                bad_off = true; // 색인된 구역에 색인보다 새 줄
+            }
+            continue;
+        }
+        if tail {
+            bad_off = true; // 색인됐어야 할 줄이 색인 끝 뒤에 있다
+        }
+        if jmap
+            .insert(seq, (j.to_string(), line.to_string()))
+            .is_some()
+        {
+            r.seq_dups += 1;
+        }
+    }
+    if bad_off {
+        r.journal_offset_mismatch += 1;
+    }
+}
+
+/// 카드 파일과 색인의 카드 줄이 맞는지.
+fn card_matches(conn: &Connection, root: &Path, c: &str) -> Result<bool> {
+    let cs = read_card(root, c)?;
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT file_hash, stage, status FROM cards WHERE path=?1",
+            [c],
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+        )
+        .ok();
+    Ok(row == Some((cs.file_hash, cs.front.stage, cs.front.status)))
 }
 
 pub fn card_topic_of(rel: &str) -> String {
