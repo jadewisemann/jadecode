@@ -25,7 +25,12 @@
 //! 결과는 JSON 한 줄씩 찍는다(스크립트가 모으기 좋게).
 
 use anyhow::{bail, Context, Result};
+use jc_core::cli_args::flag;
+use jc_core::proto::body::{Actor, CardStatusChanged, EventBody, MsgReport};
+use jc_core::proto::kind;
 use jc_core::store::{full_check, Fsync, Store};
+use jc_core::time::now_ms;
+use jc_core::topic::{card_topic, project_of_rel, project_topic};
 use jc_core::{index, NewEvent};
 use rand::Rng;
 use serde_json::{json, Value};
@@ -36,12 +41,9 @@ use std::time::Instant;
 const FILLER: &str = "워커가 구현을 마치고 리뷰 단계로 넘겼다. tests passed 41/41, lint clean. \
 다음 행동: 리뷰 봇에게 넘기고 사람 절차를 기다린다. ";
 
+/// `--name 값`을 읽는다. 없거나 못 읽으면 기본값.
 fn arg<T: std::str::FromStr>(args: &[String], name: &str, def: T) -> T {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(def)
+    flag(args, name).and_then(|v| v.parse().ok()).unwrap_or(def)
 }
 
 /// 프로세스 최고 RSS(KB). 리눅스 전용.
@@ -54,10 +56,6 @@ pub fn peak_rss_kb() -> u64 {
                 .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
         })
         .unwrap_or(0)
-}
-
-fn now_ms() -> u64 {
-    jc_core::event::now_ms()
 }
 
 fn card_md(i: usize, p: usize) -> String {
@@ -101,20 +99,20 @@ fn gen(root: &Path, projects: usize, cards: usize, events: usize) -> Result<Valu
     let mut files: std::collections::HashMap<String, std::fs::File> = Default::default();
     let mut rng = rand::rng();
     let kinds = [
-        "msg.report",
-        "msg.ask",
-        "instance.output",
-        "card.stage_changed",
-        "msg.reply",
+        kind::MSG_REPORT,
+        kind::MSG_ASK,
+        kind::INSTANCE_OUTPUT,
+        kind::CARD_STAGE_CHANGED,
+        kind::MSG_REPLY,
     ];
     let body: String = FILLER.chars().cycle().take(240).collect();
     for seq in 1..=events as u64 {
         let r: f64 = rng.random();
         let topic = if r < 0.90 && !rels.is_empty() {
             let (_, rel) = &rels[rng.random_range(0..rels.len())];
-            jc_core::topic::card_topic(rel)
+            card_topic(rel)
         } else if r < 0.97 {
-            format!("project/p{}", rng.random_range(0..projects))
+            project_topic(&format!("work/p{}", rng.random_range(0..projects)))
         } else {
             "global".to_string()
         };
@@ -157,11 +155,7 @@ fn append(root: &Path, events: usize, batch: usize, fsync: Fsync) -> Result<Valu
     let open_ms = t.elapsed().as_millis();
     let topics: Vec<String> = {
         let l = index::scan_layout(root)?;
-        l.cards
-            .iter()
-            .take(200)
-            .map(|c| jc_core::topic::card_topic(c))
-            .collect()
+        l.cards.iter().take(200).map(|c| card_topic(c)).collect()
     };
     if topics.is_empty() {
         bail!("카드가 없다. gen 먼저");
@@ -175,7 +169,7 @@ fn append(root: &Path, events: usize, batch: usize, fsync: Fsync) -> Result<Valu
         for k in 0..n {
             evs.push(NewEvent::new(
                 topics[(done + k) % topics.len()].clone(),
-                "msg.report",
+                kind::MSG_REPORT,
                 json!({"text": body, "n": done + k}),
             ));
         }
@@ -264,6 +258,29 @@ async fn subscribe(root: &Path, subscribers: usize, events: usize) -> Result<Val
     }))
 }
 
+/// 스냅숏 메시지 본문: 워커 보고(역할·카드 칸 없이 인스턴스만).
+fn report_body() -> Value {
+    serde_json::to_value(MsgReport {
+        summary: FILLER.repeat(2),
+        actor: Actor {
+            instance: "w-1".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .expect("body serializes")
+}
+
+/// 반영 비용에 넣는 상태 바꿈 본문(`source` 없음).
+fn status_body() -> Value {
+    serde_json::to_value(CardStatusChanged {
+        from: "idle".into(),
+        to: "working".into(),
+        source: None,
+    })
+    .expect("body serializes")
+}
+
 /// 클라이언트 데이터 계층 비용: 스냅숏 복제 + 이벤트 반영.
 ///
 /// 화면이 프레임마다 `snap()`을 부르므로, 이 비용이 곧 UI 프레임 예산을 먹는다.
@@ -276,7 +293,10 @@ fn client_cost(root: &Path, iterations: usize) -> Result<Value> {
             path: c.clone(),
             id: format!("01S5CARD{i:018}"),
             title: format!("카드 {i}"),
-            project: c.split('/').nth(1).unwrap_or("p0").to_string(),
+            project: Some(project_of_rel(c))
+                .filter(|p| !p.is_empty())
+                .unwrap_or("p0")
+                .to_string(),
             stage: "구현".into(),
             status: "idle".into(),
             last: None,
@@ -293,10 +313,10 @@ fn client_cost(root: &Path, iterations: usize) -> Result<Value> {
             ts: now_ms(),
             topic: cards
                 .get(i % cards.len().max(1))
-                .cloned()
+                .map(|c| card_topic(c))
                 .unwrap_or_else(|| "global".into()),
-            kind: "msg.report".into(),
-            body: json!({"summary": FILLER.repeat(2), "actor": {"instance": "w-1"}}),
+            kind: MsgReport::KIND.into(),
+            body: report_body(),
         });
     }
     // 1a) 값 복제(예전 구현: 프레임마다 전체 clone)
@@ -327,14 +347,10 @@ fn client_cost(root: &Path, iterations: usize) -> Result<Value> {
             ts: now_ms(),
             topic: cards
                 .get(i % cards.len().max(1))
-                .cloned()
-                .map(|c| {
-                    let s: Vec<&str> = c.split('/').collect();
-                    format!("project/{}/card/{}", s[1], s[2])
-                })
+                .map(|c| card_topic(c))
                 .unwrap_or_else(|| "global".into()),
-            kind: "card.status_changed".into(),
-            body: json!({"from": "idle", "to": "working"}),
+            kind: CardStatusChanged::KIND.into(),
+            body: status_body(),
         };
         board.apply(&ev);
     }
@@ -420,4 +436,33 @@ async fn main() -> Result<()> {
         println!("{}", out);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 정해진 모양으로 만든 본문의 바이트는 예전 `json!` 글자와 같다.
+    #[test]
+    fn bodies_keep_bytes() {
+        assert_eq!(
+            report_body().to_string(),
+            json!({"summary": FILLER.repeat(2), "actor": {"instance": "w-1"}}).to_string()
+        );
+        assert_eq!(
+            status_body().to_string(),
+            json!({"from": "idle", "to": "working"}).to_string()
+        );
+    }
+
+    #[test]
+    fn args_fall_back_to_defaults() {
+        let a: Vec<String> = ["gen", "d", "--cards", "7", "--events", "x"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(arg(&a, "--cards", 1usize), 7);
+        assert_eq!(arg(&a, "--events", 5usize), 5);
+        assert_eq!(arg(&a, "--projects", 12usize), 12);
+    }
 }

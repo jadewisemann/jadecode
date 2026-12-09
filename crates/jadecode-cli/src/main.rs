@@ -16,9 +16,14 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use jc_core::cli_args::{all_values, flag, has_flag};
+use jc_core::names::{check_git_ref, check_segment};
+use jc_core::proto::body::{CardStageChanged, CardStatusChanged, EventBody};
+use jc_core::proto::status::default_path;
+use jc_core::proto::{CardStatus, Method, Source};
 use jc_core::store::Fsync;
 use jc_core::taskmd::RepoRef;
-use jc_core::workspace::Workspace;
+use jc_core::workspace::{CardEntry, Workspace};
 use jc_core::NewCard;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -78,7 +83,7 @@ fn main() -> Result<()> {
         }
         Some("init") => {
             let dir = args.get(1).context("init <dir>")?;
-            let name = flag_value(&args, "--name").unwrap_or_else(|| {
+            let name = flag(&args, "--name").unwrap_or_else(|| {
                 PathBuf::from(dir)
                     .file_name()
                     .unwrap_or_default()
@@ -102,12 +107,12 @@ fn main() -> Result<()> {
             match args.get(1).map(|s| s.as_str()) {
                 Some("add") => {
                     let name = args.get(2).context("project add <name>")?;
-                    let repo = flag_value(&args, "--repo");
-                    let repo_path = flag_value(&args, "--repo-path");
+                    let repo = flag(&args, "--repo");
+                    let repo_path = flag(&args, "--repo-path");
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
                             &sock,
-                            "project.add",
+                            Method::ProjectAdd,
                             json!({"name": name, "repo": repo, "repo_path": repo_path}),
                         ))?;
                         println!(
@@ -130,30 +135,13 @@ fn main() -> Result<()> {
             let mut ws = open_ws()?;
             match args.get(1).map(|s| s.as_str()) {
                 Some("add") => {
-                    let title = args.get(2).context("card add <title>")?;
-                    let project = flag_value(&args, "--project").context("--project <p>")?;
-                    let path: Vec<String> = flag_value(&args, "--path")
-                        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
-                        .unwrap_or_else(default_path);
-                    let repos: Vec<RepoRef> = all_values(&args, "--repo")
-                        .into_iter()
-                        .map(|s| {
-                            let (repo, branch) = s.split_once('=').unwrap_or((s.as_str(), ""));
-                            RepoRef {
-                                repo: repo.to_string(),
-                                branch: branch.to_string(),
-                                base: flag_value(&args, "--base").unwrap_or_else(|| "main".into()),
-                            }
-                        })
-                        .collect();
-                    let depends_on = all_values(&args, "--after");
-                    let parent = flag_value(&args, "--parent");
+                    // 서버로 보내든 직접 쓰든 같은 값으로 만든다.
+                    let card = card_add_args(&args)?;
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
                             &sock,
-                            "card.add",
-                            json!({"project":project,"title":title,"path":path,"repos":repos,
-                                   "depends_on":depends_on,"parent":parent}),
+                            Method::CardAdd,
+                            card_add_params(&card),
                         ))?;
                         println!(
                             "{}",
@@ -161,20 +149,12 @@ fn main() -> Result<()> {
                         );
                         return Ok(());
                     }
-                    let p = ws.add_card(NewCard {
-                        project,
-                        title: title.clone(),
-                        path,
-                        repos,
-                        depends_on,
-                        parent,
-                        body: None,
-                    })?;
+                    let p = ws.add_card(card)?;
                     println!("{}", p.display());
                     Ok(())
                 }
                 Some("list") => {
-                    let project = flag_value(&args, "--project");
+                    let project = flag(&args, "--project");
                     for c in ws.cards()? {
                         if let Some(p) = &project {
                             if !c.rel.starts_with(&format!("work/{p}/")) {
@@ -204,12 +184,12 @@ fn main() -> Result<()> {
                 Some("status") => {
                     let needle = args.get(2).context("card status <card> <status>")?;
                     let status = args.get(3).context("card status <card> <status>")?;
-                    check_status(status)?;
+                    let st = check_status(status)?;
                     let c = ws.find_card(needle)?;
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
                             &sock,
-                            "card.set_status",
+                            Method::CardSetStatus,
                             json!({"card": c.rel, "status": status}),
                         ))?;
                         println!("{}\t{}", c.rel, out["seqs"][0].as_u64().unwrap_or(0));
@@ -217,12 +197,12 @@ fn main() -> Result<()> {
                     }
                     let mut store = ws.store()?;
                     let mut front = c.state.front.clone();
-                    front.status = status.clone();
+                    front.status = st.as_str().into();
                     let seqs = store.set_front(
                         &c.rel,
                         &front,
-                        "card.status_changed",
-                        json!({"from": c.state.front.status, "to": status, "source": "cli"}),
+                        CardStatusChanged::KIND,
+                        status_changed_body(&c.state.front.status, st),
                     )?;
                     println!("{}\t{}", c.rel, seqs.last().copied().unwrap_or(0));
                     Ok(())
@@ -233,10 +213,12 @@ fn main() -> Result<()> {
                     let Some(next) = c.state.front.next_stage() else {
                         bail!("card at end of path ({})", c.state.front.stage);
                     };
-                    let from = c.state.front.stage.clone();
                     if let Some(sock) = server_up(&ws, &args) {
-                        let out =
-                            rt().block_on(rpc_call(&sock, "card.advance", json!({"card": c.rel})))?;
+                        let out = rt().block_on(rpc_call(
+                            &sock,
+                            Method::CardAdvance,
+                            json!({"card": c.rel}),
+                        ))?;
                         println!(
                             "{}\t{}\t{}",
                             c.rel,
@@ -245,18 +227,8 @@ fn main() -> Result<()> {
                         );
                         return Ok(());
                     }
-                    let mut front = c.state.front.clone();
-                    front.path_index += 1;
-                    front.stage = next.to_string();
-                    front.status = "idle".into();
-                    let mut store = ws.store()?;
-                    let seqs = store.set_front(
-                        &c.rel,
-                        &front,
-                        "card.stage_changed",
-                        json!({"from": from, "to": next, "source": "cli"}),
-                    )?;
-                    println!("{}\t{}\t{}", c.rel, next, seqs.last().copied().unwrap_or(0));
+                    let seq = offline_next(&ws, &c)?;
+                    println!("{}\t{}\t{seq}", c.rel, next);
                     Ok(())
                 }
                 // 사람 승인과 조건 보기는 서버가 있어야 한다(승인은 서버만 기록한다).
@@ -268,11 +240,15 @@ fn main() -> Result<()> {
                         let note = args[3..].join(" ");
                         rt().block_on(rpc_call(
                             &sock,
-                            "card.approve",
+                            Method::CardApprove,
                             json!({"card": c.rel, "note": note}),
                         ))?
                     } else {
-                        rt().block_on(rpc_call(&sock, "card.exit_status", json!({"card": c.rel})))?
+                        rt().block_on(rpc_call(
+                            &sock,
+                            Method::CardExitStatus,
+                            json!({"card": c.rel}),
+                        ))?
                     };
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())
@@ -363,12 +339,10 @@ fn main() -> Result<()> {
         // 앱이 부르는 경로: 워크스페이스 확인 → 서버가 없으면 띄운다 → (선택) 앱 열기.
         // 사용자가 터미널을 열 필요가 없게 하는 것이 목적이다.
         Some("run") => {
-            let ws_dir = flag_value(&args, "--ws")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-                    PathBuf::from(home).join("jc/work")
-                });
+            let ws_dir = flag(&args, "--ws").map(PathBuf::from).unwrap_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                PathBuf::from(home).join("jc/work")
+            });
             // 1) 워크스페이스
             if !ws_dir.join("jadecode.toml").exists() {
                 std::fs::create_dir_all(&ws_dir)?;
@@ -443,7 +417,7 @@ fn main() -> Result<()> {
         }
         Some("server") => {
             let ws = open_ws()?;
-            let fsync = flag_value(&args, "--fsync")
+            let fsync = flag(&args, "--fsync")
                 .map(|s| s.parse::<Fsync>())
                 .transpose()?
                 .unwrap_or(Fsync::Batch);
@@ -452,7 +426,7 @@ fn main() -> Result<()> {
                 watch: !has_flag(&args, "--no-watch"),
                 ..Default::default()
             };
-            if let Some(port) = flag_value(&args, "--port") {
+            if let Some(port) = flag(&args, "--port") {
                 let port: u16 = port.parse()?;
                 rt().block_on(jc_server::serve(
                     ws.root.clone(),
@@ -461,7 +435,7 @@ fn main() -> Result<()> {
                     |b| println!("{}", b.endpoint()),
                 ))
             } else {
-                let sock = flag_value(&args, "--socket")
+                let sock = flag(&args, "--socket")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| default_socket(&ws.root));
                 rt().block_on(jc_server::serve(
@@ -474,10 +448,10 @@ fn main() -> Result<()> {
         }
         Some("tail") => {
             let ws = open_ws()?;
-            let topics: Vec<String> = flag_value(&args, "--topics")
+            let topics: Vec<String> = flag(&args, "--topics")
                 .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
                 .unwrap_or_default();
-            let limit: u64 = flag_value(&args, "--limit")
+            let limit: u64 = flag(&args, "--limit")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(20);
             let evs = jc_core::store::read_tail(&ws.root, &topics, limit)?;
@@ -491,10 +465,9 @@ fn main() -> Result<()> {
             let sock = socket_path(&ws, &args);
             if args.get(1).map(|s| s.as_str()) == Some("add") {
                 let name = args.get(2).context("bot add <name> --agent <a>")?;
-                let agent =
-                    flag_value(&args, "--agent").context("--agent claude|opencode|omp|pi")?;
+                let agent = flag(&args, "--agent").context("--agent claude|opencode|omp|pi")?;
                 jc_driver::AgentKind::parse(&agent)?;
-                let model = flag_value(&args, "--model");
+                let model = flag(&args, "--model");
                 let dir = ws.root.join("bots").join(name);
                 if dir.exists() {
                     bail!("bot exists: {name}");
@@ -514,7 +487,7 @@ fn main() -> Result<()> {
                 println!("{}", dir.display());
                 return Ok(());
             }
-            let out = rt().block_on(rpc_call(&sock, "bots.list", json!({})))?;
+            let out = rt().block_on(rpc_call(&sock, Method::BotsList, json!({})))?;
             for b in out["bots"].as_array().cloned().unwrap_or_default() {
                 println!(
                     "{}\t{}\t{}\t{}\t{}\t{}",
@@ -531,7 +504,7 @@ fn main() -> Result<()> {
         Some("agents") => {
             let ws = open_ws()?;
             let sock = socket_path(&ws, &args);
-            let out = rt().block_on(rpc_call(&sock, "agents.list", json!({})))?;
+            let out = rt().block_on(rpc_call(&sock, Method::AgentsList, json!({})))?;
             println!(
                 "{:<10} {:<20} {:<8} {:<8} {:<10} version",
                 "agent", "protocol", "ready", "mcp", "client-fs"
@@ -564,14 +537,14 @@ fn main() -> Result<()> {
         Some("policy") => {
             let ws = open_ws()?;
             let sock = socket_path(&ws, &args);
-            let out = rt().block_on(rpc_call(&sock, "policy.get", json!({})))?;
+            let out = rt().block_on(rpc_call(&sock, Method::PolicyGet, json!({})))?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
         Some("top") => {
             let ws = open_ws()?;
             let sock = socket_path(&ws, &args);
-            let out = rt().block_on(rpc_call(&sock, "cards.list", json!({})))?;
+            let out = rt().block_on(rpc_call(&sock, Method::CardsList, json!({})))?;
             let cards = out["cards"].as_array().cloned().unwrap_or_default();
             // 단계별로 묶어 보드처럼 보여 준다.
             let mut by_stage: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
@@ -600,7 +573,7 @@ fn main() -> Result<()> {
             let sock = socket_path(&ws, &args);
             match args.get(1).map(|s| s.as_str()) {
                 Some("list") => {
-                    let out = rt().block_on(rpc_call(&sock, "instances.list", json!({})))?;
+                    let out = rt().block_on(rpc_call(&sock, Method::InstancesList, json!({})))?;
                     for i in out["instances"].as_array().cloned().unwrap_or_default() {
                         println!(
                             "{}\t{}\t{}\t{}\t{}\tturns={}\tpid={}",
@@ -617,8 +590,8 @@ fn main() -> Result<()> {
                 }
                 Some("start") => {
                     let bot = args.get(2).context("instance start <bot> --project <p>")?;
-                    let project = flag_value(&args, "--project").context("--project <p>")?;
-                    let role = flag_value(&args, "--role").unwrap_or_else(|| {
+                    let project = flag(&args, "--project").context("--project <p>")?;
+                    let role = flag(&args, "--role").unwrap_or_else(|| {
                         if bot == "orchestrator" {
                             "orchestrator".into()
                         } else {
@@ -626,19 +599,19 @@ fn main() -> Result<()> {
                         }
                     });
                     let mut params = json!({"role": role, "project": project, "bot": bot});
-                    if let Some(c) = flag_value(&args, "--card") {
+                    if let Some(c) = flag(&args, "--card") {
                         params["card"] = json!(c);
                     }
-                    if let Some(m) = flag_value(&args, "--model") {
+                    if let Some(m) = flag(&args, "--model") {
                         params["model"] = json!(m);
                     }
-                    if let Some(i) = flag_value(&args, "--id") {
+                    if let Some(i) = flag(&args, "--id") {
                         params["id"] = json!(i);
                     }
-                    if let Some(a) = flag_value(&args, "--agent") {
+                    if let Some(a) = flag(&args, "--agent") {
                         params["agent"] = json!(a);
                     }
-                    let out = rt().block_on(rpc_call(&sock, "instance.start", params))?;
+                    let out = rt().block_on(rpc_call(&sock, Method::InstanceStart, params))?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())
                 }
@@ -650,7 +623,7 @@ fn main() -> Result<()> {
                     }
                     let out = rt().block_on(rpc_call(
                         &sock,
-                        "instance.send",
+                        Method::InstanceSend,
                         json!({"instance": inst, "text": text}),
                     ))?;
                     println!("{}", out);
@@ -658,8 +631,11 @@ fn main() -> Result<()> {
                 }
                 Some("stop") => {
                     let inst = args.get(2).context("instance stop <instance>")?;
-                    let out =
-                        rt().block_on(rpc_call(&sock, "instance.stop", json!({"instance": inst})))?;
+                    let out = rt().block_on(rpc_call(
+                        &sock,
+                        Method::InstanceStop,
+                        json!({"instance": inst}),
+                    ))?;
                     println!("{}", out);
                     Ok(())
                 }
@@ -674,7 +650,7 @@ fn main() -> Result<()> {
                     // 서버가 돌면 RPC로 묻는다(쓰기 프로세스는 서버 하나).
                     // RPC가 실패하면(옛 서버 등) 색인을 직접 읽는다.
                     let rpc = server_up(&ws, &args).map(|sock| {
-                        rt().block_on(rpc_call(&sock, "permissions.pending", json!({})))
+                        rt().block_on(rpc_call(&sock, Method::PermissionsPending, json!({})))
                     });
                     let open = match rpc {
                         Some(Ok(v)) => v["events"].as_array().cloned().unwrap_or_default(),
@@ -712,7 +688,7 @@ fn main() -> Result<()> {
                     };
                     let out = rt().block_on(rpc_call(
                         &sock,
-                        "permission.resolve",
+                        Method::PermissionResolve,
                         json!({"request_seq": seq, "allow": allow, "message": msg}),
                     ))?;
                     println!("{out}");
@@ -817,49 +793,114 @@ fn main() -> Result<()> {
     }
 }
 
-/// 서버 `card.set_status`가 받는 값과 같아야 한다(오프라인 쓰기도 같은 규칙).
-const VALID_STATUSES: &[&str] = &[
-    "idle",
-    "working",
-    "blocked",
-    "waiting_human",
-    "done",
-    "failed",
-];
-
-fn check_status(status: &str) -> Result<()> {
-    if !VALID_STATUSES.contains(&status) {
-        bail!("status must be one of {VALID_STATUSES:?}");
+/// `card add <title> --project <p> [--path a,b] [--repo r=branch].. [--base b] [--after id].. [--parent id]`.
+/// 서버 경로와 오프라인 경로가 함께 쓴다. `--base`가 없으면 서버 `card.add`처럼 빈 값이다.
+/// 레포·브랜치·기준은 여기서 검사한다(프로젝트 이름은 `add_card`·서버가 검사한다).
+fn card_add_args(args: &[String]) -> Result<NewCard> {
+    let title = args.get(2).context("card add <title>")?;
+    let project = flag(args, "--project").context("--project <p>")?;
+    let path: Vec<String> = flag(args, "--path")
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+        .unwrap_or_else(default_path);
+    let base = flag(args, "--base").unwrap_or_default();
+    check_git_ref("base", &base)?;
+    let mut repos: Vec<RepoRef> = vec![];
+    for s in all_values(args, "--repo") {
+        let (repo, branch) = s.split_once('=').unwrap_or((s.as_str(), ""));
+        check_segment("repo", repo)?;
+        check_git_ref("branch", branch)?;
+        repos.push(RepoRef {
+            repo: repo.to_string(),
+            branch: branch.to_string(),
+            base: base.clone(),
+        });
     }
-    Ok(())
+    Ok(NewCard {
+        project,
+        title: title.clone(),
+        path,
+        repos,
+        depends_on: all_values(args, "--after"),
+        parent: flag(args, "--parent"),
+        body: None,
+    })
 }
 
-/// 서버 `card.add` 기본 경로와 같아야 한다(보드 칸이 갈라지지 않게).
-fn default_path() -> Vec<String> {
-    ["refine", "implement", "verify", "pr", "report"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
+/// `card.add` 인자(예전과 같은 칸).
+fn card_add_params(c: &NewCard) -> Value {
+    json!({"project": c.project, "title": c.title, "path": c.path, "repos": c.repos,
+           "depends_on": c.depends_on, "parent": c.parent})
+}
+
+/// 서버 없이 다음 단계로 옮긴다. 마지막 seq를 돌려준다.
+/// 지금 단계에 종료 조건(`policy/stages.toml`)이 있으면 옮기지 않는다.
+/// 조건 확인(명령 실행·보고·승인)은 서버만 하므로, 여기서 옮기면 관문을 건너뛴다.
+fn offline_next(ws: &Workspace, c: &CardEntry) -> Result<u64> {
+    let front = &c.state.front;
+    let Some(next) = front.next_stage() else {
+        bail!("card at end of path ({})", front.stage);
+    };
+    let project = jc_core::topic::project_of_rel(&c.rel);
+    let conds = jc_server::stages::load(&ws.root, project, &front.stage)
+        .map_err(|e| anyhow!("{e} (단계 종료 조건을 읽을 수 없어 옮기지 않았다)"))?;
+    if !conds.is_empty() {
+        let list: Vec<String> = conds.iter().map(|c| c.describe()).collect();
+        bail!(
+            "단계 {}에 종료 조건이 있다({}). 서버 없이는 확인할 수 없어 옮기지 않았다. \
+             서버를 띄우고(jadecode server) 다시 하라",
+            front.stage,
+            list.join(", ")
+        );
+    }
+    let mut to = front.clone();
+    to.path_index += 1;
+    to.stage = next.to_string();
+    to.status = CardStatus::Idle.as_str().into();
+    let mut store = ws.store()?;
+    let seqs = store.set_front(
+        &c.rel,
+        &to,
+        CardStageChanged::KIND,
+        stage_changed_body(&front.stage, next),
+    )?;
+    Ok(seqs.last().copied().unwrap_or(0))
+}
+
+/// 상태 칸 값 검사. 서버 `card.set_status`와 같은 목록(`CardStatus`)을 쓴다.
+fn check_status(status: &str) -> Result<CardStatus> {
+    CardStatus::parse(status).ok_or_else(|| {
+        let names: Vec<&str> = CardStatus::ALL.iter().map(|s| s.as_str()).collect();
+        anyhow!("status must be one of {names:?}")
+    })
+}
+
+/// 오프라인 `card status`가 남기는 본문(서버와 같은 모양, `source: cli`).
+fn status_changed_body(from: &str, to: CardStatus) -> Value {
+    serde_json::to_value(CardStatusChanged {
+        from: from.to_string(),
+        to: to.as_str().to_string(),
+        source: Some(Source::Cli),
+    })
+    .expect("body serializes")
+}
+
+/// 오프라인 `card next`가 남기는 본문.
+fn stage_changed_body(from: &str, to: &str) -> Value {
+    serde_json::to_value(CardStageChanged {
+        from: from.to_string(),
+        to: to.to_string(),
+        source: Source::Cli,
+    })
+    .expect("body serializes")
 }
 
 fn open_ws() -> Result<Workspace> {
     let dir = std::env::var("JADECODE_WORKSPACE")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
-    // 위로 올라가며 워크스페이스를 찾는다.
-    let mut d = dir.clone();
-    loop {
-        if d.join("jadecode.toml").exists() {
-            return Workspace::open(&d);
-        }
-        if !d.pop() {
-            return Workspace::open(&dir);
-        }
-    }
-}
-
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
+    // 위로 올라가며 워크스페이스를 찾는다. 없으면 시작 폴더를 연다(예전처럼).
+    let root = jc_core::workspace::find_root(&dir).unwrap_or(dir);
+    Workspace::open(&root)
 }
 
 /// 사람 답을 기다리는 권한 요청(오프라인: 색인을 직접 읽는다).
@@ -947,8 +988,8 @@ fn error_text(e: &Value) -> String {
     s
 }
 
-async fn rpc_call(socket: &Path, method: &str, params: Value) -> Result<Value> {
-    let t = rpc_raw(socket, method, params).await?;
+async fn rpc_call(socket: &Path, method: Method, params: Value) -> Result<Value> {
+    let t = rpc_raw(socket, method.name(), params).await?;
     let v: Value = serde_json::from_str(&t)?;
     if let Some(e) = v.get("error") {
         bail!("{}", error_text(e));
@@ -1202,28 +1243,9 @@ fn default_socket(root: &std::path::Path) -> PathBuf {
 }
 
 fn socket_path(ws: &Workspace, args: &[String]) -> PathBuf {
-    flag_value(args, "--socket")
+    flag(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_socket(&ws.root))
-}
-
-fn flag_value(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-}
-
-fn all_values(args: &[String], name: &str) -> Vec<String> {
-    let mut out = vec![];
-    for (i, a) in args.iter().enumerate() {
-        if a == name {
-            if let Some(v) = args.get(i + 1) {
-                out.push(v.clone());
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1232,19 +1254,176 @@ mod tests {
 
     #[test]
     fn status_whitelist_matches_server() {
-        for s in VALID_STATUSES {
-            check_status(s).unwrap();
+        for s in CardStatus::ALL {
+            assert_eq!(check_status(s.as_str()).unwrap(), *s);
         }
         assert!(check_status("bogus_zzz").is_err());
         assert!(check_status("").is_err());
+        // 오류 문구는 예전 그대로다.
+        assert_eq!(
+            check_status("x").unwrap_err().to_string(),
+            r#"status must be one of ["idle", "working", "blocked", "waiting_human", "done", "failed"]"#
+        );
     }
 
     #[test]
     fn default_path_matches_server() {
         assert_eq!(
-            default_path(),
-            vec!["refine", "implement", "verify", "pr", "report"]
+            jc_core::proto::DEFAULT_PATH,
+            ["refine", "implement", "verify", "pr", "report"]
         );
+        assert_eq!(default_path(), jc_core::proto::DEFAULT_PATH);
+    }
+
+    /// 오프라인 생산자 본문의 바이트는 예전 `json!` 글자와 같다.
+    #[test]
+    fn offline_bodies_keep_bytes() {
+        let (from, to) = ("idle".to_string(), "blocked".to_string());
+        assert_eq!(
+            status_changed_body(&from, CardStatus::Blocked).to_string(),
+            json!({"from": from, "to": to, "source": "cli"}).to_string()
+        );
+        let (from, next) = ("refine".to_string(), "implement");
+        assert_eq!(
+            stage_changed_body(&from, next).to_string(),
+            json!({"from": from, "to": next, "source": "cli"}).to_string()
+        );
+        assert_eq!(CardStatusChanged::KIND, "card.status_changed");
+        assert_eq!(CardStageChanged::KIND, "card.stage_changed");
+    }
+
+    fn argv(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// `--base`가 없으면 서버 기본값("")을 보낸다(예전에는 "main"을 박아 보냈다).
+    #[test]
+    fn card_add_base_defaults_to_server_default() {
+        let a = argv(&[
+            "card",
+            "add",
+            "t",
+            "--project",
+            "p1",
+            "--repo",
+            "api=feat/x",
+        ]);
+        let c = card_add_args(&a).unwrap();
+        assert_eq!(
+            c.repos,
+            vec![RepoRef {
+                repo: "api".into(),
+                branch: "feat/x".into(),
+                base: String::new(),
+            }]
+        );
+        // 서버로 가는 인자도 같다.
+        let p = card_add_params(&c);
+        assert_eq!(p["repos"][0]["base"], "");
+        assert_eq!(p["project"], "p1");
+        assert_eq!(p["path"], json!(jc_core::proto::DEFAULT_PATH));
+        // 준 `--base`는 그대로 둔다.
+        let a = argv(&[
+            "card",
+            "add",
+            "t",
+            "--project",
+            "p1",
+            "--repo",
+            "api",
+            "--repo",
+            "web=b",
+            "--base",
+            "dev",
+        ]);
+        let c = card_add_args(&a).unwrap();
+        let bases: Vec<&str> = c.repos.iter().map(|r| r.base.as_str()).collect();
+        assert_eq!(bases, ["dev", "dev"]);
+        assert_eq!(card_add_params(&c)["repos"][1]["base"], "dev");
+    }
+
+    /// 레포 이름·브랜치·기준을 서버처럼 검사한다(오프라인에서 그대로 파일에 쓰지 않게).
+    #[test]
+    fn card_add_rejects_bad_repo_refs() {
+        let base = ["card", "add", "t", "--project", "p1"];
+        for bad in [
+            &["--repo", "../x"][..],
+            &["--repo", "a/b=x"],
+            &["--repo", "-x"],
+            &["--repo", "api=-b"],
+            &["--repo", "api", "--base", "-b"],
+            &["--repo", "api=a\nb"],
+        ] {
+            let a: Vec<String> = argv(&base).into_iter().chain(argv(bad)).collect();
+            assert!(card_add_args(&a).is_err(), "{bad:?}");
+        }
+    }
+
+    /// 오프라인 `card add`도 기준을 비워 둔다.
+    #[test]
+    fn offline_card_add_writes_empty_base() {
+        let dir = test_dir("add-base");
+        let (mut ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
+        ws.add_project("p1", None).unwrap();
+        let a = argv(&["card", "add", "t", "--project", "p1", "--repo", "api=feat"]);
+        ws.add_card(card_add_args(&a).unwrap()).unwrap();
+        let cards = ws.cards().unwrap();
+        assert_eq!(cards.len(), 1);
+        let repos = &cards[0].state.front.repos;
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].branch, "feat");
+        assert_eq!(repos[0].base, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 오프라인 `card next`는 종료 조건이 있는 단계를 건너뛰지 않는다(예전에는 그냥 옮겼다).
+    #[test]
+    fn offline_next_refuses_gated_stage() {
+        let dir = test_dir("next-gate");
+        let (mut ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
+        ws.add_project("p1", None).unwrap();
+        let a = argv(&[
+            "card",
+            "add",
+            "t",
+            "--project",
+            "p1",
+            "--path",
+            "refine,implement",
+        ]);
+        ws.add_card(card_add_args(&a).unwrap()).unwrap();
+        let c = ws.cards().unwrap().remove(0);
+        let task = ws.root.join(&c.rel).join("task.md");
+        let before = std::fs::read(&task).unwrap();
+        let stages = ws.root.join(jc_server::stages::STAGES_FILE);
+        std::fs::create_dir_all(stages.parent().unwrap()).unwrap();
+
+        // 조건이 있으면 거절하고 파일은 그대로다.
+        std::fs::write(&stages, "[stage.refine]\nexit = [ { human = true } ]\n").unwrap();
+        let e = offline_next(&ws, &c).unwrap_err().to_string();
+        assert!(
+            e.contains("종료 조건") && e.contains("human approval"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read(&task).unwrap(), before);
+
+        // 설정이 깨져도 옮기지 않는다(서버는 exit_config로 거절한다).
+        std::fs::write(&stages, "[stage.refine]\nexit = \"x\"\n").unwrap();
+        assert!(offline_next(&ws, &c).is_err());
+        assert_eq!(std::fs::read(&task).unwrap(), before);
+
+        // 이 프로젝트에서 조건을 비우면 예전처럼 옮긴다.
+        std::fs::write(
+            &stages,
+            "[stage.refine]\nexit = [ { human = true } ]\n[project.p1.stage.refine]\nexit = []\n",
+        )
+        .unwrap();
+        let seq = offline_next(&ws, &c).unwrap();
+        assert!(seq > 0);
+        let c2 = ws.find_card(&c.rel).unwrap();
+        assert_eq!(c2.state.front.stage, "implement");
+        assert_eq!(c2.state.front.status, "idle");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1314,6 +1493,7 @@ mod tests {
 
     #[test]
     fn pending_permission_survives_busy_journal() {
+        use jc_core::proto::kind;
         use jc_core::NewEvent;
         let dir = test_dir("perm");
         let (ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
@@ -1322,7 +1502,7 @@ mod tests {
         let req = |i: &str| {
             NewEvent::new(
                 topic,
-                "permission.requested",
+                kind::PERMISSION_REQUESTED,
                 json!({"instance": i, "tool": "Bash", "input": {}}),
             )
         };
@@ -1331,7 +1511,7 @@ mod tests {
         store
             .append(vec![NewEvent::new(
                 topic,
-                "permission.resolved",
+                kind::PERMISSION_RESOLVED,
                 json!({"decision": "allow", "request_seq": b}),
             )])
             .unwrap();
@@ -1339,13 +1519,13 @@ mod tests {
         store
             .append(vec![NewEvent::new(
                 topic,
-                "permission.resolved",
+                kind::PERMISSION_RESOLVED,
                 json!({"decision": "deny"}),
             )])
             .unwrap();
         // 다른 카드의 출력이 잔뜩 쌓여도 대기 요청은 남아 있어야 한다.
         let noise: Vec<NewEvent> = (0..600)
-            .map(|i| NewEvent::new("project/p1/card/c2", "instance.output", json!({"i": i})))
+            .map(|i| NewEvent::new("project/p1/card/c2", kind::INSTANCE_OUTPUT, json!({"i": i})))
             .collect();
         store.append(noise).unwrap();
         drop(store);
