@@ -357,11 +357,19 @@ impl Board {
     }
 
     /// 스냅숏을 새로 받는다.
+    ///
+    /// head를 먼저 정하고, 목록은 그 뒤에 읽고, 이벤트 꼬리는 head까지만 읽는다.
+    /// 구독은 head 다음부터 다시 보내므로 꼬리와 겹치지 않고, 그 사이에 생긴
+    /// 프로젝트·카드도 놓치지 않는다(생성 이벤트 재적용은 멱등).
     pub async fn refresh(&mut self) -> Result<()> {
+        let head_v = self.call("events.head", json!({})).await.ok();
         let projects = self.call("projects.list", json!({})).await?;
         let cards = self.call("cards.list", json!({})).await?;
         let instances = self.call("instances.list", json!({})).await?;
-        let head = cards["head_seq"].as_u64().unwrap_or(0);
+        let head = head_v
+            .as_ref()
+            .and_then(|v| v["seq"].as_u64())
+            .unwrap_or_else(|| cards["head_seq"].as_u64().unwrap_or(0));
 
         let projects: Vec<Project> = projects["projects"]
             .as_array()
@@ -410,32 +418,16 @@ impl Board {
             })
             .collect();
 
-        // 최근 대화·권한 대기는 이벤트 꼬리에서 만든다.
+        // 최근 대화·권한 대기는 이벤트 꼬리에서 만든다(head까지만).
         let tail = self
-            .call("events.tail", json!({"limit": 200}))
+            .call("events.tail", json!({"limit": 200, "before_seq": head + 1}))
             .await
             .unwrap_or(json!({"events":[]}));
-        let rows: Vec<EventRow> = tail["events"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| serde_json::from_value(v).ok())
-            .collect();
-        let mut resolved: std::collections::HashSet<u64> = Default::default();
-        let mut pending: Vec<EventRow> = vec![];
-        for r in &rows {
-            if r.kind == "permission.resolved" {
-                if let Some(s) = r.body["request_seq"].as_u64() {
-                    resolved.insert(s);
-                }
-            }
-        }
-        for r in &rows {
-            if r.kind == "permission.requested" && !resolved.contains(&r.seq) {
-                pending.push(r.clone());
-            }
-        }
+        let rows = event_rows(&tail);
+        let mut pending = pending_from_rows(&rows);
+        // 꼬리 밖으로 밀려난 권한 요청도 되살린다(재시작·재연결 뒤 받은함이 비지 않게).
+        let older = self.older_pending(&cards, head).await;
+        pending = merge_pending(pending, older);
         let mut recent: Vec<EventRow> = rows.clone();
         recent.sort_by_key(|r| r.seq);
         let messages: Vec<EventRow> = rows
@@ -458,6 +450,35 @@ impl Board {
             recent,
         };
         Ok(())
+    }
+
+    /// 꼬리에 없는 오래된 권한 대기. 서버가 `permissions.pending`을 알면 그것을 쓰고,
+    /// 모르면 사람을 기다리는 카드의 주제 꼬리에서 찾는다.
+    async fn older_pending(&mut self, cards: &[Card], head: u64) -> Vec<EventRow> {
+        if let Ok(v) = self.call("permissions.pending", json!({})).await {
+            return event_rows(&v)
+                .into_iter()
+                .filter(|r| r.kind == "permission.requested")
+                .collect();
+        }
+        let waiting: Vec<String> = cards
+            .iter()
+            .filter(|c| c.status == "waiting_human")
+            .map(|c| jc_core::topic::card_topic(&c.path))
+            .collect();
+        let mut out = vec![];
+        for t in waiting.into_iter().take(MAX_WAITING_SCAN) {
+            let v = self
+                .call(
+                    "events.tail",
+                    json!({"topics": [t], "limit": 200, "before_seq": head + 1}),
+                )
+                .await;
+            if let Ok(v) = v {
+                out.extend(pending_from_rows(&event_rows(&v)));
+            }
+        }
+        out
     }
 
     /// 이후 이벤트를 구독한다(현재 head부터).
@@ -517,8 +538,10 @@ impl Board {
 
     /// 이벤트 하나를 스냅숏에 반영한다(순수 함수 — 테스트 대상).
     pub fn apply(&mut self, ev: &EventRow) {
+        // 스냅숏 꼬리와 구독 재전송이 겹친 이벤트는 목록에 다시 넣지 않는다.
+        let dup = self.snapshot.recent.last().is_some_and(|r| ev.seq <= r.seq);
         self.snapshot.head_seq = self.snapshot.head_seq.max(ev.seq);
-        if ev.kind != "card.file_changed" {
+        if !dup && ev.kind != "card.file_changed" {
             self.snapshot.recent.push(ev.clone());
             if self.snapshot.recent.len() > RECENT_CAP {
                 let cut = self.snapshot.recent.len() - RECENT_CAP;
@@ -640,7 +663,14 @@ impl Board {
                 }
             }
             "permission.requested" => {
-                self.snapshot.pending_permissions.push(ev.clone());
+                if !self
+                    .snapshot
+                    .pending_permissions
+                    .iter()
+                    .any(|p| p.seq == ev.seq)
+                {
+                    self.snapshot.pending_permissions.push(ev.clone());
+                }
             }
             "permission.resolved" => {
                 if let Some(s) = ev.body["request_seq"].as_u64() {
@@ -658,7 +688,7 @@ impl Board {
                 }
             }
             k if k.starts_with("msg.") || k == "instance.output" => {
-                if k == "msg.report" && ev.body["auto"].as_bool() == Some(true) {
+                if dup || (k == "msg.report" && ev.body["auto"].as_bool() == Some(true)) {
                     return;
                 }
                 self.snapshot.messages.push(ev.clone());
@@ -1076,6 +1106,44 @@ impl Board {
     }
 }
 
+/// 되살릴 때 주제 꼬리를 읽어 볼 사람 대기 카드 수의 상한.
+const MAX_WAITING_SCAN: usize = 50;
+
+fn event_rows(v: &Value) -> Vec<EventRow> {
+    v["events"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| serde_json::from_value(x.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 이벤트 묶음에서 아직 답이 없는 권한 요청.
+pub fn pending_from_rows(rows: &[EventRow]) -> Vec<EventRow> {
+    let resolved: std::collections::HashSet<u64> = rows
+        .iter()
+        .filter(|r| r.kind == "permission.resolved")
+        .filter_map(|r| r.body["request_seq"].as_u64())
+        .collect();
+    rows.iter()
+        .filter(|r| r.kind == "permission.requested" && !resolved.contains(&r.seq))
+        .cloned()
+        .collect()
+}
+
+/// 두 목록을 seq로 합친다(중복 없이, seq 순).
+pub fn merge_pending(mut a: Vec<EventRow>, b: Vec<EventRow>) -> Vec<EventRow> {
+    for r in b {
+        if !a.iter().any(|x| x.seq == r.seq) {
+            a.push(r);
+        }
+    }
+    a.sort_by_key(|r| r.seq);
+    a
+}
+
 /// `project/p/card/c` → `work/p/c`
 pub fn card_path_from_topic(topic: &str) -> String {
     let seg: Vec<&str> = topic.split('/').collect();
@@ -1251,6 +1319,40 @@ mod tests {
             json!({"instance":"i1","allow":true,"request_seq":10}),
         ));
         assert_eq!(b.snapshot.cards[0].status, "working");
+    }
+
+    #[test]
+    fn replayed_events_are_not_duplicated() {
+        let mut b = board();
+        let req = ev(
+            5,
+            "project/api/card/c1",
+            "permission.requested",
+            json!({"instance":"i1","tool":"Bash"}),
+        );
+        let msg = ev(6, "project/api", "msg.ask", json!({"text":"?"}));
+        b.apply(&req);
+        b.apply(&msg);
+        // 꼬리에 있던 것이 구독으로 다시 온다.
+        b.apply(&req);
+        b.apply(&msg);
+        assert_eq!(b.snapshot.pending_permissions.len(), 1);
+        assert_eq!(b.snapshot.messages.len(), 1);
+        assert_eq!(b.snapshot.recent.len(), 2);
+    }
+
+    #[test]
+    fn pending_rows_merge_by_seq() {
+        let rows = vec![
+            ev(1, "a", "permission.requested", json!({})),
+            ev(2, "a", "permission.requested", json!({})),
+            ev(3, "a", "permission.resolved", json!({"request_seq":1})),
+        ];
+        let p = pending_from_rows(&rows);
+        assert_eq!(p.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![2]);
+        let older = vec![ev(0, "b", "permission.requested", json!({})), p[0].clone()];
+        let m = merge_pending(p, older);
+        assert_eq!(m.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![0, 2]);
     }
 
     #[test]
