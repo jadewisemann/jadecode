@@ -3,8 +3,11 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
-use jc_core::proto::body::{CardStatusChanged, InstanceTurnError, MsgInstruction, MsgReply};
+use jc_core::proto::body::{
+    CardExitChecked, CardStatusChanged, InstanceTurnError, MsgInstruction, MsgReply,
+};
 use jc_core::proto::kind::Group;
+use jc_core::proto::params::ExitCondition;
 use jc_core::proto::{kind, CardStatus, Decision, InstanceState, Role, DEFAULT_PATH};
 use jc_core::text::ellipsize;
 use std::collections::HashSet;
@@ -53,24 +56,26 @@ pub fn pending_permissions_of(s: &BoardSnapshot, card_path: &str) -> usize {
 
 pub fn attention(s: &BoardSnapshot, c: &Card) -> Attention {
     let q = open_questions(s);
-    AttentionCtx::new(s, &q).of(c)
+    let g = gate_waits(s);
+    AttentionCtx::new(s, &q, &g).of(c)
 }
 
 /// 급한 정도를 가르는 데 필요한 것을 한 번만 모은다.
 /// 카드마다 권한·질문 목록을 훑으면 카드 수 × 요청 수만큼 할당했다.
 struct AttentionCtx<'a> {
-    /// 권한 요청·열린 질문 주제의 마디 앞부분 전부.
+    /// 권한 요청·열린 질문·승인 대기 주제의 마디 앞부분 전부.
     need: HashSet<&'a str>,
     /// 인스턴스가 붙은 카드 경로.
     busy: HashSet<&'a str>,
 }
 
 impl<'a> AttentionCtx<'a> {
-    fn new(s: &'a BoardSnapshot, questions: &'a [EventRow]) -> Self {
+    fn new(s: &'a BoardSnapshot, questions: &'a [EventRow], gates: &'a [EventRow]) -> Self {
         let topics = s
             .pending_permissions
             .iter()
             .chain(questions.iter())
+            .chain(gates.iter())
             .map(|e| e.topic.as_str());
         Self {
             need: topic_prefixes(topics),
@@ -119,7 +124,8 @@ fn topic_prefixes<'a>(topics: impl Iterator<Item = &'a str>) -> HashSet<&'a str>
 /// 모든 카드의 급한 정도(카드 경로 → 묶음). 질문 목록을 한 번만 계산한다.
 pub fn attention_map(s: &BoardSnapshot) -> std::collections::HashMap<String, Attention> {
     let q = open_questions(s);
-    let ctx = AttentionCtx::new(s, &q);
+    let g = gate_waits(s);
+    let ctx = AttentionCtx::new(s, &q, &g);
     s.cards
         .iter()
         .map(|c| (c.path.clone(), ctx.of(c)))
@@ -235,17 +241,19 @@ fn asked_by_orchestrator(s: &BoardSnapshot, q: &EventRow) -> bool {
 pub enum InboxItem {
     Permission(EventRow),
     Question(EventRow),
+    /// 단계 승인 대기: 사람 승인이 빠져 단계를 넘기지 못한 확인(`card.exit_checked`).
+    Gate(EventRow),
 }
 
 impl InboxItem {
     pub fn event(&self) -> &EventRow {
         match self {
-            InboxItem::Permission(e) | InboxItem::Question(e) => e,
+            InboxItem::Permission(e) | InboxItem::Question(e) | InboxItem::Gate(e) => e,
         }
     }
 }
 
-/// 받은편지함: 권한 승인 먼저, 그다음 질문(최근 것이 위). 정책이 바로 허용한 요청은 뺀다.
+/// 받은편지함: 권한 승인 먼저, 그다음 단계 승인, 질문(최근 것이 위). 정책이 바로 허용한 요청은 뺀다.
 pub fn inbox(s: &BoardSnapshot) -> Vec<InboxItem> {
     let mut v: Vec<InboxItem> = s
         .pending_permissions
@@ -254,10 +262,267 @@ pub fn inbox(s: &BoardSnapshot) -> Vec<InboxItem> {
         .cloned()
         .map(InboxItem::Permission)
         .collect();
+    v.extend(gate_waits(s).into_iter().map(InboxItem::Gate));
     let mut q = open_questions(s);
     q.reverse();
     v.extend(q.into_iter().map(InboxItem::Question));
     v
+}
+
+// ---------- 단계 종료 조건 ----------
+
+/// 종료 조건 한 줄의 상태.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateState {
+    Met,
+    /// 아직 채우지 못했다(보고·리뷰·승인을 기다린다).
+    Unmet,
+    /// 명령이 실패했다(종료 코드·시간 초과).
+    Failed,
+    /// 명령을 이 단계에서 아직 돌리지 않았다('다음 단계'를 누르면 서버가 돌린다).
+    NotRun,
+}
+
+/// 카드 패널 조건 목록의 한 줄.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRow {
+    pub state: GateState,
+    /// 종류 이름(명령·완료 보고·리뷰·사람 승인).
+    pub label: String,
+    /// 조건 값(명령 글, 리뷰 봇 이름). 없으면 빈 글.
+    pub arg: String,
+    /// 상태 설명. 서버 설명을 짧게 옮긴다.
+    pub detail: String,
+}
+
+/// 조건 종류 이름.
+pub fn gate_label(kind: &str) -> String {
+    match kind {
+        "command" => "명령".into(),
+        "report" => "완료 보고".into(),
+        "review" => "리뷰".into(),
+        "human" => "사람 승인".into(),
+        "skip" => "단계 건너뛰기".into(),
+        other => other.to_string(),
+    }
+}
+
+/// 서버 설명 끝의 일지 번호(`approved #12` → `#12`).
+fn seq_ref(detail: &str) -> Option<&str> {
+    detail
+        .split_whitespace()
+        .last()
+        .filter(|w| w.len() > 1 && w.starts_with('#') && w[1..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 조건 한 줄을 화면 글로.
+pub fn gate_row(c: &ExitCondition) -> GateRow {
+    let state = match c.ok {
+        Some(true) => GateState::Met,
+        Some(false) if c.kind == "command" => GateState::Failed,
+        Some(false) => GateState::Unmet,
+        None => GateState::NotRun,
+    };
+    let met = state == GateState::Met;
+    // 통과한 일지 조건은 근거 번호를 붙인다.
+    let with_ref = |word: &str| match seq_ref(&c.detail) {
+        Some(r) => format!("{word} {r}"),
+        None => word.to_string(),
+    };
+    let (arg, detail) = match c.kind.as_str() {
+        "command" => (
+            c.command.clone().unwrap_or_default(),
+            if state == GateState::NotRun {
+                "아직 돌리지 않음".to_string()
+            } else {
+                ellipsize(&c.detail, 40)
+            },
+        ),
+        "report" => {
+            // 완료 보고가 아니면 상태를 적는다(진행·막힘 보고).
+            let st = c.report.clone().unwrap_or_default();
+            let arg = if st == "done" { String::new() } else { st };
+            (
+                arg,
+                if met {
+                    with_ref("받음")
+                } else {
+                    "아직 없음".into()
+                },
+            )
+        }
+        "review" => (
+            c.review
+                .as_deref()
+                .map(|b| bot_look(b).name)
+                .unwrap_or_default(),
+            if met {
+                with_ref("받음")
+            } else {
+                "아직 없음".into()
+            },
+        ),
+        "human" => (
+            String::new(),
+            if met {
+                with_ref("승인됨")
+            } else {
+                "승인 대기".into()
+            },
+        ),
+        "skip" => (
+            c.stage
+                .as_deref()
+                .map(crate::format::stage_label)
+                .unwrap_or_default(),
+            "한 단계씩 옮겨야 합니다".into(),
+        ),
+        _ => (String::new(), ellipsize(&c.detail, 40)),
+    };
+    GateRow {
+        state,
+        label: gate_label(&c.kind),
+        arg,
+        detail,
+    }
+}
+
+pub fn gate_rows(conds: &[ExitCondition]) -> Vec<GateRow> {
+    conds.iter().map(gate_row).collect()
+}
+
+/// (채운 조건 수, 전체).
+pub fn gate_count(conds: &[ExitCondition]) -> (usize, usize) {
+    (conds.iter().filter(|c| c.met()).count(), conds.len())
+}
+
+/// '다음 단계' 단추를 어떻게 보이나.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceGate {
+    /// 조건이 없거나 모두 채웠다.
+    Open,
+    /// 명령만 남았다. 누르면 서버가 명령을 돌려 본다.
+    Check,
+    /// 명령 말고도 못 채운 조건이 있다(눌러도 거절된다). 남은 조건 수.
+    Blocked(usize),
+}
+
+pub fn advance_gate(conds: &[ExitCondition]) -> AdvanceGate {
+    let unmet: Vec<&ExitCondition> = conds.iter().filter(|c| !c.met()).collect();
+    if unmet.is_empty() {
+        AdvanceGate::Open
+    } else if unmet.iter().all(|c| c.kind == "command") {
+        AdvanceGate::Check
+    } else {
+        AdvanceGate::Blocked(unmet.len())
+    }
+}
+
+/// 사람 승인이 남았나(승인 단추를 보인다).
+pub fn needs_approval(conds: &[ExitCondition]) -> bool {
+    conds.iter().any(|c| c.kind == "human" && !c.met())
+}
+
+/// `exit_unmet` 거절 안내: 오류 글 대신 못 채운 조건을 적는다.
+pub fn refusal_text(stage: &str, rows: &[ExitCondition]) -> String {
+    let unmet: Vec<String> = rows
+        .iter()
+        .filter(|r| !r.met())
+        .map(|r| {
+            let g = gate_row(r);
+            if g.arg.is_empty() {
+                format!("{} · {}", g.label, g.detail)
+            } else {
+                format!("{} {} · {}", g.label, g.arg, g.detail)
+            }
+        })
+        .collect();
+    let stage = crate::format::stage_label(stage);
+    if unmet.is_empty() {
+        format!("{stage} 단계를 넘기지 못했습니다")
+    } else {
+        format!("{stage} 단계를 넘기지 못했습니다 · {}", unmet.join(", "))
+    }
+}
+
+/// 고른 카드의 조건 목록을 다시 읽어야 하는 이벤트인가.
+/// 조건은 카드 주제의 이 종류들로만 바뀐다(`jc-server/src/stages.rs`): 확인 결과(명령),
+/// 승인(사람), 단계 진입, 보고(완료 보고·리뷰), 봇 시작(리뷰 봇을 이 단계에서 띄웠나).
+pub fn gate_refetch(e: &EventRow, card_path: &str) -> bool {
+    matches!(
+        e.kind.as_str(),
+        kind::CARD_EXIT_CHECKED
+            | kind::CARD_APPROVED
+            | kind::CARD_STAGE_CHANGED
+            | kind::CARD_RECONCILED
+            | kind::MSG_REPORT
+            | kind::MSG_REPORT_DONE
+            | kind::INSTANCE_STARTED
+    ) && e.topic == card_topic(card_path)
+}
+
+/// 확인 결과 줄(`card.exit_checked`의 `results`). 모양이 어긋난 줄은 건너뛴다.
+pub fn checked_rows(e: &EventRow) -> Vec<ExitCondition> {
+    e.body_as::<CardExitChecked>()
+        .map(|b| {
+            b.results
+                .into_iter()
+                .filter_map(|r| serde_json::from_value(r).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 사람 승인을 기다리는 카드의 마지막 확인(`card.exit_checked`). 오래된 것부터.
+/// 마지막 확인에서 사람 승인이 빠졌고, 그 뒤 승인·단계 이동·완료가 없고, 카드가 아직 그 단계에 있다.
+/// 최근 일지(`recent`)만 본다. 한 번도 확인하지 않은 카드는 오지 않는다(카드 패널에는 보인다).
+pub fn gate_waits(s: &BoardSnapshot) -> Vec<EventRow> {
+    let mut last: std::collections::HashMap<&str, Option<&EventRow>> = Default::default();
+    for e in &s.recent {
+        match e.kind.as_str() {
+            kind::CARD_EXIT_CHECKED => {
+                let waits = e.body_as::<CardExitChecked>().is_some_and(|b| !b.ok)
+                    && needs_approval(&checked_rows(e));
+                last.insert(&e.topic, waits.then_some(e));
+            }
+            kind::CARD_APPROVED | kind::CARD_STAGE_CHANGED | kind::CARD_RECONCILED => {
+                last.insert(&e.topic, None);
+            }
+            kind::CARD_STATUS_CHANGED
+                if e.body_as::<CardStatusChanged>()
+                    .is_some_and(|b| b.to == CardStatus::Done.as_str()) =>
+            {
+                last.insert(&e.topic, None);
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<EventRow> = last
+        .into_values()
+        .flatten()
+        .filter(|e| {
+            let stage = e.body["stage"].as_str().unwrap_or("");
+            card_of_topic(&e.topic)
+                .and_then(|p| s.card_by_path(&p))
+                .is_some_and(|c| {
+                    c.stage == stage && CardStatus::parse(&c.status) != Some(CardStatus::Done)
+                })
+        })
+        .cloned()
+        .collect();
+    out.sort_by_key(|e| e.seq);
+    out
+}
+
+/// 승인 대기 한 줄: `검증 → PR`.
+pub fn gate_wait_line(e: &EventRow) -> String {
+    let from = e.body["stage"].as_str().unwrap_or("");
+    let to = e.body["to"].as_str().unwrap_or("");
+    format!(
+        "{} → {}",
+        crate::format::stage_label(from),
+        crate::format::stage_label(to)
+    )
 }
 
 /// 질문에 딸린 고를 답(없으면 빈 목록).
@@ -2671,5 +2936,180 @@ mod tests {
         assert!(out.contains("#fff\""));
         assert!(out.contains("#g-x"));
         assert!(out.contains("#12345678"));
+    }
+
+    fn cond(v: serde_json::Value) -> ExitCondition {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// 서버가 주는 조건 네 종류(+건너뛰기) 그대로.
+    fn sample_conds() -> Vec<ExitCondition> {
+        vec![
+            cond(
+                json!({"kind":"command","command":"git diff --check","timeout_sec":600,
+                "ok":true,"detail":"exit 0","exit_code":0,"output":"","checked_seq":40}),
+            ),
+            cond(json!({"kind":"report","report":"done","ok":true,"detail":"done report #31"})),
+            cond(json!({"kind":"review","review":"reviewer","ok":false,
+                "detail":"no done report from bot reviewer since entering verify"})),
+            cond(json!({"kind":"human","human":true,"ok":false,
+                "detail":"waiting for human approval (card.approve)"})),
+        ]
+    }
+
+    #[test]
+    fn gate_rows_use_short_korean_labels() {
+        let rows = gate_rows(&sample_conds());
+        let flat: Vec<(GateState, &str, &str, &str)> = rows
+            .iter()
+            .map(|r| (r.state, r.label.as_str(), r.arg.as_str(), r.detail.as_str()))
+            .collect();
+        assert_eq!(
+            flat,
+            vec![
+                (GateState::Met, "명령", "git diff --check", "exit 0"),
+                (GateState::Met, "완료 보고", "", "받음 #31"),
+                (GateState::Unmet, "리뷰", "리뷰어", "아직 없음"),
+                (GateState::Unmet, "사람 승인", "", "승인 대기"),
+            ]
+        );
+        // 아직 돌리지 않은 명령, 시간 초과, 승인됨, 진행 보고, 건너뛰기.
+        let more = gate_rows(&[
+            cond(json!({"kind":"command","command":"cargo test","ok":null,"detail":"not run"})),
+            cond(json!({"kind":"command","command":"cargo test","ok":false,
+                "detail":"timed out after 600s","exit_code":null,"output":null})),
+            cond(json!({"kind":"human","human":true,"ok":true,"detail":"approved #52"})),
+            cond(
+                json!({"kind":"report","report":"progress","ok":false,"detail":"no progress report"}),
+            ),
+            cond(json!({"kind":"skip","stage":"verify","ok":false,"detail":"x"})),
+        ]);
+        assert_eq!(more[0].state, GateState::NotRun);
+        assert_eq!(more[0].detail, "아직 돌리지 않음");
+        assert_eq!(more[1].state, GateState::Failed);
+        assert_eq!(more[1].detail, "timed out after 600s");
+        assert_eq!(more[2].detail, "승인됨 #52");
+        assert_eq!(
+            (more[3].arg.as_str(), more[3].detail.as_str()),
+            ("progress", "아직 없음")
+        );
+        assert_eq!(
+            (more[4].label.as_str(), more[4].arg.as_str()),
+            ("단계 건너뛰기", "검증")
+        );
+        assert_eq!(gate_count(&sample_conds()), (2, 4));
+    }
+
+    #[test]
+    fn advance_gate_and_approval_follow_unmet_kinds() {
+        let all = sample_conds();
+        assert_eq!(advance_gate(&all), AdvanceGate::Blocked(2));
+        assert!(needs_approval(&all));
+        assert_eq!(advance_gate(&[]), AdvanceGate::Open);
+        assert!(!needs_approval(&[]));
+        // 명령만 남았으면 눌러서 돌려 본다(아직 안 돌렸거나 실패).
+        let only_cmd = vec![
+            cond(json!({"kind":"command","command":"cargo test","ok":null,"detail":"not run"})),
+            all[1].clone(),
+        ];
+        assert_eq!(advance_gate(&only_cmd), AdvanceGate::Check);
+        let mut met = all.clone();
+        for c in &mut met {
+            c.ok = Some(true);
+        }
+        assert_eq!(advance_gate(&met), AdvanceGate::Open);
+        assert!(!needs_approval(&met));
+    }
+
+    #[test]
+    fn refusal_names_the_failed_conditions() {
+        let t = refusal_text("verify", &sample_conds());
+        assert_eq!(
+            t,
+            "검증 단계를 넘기지 못했습니다 · 리뷰 리뷰어 · 아직 없음, 사람 승인 · 승인 대기"
+        );
+        assert_eq!(refusal_text("pr", &[]), "PR 단계를 넘기지 못했습니다");
+    }
+
+    #[test]
+    fn refetch_only_for_the_selected_card_and_gate_kinds() {
+        let c = "work/p/c1";
+        let t = "project/p/card/c1";
+        for k in [
+            "card.exit_checked",
+            "card.approved",
+            "card.stage_changed",
+            "card.reconciled",
+            "msg.report",
+            "msg.report_done",
+            "instance.started",
+        ] {
+            assert!(gate_refetch(&ev(1, t, k, json!({})), c), "{k}");
+            // 다른 카드의 이벤트는 다시 읽지 않는다.
+            assert!(
+                !gate_refetch(&ev(1, "project/p/card/c2", k, json!({})), c),
+                "{k}"
+            );
+        }
+        for k in [
+            "instance.output",
+            "instance.tool_use",
+            "msg.human",
+            "card.status_changed",
+            "instance.turn_end",
+        ] {
+            assert!(!gate_refetch(&ev(1, t, k, json!({})), c), "{k}");
+        }
+    }
+
+    fn checked(seq: u64, topic: &str, stage: &str, human_ok: bool) -> EventRow {
+        ev(
+            seq,
+            topic,
+            "card.exit_checked",
+            json!({"stage": stage, "to": "pr", "ok": false, "results": [
+                {"kind":"command","command":"make","timeout_sec":600,"ok":true,"detail":"exit 0"},
+                {"kind":"review","review":"reviewer","ok":false,"detail":"no"},
+                {"kind":"human","human":true,"ok":human_ok,"detail":"waiting"}]}),
+        )
+    }
+
+    #[test]
+    fn gate_waits_until_approved_or_moved() {
+        let mut s = BoardSnapshot::default();
+        s.cards.push(card("work/p/c1", "idle", "verify"));
+        s.cards.push(card("work/p/c2", "idle", "verify"));
+        s.cards.push(card("work/p/c3", "done", "verify"));
+        s.recent = vec![
+            checked(10, "project/p/card/c1", "verify", false),
+            // 사람 승인은 채웠고 리뷰만 남았다: 사람이 할 일이 아니다.
+            checked(11, "project/p/card/c2", "verify", true),
+            // 끝난 카드는 기다리지 않는다.
+            checked(12, "project/p/card/c3", "verify", false),
+        ];
+        let w = gate_waits(&s);
+        assert_eq!(w.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(gate_wait_line(&w[0]), "검증 → PR");
+        assert!(matches!(inbox(&s).as_slice(), [InboxItem::Gate(e)] if e.seq == 10));
+        assert_eq!(
+            attention_map(&s).get("work/p/c1"),
+            Some(&Attention::NeedsYou)
+        );
+        // 승인하면 빠진다.
+        s.recent.push(ev(
+            13,
+            "project/p/card/c1",
+            "card.approved",
+            json!({"stage":"verify","note":"","source":"human"}),
+        ));
+        assert!(gate_waits(&s).is_empty());
+        assert_eq!(attention_map(&s).get("work/p/c1"), Some(&Attention::Idle));
+        // 다시 확인해서 또 빠졌으면 다시 보인다.
+        s.recent
+            .push(checked(14, "project/p/card/c1", "verify", false));
+        assert_eq!(gate_waits(&s).len(), 1);
+        // 단계를 옮겼으면(뒤로라도) 그 확인은 지난 것이다.
+        s.cards[0].stage = "implement".into();
+        assert!(gate_waits(&s).is_empty());
     }
 }

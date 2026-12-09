@@ -35,6 +35,7 @@ use gpui::{
 };
 use input::{InputEvent, TextInput};
 use jc_core::proto::body::CardStatusChanged;
+use jc_core::proto::params::CardExitStatusResult;
 use jc_core::proto::{kind, CardStatus};
 use parts::Btn;
 use std::collections::HashMap;
@@ -223,6 +224,13 @@ enum Action {
     RemoveConnector(String),
     SyncConnectors(Option<String>),
     TestConnector(String),
+    /// 지금 단계의 종료 조건 목록(`card.exit_status`).
+    LoadGate(String),
+    /// 사람이 지금 단계를 승인한다(`card.approve`).
+    Approve {
+        card: String,
+        note: Option<String>,
+    },
     /// 칸반에서 끌어 놓아 단계를 옮긴다. `from`은 끌기 시작할 때 본 단계.
     MoveStage {
         card: String,
@@ -243,6 +251,12 @@ enum Outcome {
     Info(String),
     Error(String),
     Card(CardDetail),
+    /// 카드의 종료 조건 목록.
+    Gate(CardExitStatusResult),
+    /// 종료 조건 목록을 읽지 못했다.
+    GateFailed,
+    /// 종료 조건 때문에 단계를 옮기지 못했다(카드 경로, 못 채운 조건 안내).
+    GateRefused(String, String),
     History {
         key: String,
         rows: Vec<EventRow>,
@@ -350,6 +364,13 @@ pub struct Workspace {
     project: Option<String>,
     selected_card: Option<String>,
     details: HashMap<String, CardDetail>,
+    /// 고른 카드의 종료 조건 목록(다른 카드 것이면 쓰지 않는다).
+    gate: Option<CardExitStatusResult>,
+    /// 읽는 중인 카드. 하나만 보낸다(그사이 바뀌면 `gate_again`).
+    gate_loading: Option<String>,
+    gate_again: bool,
+    /// 조건을 다시 읽을지 본 마지막 이벤트 seq.
+    gate_seen: u64,
     histories: HashMap<String, Vec<EventRow>>,
     /// 이력 키별로 빠짐없이 반영한 마지막 seq.
     hist_synced: HashMap<String, u64>,
@@ -796,7 +817,10 @@ fn run_action(
     match a {
         Action::Advance { card, from } => match rt.block_on(b.advance(&card, &from)) {
             Ok(stage) => Outcome::Info(format!("다음 단계로: {}", format::stage_label(&stage))),
-            Err(e) => fail("단계 이동 실패", e),
+            Err(e) => match crate::board::exit_unmet(&e) {
+                Some((stage, rows)) => Outcome::GateRefused(card, vm::refusal_text(&stage, &rows)),
+                None => fail("단계 이동 실패", e),
+            },
         },
         Action::SetStatus { card, status } => match rt.block_on(b.set_status(&card, &status)) {
             Ok(()) => Outcome::Info(format!("상태: {}", format::status_label(&status))),
@@ -845,6 +869,24 @@ fn run_action(
                 Err(e) => fail("보내기 실패", e),
             }
         }
+        Action::LoadGate(card) => match rt.block_on(b.exit_status(&card)) {
+            Ok(r) => Outcome::Gate(r),
+            Err(e) => {
+                if crate::board::connection_lost(&e) {
+                    lost.set(true);
+                }
+                // 이벤트마다 다시 읽으므로 알림 없이 기록만 한다.
+                eprintln!("종료 조건 읽기 실패: {e:#}");
+                Outcome::GateFailed
+            }
+        },
+        Action::Approve { card, note } => match rt.block_on(b.approve(&card, note.as_deref())) {
+            Ok(stage) => Outcome::Info(format!(
+                "{} 단계를 승인했습니다",
+                format::stage_label(&stage)
+            )),
+            Err(e) => fail("승인하지 못했습니다", e),
+        },
         Action::LoadCard(card) => match rt.block_on(b.card_detail(&card)) {
             Ok(d) => Outcome::Card(d),
             Err(e) => fail("카드 읽기 실패", e),
@@ -974,7 +1016,12 @@ fn run_action(
                 Ok(stage) => {
                     Outcome::Info(format!("{} 단계로 옮겼습니다", format::stage_label(&stage)))
                 }
-                Err(e) => fail("단계를 옮기지 못했습니다", e),
+                Err(e) => match crate::board::exit_unmet(&e) {
+                    Some((stage, rows)) => {
+                        Outcome::GateRefused(card, vm::refusal_text(&stage, &rows))
+                    }
+                    None => fail("단계를 옮기지 못했습니다", e),
+                },
             }
         }
         a @ (Action::CheckUpdate(_)
@@ -1521,6 +1568,10 @@ impl Workspace {
             project,
             selected_card: None,
             details: HashMap::new(),
+            gate: None,
+            gate_loading: None,
+            gate_again: false,
+            gate_seen: 0,
             histories: HashMap::new(),
             hist_synced: HashMap::new(),
             hist_loading: Default::default(),
@@ -1662,6 +1713,23 @@ impl Workspace {
                     self.details.insert(d.path.clone(), d);
                     self.evict_cards();
                 }
+                Outcome::Gate(r) => {
+                    self.gate_loading = None;
+                    if self.selected_card.as_deref() == Some(r.path.as_str()) {
+                        self.gate = Some(r);
+                    }
+                    self.gate_follow_up();
+                }
+                Outcome::GateFailed => {
+                    self.gate_loading = None;
+                    self.gate_follow_up();
+                }
+                Outcome::GateRefused(card, text) => {
+                    self.toast(text, true);
+                    if self.selected_card.as_deref() == Some(card.as_str()) {
+                        self.request_gate(card);
+                    }
+                }
                 Outcome::History { key, rows, upto } => {
                     self.hist_loading.remove(&key);
                     self.hist_lru.touch(&key);
@@ -1719,6 +1787,7 @@ impl Workspace {
             self.sync_histories();
             self.notify_new_inbox();
             self.notify_finished();
+            self.refetch_gate_on_events();
             // 수집함·카드 상태가 바뀌었으면 수집함을 다시 읽는다.
             let snap = self.snap();
             let newest = snap
@@ -1846,6 +1915,7 @@ impl Workspace {
             let (title, body) = match it {
                 InboxItem::Permission(_) => ("승인이 필요합니다", format::permission_line(e)),
                 InboxItem::Question(_) => ("봇이 답을 기다립니다", vm::thread_item(e).text),
+                InboxItem::Gate(_) => ("단계 승인을 기다립니다", vm::gate_wait_line(e)),
             };
             notify_desktop(&format!("jadecode · {title}"), &format!("{card}: {body}"));
         }
@@ -1945,6 +2015,12 @@ impl Workspace {
     fn open_card(&mut self, path: String, cx: &mut Context<Self>) {
         let topic = vm::card_topic(&path);
         self.send(Action::LoadCard(path.clone()));
+        if self.gate.as_ref().is_some_and(|g| g.path != path) {
+            self.gate = None;
+        }
+        // 지금까지의 이벤트는 이번에 읽는 목록에 들어 있다.
+        self.gate_seen = self.snap().head_seq;
+        self.request_gate(path.clone());
         self.send(history_request(&topic));
         if self.card_tab == CardTab::Changes {
             self.send(Action::LoadDiff(path.clone()));
@@ -1974,6 +2050,44 @@ impl Workspace {
     fn close_side(&mut self) {
         self.selected_card = None;
         self.side = Side::None;
+    }
+
+    /// 종료 조건 목록을 읽는다. 읽는 중이면 끝난 뒤 한 번 더 읽는다(몰려온 이벤트를 하나로 묶는다).
+    fn request_gate(&mut self, card: String) {
+        if self.gate_loading.is_some() {
+            self.gate_again = true;
+            return;
+        }
+        self.gate_loading = Some(card.clone());
+        self.send(Action::LoadGate(card));
+    }
+
+    /// 읽기가 끝났다. 그사이 다시 읽을 일이 생겼으면 고른 카드를 읽는다.
+    fn gate_follow_up(&mut self) {
+        if std::mem::take(&mut self.gate_again) {
+            if let Some(c) = self.selected_card.clone() {
+                self.request_gate(c);
+            }
+        }
+    }
+
+    /// 고른 카드의 조건을 바꿀 수 있는 이벤트가 새로 왔으면 다시 읽는다(다른 카드 이벤트는 보지 않는다).
+    fn refetch_gate_on_events(&mut self) {
+        let snap = self.snap();
+        let seen = self.gate_seen;
+        self.gate_seen = seen.max(snap.head_seq);
+        let Some(card) = self.selected_card.clone() else {
+            return;
+        };
+        let hit = snap
+            .recent
+            .iter()
+            .rev()
+            .take_while(|e| e.seq > seen)
+            .any(|e| vm::gate_refetch(e, &card));
+        if hit {
+            self.request_gate(card);
+        }
     }
 
     /// 보드가 보는 프로젝트를 바꾼다(None이면 모든 프로젝트).
@@ -2211,9 +2325,31 @@ impl Workspace {
                 }
             }
             InboxItem::Question(e) => self.answer(&e, text, cx),
+            // 승인하지 않고 카드의 봇에게 말한다.
+            InboxItem::Gate(e) => {
+                if let Some(card) = vm::card_of_topic(&e.topic) {
+                    self.say_to_card(&card, None, text);
+                }
+            }
         }
         self.answer_input.update(cx, |i, cx| i.clear(cx));
         cx.notify();
+    }
+
+    /// 카드의 지금 단계를 승인한다(사람 승인 조건).
+    fn approve_card(&mut self, card: String, cx: &mut Context<Self>) {
+        self.send(Action::Approve { card, note: None });
+        cx.notify();
+    }
+
+    /// 고른 확인 요청이 단계 승인이면 승인한다.
+    fn approve_selected(&mut self, cx: &mut Context<Self>) {
+        let items = self.inbox_items();
+        if let Some(InboxItem::Gate(e)) = items.get(self.inbox_sel) {
+            if let Some(card) = vm::card_of_topic(&e.topic) {
+                self.approve_card(card, cx);
+            }
+        }
     }
 
     fn resolve_selected(&mut self, allow: bool, cx: &mut Context<Self>) {

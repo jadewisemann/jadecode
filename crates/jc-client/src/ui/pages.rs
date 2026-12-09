@@ -367,6 +367,7 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &InboxAllow, window, cx| {
                 match this.inbox_items().get(this.inbox_sel) {
                     Some(InboxItem::Permission(_)) => this.resolve_selected(true, cx),
+                    Some(InboxItem::Gate(_)) => this.approve_selected(cx),
                     Some(InboxItem::Question(_)) => {
                         window.focus(&this.answer_input.focus_handle(cx))
                     }
@@ -395,9 +396,14 @@ impl Workspace {
                 .map(|c| c.project.clone())
                 .or_else(|| vm::project_of_topic(&e.topic))
                 .unwrap_or_default();
-            let who = vm::bot_look(&vm::bot_of(&e, &bots)).name;
+            let who = match it {
+                // 단계 확인은 봇이 아니라 서버가 남긴다.
+                InboxItem::Gate(_) => vm::gate_wait_line(&e),
+                _ => vm::bot_look(&vm::bot_of(&e, &bots)).name,
+            };
             let (kind_label, text) = match it {
                 InboxItem::Permission(_) => ("권한 요청".to_string(), format::permission_line(&e)),
+                InboxItem::Gate(_) => ("단계 승인".to_string(), vm::gate_wait_line(&e)),
                 InboxItem::Question(_) => {
                     let it = vm::thread_item(&e);
                     (
@@ -507,6 +513,40 @@ impl Workspace {
                                                 cx.notify();
                                             },
                                         )),
+                                ),
+                        );
+                }
+                InboxItem::Gate(_) => {
+                    let card = card_path.clone().unwrap_or_default();
+                    let open = card.clone();
+                    row = row
+                        .child(super::board_view::gate_list(
+                            &vm::gate_rows(&vm::checked_rows(&e)),
+                            None,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.))
+                                .child(
+                                    btn_sm(("ib-approve", n), "승인", Btn::Ok)
+                                        .child(kbd("A").text_color(rgb(0x7fe0b2)))
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.approve_card(card.clone(), cx);
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    btn_sm(("ib-gate-open", n), "카드 열기", Btn::Ghost).on_click(
+                                        cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.card_tab = CardTab::Thread;
+                                            this.open_card(open.clone(), cx);
+                                        }),
+                                    ),
                                 ),
                         );
                 }
@@ -650,6 +690,7 @@ impl Workspace {
             .child(txt(FS_SUB, FAINT).child(match it {
                 InboxItem::Permission(_) => "거절하며 다르게 하라고 말하기",
                 InboxItem::Question(_) => "직접 답하기",
+                InboxItem::Gate(_) => "승인하지 않고 봇에게 말하기",
             }))
             .child(
                 div()

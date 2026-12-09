@@ -6,6 +6,117 @@ use super::*;
 use jc_core::proto::{CardStatus, InstanceState};
 use parts::{btn, btn_sm, pill, seg, seg_item, txt, W_BOLD, W_MEDIUM, W_SEMI};
 
+/// 종료 조건 줄들: 상태 표시 · 종류 · 값 · 상태 설명(카드 패널·확인 요청).
+/// `approve`가 있으면 기다리는 사람 승인 줄 끝에 붙인다.
+pub(super) fn gate_list(rows: &[vm::GateRow], mut approve: Option<AnyElement>) -> Div {
+    let mut list = div().flex().flex_col().gap(px(2.));
+    let human = vm::gate_label("human");
+    for r in rows {
+        let act = (r.label == human && r.state == vm::GateState::Unmet)
+            .then(|| approve.take())
+            .flatten();
+        // (표시 글자, 표시 색, 설명 색)
+        let (glyph, mark, fg) = match r.state {
+            vm::GateState::Met => ("✓", GREEN, 0x86e2b6),
+            vm::GateState::Failed => ("✕", RED, 0xffadae),
+            vm::GateState::Unmet => ("", AMBER, 0xffd08a),
+            vm::GateState::NotRun => ("", FAINT, FAINT),
+        };
+        let filled = matches!(r.state, vm::GateState::Met | vm::GateState::Failed);
+        let dot = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(15.))
+            .rounded_full()
+            .text_size(px(9.5))
+            .font_weight(W_BOLD)
+            .text_color(rgb(mark))
+            .when(filled, |d| d.bg(rgba(alpha(mark, 0.2))))
+            .when(!filled, |d| {
+                d.border_1()
+                    .border_color(rgba(alpha(mark, 0.85)))
+                    .when(r.state == vm::GateState::NotRun, |d| d.border_dashed())
+            })
+            .child(glyph);
+        let is_cmd = r.label == vm::gate_label("command");
+        list = list.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .h(px(22.))
+                .child(dot)
+                .child(
+                    txt(FS_SM, if filled { MUTED } else { TEXT })
+                        .flex_none()
+                        .child(r.label.clone()),
+                )
+                .children((!r.arg.is_empty()).then(|| {
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(rgb(FAINT))
+                        .when(is_cmd, |d| d.font_family(MONO).text_size(px(12.)))
+                        .when(!is_cmd, |d| d.text_size(px(FS_SM)))
+                        .child(r.arg.clone())
+                }))
+                .child(div().flex_1().min_w(px(8.)))
+                .child(
+                    txt(FS_XS, fg)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(r.detail.clone()),
+                )
+                .children(act),
+        );
+    }
+    list
+}
+
+/// 조건 줄 안에 들어가는 작은 승인 단추.
+fn gate_approve_btn(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(22.))
+        .px(px(9.))
+        .rounded(px(7.))
+        .bg(rgba(alpha(GREEN, 0.16)))
+        .border_1()
+        .border_color(rgba(alpha(GREEN, 0.35)))
+        .text_size(px(FS_XS))
+        .font_weight(W_MEDIUM)
+        .text_color(rgb(0x7fe0b2))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(alpha(GREEN, 0.26))))
+        .child("승인하기")
+}
+
+/// 누를 수 없는 버튼(남은 조건이 있어 눌러도 거절될 때).
+fn btn_off(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(30.))
+        .px(px(11.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(rgb(LINE))
+        .text_size(px(FS_SUB))
+        .font_weight(W_MEDIUM)
+        .text_color(rgb(FAINT))
+        .whitespace_nowrap()
+        .child(label)
+}
+
 /// 열 머리: 이름 · 개수 · (바깥 루프면) 꼬리표.
 fn col_head(label: impl Into<SharedString>, n: usize, zone: Option<&'static str>) -> Div {
     div()
@@ -802,6 +913,97 @@ impl Workspace {
 
     // ---------- 카드 패널 ----------
 
+    /// 단계 진행선 아래 종료 조건 상자. 조건이 없으면 그리지 않는다.
+    /// 모두 채웠으면 한 줄로 접는다. 사람 승인이 남았으면 그 줄에 승인 단추를 붙인다.
+    fn gate_box(
+        &self,
+        g: &CardExitStatusResult,
+        card: &CardData,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let frame = || {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(10.))
+                .bg(rgb(SURF))
+                .border_1()
+                .border_color(rgb(LINE))
+        };
+        if let Some(err) = &g.error {
+            return Some(
+                frame().child(
+                    txt(FS_XS, 0xffadae)
+                        .line_clamp(2)
+                        .child(format!("종료 조건 파일을 읽지 못했습니다 · {err}")),
+                ),
+            );
+        }
+        if g.conditions.is_empty() {
+            return None;
+        }
+        let (met, total) = vm::gate_count(&g.conditions);
+        if met == total {
+            return Some(
+                frame().child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(20.))
+                        .child(txt(FS_XS, 0x86e2b6).font_weight(W_BOLD).child("✓"))
+                        .child(
+                            txt(FS_XS, MUTED)
+                                .child(format!("종료 조건 {total}개를 모두 채웠습니다")),
+                        ),
+                ),
+            );
+        }
+        let approve = (vm::needs_approval(&g.conditions)
+            && card.status != CardStatus::Done.as_str())
+        .then(|| {
+            let c = card.path.clone();
+            gate_approve_btn("approve-stage")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                    this.approve_card(c.clone(), cx);
+                }))
+                .into_any_element()
+        });
+        let left = total - met;
+        Some(
+            frame()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(FS_XS))
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .font_weight(W_SEMI)
+                                .child("종료 조건"),
+                        )
+                        .child(div().text_color(rgb(FAINT)).child(format!(
+                            "· {} 단계를 넘기려면",
+                            format::stage_label(&g.stage)
+                        )))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_color(rgb(0xffd08a))
+                                .child(format!("{left}개 남음 · {met}/{total}")),
+                        ),
+                )
+                .child(gate_list(&vm::gate_rows(&g.conditions), approve)),
+        )
+    }
+
     fn card_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.snap();
         let Some(path) = self.selected_card.clone() else {
@@ -841,18 +1043,31 @@ impl Workspace {
                 }),
             ));
         }
+        // 지금 단계의 종료 조건(읽은 것이 이 카드·이 단계 것일 때만).
+        let gate = self
+            .gate
+            .as_ref()
+            .filter(|g| g.path == path && g.stage == card.stage);
+        let advance = gate
+            .map(|g| vm::advance_gate(&g.conditions))
+            .unwrap_or(vm::AdvanceGate::Open);
         if card.status != CardStatus::Done.as_str() {
             let from = card.stage.clone();
-            acts = acts.child(btn_sm("advance", "다음 단계", Btn::Secondary).on_click(
-                cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                    this.send(Action::Advance {
-                        card: c1.clone(),
-                        from: from.clone(),
-                    });
-                    cx.notify();
-                }),
-            ));
+            acts = acts.child(match advance {
+                // 명령 말고도 남은 조건이 있으면 눌러도 거절된다. 남은 수는 조건 목록 머리에 있다.
+                vm::AdvanceGate::Blocked(_) => btn_off("advance", "다음 단계"),
+                _ => btn_sm("advance", "다음 단계", Btn::Secondary).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _w, cx| {
+                        this.send(Action::Advance {
+                            card: c1.clone(),
+                            from: from.clone(),
+                        });
+                        cx.notify();
+                    },
+                )),
+            });
         }
+        let gate_box = gate.and_then(|g| self.gate_box(g, &card, cx));
         if self.extra_bots {
             acts = acts.child(
                 btn_sm(
@@ -1063,6 +1278,7 @@ impl Workspace {
                     ),
             )
             .child(parts::stage_path(&stages, &card.stage, format::stage_label))
+            .children(gate_box)
             .child(acts)
             .when(!members.is_empty(), |d| d.child(members_row))
             .children(invite_row);
