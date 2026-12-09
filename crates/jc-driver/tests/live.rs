@@ -3,24 +3,22 @@
 //! 기본은 건너뛴다. `JADECODE_LIVE=1 cargo test -p jc-driver --test live -- --nocapture`로 돌린다.
 //! 스파이크 S1·S2가 확인한 것을 코드가 계속 지키는지 보는 계약 테스트다.
 
+use jc_core::testkit::TempRoot;
 use jc_driver::proc::{Driver, DriverConfig};
 use jc_driver::spec::{BotSpec, PermissionPolicy};
 use jc_driver::stream::{AssistantBlock, DriverEvent};
 use jc_driver::sys::dud_cmd;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::time::Duration;
 
 fn live() -> bool {
     std::env::var("JADECODE_LIVE").is_ok()
 }
 
-fn setup(name: &str) -> (PathBuf, DriverConfig) {
-    let root = std::env::temp_dir().join(format!(
-        "jc-live-{name}-{}-{}",
-        std::process::id(),
-        jc_core::ulid::new_id()
-    ));
+/// 시험 폴더와 설정. 첫 값이 버려질 때 폴더를 지운다.
+fn setup(name: &str) -> (TempRoot, DriverConfig) {
+    let t = TempRoot::new(&format!("jc-live-{name}-"));
+    let root = t.to_path_buf();
     let card = root.join("card");
     std::fs::create_dir_all(&card).unwrap();
     let bot = root.join("bot");
@@ -58,7 +56,7 @@ fn setup(name: &str) -> (PathBuf, DriverConfig) {
         max_turns: Some(4),
         extra_args: vec![],
     };
-    (root, cfg)
+    (t, cfg)
 }
 
 fn uuid_like() -> String {

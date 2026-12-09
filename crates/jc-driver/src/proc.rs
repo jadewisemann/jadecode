@@ -413,21 +413,18 @@ pub fn instance_dir(root: &Path, instance_id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jc_core::testkit::TempRoot;
 
-    fn cfg() -> DriverConfig {
-        // 테스트가 병렬로 돌므로 폴더를 매번 따로 만든다.
-        let tmp = std::env::temp_dir().join(format!(
-            "jc-drv-{}-{}",
-            std::process::id(),
-            jc_core::ulid::new_id()
-        ));
-        std::fs::create_dir_all(&tmp).unwrap();
+    /// 테스트가 병렬로 돌므로 폴더를 매번 따로 만든다. 첫 값이 버려질 때 지운다.
+    fn cfg() -> (TempRoot, DriverConfig) {
+        let t = TempRoot::new("jc-drv");
+        let tmp = t.to_path_buf();
         let bot_dir = tmp.join("bot");
         std::fs::create_dir_all(&bot_dir).unwrap();
         std::fs::write(bot_dir.join("bot.toml"), "name=\"w\"\n").unwrap();
         std::fs::write(bot_dir.join("instructions.md"), "you are a worker").unwrap();
         let bot = BotSpec::load(&bot_dir).unwrap();
-        DriverConfig {
+        let c = DriverConfig {
             cwd: tmp.clone(),
             session_id: "11111111-2222-3333-4444-555555555555".into(),
             bot_dir,
@@ -448,12 +445,13 @@ mod tests {
             state_dir: Some(tmp.join("state")),
             max_turns: None,
             extra_args: vec![],
-        }
+        };
+        (t, c)
     }
 
     #[test]
     fn args_isolate_user_settings() {
-        let c = cfg();
+        let (_t, c) = cfg();
         let f = c.prepare().unwrap();
         let a = c.args(&f);
         let joined = a.join(" ");
@@ -470,7 +468,7 @@ mod tests {
 
     #[test]
     fn resume_uses_same_session_id() {
-        let mut c = cfg();
+        let (_t, mut c) = cfg();
         c.resume = true;
         let f = c.prepare().unwrap();
         let a = c.args(&f).join(" ");
@@ -483,7 +481,7 @@ mod tests {
 
     #[test]
     fn add_dirs_come_before_other_flags() {
-        let mut c = cfg();
+        let (_t, mut c) = cfg();
         c.add_dirs = vec![PathBuf::from("/tmp/wt1"), PathBuf::from("/tmp/wt2")];
         let f = c.prepare().unwrap();
         let a = c.args(&f);
@@ -497,7 +495,7 @@ mod tests {
     fn env_drops_parent_claude_vars() {
         std::env::set_var("CLAUDECODE", "1");
         std::env::set_var("CLAUDE_CODE_SESSION_ID", "x");
-        let c = cfg();
+        let (_t, c) = cfg();
         let e = c.env();
         assert!(!e.contains_key("CLAUDECODE"));
         // 인증 변수는 넘어간다(설정돼 있으면)
@@ -531,9 +529,8 @@ mod tests {
 
     #[tokio::test]
     async fn stderr_drain_appends_raw_bytes() {
-        let dir = std::env::temp_dir().join(format!("jc-err-{}", jc_core::ulid::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("stderr.log");
+        let dir = TempRoot::new("jc-err");
+        let p = dir.path().join("stderr.log");
         std::fs::write(&p, b"old crash trace\n").unwrap();
         // UTF-8이 아닌 바이트 뒤에도 계속 읽어야 한다.
         let data: Vec<u8> = b"a\xff\xfeb\rspin\rspin\nafter\n".to_vec();
@@ -547,9 +544,8 @@ mod tests {
 
     #[tokio::test]
     async fn stderr_drain_caps_but_reads_to_eof() {
-        let dir = std::env::temp_dir().join(format!("jc-err-{}", jc_core::ulid::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("stderr.log");
+        let dir = TempRoot::new("jc-err");
+        let p = dir.path().join("stderr.log");
         let total = STDERR_CAP + 100_000;
         let (tx, rx) = tokio::io::duplex(64 * 1024);
         // 상한을 넘겨도 끝까지 받아 줘야 보내는 쪽이 막히지 않는다.

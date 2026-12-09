@@ -322,6 +322,7 @@ pub fn probe(kind: AgentKind, explicit: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jc_core::testkit::TempRoot;
 
     #[test]
     fn probes_self_binary() {
@@ -337,15 +338,16 @@ mod tests {
         sys::tool_env(sys::parent_env(), &BTreeMap::new())
     }
 
-    fn tmp_dir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("jc-probe-{}", jc_core::ulid::new_id()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    /// 시험 폴더. 첫 값이 버려질 때 지운다.
+    fn tmp_dir() -> (TempRoot, PathBuf) {
+        let t = TempRoot::new("jc-probe");
+        let d = t.to_path_buf();
+        (t, d)
     }
 
     #[test]
     fn hanging_version_is_killed_with_descendants() {
-        let d = tmp_dir();
+        let (_t, d) = tmp_dir();
         let pids = d.join("pids");
         let script = format!(
             "echo $$ > {p}; sleep 30 & echo $! >> {p}; echo partial; sleep 30",
@@ -382,7 +384,7 @@ mod tests {
 
     #[test]
     fn probe_gives_empty_version_for_sleeping_script() {
-        let d = tmp_dir();
+        let (_t, d) = tmp_dir();
         let bin = d.join("slow-agent");
         std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
@@ -400,7 +402,7 @@ mod tests {
         std::env::set_var("CLAUDECODE", "1");
         std::env::set_var("AWS_SESSION_TOKEN", "tok");
         std::env::set_var("JC_PROBE_LEAK_API_KEY", "leak");
-        let d = tmp_dir();
+        let (_t, d) = tmp_dir();
         let bin = d.join("env-agent");
         std::fs::write(
             &bin,

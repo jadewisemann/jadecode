@@ -324,7 +324,8 @@ mod tests {
 
     #[test]
     fn policy_load_rejects_unsafe_names() {
-        let root = std::env::temp_dir().join(format!("jc-pol-{}", jc_core::ulid::new_id()));
+        let t = jc_core::testkit::TempRoot::new("jc-pol");
+        let root = t.path();
         let perms = root.join("policy/permissions");
         std::fs::create_dir_all(&perms).unwrap();
         std::fs::write(
@@ -338,10 +339,10 @@ mod tests {
             r#"{"permissions":{"allow":["Bash"]}}"#,
         )
         .unwrap();
-        let p = PermissionPolicy::load(&root, "strict").unwrap();
+        let p = PermissionPolicy::load(root, "strict").unwrap();
         assert_eq!(p.allow, vec!["Read".to_string()]);
         // 없는 이름은 기본 정책
-        let p = PermissionPolicy::load(&root, "missing-1_x").unwrap();
+        let p = PermissionPolicy::load(root, "missing-1_x").unwrap();
         assert_eq!(p.allow, PermissionPolicy::default_policy().allow);
         let long = "x".repeat(65);
         for bad in [
@@ -356,7 +357,7 @@ mod tests {
             "a.b",
             &long,
         ] {
-            assert!(PermissionPolicy::load(&root, bad).is_err(), "{bad:?}");
+            assert!(PermissionPolicy::load(root, bad).is_err(), "{bad:?}");
         }
         assert!(safe_name(&"x".repeat(64)));
     }
