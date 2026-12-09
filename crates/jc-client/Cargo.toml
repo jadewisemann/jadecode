@@ -17,6 +17,9 @@ futures-util.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 jc-core.workspace = true
+jc-rpc.workspace = true
+# 형제 실행 파일 찾기(`sys::sibling_bin`).
+jc-driver.workspace = true
 libc.workspace = true
 # 서버에 못 붙으면 앱 안에서 로컬 백엔드로 띄운다.
 jc-server.workspace = true
