@@ -195,6 +195,7 @@ async fn info_lists_methods() {
         "connectors.remove",
         "connectors.sync",
         "connectors.test",
+        "msg.post",
     ];
     assert_eq!(r["result"]["methods"], json!(want.as_slice()), "{r}");
     assert_eq!(r["result"]["name"], "jadecode");
@@ -1980,6 +1981,244 @@ async fn permission_request_card_must_match_the_instance() {
     );
     let r = call(&mut ws, 4, "instance.stop", json!({"instance":"w5"})).await;
     assert!(r.get("result").is_some(), "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
+
+/// 에이전트 자식 흉내. 가짜 claude가 `RUN_AGENT_CHILD`가 든 줄을 받으면 이 시험 실행 파일을
+/// `agent_child_helper`만 돌리게 다시 부른다. 그 프로세스는 인스턴스의 자손이라 서버가 진짜
+/// 에이전트 연결로 본다. 요청은 `<dir>/req.json`, 답은 `<dir>/resp.json`.
+fn fake_claude_with_child(dir: &std::path::Path) -> String {
+    let log = dir.join("fake.log");
+    let script = dir.join("fake-claude.sh");
+    let exe = std::env::current_exe().unwrap();
+    let body = format!(
+        r#"#!/bin/sh
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"fake","mcp_servers":[{{"name":"jadecode","status":"connected"}}],"tools":[]}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *RUN_AGENT_CHILD*) JC_AGENT_CHILD="{dir}" "{exe}" agent_child_helper --exact --quiet >/dev/null 2>&1 ;;
+  esac
+  echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok","num_turns":1,"session_id":"s","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+done
+"#,
+        log = log.display(),
+        dir = dir.display(),
+        exe = exe.display(),
+    );
+    std::fs::write(&script, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.display().to_string()
+}
+
+/// 가짜 claude가 부르는 도우미. `JC_AGENT_CHILD`가 없으면(보통 시험 실행) 바로 끝난다.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_child_helper() {
+    let Ok(dir) = std::env::var("JC_AGENT_CHILD") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let req: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("req.json")).unwrap()).unwrap();
+    let mut ws = connect(std::path::Path::new(req["socket"].as_str().unwrap())).await;
+    let mut out = vec![];
+    for (i, c) in req["calls"].as_array().unwrap().iter().enumerate() {
+        out.push(call(&mut ws, i as u64 + 1, c[0].as_str().unwrap(), c[1].clone()).await);
+    }
+    let tmp = dir.join("resp.tmp");
+    std::fs::write(&tmp, Value::Array(out).to_string()).unwrap();
+    std::fs::rename(&tmp, dir.join("resp.json")).unwrap();
+}
+
+/// 인스턴스에 말을 보낸다. 막 떴으면 잠깐 거절될 수 있어 다시 해 본다.
+async fn send_until_accepted(ws: &mut Conn, id: u64, inst: &str, text: &str) {
+    let mut r = Value::Null;
+    for k in 0..100u64 {
+        r = call(
+            ws,
+            id + k,
+            "instance.send",
+            json!({"instance": inst, "text": text, "from": "test"}),
+        )
+        .await;
+        if r.get("result").is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("instance {inst} never accepted: {r}");
+}
+
+/// 인스턴스 `inst`의 자식 프로세스가 `calls`(`[[메서드, 인자], ...]`)를 부르고 답을 돌려준다.
+async fn agent_calls(h: &Harness, ws: &mut Conn, id: u64, inst: &str, calls: Value) -> Vec<Value> {
+    let resp = h.dir.join("resp.json");
+    let _ = std::fs::remove_file(&resp);
+    let req = json!({"socket": h.socket.display().to_string(), "calls": calls});
+    std::fs::write(h.dir.join("req.json"), req.to_string()).unwrap();
+    send_until_accepted(ws, id, inst, "RUN_AGENT_CHILD").await;
+    let t0 = std::time::Instant::now();
+    while !resp.exists() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "agent child never answered"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    serde_json::from_str::<Vec<Value>>(&std::fs::read_to_string(&resp).unwrap()).unwrap()
+}
+
+async fn events_on(ws: &mut Conn, id: u64, topic: &str) -> Vec<Value> {
+    let tail = call(ws, id, "events.tail", json!({"topics":[topic],"limit":200})).await;
+    tail["result"]["events"].as_array().unwrap().clone()
+}
+
+/// `msg.post`는 말한 인스턴스를 연결의 프로세스로 정한다: 행위자와 주제를 서버가 붙이고,
+/// 완료 보고는 카드를 `waiting_human`으로 옮긴다.
+#[tokio::test(flavor = "multi_thread")]
+async fn msg_post_from_an_agent_child_is_stamped_by_the_server() {
+    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
+        cfg.claude_bin = Some(fake_claude_with_child(dir));
+    })
+    .await;
+    let mut ws = connect(&h.socket).await;
+    let rel = cards[0].rel.clone();
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":rel,"id":"w1"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let topic = jc_core::topic::card_topic(&rel);
+    let out = agent_calls(
+        &h,
+        &mut ws,
+        100,
+        "w1",
+        json!([
+            ["msg.post", {"msg": {"kind": "report", "status": "done", "summary": "finished",
+                                  "evidence": ["a.txt"]}}],
+            ["msg.post", {"msg": {"kind": "ask", "question": "q?"}}],
+            ["msg.post", {"msg": {"kind": "ack", "upto": "3"}}],
+        ]),
+    )
+    .await;
+    let kinds = ["msg.report_done", "msg.ask", "msg.ack"];
+    for (r, k) in out.iter().zip(kinds) {
+        assert_eq!(r["result"]["kind"], k, "{r}");
+        assert_eq!(r["result"]["topic"], topic.as_str(), "{r}");
+    }
+    let actor = json!({"role": "worker", "instance": "w1", "card": rel});
+    let evs = events_on(&mut ws, 300, &topic).await;
+    let done = evs.iter().find(|e| e["kind"] == "msg.report_done").unwrap();
+    assert_eq!(
+        done["body"],
+        json!({"status": "done", "summary": "finished", "evidence": ["a.txt"], "actor": actor})
+    );
+    let ask = evs.iter().find(|e| e["kind"] == "msg.ask").unwrap();
+    assert_eq!(
+        ask["body"],
+        json!({"question": "q?", "options": [], "actor": actor})
+    );
+    let ack = evs.iter().find(|e| e["kind"] == "msg.ack").unwrap();
+    assert_eq!(ack["body"], json!({"upto": 3, "actor": actor}));
+    // 완료 보고는 카드 상태 칸도 바꾼다
+    let list = call(&mut ws, 301, "cards.list", json!({})).await;
+    let row = list["result"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == cards[0].state.front.id.as_str())
+        .unwrap();
+    assert_eq!(row["status"], "waiting_human", "{row}");
+    let r = call(&mut ws, 302, "instance.stop", json!({"instance":"w1"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
+
+/// `msg.post` 지시는 받는 워커에게 전해지고 받는 쪽 카드 주제에 남는다.
+/// 끝난 인스턴스에 보내면 `instance`로 거절한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn msg_post_instruction_lands_on_the_target_card_topic() {
+    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
+        cfg.claude_bin = Some(fake_claude_with_child(dir));
+    })
+    .await;
+    let mut ws = connect(&h.socket).await;
+    for (i, (id, c)) in [("w1", &cards[0]), ("w2", &cards[1])].iter().enumerate() {
+        let r = call(
+            &mut ws,
+            1 + i as u64,
+            "instance.start",
+            json!({"role":"worker","project":"p1","bot":"worker","card":c.rel,"id":id}),
+        )
+        .await;
+        assert!(r.get("result").is_some(), "{r}");
+    }
+    // 받는 쪽이 말을 받을 수 있을 때까지 기다린다
+    send_until_accepted(&mut ws, 10, "w2", "warm-up").await;
+    let target = jc_core::topic::card_topic(&cards[1].rel);
+    let post =
+        json!([["msg.post", {"msg": {"kind": "instruction", "to": "w2", "text": "do-this"}}]]);
+    let out = agent_calls(&h, &mut ws, 200, "w1", post.clone()).await;
+    assert_eq!(out[0]["result"]["kind"], "msg.instruction", "{}", out[0]);
+    assert_eq!(out[0]["result"]["topic"], target.as_str(), "{}", out[0]);
+    let evs = events_on(&mut ws, 400, &target).await;
+    let ins = evs.iter().find(|e| e["kind"] == "msg.instruction").unwrap();
+    assert_eq!(
+        ins["body"],
+        json!({"to": "w2", "text": "do-this", "reply_to": null,
+               "actor": {"role": "worker", "instance": "w1", "card": cards[0].rel}})
+    );
+    // 말은 받는 인스턴스에 닿는다
+    let log = h.dir.join("fake.log");
+    let t0 = std::time::Instant::now();
+    while !std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("do-this")
+    {
+        assert!(t0.elapsed() < Duration::from_secs(10), "never delivered");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // 끝난 인스턴스에는 보낼 수 없다
+    let r = call(&mut ws, 401, "instance.stop", json!({"instance":"w2"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let out = agent_calls(&h, &mut ws, 500, "w1", post).await;
+    assert_eq!(out[0]["error"]["code"], 4000, "{}", out[0]);
+    assert_eq!(out[0]["error"]["data"]["reason"], "instance", "{}", out[0]);
+    let n = events_on(&mut ws, 700, &target)
+        .await
+        .iter()
+        .filter(|e| e["kind"] == "msg.instruction")
+        .count();
+    assert_eq!(n, 1, "실패한 지시는 남지 않는다");
+    let r = call(&mut ws, 701, "instance.stop", json!({"instance":"w1"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
+
+/// 인스턴스가 아닌 연결(사람, 서버가 띄우지 않은 프로세스)의 `msg.post`는 거절한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn msg_post_from_a_non_instance_is_refused() {
+    let (h, _cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "msg.post",
+        json!({"msg": {"kind": "error", "message": "boom"}}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 4000, "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "instance", "{r}");
+    // 모양이 틀린 말은 인자 오류다
+    let r = call(&mut ws, 2, "msg.post", json!({"msg": {"kind": "shout"}})).await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }

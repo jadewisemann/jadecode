@@ -8,7 +8,7 @@
 //! - 참·거짓 칸은 엄격하다(`"true"` 문자열은 오류).
 //! - 모양이 열린 결과는 `Value`다.
 
-use super::status::{default_path, Role, DEFAULT_PATH};
+use super::status::{default_path, ReportStatus, Role, DEFAULT_PATH};
 use crate::taskmd::RepoRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -357,6 +357,91 @@ params_struct! {
     }
 }
 
+/// `msg.post`의 `msg`. `kind`로 갈린다. 말한 쪽(`actor`)과 주제는 서버가 정한다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum AgentMsg {
+    /// 카드 상태 칸도 함께 바뀐다(`ReportStatus::card_status`).
+    Report {
+        status: ReportStatus,
+        summary: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
+    Ask {
+        question: String,
+        #[serde(default)]
+        options: Vec<String>,
+    },
+    /// 사람 절차 제안.
+    Propose {
+        summary: String,
+        #[serde(default)]
+        detail: String,
+    },
+    Error {
+        message: String,
+    },
+    Escalation {
+        summary: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default)]
+        escalated_from: Value,
+    },
+    Ack {
+        #[serde(deserialize_with = "lenient::u64")]
+        upto: u64,
+    },
+    /// 받는 인스턴스에 전하고 그쪽 주제에 남긴다.
+    Reply {
+        to: String,
+        text: String,
+        #[serde(default)]
+        reply_to: Value,
+    },
+    /// `reply`와 같고 종류만 다르다.
+    Instruction {
+        to: String,
+        text: String,
+        #[serde(default)]
+        reply_to: Value,
+    },
+}
+
+impl AgentMsg {
+    /// 선 이름(`kind` 칸).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            AgentMsg::Report { .. } => "report",
+            AgentMsg::Ask { .. } => "ask",
+            AgentMsg::Propose { .. } => "propose",
+            AgentMsg::Error { .. } => "error",
+            AgentMsg::Escalation { .. } => "escalation",
+            AgentMsg::Ack { .. } => "ack",
+            AgentMsg::Reply { .. } => "reply",
+            AgentMsg::Instruction { .. } => "instruction",
+        }
+    }
+}
+
+/// `msg.post {msg}`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MsgPostParams {
+    pub msg: AgentMsg,
+}
+
+impl ParamFields for MsgPostParams {
+    const FIELDS: &'static [ParamSpec] = &[ParamSpec {
+        name: "msg",
+        required: true,
+        ty: "object",
+    }];
+    fn field_error(obj: &Map<String, Value>) -> Option<(&'static str, String)> {
+        check_field(obj, "msg", AgentMsg::deserialize)
+    }
+}
+
 impl EventsAppendParams {
     pub fn kind(&self) -> &str {
         self.kind.as_deref().unwrap_or(super::kind::DEFAULT_APPEND)
@@ -596,6 +681,14 @@ pub struct IntakeCloseResult {
 pub struct IntakeReplyResult {
     pub id: String,
     pub sent: bool,
+    pub seqs: Vec<u64>,
+}
+
+/// `msg.post` → `{kind, topic, seqs}`(`kind`는 남긴 이벤트 종류, `topic`은 남긴 주제).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MsgPostResult {
+    pub kind: String,
+    pub topic: String,
     pub seqs: Vec<u64>,
 }
 

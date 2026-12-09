@@ -1,6 +1,7 @@
 //! RPC 메서드 표. 이름·인자 형·결과 형·성질(사람만, 기다림)을 한 곳에 둔다.
 //!
-//! 순서는 예전 `Method::names()`(핵심 26개 뒤에 수집함·커넥터 13개)와 같다.
+//! 순서는 예전 `Method::names()`(핵심 26개 뒤에 수집함·커넥터 13개)와 같고 새 메서드는 끝에 붙인다
+//! (`msg.post`).
 //! `server.info`가 이 순서로 메서드를 알려 준다.
 
 use super::params::*;
@@ -76,6 +77,7 @@ macro_rules! __jc_method_table {
             (ConnectorsRemove, "connectors.remove", $crate::proto::params::ConnectorNameParams, $crate::__serde_json::Value; human = true, wait = Default),
             (ConnectorsSync, "connectors.sync", $crate::proto::params::ConnectorsSyncParams, $crate::__serde_json::Value; human = false, wait = Long),
             (ConnectorsTest, "connectors.test", $crate::proto::params::ConnectorNameParams, $crate::__serde_json::Value; human = false, wait = Long),
+            (MsgPost, "msg.post", $crate::proto::params::MsgPostParams, $crate::proto::params::MsgPostResult; human = false, wait = Default),
         }
     };
 }

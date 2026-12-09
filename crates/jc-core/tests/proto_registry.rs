@@ -412,14 +412,18 @@ fn every_registered_kind_has_a_body_except_free_ones() {
 
 #[test]
 fn method_names_are_frozen_in_order() {
-    assert_eq!(Method::ALL.len(), 39);
-    assert_eq!(method::names(), OLD_METHOD_NAMES);
+    // 예전 39개는 그대로, 새 메서드는 끝에만 붙는다.
+    assert_eq!(Method::ALL.len(), 40);
+    let names = method::names();
+    assert_eq!(&names[..OLD_METHOD_NAMES.len()], OLD_METHOD_NAMES);
+    assert_eq!(&names[OLD_METHOD_NAMES.len()..], &["msg.post"]);
     for m in Method::ALL {
         assert_eq!(Method::parse(m.name()), Some(*m));
         assert_eq!(m.spec().name, m.name());
     }
     assert_eq!(Method::parse("nope"), None);
-    assert_eq!(Method::parse("msg.post"), None, "아직 없다");
+    assert_eq!(Method::parse("msg.post"), Some(Method::MsgPost));
+    assert!(!Method::MsgPost.spec().human_only);
 }
 
 #[test]
@@ -430,7 +434,7 @@ fn for_each_method_visits_every_method() {
         };
     }
     let rows: Vec<(Method, &str, &str, &str)> = jc_core::for_each_method!(collect);
-    assert_eq!(rows.len(), 39);
+    assert_eq!(rows.len(), 40);
     for (i, (m, n, p, _r)) in rows.iter().enumerate() {
         assert_eq!(Method::ALL[i], *m);
         assert_eq!(m.name(), *n);
@@ -594,4 +598,46 @@ fn lenient_integers() {
     assert_eq!(p.limit(), 30, "없으면 기본값");
     let p: jc_core::proto::params::EventsTailParams = from_params(&json!({"limit": "30"})).unwrap();
     assert_eq!(p.limit(), 30);
+}
+
+#[test]
+fn msg_post_params_are_tagged_by_kind() {
+    use jc_core::proto::params::{from_params, AgentMsg, MsgPostParams};
+    let p: MsgPostParams = from_params(
+        &json!({"msg": {"kind": "report", "status": "done", "summary": "s", "evidence": ["a"]}}),
+    )
+    .unwrap();
+    assert_eq!(
+        p.msg,
+        AgentMsg::Report {
+            status: ReportStatus::Done,
+            summary: "s".into(),
+            evidence: vec!["a".into()],
+        }
+    );
+    let p: MsgPostParams = from_params(&json!({"msg": {"kind": "ack", "upto": "12"}})).unwrap();
+    assert_eq!(p.msg, AgentMsg::Ack { upto: 12 });
+    let p: MsgPostParams =
+        from_params(&json!({"msg": {"kind": "instruction", "to": "w1", "text": "go"}})).unwrap();
+    assert_eq!(p.msg.kind(), "instruction");
+    // 필수 칸이 빠지면 모두 거절한다.
+    for k in [
+        "report",
+        "ask",
+        "propose",
+        "error",
+        "escalation",
+        "ack",
+        "reply",
+        "instruction",
+    ] {
+        assert!(
+            from_params::<MsgPostParams>(&json!({"msg": {"kind": k}})).is_err(),
+            "{k}"
+        );
+    }
+    let e = from_params::<MsgPostParams>(&json!({})).unwrap_err();
+    assert_eq!(e.message, "params.msg required");
+    let e = from_params::<MsgPostParams>(&json!({"msg": {"kind": "shout"}})).unwrap_err();
+    assert!(e.message.starts_with("params.msg: "), "{}", e.message);
 }

@@ -8,12 +8,15 @@ use futures_util::{SinkExt, StreamExt};
 use jc_core::index::{self, CardRow};
 use jc_core::proto::body::{
     Actor, CardAdded, CardApproved, CardCreated, CardExitChecked, CardStageChanged,
-    CardStatusChanged, MsgAsk, MsgHuman, PermissionRequested, ProjectCreated,
+    CardStatusChanged, MsgAck, MsgAsk, MsgDirect, MsgError, MsgEscalation, MsgHuman,
+    MsgInstruction, MsgPropose, MsgReply, MsgReport, MsgReportDone, PermissionRequested,
+    ProjectCreated,
 };
 use jc_core::proto::kind::{self as k, Writer};
 // 메서드 인자·결과 형.
 use jc_core::proto::params::*;
-use jc_core::proto::{CardStatus, Reason, Role, Source};
+use jc_core::proto::status::InstanceState;
+use jc_core::proto::{CardStatus, Reason, ReportStatus, Role, Source};
 use jc_core::store::{Fsync, Store};
 use jc_core::taskmd::{card_state, read_card, Front, TASK_MD};
 use jc_core::topic::{card_topic, instance_topic, project_topic};
@@ -1864,6 +1867,136 @@ pub(crate) async fn instance_stop(
         instance: p.instance,
         stopped: true,
     })
+}
+
+/// 부른 쪽 프로세스(또는 그 조상)인 살아 있는 인스턴스. 가까운 조상부터 찾는다.
+/// 없으면(사람, TCP, 서버가 띄우지 않은 프로세스) `instance` 거절이다.
+pub(crate) async fn calling_instance(cx: &Cx) -> Result<crate::instances::InstanceInfo, Error> {
+    let peer = cx.peer.clone();
+    let pids = crate::dispatch::blocking(move || Ok(peer.ancestor_pids())).await?;
+    let list = cx.sh.instances.list().await;
+    pids.iter()
+        .find_map(|pid| {
+            list.iter()
+                .find(|i| i.pid == *pid && i.state != InstanceState::Exited)
+        })
+        .cloned()
+        .ok_or_else(|| Error::refused("caller is not a running instance", Reason::Instance))
+}
+
+/// `msg.post {msg}` — 에이전트의 말을 서버가 남긴다. 말한 쪽은 연결의 프로세스로 정한다
+/// (`actor`를 부르는 쪽이 정하지 않는다).
+/// - `report`·`ask`·`propose`·`error`·`escalation`·`ack`: 말한 인스턴스의 주제(카드 주제, 없으면 프로젝트 주제).
+///   `report`는 카드 상태 칸도 바꾼다(`card.set_status`와 같은 길).
+/// - `reply`·`instruction`: 받는 인스턴스에 먼저 전하고(실패면 `instance` 거절) 받는 쪽 주제에 남긴다.
+pub(crate) async fn msg_post(cx: Cx, p: MsgPostParams) -> Result<MsgPostResult, Error> {
+    let me = calling_instance(&cx).await?;
+    let actor = Actor::new(me.role, me.id.clone(), me.card.clone());
+    let my_topic = instance_topic(me.card.as_deref(), &me.project);
+    let mut seqs = Vec::new();
+    let is_reply = matches!(p.msg, AgentMsg::Reply { .. });
+    let (topic, ev) = match p.msg {
+        AgentMsg::Report {
+            status,
+            summary,
+            evidence,
+        } => {
+            // 보고가 곧 상태 신호다. 카드가 없거나 바꾸지 못해도 보고는 남긴다(MCP `report`와 같다).
+            if let Some(card) = &me.card {
+                let set = CardSetStatusParams {
+                    card: card.clone(),
+                    status: status.card_status().as_str().to_string(),
+                };
+                if let Ok(r) = card_set_status(cx.clone(), set).await {
+                    seqs.extend(r.seqs);
+                }
+            }
+            let body = MsgReport {
+                status: Some(status),
+                summary,
+                evidence: Some(json!(evidence)),
+                auto: None,
+                actor,
+            };
+            let ev = match status {
+                ReportStatus::Done => NewEvent::typed(my_topic.clone(), &MsgReportDone(body)),
+                _ => NewEvent::typed(my_topic.clone(), &body),
+            };
+            (my_topic, ev)
+        }
+        AgentMsg::Ask { question, options } => {
+            let body = MsgAsk {
+                question,
+                options: Some(json!(options)),
+                via: None,
+                instance: None,
+                actor,
+            };
+            (my_topic.clone(), NewEvent::typed(my_topic, &body))
+        }
+        AgentMsg::Propose { summary, detail } => {
+            let body = MsgPropose {
+                summary,
+                detail,
+                propose_kind: "human_procedure".into(),
+                actor,
+            };
+            (my_topic.clone(), NewEvent::typed(my_topic, &body))
+        }
+        AgentMsg::Error { message } => {
+            let body = MsgError { message, actor };
+            (my_topic.clone(), NewEvent::typed(my_topic, &body))
+        }
+        AgentMsg::Escalation {
+            summary,
+            detail,
+            escalated_from,
+        } => {
+            let body = MsgEscalation {
+                summary,
+                detail,
+                escalated_from,
+                actor,
+            };
+            (my_topic.clone(), NewEvent::typed(my_topic, &body))
+        }
+        AgentMsg::Ack { upto } => {
+            let body = MsgAck { upto, actor };
+            (my_topic.clone(), NewEvent::typed(my_topic, &body))
+        }
+        AgentMsg::Reply { to, text, reply_to } | AgentMsg::Instruction { to, text, reply_to } => {
+            cx.sh
+                .instances
+                .send(&to, &text)
+                .await
+                .map_err(|e| Error::refused(e.to_string(), Reason::Instance))?;
+            // 받는 쪽 주제(카드 대화)에 한 번만 남긴다. 받는 쪽을 모르면 내 주제에.
+            let topic = cx
+                .sh
+                .instances
+                .list()
+                .await
+                .into_iter()
+                .find(|i| i.id == to)
+                .map(|i| instance_topic(i.card.as_deref(), &i.project))
+                .unwrap_or(my_topic);
+            let body = MsgDirect {
+                to,
+                text,
+                reply_to,
+                actor,
+            };
+            let ev = if is_reply {
+                NewEvent::typed(topic.clone(), &MsgReply(body))
+            } else {
+                NewEvent::typed(topic.clone(), &MsgInstruction(body))
+            };
+            (topic, ev)
+        }
+    };
+    let kind = ev.kind.clone();
+    seqs.extend(cx.sh.append(vec![ev]).await?);
+    Ok(MsgPostResult { kind, topic, seqs })
 }
 
 /// `permission.request {instance, tool_name?, input?, tool_use_id?, card?}`

@@ -82,6 +82,31 @@ impl Peer {
         };
         *self.kind.get_or_init(|| k)
     }
+
+    /// 상대 pid와 그 조상 pid들(가까운 쪽부터). TCP나 pid를 모르면 비었다.
+    /// 프로세스 표를 읽으므로 블로킹이다. `msg.post`가 말한 인스턴스를 찾을 때 쓴다.
+    pub fn ancestor_pids(&self) -> Vec<u32> {
+        match self.pid.filter(|p| *p > 0) {
+            Some(pid) => ancestors(pid as u32, parent_pid),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// `pid`부터 부모를 거슬러 올라간 pid 목록(`pid` 자신 포함). init(1)·0, 고리, 깊이 상한에서 멈춘다.
+pub fn ancestors(pid: u32, mut parent_of: impl FnMut(u32) -> Option<u32>) -> Vec<u32> {
+    let mut out = vec![pid];
+    let mut cur = pid;
+    for _ in 0..MAX_DEPTH {
+        match parent_of(cur) {
+            Some(parent) if parent > 1 && parent != cur => {
+                out.push(parent);
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    out
 }
 
 /// pid를 모를 때(드문 플랫폼) 한 번만 기록한다.
@@ -195,6 +220,21 @@ mod tests {
             is_descendant(140, 100, |p| if p > 100 { Some(p - 1) } else { None }),
             Some(true)
         );
+    }
+
+    #[test]
+    fn ancestors_walk_up_to_init() {
+        let edges = [(100, 1), (200, 100), (300, 200), (400, 300)];
+        assert_eq!(ancestors(400, tree(&edges)), vec![400, 300, 200, 100]);
+        assert_eq!(ancestors(7, |_| None), vec![7]);
+        assert_eq!(ancestors(7, Some), vec![7], "고리는 끊는다");
+        assert_eq!(ancestors(10_000, |p| Some(p + 1)).len(), MAX_DEPTH + 1);
+        // 이 시험 프로세스의 조상에는 부모가 있다
+        let me = std::process::id();
+        let mine = ancestors(me, parent_pid);
+        assert_eq!(mine[0], me);
+        assert!(Peer::tcp().ancestor_pids().is_empty());
+        assert_eq!(Peer::unix(Some(me as i32)).ancestor_pids(), mine);
     }
 
     #[test]
