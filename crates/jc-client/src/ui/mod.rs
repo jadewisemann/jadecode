@@ -1051,10 +1051,10 @@ fn spawn_subscription_thread(
                         }
                         live.version.fetch_add(1, Ordering::Relaxed);
                     }
-                    if board.poll().await.is_some() {
+                    if let Some(rows) = board.poll().await {
                         if let Ok(mut s) = live.snap.lock() {
-                            // 이벤트가 왔을 때만 새 스냅숏을 만든다(프레임마다 아님).
-                            *s = Arc::new(board.snapshot().clone());
+                            // 이벤트가 왔을 때만 바꾼다. 화면이 옛 사본을 놓았으면 제자리에서.
+                            crate::board::publish(&mut s, board.snapshot(), &rows);
                         }
                         live.version.fetch_add(1, Ordering::Relaxed);
                     }

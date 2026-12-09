@@ -137,6 +137,199 @@ impl BoardSnapshot {
             .filter(|i| i.card.as_deref() == Some(card))
             .collect()
     }
+
+    /// 이벤트 하나를 반영한다. 같은 스냅숏에 같은 이벤트를 같은 순서로 반영하면 결과도 같다.
+    pub fn apply(&mut self, ev: &EventRow) {
+        // 스냅숏 꼬리와 구독 재전송이 겹친 이벤트는 목록에 다시 넣지 않는다.
+        let dup = self.recent.last().is_some_and(|r| ev.seq <= r.seq);
+        self.head_seq = self.head_seq.max(ev.seq);
+        if !dup && ev.kind != "card.file_changed" {
+            self.recent.push(ev.clone());
+            if self.recent.len() > RECENT_CAP {
+                let cut = self.recent.len() - RECENT_CAP;
+                self.recent.drain(0..cut);
+            }
+        }
+        if jc_core::index::CHAT_KINDS.contains(&ev.kind.as_str())
+            && !(ev.kind == "msg.report" && ev.body["auto"].as_bool() == Some(true))
+        {
+            let path = card_path_from_topic(&ev.topic);
+            if let Some(c) = self.cards.iter_mut().find(|c| c.path == path) {
+                if c.last.as_ref().map(|l| l.seq < ev.seq).unwrap_or(true) {
+                    c.last = Some(ev.clone());
+                }
+            }
+        }
+        if ev.kind == "instance.output" || ev.kind == "instance.tool_use" {
+            if let Some(id) = ev.body["instance"].as_str() {
+                if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
+                    i.state = "busy".into();
+                }
+            }
+        }
+        match ev.kind.as_str() {
+            "card.created" => {
+                let id = ev.body["id"].as_str().unwrap_or("").to_string();
+                if id.is_empty() {
+                    return;
+                }
+                let path = ev.body["card"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| card_path_from_topic(&ev.topic));
+                if self.cards.iter().any(|c| c.path == path) {
+                    return;
+                }
+                self.cards.push(Card {
+                    path,
+                    id,
+                    title: ev.body["title"].as_str().unwrap_or("").to_string(),
+                    project: ev.body["project"].as_str().unwrap_or("").to_string(),
+                    stage: ev.body["path"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    status: "idle".into(),
+                    last: None,
+                });
+            }
+            "card.stage_changed" => {
+                if let Some(c) = self.card_mut(&ev.topic) {
+                    c.stage = ev.body["to"].as_str().unwrap_or(&c.stage).to_string();
+                    c.status = "idle".into();
+                }
+            }
+            "card.status_changed" => {
+                if let Some(c) = self.card_mut(&ev.topic) {
+                    c.status = ev.body["to"].as_str().unwrap_or(&c.status).to_string();
+                }
+            }
+            // 권한 관문이 앞머리 상태를 바꾼다(본문에 `to`가 없다).
+            "card.blocked_on_permission" => {
+                if let Some(c) = self.card_mut(&ev.topic) {
+                    c.status = "waiting_human".into();
+                }
+            }
+            "card.permission_resolved" => {
+                if let Some(c) = self.card_mut(&ev.topic) {
+                    let allow = ev.body["allow"].as_bool() == Some(true);
+                    c.status = if allow { "working" } else { "blocked" }.into();
+                }
+            }
+            "card.file_changed" | "card.reconciled" => {
+                // 본문 변경은 보드에 영향 없다(상세 화면이 다시 읽는다).
+            }
+            "card.state_change_rejected" => {
+                if let Some(c) = self.card_mut(&ev.topic) {
+                    if let Some(k) = ev.body["kept"]["status"].as_str() {
+                        c.status = k.to_string();
+                    }
+                }
+            }
+            "instance.started" => {
+                let id = ev.body["instance"].as_str().unwrap_or("").to_string();
+                if id.is_empty() || self.instances.iter().any(|i| i.id == id) {
+                    return;
+                }
+                self.instances.push(Instance {
+                    id,
+                    role: ev.body["role"].as_str().unwrap_or("worker").into(),
+                    agent: ev.body["agent"].as_str().unwrap_or("claude").into(),
+                    state: "starting".into(),
+                    bot: ev.body["bot"].as_str().unwrap_or("").into(),
+                    card: ev.body["card"].as_str().map(String::from),
+                    project: ev.body["project"].as_str().unwrap_or("").into(),
+                    turns: 0,
+                });
+            }
+            "instance.exited" => {
+                if let Some(id) = ev.body["instance"].as_str() {
+                    self.instances.retain(|i| i.id != id);
+                }
+            }
+            "instance.init" => {
+                if let Some(id) = ev.body["instance"].as_str() {
+                    if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
+                        i.state = "idle".into();
+                    }
+                }
+            }
+            "instance.turn_end" => {
+                if let Some(id) = ev.body["instance"].as_str() {
+                    if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
+                        i.state = "idle".into();
+                        i.turns = ev.body["turn"].as_u64().unwrap_or(i.turns);
+                    }
+                }
+            }
+            "permission.requested" => {
+                if !self.pending_permissions.iter().any(|p| p.seq == ev.seq) {
+                    self.pending_permissions.push(ev.clone());
+                }
+            }
+            "permission.resolved" => {
+                if let Some(s) = ev.body["request_seq"].as_u64() {
+                    self.pending_permissions.retain(|p| p.seq != s);
+                }
+            }
+            "project.created" => {
+                let slug = ev.body["slug"].as_str().unwrap_or("").to_string();
+                if !slug.is_empty() && !self.projects.iter().any(|p| p.slug == slug) {
+                    self.projects.push(Project {
+                        name: ev.body["name"].as_str().unwrap_or(&slug).to_string(),
+                        slug,
+                        cards: 0,
+                    });
+                }
+            }
+            k if k.starts_with("msg.") || k == "instance.output" => {
+                if dup || (k == "msg.report" && ev.body["auto"].as_bool() == Some(true)) {
+                    return;
+                }
+                self.messages.push(ev.clone());
+                if self.messages.len() > 500 {
+                    let cut = self.messages.len() - 500;
+                    self.messages.drain(0..cut);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn card_mut(&mut self, topic: &str) -> Option<&mut Card> {
+        let path = card_path_from_topic(topic);
+        let idx = self
+            .cards
+            .iter()
+            .position(|c| c.path == path || c.path.ends_with(&path) || topic.ends_with(&c.path))?;
+        self.cards.get_mut(idx)
+    }
+}
+
+/// 화면과 나누는 스냅숏을 보드와 같게 만든다.
+///
+/// 화면이 옛 사본을 쥐고 있지 않으면(`Arc`를 혼자 가지면) 같은 이벤트를 제자리에서
+/// 반영해 전체 복제를 피한다. 쥐고 있으면 보드의 스냅숏을 복제한다.
+/// `slot`은 `rows`를 반영하기 전의 보드 스냅숏과 같아야 한다. 제자리에서 했으면 true.
+pub fn publish(
+    slot: &mut std::sync::Arc<BoardSnapshot>,
+    board: &BoardSnapshot,
+    rows: &[EventRow],
+) -> bool {
+    match std::sync::Arc::get_mut(slot) {
+        Some(s) => {
+            for e in rows {
+                s.apply(e);
+            }
+            true
+        }
+        None => {
+            *slot = std::sync::Arc::new(board.clone());
+            false
+        }
+    }
 }
 
 /// 카드 상세 화면에 필요한 것.
@@ -538,176 +731,7 @@ impl Board {
 
     /// 이벤트 하나를 스냅숏에 반영한다(순수 함수 — 테스트 대상).
     pub fn apply(&mut self, ev: &EventRow) {
-        // 스냅숏 꼬리와 구독 재전송이 겹친 이벤트는 목록에 다시 넣지 않는다.
-        let dup = self.snapshot.recent.last().is_some_and(|r| ev.seq <= r.seq);
-        self.snapshot.head_seq = self.snapshot.head_seq.max(ev.seq);
-        if !dup && ev.kind != "card.file_changed" {
-            self.snapshot.recent.push(ev.clone());
-            if self.snapshot.recent.len() > RECENT_CAP {
-                let cut = self.snapshot.recent.len() - RECENT_CAP;
-                self.snapshot.recent.drain(0..cut);
-            }
-        }
-        if jc_core::index::CHAT_KINDS.contains(&ev.kind.as_str())
-            && !(ev.kind == "msg.report" && ev.body["auto"].as_bool() == Some(true))
-        {
-            let path = card_path_from_topic(&ev.topic);
-            if let Some(c) = self.snapshot.cards.iter_mut().find(|c| c.path == path) {
-                if c.last.as_ref().map(|l| l.seq < ev.seq).unwrap_or(true) {
-                    c.last = Some(ev.clone());
-                }
-            }
-        }
-        if ev.kind == "instance.output" || ev.kind == "instance.tool_use" {
-            if let Some(id) = ev.body["instance"].as_str() {
-                if let Some(i) = self.snapshot.instances.iter_mut().find(|i| i.id == id) {
-                    i.state = "busy".into();
-                }
-            }
-        }
-        match ev.kind.as_str() {
-            "card.created" => {
-                let id = ev.body["id"].as_str().unwrap_or("").to_string();
-                if id.is_empty() {
-                    return;
-                }
-                let path = ev.body["card"]
-                    .as_str()
-                    .map(String::from)
-                    .unwrap_or_else(|| card_path_from_topic(&ev.topic));
-                if self.snapshot.cards.iter().any(|c| c.path == path) {
-                    return;
-                }
-                self.snapshot.cards.push(Card {
-                    path,
-                    id,
-                    title: ev.body["title"].as_str().unwrap_or("").to_string(),
-                    project: ev.body["project"].as_str().unwrap_or("").to_string(),
-                    stage: ev.body["path"]
-                        .as_array()
-                        .and_then(|a| a.first())
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    status: "idle".into(),
-                    last: None,
-                });
-            }
-            "card.stage_changed" => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    c.stage = ev.body["to"].as_str().unwrap_or(&c.stage).to_string();
-                    c.status = "idle".into();
-                }
-            }
-            "card.status_changed" => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    c.status = ev.body["to"].as_str().unwrap_or(&c.status).to_string();
-                }
-            }
-            // 권한 관문이 앞머리 상태를 바꾼다(본문에 `to`가 없다).
-            "card.blocked_on_permission" => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    c.status = "waiting_human".into();
-                }
-            }
-            "card.permission_resolved" => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    let allow = ev.body["allow"].as_bool() == Some(true);
-                    c.status = if allow { "working" } else { "blocked" }.into();
-                }
-            }
-            "card.file_changed" | "card.reconciled" => {
-                // 본문 변경은 보드에 영향 없다(상세 화면이 다시 읽는다).
-            }
-            "card.state_change_rejected" => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    if let Some(k) = ev.body["kept"]["status"].as_str() {
-                        c.status = k.to_string();
-                    }
-                }
-            }
-            "instance.started" => {
-                let id = ev.body["instance"].as_str().unwrap_or("").to_string();
-                if id.is_empty() || self.snapshot.instances.iter().any(|i| i.id == id) {
-                    return;
-                }
-                self.snapshot.instances.push(Instance {
-                    id,
-                    role: ev.body["role"].as_str().unwrap_or("worker").into(),
-                    agent: ev.body["agent"].as_str().unwrap_or("claude").into(),
-                    state: "starting".into(),
-                    bot: ev.body["bot"].as_str().unwrap_or("").into(),
-                    card: ev.body["card"].as_str().map(String::from),
-                    project: ev.body["project"].as_str().unwrap_or("").into(),
-                    turns: 0,
-                });
-            }
-            "instance.exited" => {
-                if let Some(id) = ev.body["instance"].as_str() {
-                    self.snapshot.instances.retain(|i| i.id != id);
-                }
-            }
-            "instance.init" => {
-                if let Some(id) = ev.body["instance"].as_str() {
-                    if let Some(i) = self.snapshot.instances.iter_mut().find(|i| i.id == id) {
-                        i.state = "idle".into();
-                    }
-                }
-            }
-            "instance.turn_end" => {
-                if let Some(id) = ev.body["instance"].as_str() {
-                    if let Some(i) = self.snapshot.instances.iter_mut().find(|i| i.id == id) {
-                        i.state = "idle".into();
-                        i.turns = ev.body["turn"].as_u64().unwrap_or(i.turns);
-                    }
-                }
-            }
-            "permission.requested" => {
-                if !self
-                    .snapshot
-                    .pending_permissions
-                    .iter()
-                    .any(|p| p.seq == ev.seq)
-                {
-                    self.snapshot.pending_permissions.push(ev.clone());
-                }
-            }
-            "permission.resolved" => {
-                if let Some(s) = ev.body["request_seq"].as_u64() {
-                    self.snapshot.pending_permissions.retain(|p| p.seq != s);
-                }
-            }
-            "project.created" => {
-                let slug = ev.body["slug"].as_str().unwrap_or("").to_string();
-                if !slug.is_empty() && !self.snapshot.projects.iter().any(|p| p.slug == slug) {
-                    self.snapshot.projects.push(Project {
-                        name: ev.body["name"].as_str().unwrap_or(&slug).to_string(),
-                        slug,
-                        cards: 0,
-                    });
-                }
-            }
-            k if k.starts_with("msg.") || k == "instance.output" => {
-                if dup || (k == "msg.report" && ev.body["auto"].as_bool() == Some(true)) {
-                    return;
-                }
-                self.snapshot.messages.push(ev.clone());
-                if self.snapshot.messages.len() > 500 {
-                    let cut = self.snapshot.messages.len() - 500;
-                    self.snapshot.messages.drain(0..cut);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn card_mut(&mut self, topic: &str) -> Option<&mut Card> {
-        let path = card_path_from_topic(topic);
-        let idx =
-            self.snapshot.cards.iter().position(|c| {
-                c.path == path || c.path.ends_with(&path) || topic.ends_with(&c.path)
-            })?;
-        self.snapshot.cards.get_mut(idx)
+        self.snapshot.apply(ev);
     }
 
     // ---------- 사람이 쓰는 동작 ----------
@@ -1444,6 +1468,67 @@ mod tests {
 #[cfg(test)]
 mod handle_tests {
     use super::*;
+
+    fn ev(seq: u64, topic: &str, kind: &str, body: Value) -> EventRow {
+        EventRow {
+            seq,
+            ts: seq,
+            topic: topic.into(),
+            kind: kind.into(),
+            body,
+        }
+    }
+
+    /// 화면이 사본을 놓았으면 제자리 반영, 쥐고 있으면 복제. 어느 쪽이든 보드와 같다.
+    #[test]
+    fn publish_in_place_or_clone_matches_board() {
+        let mut b = Board::new_for_bench();
+        let mut slot = std::sync::Arc::new(b.snapshot().clone());
+        let batches = [
+            vec![
+                ev(
+                    1,
+                    "project/a/card/c",
+                    "card.created",
+                    json!({"id":"1","title":"t","project":"a","path":["refine"]}),
+                ),
+                ev(2, "project/a/card/c", "msg.ask", json!({"text":"?"})),
+            ],
+            vec![
+                ev(3, "project/a/card/c", "permission.requested", json!({})),
+                ev(
+                    4,
+                    "project/a/card/c",
+                    "card.blocked_on_permission",
+                    json!({}),
+                ),
+            ],
+            vec![ev(
+                5,
+                "project/a/card/c",
+                "permission.resolved",
+                json!({"request_seq":3}),
+            )],
+        ];
+        for (i, rows) in batches.iter().enumerate() {
+            for e in rows {
+                b.apply(e);
+            }
+            let held = (i == 1).then(|| slot.clone());
+            let before = std::sync::Arc::as_ptr(&slot);
+            let in_place = publish(&mut slot, b.snapshot(), rows);
+            assert_eq!(in_place, held.is_none());
+            assert_eq!(std::sync::Arc::as_ptr(&slot) == before, in_place);
+            assert_eq!(
+                serde_json::to_value(&*slot).unwrap(),
+                serde_json::to_value(b.snapshot()).unwrap()
+            );
+            if let Some(h) = held {
+                // 화면이 쥔 옛 사본은 그대로다.
+                assert_eq!(h.recent.len(), 2);
+            }
+        }
+    }
 
     #[test]
     fn handle_is_cheap_and_shares() {
