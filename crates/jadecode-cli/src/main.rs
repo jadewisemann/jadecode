@@ -690,27 +690,14 @@ fn main() -> Result<()> {
             let sock = socket_path(&ws, &args);
             match args.get(1).map(|s| s.as_str()) {
                 Some("list") => {
-                    // 대기 중인 요청은 일지에서 `permission.requested` 뒤 `permission.resolved`가 없는 것.
-                    let evs = jc_core::store::read_tail(&ws.root, &[], 500)?;
-                    let mut open: std::collections::BTreeMap<u64, Value> = Default::default();
-                    for e in evs {
-                        let kind = e["kind"].as_str().unwrap_or("");
-                        let seq = e["seq"].as_u64().unwrap_or(0);
-                        if kind == "permission.requested" {
-                            open.insert(seq, e);
-                        } else if kind == "permission.resolved" {
-                            if let Some(s) = e["body"]["request_seq"].as_u64() {
-                                open.remove(&s);
-                            }
-                        }
-                    }
+                    let open = pending_permissions(&ws.root)?;
                     if open.is_empty() {
                         println!("(대기 중인 권한 요청 없음)");
                     }
-                    for (seq, e) in open {
+                    for e in open {
                         println!(
                             "{}\t{}\t{}\t{}",
-                            seq,
+                            e["seq"].as_u64().unwrap_or(0),
                             e["body"]["instance"].as_str().unwrap_or(""),
                             e["body"]["tool"].as_str().unwrap_or(""),
                             serde_json::to_string(&e["body"]["input"]).unwrap_or_default()
@@ -884,6 +871,28 @@ fn open_ws() -> Result<Workspace> {
 
 fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
+}
+
+/// 사람 답을 기다리는 권한 요청: `permission.requested` 중 짝 `permission.resolved`가 없는 것.
+/// 최근 N개만 보면 바쁜 워커 출력에 밀려 사라지므로 색인 전체를 묻는다.
+fn pending_permissions(root: &Path) -> Result<Vec<Value>> {
+    let conn = jc_core::index::open_index_ro(root)?;
+    let mut st = conn.prepare(
+        "SELECT r.line FROM events r
+         WHERE r.kind = 'permission.requested'
+           AND r.seq <= COALESCE((SELECT v FROM meta WHERE k = 'last_seq'), r.seq)
+           AND NOT EXISTS (
+             SELECT 1 FROM events x
+             WHERE x.kind = 'permission.resolved'
+               AND json_extract(x.line, '$.body.request_seq') = r.seq)
+         ORDER BY r.seq",
+    )?;
+    let out = st
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|x| x.ok())
+        .filter_map(|l| serde_json::from_str(&l).ok())
+        .collect();
+    Ok(out)
 }
 
 /// RPC 응답 대기 한도. `JADECODE_RPC_TIMEOUT`(초), 0 이면 끝없이 기다린다.
@@ -1161,6 +1170,42 @@ mod tests {
         assert!(sock.exists());
         assert_eq!(server_up(&ws, &args), None);
         assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_permission_survives_busy_journal() {
+        use jc_core::NewEvent;
+        let dir = test_dir("perm");
+        let (ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
+        let mut store = ws.store().unwrap();
+        let topic = "project/p1/card/c1";
+        let req = |i: &str| {
+            NewEvent::new(
+                topic,
+                "permission.requested",
+                json!({"instance": i, "tool": "Bash", "input": {}}),
+            )
+        };
+        let a = store.append(vec![req("w-a")]).unwrap()[0];
+        let b = store.append(vec![req("w-b")]).unwrap()[0];
+        store
+            .append(vec![NewEvent::new(
+                topic,
+                "permission.resolved",
+                json!({"decision": "allow", "request_seq": b}),
+            )])
+            .unwrap();
+        // 다른 카드의 출력이 잔뜩 쌓여도 대기 요청은 남아 있어야 한다.
+        let noise: Vec<NewEvent> = (0..600)
+            .map(|i| NewEvent::new("project/p1/card/c2", "instance.output", json!({"i": i})))
+            .collect();
+        store.append(noise).unwrap();
+        drop(store);
+        let open = pending_permissions(&ws.root).unwrap();
+        let seqs: Vec<u64> = open.iter().filter_map(|e| e["seq"].as_u64()).collect();
+        assert_eq!(seqs, vec![a]);
+        assert_eq!(open[0]["body"]["instance"], "w-a");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
