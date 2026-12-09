@@ -115,11 +115,14 @@ impl Workspace {
         std::fs::create_dir_all(&abs)?;
         write_project_toml(&abs, name, &slug, repo, None)?;
         let mut store = self.store()?;
-        store.append(vec![NewEvent::new(
-            project_topic(&rel),
-            "project.created",
-            serde_json::json!({"name":name,"slug":slug,"repos":repo}),
-        )])?;
+        // 서버와 달리 repo_path 칸을 쓰지 않는다.
+        let body = crate::proto::body::ProjectCreated {
+            name: name.to_string(),
+            slug: slug.clone(),
+            repos: repo.map(String::from),
+            repo_path: None,
+        };
+        store.append(vec![NewEvent::typed(project_topic(&rel), &body)])?;
         Ok(abs)
     }
 

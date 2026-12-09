@@ -15,6 +15,7 @@
 //! 서버·MCP·CLI는 실제 바이너리를 띄운다. `cargo llvm-cov`로 돌리면 자식 프로세스 커버리지도 모인다.
 
 use anyhow::{anyhow, bail, Context, Result};
+use jc_core::proto::{kind, Method};
 use jc_rpc::{BlockingClient, Endpoint, Timeout};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -243,7 +244,7 @@ impl World {
         self.server = Some(child);
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
-            if self.rpc("server.info", json!({})).is_ok() {
+            if self.rpc(Method::ServerInfo.name(), json!({})).is_ok() {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -315,7 +316,10 @@ impl World {
     }
 
     pub fn events(&self, topics: &[String]) -> Result<Vec<Value>> {
-        let v = self.rpc("events.tail", json!({"topics": topics, "limit": 1000}))?;
+        let v = self.rpc(
+            Method::EventsTail.name(),
+            json!({"topics": topics, "limit": 1000}),
+        )?;
         Ok(v["events"].as_array().cloned().unwrap_or_default())
     }
 
@@ -415,7 +419,7 @@ impl World {
     fn answer_permission(&self, a: &Value) -> Result<Value> {
         let want = a.get("match").cloned().unwrap_or(json!({}));
         let req = self.wait_event(&json!({
-            "kind": "permission.requested",
+            "kind": kind::PERMISSION_REQUESTED,
             "body": want,
             "timeout_ms": a["timeout_ms"].as_u64().unwrap_or(20_000),
             "after_seq": a["after_seq"].as_u64().unwrap_or(0),
@@ -426,7 +430,7 @@ impl World {
         }
         let allow = a["allow"].as_bool().unwrap_or(true);
         self.rpc(
-            "permission.resolve",
+            Method::PermissionResolve.name(),
             json!({"request_seq": seq, "allow": allow,
                    "message": a["message"].as_str().unwrap_or("e2e")}),
         )?;
@@ -451,7 +455,7 @@ impl World {
                 for i in 0..per {
                     match rpc_call(
                         &client,
-                        "events.append",
+                        Method::EventsAppend.name(),
                         json!({"topic": t, "kind": "test.crash", "body": {"round": round, "i": i}}),
                     ) {
                         Ok(v) => {
@@ -483,7 +487,7 @@ impl World {
             if let Some(b) = before {
                 p["before_seq"] = json!(b);
             }
-            let v = self.rpc("events.tail", p)?;
+            let v = self.rpc(Method::EventsTail.name(), p)?;
             let evs = v["events"].as_array().cloned().unwrap_or_default();
             if evs.is_empty() {
                 break;
