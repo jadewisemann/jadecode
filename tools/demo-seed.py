@@ -7,6 +7,7 @@
 - 단계·상태가 섞인 카드 여러 장, 한 카드에는 대화·도구 호출·권한 요청·질문 이력과 워크트리 변경사항을 넣는다.
 - 검증 단계 종료 조건(policy/stages.toml)을 붙이고, 그 조건 일부를 채운 카드가 사람 승인을 기다리게 한다.
 - 서버의 gh가 가짜(`<ws>/.e2e/gh`, tools/fake-gh.sh)면 한 카드의 PR을 실제로 열고(로컬 bare 원격) 체크 통과를 기록한다.
+- PR을 연 끝난 카드에는 커밋하지 않은 잠금 파일 변경을 두고, 그래서 워크트리를 남겼다는 기록을 넣는다.
 """
 import json
 import os
@@ -272,6 +273,23 @@ def pr_card(src, rel, title):
     rpc("card.pr_status", {"card": rel})
 
 
+def kept_card(rel):
+    """PR을 연 끝난 카드: 브랜치는 올라갔지만 커밋하지 않은 잠금 파일 변경이 남아 워크트리를 남겼다.
+
+    정리(cleanup = "on_done")는 올라간 커밋만 있는 워크트리는 지우므로, 남길 이유는 커밋하지 않은 파일이다.
+    """
+    if not rel:
+        return
+    wt = os.path.join(ws, rel, "demo-app")
+    if os.path.isdir(wt):
+        with open(os.path.join(wt, "package-lock.json"), "w") as f:
+            f.write('{\n  "name": "demo-app",\n  "lockfileVersion": 3\n}\n')
+    rpc("events.append", {"topic": card_topic(rel), "kind": "card.worktree_preserved",
+                          "body": {"repo": "demo-app", "path": f"{rel}/demo-app", "reason": "dirty",
+                                   "detail": "1 uncommitted or untracked file: package-lock.json",
+                                   "trigger": "done"}})
+
+
 def main():
     global ws, jc
     ws, jc = sys.argv[1], sys.argv[2]
@@ -404,12 +422,6 @@ def main():
         tdeps: [
             ("msg.report_done", {"status": "done", "summary": "보안 공지 2건에 해당하는 패키지를 올리고 테스트를 통과했습니다. PR #42를 열었습니다.",
                                  "actor": actor(wdeps)}),
-            # 카드가 끝났지만 브랜치를 아직 푸시하지 않아 워크트리를 남겼다(cleanup = "on_done").
-            ("card.worktree_preserved", {"repo": "demo-app", "path": f"{rels.get(tdeps)}/demo-app",
-                                         "reason": "unpushed",
-                                         "detail": "2 commits on jc/" + str(rels.get(tdeps, "")).split("/")[-1]
-                                                   + " not pushed or merged",
-                                         "trigger": "done"}),
         ],
     }
     starts = {t429: w429, tshot: wshot, tsort: wsort, tdeps: wdeps}
@@ -424,6 +436,7 @@ def main():
             rpc("events.append", {"topic": card_topic(rel), "kind": kind, "body": body})
 
     pr_card(src, rels.get(tdeps), tdeps)
+    kept_card(rels.get(tdeps))
     gate_card(src)
 
     print("seeded", first)

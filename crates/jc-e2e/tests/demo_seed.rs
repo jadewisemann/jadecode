@@ -255,6 +255,29 @@ fn seed_writes_producer_shaped_bodies() {
         String::from_utf8_lossy(&log.stdout).contains("의존성 보안 업데이트"),
         "{log:?}"
     );
+    // 같은 카드의 남긴 워크트리: 브랜치는 올라갔으니 이유는 커밋하지 않은 파일이고, 파일도 실제로 있다.
+    let kept: Vec<_> = tail["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e["kind"] == kind::CARD_WORKTREE_PRESERVED)
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["topic"], pr[0]["topic"], "{kept:?}");
+    assert_eq!(kept[0]["body"]["reason"], "dirty", "{kept:?}");
+    let wt = w.root.join(kept[0]["body"]["path"].as_str().unwrap());
+    let st = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&st.stdout).trim(),
+        "M package-lock.json",
+        "{st:?}"
+    );
     drop(w);
     let _ = std::fs::remove_dir_all(base().join("demo-app"));
     let _ = std::fs::remove_dir_all(remote);
