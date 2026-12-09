@@ -207,6 +207,42 @@ setup = [["sh", "-c", "env > env.txt"]]
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn setup_step_does_not_wait_for_background_children_and_kills_them() {
+    // 배경 프로세스가 출력을 쥐고 있어도 단계는 명령이 끝나면 끝나고, 남은 자손은 죽는다.
+    let mut h = setup(
+        r#"[worktree]
+setup = [["sh", "-c", "sleep 30 & echo $! > bg.pid; echo started"]]
+timeout_sec = 20
+"#,
+    )
+    .await;
+    let card = h.card("bg").await;
+    let t0 = Instant::now();
+    let r = h.start(&card).await;
+    assert!(r["result"].is_object(), "{r}");
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    let ev = h.wait(&card, "card.worktree_setup").await;
+    assert_eq!(ev["body"]["ok"], true, "{ev}");
+    assert_eq!(ev["body"]["steps"][0]["exit_code"], 0);
+    let wt = h.srv.root.join(&card).join("app");
+    let pid: i32 = std::fs::read_to_string(wt.join("bg.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    eventually("background child killed", || {
+        !jc_driver::sys::pid_alive(pid)
+    })
+    .await;
+    let log = ev["body"]["log"].as_str().unwrap();
+    let text = std::fs::read_to_string(h.srv.root.join(log)).unwrap();
+    assert!(
+        text.contains("started") && text.contains("[exit 0,"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn failed_setup_keeps_the_worktree_and_blocks_only_when_required() {
     let failing = r#"[worktree]
 setup = [["sh", "-c", "echo broken; exit 3"], ["sh", "-c", "touch never.txt"]]

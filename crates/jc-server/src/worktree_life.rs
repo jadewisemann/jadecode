@@ -340,6 +340,7 @@ pub fn log_rel(card_rel: &str, repo: &str) -> String {
 }
 
 /// 셋업 명령을 차례로 돌린다. 실패한 단계에서 멈춘다. 로그는 매번 새로 쓴다(명령이 없으면 쓰지 않고 `""`).
+/// 명령의 출력은 파이프가 아니라 로그 파일로 바로 간다(뒤에 남은 자손이 파이프를 쥐고 있어도 멈추지 않는다).
 pub async fn run_setup(
     root: &Path,
     card_rel: &str,
@@ -347,22 +348,22 @@ pub async fn run_setup(
     wt: &Path,
     cfg: &Config,
 ) -> (bool, Vec<SetupStep>, String) {
+    if cfg.setup.is_empty() {
+        return (true, vec![], String::new());
+    }
     let log = log_rel(card_rel, repo);
-    let mut text = String::new();
+    let path = root.join(&log);
+    let mut file = open_log(&path);
     let mut steps = vec![];
     let mut ok = true;
     let env = sys::tool_env(sys::parent_env(), &BTreeMap::new());
     for argv in &cfg.setup {
         let cmd = display_cmd(argv);
-        text.push_str(&format!("$ {cmd}\n"));
+        write_log(&mut file, &format!("$ {cmd}\n"));
         let t0 = Instant::now();
-        let (code, detail, out) = run_step(argv, wt, cfg.timeout_sec, &env).await;
+        let (code, detail) = run_step(argv, wt, cfg.timeout_sec, &env, file.as_ref()).await;
         let ms = t0.elapsed().as_millis() as u64;
-        text.push_str(&out);
-        if !out.is_empty() && !out.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&format!("[{detail}, {ms} ms]\n\n"));
+        write_log(&mut file, &format!("\n[{detail}, {ms} ms]\n\n"));
         let passed = code == Some(0);
         steps.push(SetupStep {
             cmd,
@@ -375,63 +376,67 @@ pub async fn run_setup(
             break;
         }
     }
-    if steps.is_empty() {
-        return (ok, steps, String::new());
-    }
-    let path = root.join(&log);
-    if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    if let Err(e) = std::fs::write(&path, text) {
-        eprintln!("jadecode: 셋업 로그를 쓰지 못했다 {}: {e}", path.display());
-    }
     (ok, steps, log)
 }
 
-/// 명령 하나: (종료 코드, 설명, 출력). 시간을 넘기면 그룹째 죽인다.
+/// 로그 파일을 비우고 덧붙이기로 연다. 열지 못하면 출력은 버린다.
+fn open_log(path: &Path) -> Option<std::fs::File> {
+    let opened = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::write(path, ""))
+        .and_then(|_| std::fs::OpenOptions::new().append(true).open(path));
+    match opened {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("jadecode: 셋업 로그를 쓰지 못했다 {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+fn write_log(file: &mut Option<std::fs::File>, text: &str) {
+    use std::io::Write;
+    if let Some(f) = file {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+/// 명령 하나: (종료 코드, 설명). 출력은 `out`(로그)으로 간다. 시간을 넘기면 그룹째 죽이고,
+/// 제때 끝났어도 그룹에 남은 자손(배경 프로세스)을 죽인다.
 async fn run_step(
     argv: &[String],
     dir: &Path,
     timeout_sec: u64,
     env: &BTreeMap<String, String>,
-) -> (Option<i32>, String, String) {
-    let mut cmd = tokio::process::Command::from(sys::isolated_command(
-        &argv[0],
-        &argv[1..],
-        Some(dir),
-        env,
-        Stdio::null(),
-    ));
+    out: Option<&std::fs::File>,
+) -> (Option<i32>, String) {
+    let mut std_cmd = sys::isolated_command(&argv[0], &argv[1..], Some(dir), env, Stdio::null());
+    let pipes = out.and_then(|f| Some((f.try_clone().ok()?, f.try_clone().ok()?)));
+    match pipes {
+        Some((o, e)) => std_cmd.stdout(o).stderr(e),
+        None => std_cmd.stdout(Stdio::null()).stderr(Stdio::null()),
+    };
+    let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (None, format!("failed to start: {e}"), String::new()),
+        Err(e) => return (None, format!("failed to start: {e}")),
     };
     let pid = child.id();
-    match tokio::time::timeout(Duration::from_secs(timeout_sec), child.wait_with_output()).await {
-        Ok(Ok(out)) => {
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let code = out.status.code();
-            let detail = match code {
-                Some(c) => format!("exit {c}"),
-                None => "killed by signal".to_string(),
-            };
-            (code, detail, text)
-        }
-        Ok(Err(e)) => (None, format!("wait failed: {e}"), String::new()),
+    let waited = tokio::time::timeout(Duration::from_secs(timeout_sec), child.wait()).await;
+    if let Some(p) = pid {
+        sys::kill_group(p as i32, libc::SIGKILL);
+    }
+    match waited {
+        Ok(Ok(st)) => match st.code() {
+            Some(c) => (Some(c), format!("exit {c}")),
+            None => (None, "killed by signal".to_string()),
+        },
+        Ok(Err(e)) => (None, format!("wait failed: {e}")),
         Err(_) => {
-            if let Some(p) = pid {
-                sys::kill_group(p as i32, libc::SIGKILL);
-            }
-            (
-                None,
-                format!("timed out after {timeout_sec}s"),
-                String::new(),
-            )
+            let _ = child.wait().await;
+            (None, format!("timed out after {timeout_sec}s"))
         }
     }
 }
