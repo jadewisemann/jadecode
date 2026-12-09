@@ -953,8 +953,11 @@ fn run_action(
         },
         Action::OpenPr { card, title } => match rt.block_on(b.pr_open(&card, Some(&title))) {
             Ok(r) => Outcome::Info(vm::pr_opened_text(&r)),
-            Err(e) => match crate::board::refusal(&e) {
-                Some((reason, msg)) => Outcome::Error(vm::pr_refusal_text(reason.as_deref(), &msg)),
+            Err(e) => match crate::board::rpc_error(&e) {
+                Some(r) => {
+                    eprintln!("PR 열기 실패: {e:#}");
+                    Outcome::Error(vm::pr_refusal_text(&r))
+                }
                 None => fail("PR을 열지 못했습니다", e),
             },
         },

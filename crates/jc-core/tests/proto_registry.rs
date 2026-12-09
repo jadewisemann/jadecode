@@ -553,9 +553,10 @@ fn reasons_round_trip() {
         "no_commits",
         "push_failed",
         "setup_failed",
+        "timeout",
     ]);
-    assert_eq!(all.len(), 24);
-    assert_eq!(Reason::KNOWN.len(), 24);
+    assert_eq!(all.len(), 25);
+    assert_eq!(Reason::KNOWN.len(), 25);
     for s in &all {
         let r = Reason::from(*s);
         assert!(!matches!(r, Reason::Other(_)), "{s}");

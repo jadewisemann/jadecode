@@ -22,7 +22,7 @@ use jc_core::taskmd::{read_card, RepoRef};
 use jc_core::topic::card_topic;
 use jc_core::NewEvent;
 use jc_driver::sys;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -238,12 +238,38 @@ async fn git(
     match run("git", args, dir, env, limit).await {
         Ok(o) => Ok(o),
         Err(RunErr::Spawn(e)) => Err(Error::internal(format!("git을 실행하지 못했다: {e}"))),
-        Err(RunErr::Timeout(t)) => Err(Error::internal(format!(
-            "git {} timed out after {}s",
-            args.first().unwrap_or(&""),
-            t.as_secs()
-        ))),
+        Err(RunErr::Timeout(t)) => Err(timeout_error(
+            &format!("git {}", args.first().unwrap_or(&"")),
+            t,
+        )),
     }
+}
+
+/// 시간 초과 거절. `data`의 `command`·`timeout_sec`로 앱이 글을 만든다.
+fn timeout_error(command: &str, t: Duration) -> Error {
+    let mut data = serde_json::Map::new();
+    data.insert("command".into(), json!(command));
+    data.insert("timeout_sec".into(), json!(t.as_secs()));
+    Error::refused_with(
+        format!("{command} timed out after {}s", t.as_secs()),
+        Reason::Timeout,
+        data,
+    )
+}
+
+/// 바깥 명령 실패 거절. `data`에 명령과 출력 마지막 줄(`stderr_tail`)을 싣는다.
+fn tool_failed(message: String, reason: Reason, command: &str, o: &Out) -> Error {
+    let tail = o.tail();
+    let last = tail
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut data = serde_json::Map::new();
+    data.insert("command".into(), json!(command));
+    data.insert("stderr_tail".into(), json!(last));
+    Error::refused_with(message, reason, data)
 }
 
 /// gh 한 번. 띄우지 못하면 `gh_missing`, 시간 초과는 `gh_failed`.
@@ -263,15 +289,23 @@ async fn gh(
             ),
             Reason::GhMissing,
         )),
-        Err(RunErr::Timeout(t)) => Err(Error::refused(
-            format!("gh {} timed out after {}s", args.join(" "), t.as_secs()),
-            Reason::GhFailed,
+        Err(RunErr::Timeout(t)) => Err(timeout_error(
+            &format!(
+                "gh {}",
+                args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
+            ),
+            t,
         )),
     }
 }
 
 fn gh_failed(what: &str, o: &Out) -> Error {
-    Error::refused(format!("{what} 실패: {}", o.tail()), Reason::GhFailed)
+    tool_failed(
+        format!("{what} 실패: {}", o.tail()),
+        Reason::GhFailed,
+        what,
+        o,
+    )
 }
 
 // ---------- 순수 함수 ----------
@@ -723,9 +757,11 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
     )
     .await?;
     if !push.ok {
-        return Err(Error::refused(
+        return Err(tool_failed(
             format!("git push origin {branch} 실패: {}", push.tail()),
             Reason::PushFailed,
+            "git push",
+            &push,
         ));
     }
 

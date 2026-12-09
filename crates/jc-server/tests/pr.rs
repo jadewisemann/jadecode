@@ -337,6 +337,18 @@ async fn missing_gh_is_a_clear_refusal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn push_failure_carries_the_last_git_line() {
+    let mut h = setup().await;
+    h.commit("a.txt");
+    std::fs::remove_dir_all(&h.remote).unwrap();
+    let r = h.open(json!({})).await;
+    assert_eq!(reason(&r), "push_failed", "{r}");
+    assert_eq!(r["error"]["data"]["command"], "git push", "{r}");
+    let tail = r["error"]["data"]["stderr_tail"].as_str().unwrap();
+    assert!(!tail.is_empty() && !tail.contains('\n'), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn gh_create_failure_and_missing_worktree_are_refused() {
     let mut h = setup().await;
     h.commit("a.txt");
@@ -347,6 +359,15 @@ async fn gh_create_failure_and_missing_worktree_are_refused() {
         .as_str()
         .unwrap()
         .contains("GraphQL: boom"));
+    // 앱이 쓰는 칸: 명령과 출력 마지막 줄.
+    assert_eq!(r["error"]["data"]["command"], "gh pr create", "{r}");
+    assert!(
+        r["error"]["data"]["stderr_tail"]
+            .as_str()
+            .unwrap()
+            .contains("GraphQL: boom"),
+        "{r}"
+    );
     // 워크트리가 없는 카드.
     let r =
         h.ws.call(

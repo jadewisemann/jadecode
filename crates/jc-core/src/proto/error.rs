@@ -65,6 +65,8 @@ pub enum Reason {
     PushFailed,
     /// 워크트리 셋업이 실패했고 워커 시작 전에 꼭 필요하다(`setup_required`).
     SetupFailed,
+    /// 바깥 명령(git·gh)이 시간 안에 끝나지 않았다. `data`에 `command`·`timeout_sec`.
+    Timeout,
     Other(String),
 }
 
@@ -95,6 +97,7 @@ impl Reason {
         Reason::NoCommits,
         Reason::PushFailed,
         Reason::SetupFailed,
+        Reason::Timeout,
     ];
 
     pub fn as_str(&self) -> &str {
@@ -123,6 +126,7 @@ impl Reason {
             Reason::NoCommits => "no_commits",
             Reason::PushFailed => "push_failed",
             Reason::SetupFailed => "setup_failed",
+            Reason::Timeout => "timeout",
             Reason::Other(s) => s,
         }
     }

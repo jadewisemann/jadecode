@@ -1356,6 +1356,14 @@ pub fn connection_lost(e: &anyhow::Error) -> bool {
     })
 }
 
+/// 서버 오류 객체(거절·서버 오류). 연결 오류 등 다른 오류면 `None`.
+pub fn rpc_error(e: &anyhow::Error) -> Option<jc_core::proto::RpcError> {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<ClientError>())
+        .and_then(ClientError::rpc)
+        .cloned()
+}
+
 /// 서버 거절이면 (이유, 메시지). 연결 오류 등 다른 오류면 `None`.
 pub fn refusal(e: &anyhow::Error) -> Option<(Option<String>, String)> {
     let rpc = e

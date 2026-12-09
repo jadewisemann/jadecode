@@ -649,10 +649,10 @@ pub fn pr_opened_text(r: &CardPrResult) -> String {
     }
 }
 
-/// PR을 열지 못한 이유(서버 거절 이유 → 사람이 할 일).
-pub fn pr_refusal_text(reason: Option<&str>, message: &str) -> String {
-    let detail = message.trim();
-    match reason {
+/// PR을 열지 못한 이유(서버 거절 이유 → 사람이 할 일). 도구 출력은 마지막 줄만 붙인다.
+pub fn pr_refusal_text(r: &RpcError) -> String {
+    let detail = r.message.trim();
+    match r.reason().as_ref().map(Reason::as_str) {
         Some("no_commits") if detail.contains("커밋하지 않은") => {
             "PR에 올릴 커밋이 없습니다 · 커밋하지 않은 변경이 있으니 먼저 커밋해 주세요".into()
         }
@@ -663,10 +663,64 @@ pub fn pr_refusal_text(reason: Option<&str>, message: &str) -> String {
         Some("gh_missing") => {
             "gh를 찾지 못했습니다 · gh를 설치하고 `gh auth login`을 해 주세요".into()
         }
-        Some("push_failed") => format!("브랜치를 올리지 못했습니다 · {detail}"),
-        Some("gh_failed") => format!("gh가 실패했습니다 · {detail}"),
-        _ => format!("PR을 열지 못했습니다 · {detail}"),
+        Some("push_failed") => with_tail("브랜치를 올리지 못했습니다", &tool_tail(r)),
+        Some("gh_failed") => with_tail("gh가 실패했습니다", &tool_tail(r)),
+        _ => match timeout_text(r) {
+            Some(t) => format!("PR을 열지 못했습니다 · {t}"),
+            None => with_tail("PR을 열지 못했습니다", &last_line(detail)),
+        },
     }
+}
+
+fn with_tail(head: &str, tail: &str) -> String {
+    if tail.is_empty() {
+        head.to_string()
+    } else {
+        format!("{head} · {}", ellipsize(tail, 120))
+    }
+}
+
+/// 글의 마지막 빈 줄 아닌 줄.
+fn last_line(s: &str) -> String {
+    s.lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 바깥 도구(git·gh) 출력의 마지막 줄. 새 서버는 `data.stderr_tail`에, 예전 서버는
+/// 메시지(`git push origin b 실패: <stderr>`) 끝에 있다.
+fn tool_tail(r: &RpcError) -> String {
+    if let Some(t) = r
+        .data
+        .as_ref()
+        .and_then(|d| d.get("stderr_tail"))
+        .and_then(|v| v.as_str())
+    {
+        return t.trim().to_string();
+    }
+    let m = r.message.trim();
+    let after = m.split_once(" 실패: ").map(|(_, t)| t).unwrap_or(m);
+    last_line(after)
+}
+
+/// 시간 초과(`timeout` 거절, 예전 서버는 `<명령> timed out after <n>s` 글)를 한국어로.
+fn timeout_text(r: &RpcError) -> Option<String> {
+    let d = r.data.as_ref();
+    let (cmd, secs) = match (
+        d.and_then(|d| d.get("command")).and_then(|v| v.as_str()),
+        d.and_then(|d| d.get("timeout_sec"))
+            .and_then(|v| v.as_u64()),
+    ) {
+        (Some(c), Some(n)) => (c.to_string(), n),
+        _ => {
+            let (c, rest) = r.message.trim().split_once(" timed out after ")?;
+            (c.to_string(), rest.strip_suffix('s')?.parse().ok()?)
+        }
+    };
+    Some(format!("{cmd}가 {secs}초 안에 끝나지 않았습니다"))
 }
 
 /// RPC 실패 알림 한 줄(`{무엇} · {까닭}`). 숫자 코드와 영어 이유 이름은 보이지 않는다.
@@ -747,6 +801,8 @@ pub fn refusal_reason_text(r: &RpcError) -> String {
         Reason::GhMissing => {
             "gh를 찾지 못했습니다 · gh를 설치하고 `gh auth login`을 해 주세요".into()
         }
+        Reason::Timeout => timeout_text(r).unwrap_or_else(|| "시간 안에 끝나지 않았습니다".into()),
+        Reason::PushFailed | Reason::GhFailed => last_line(&tool_tail(r)),
         Reason::SetupFailed => match field("log") {
             Some(log) => format!("워크트리 준비가 실패해 워커를 띄우지 않았습니다 · 로그 {log}"),
             None => "워크트리 준비가 실패해 워커를 띄우지 않았습니다 · 로그를 보세요".into(),
@@ -755,8 +811,6 @@ pub fn refusal_reason_text(r: &RpcError) -> String {
         Reason::TestFailed
         | Reason::FetchFailed
         | Reason::ReplyFailed
-        | Reason::GhFailed
-        | Reason::PushFailed
         | Reason::NoRepo
         | Reason::NoCommits
         | Reason::Other(_) => msg,
@@ -4317,27 +4371,74 @@ mod tests {
 
     #[test]
     fn pr_refusals_say_what_to_do() {
-        assert!(pr_refusal_text(
+        let pr = |reason: Option<&str>, msg: &str, data: serde_json::Value| {
+            let mut e = match reason {
+                Some(r) => RpcError::refused(msg, r),
+                None => RpcError::internal(msg),
+            };
+            if let (Some(m), Some(r)) = (data.as_object(), e.reason()) {
+                e = RpcError::refused_with(msg, r, m.clone());
+            }
+            pr_refusal_text(&e)
+        };
+        let none = json!(null);
+        assert!(pr(
             Some("no_commits"),
-            "브랜치 x에 기준 main보다 앞선 커밋이 없다"
+            "브랜치 x에 기준 main보다 앞선 커밋이 없다",
+            none.clone()
         )
         .contains("워커가 커밋한 뒤"));
-        assert!(pr_refusal_text(
+        assert!(pr(
             Some("no_commits"),
-            "앞선 커밋이 없다(커밋하지 않은 변경이 있다: 먼저 커밋한다)"
+            "앞선 커밋이 없다(커밋하지 않은 변경이 있다: 먼저 커밋한다)",
+            none.clone()
         )
         .contains("먼저 커밋해"));
-        assert!(pr_refusal_text(Some("gh_missing"), "x").contains("gh auth login"));
-        assert!(pr_refusal_text(Some("no_repo"), "x").contains("워크트리"));
+        assert!(pr(Some("gh_missing"), "x", none.clone()).contains("gh auth login"));
+        assert!(pr(Some("no_repo"), "x", none.clone()).contains("워크트리"));
+        // 도구 출력은 마지막 줄만(새 서버는 `stderr_tail`, 예전 서버는 메시지 끝).
         assert_eq!(
-            pr_refusal_text(Some("push_failed"), " rejected "),
-            "브랜치를 올리지 못했습니다 · rejected"
+            pr(
+                Some("push_failed"),
+                "git push origin jc/x 실패: remote: Permission to o/r.git denied to u.\nfatal: unable to access",
+                json!({"command": "git push", "stderr_tail": "fatal: unable to access"})
+            ),
+            "브랜치를 올리지 못했습니다 · fatal: unable to access"
         );
         assert_eq!(
-            pr_refusal_text(Some("gh_failed"), "GraphQL: boom"),
+            pr(
+                Some("push_failed"),
+                "git push origin jc/x 실패: remote: denied\nfatal: unable to access\n",
+                none.clone()
+            ),
+            "브랜치를 올리지 못했습니다 · fatal: unable to access"
+        );
+        assert_eq!(
+            pr(
+                Some("gh_failed"),
+                "gh pr create 실패: GraphQL: boom",
+                none.clone()
+            ),
             "gh가 실패했습니다 · GraphQL: boom"
         );
-        assert_eq!(pr_refusal_text(None, "e"), "PR을 열지 못했습니다 · e");
+        assert_eq!(
+            pr(Some("push_failed"), "", none.clone()),
+            "브랜치를 올리지 못했습니다"
+        );
+        // 시간 초과: 새 서버는 `timeout` 이유와 칸, 예전 서버는 이유 없는 영어 글.
+        assert_eq!(
+            pr(
+                Some("timeout"),
+                "git push timed out after 60s",
+                json!({"command": "git push", "timeout_sec": 60})
+            ),
+            "PR을 열지 못했습니다 · git push가 60초 안에 끝나지 않았습니다"
+        );
+        assert_eq!(
+            pr(None, "git push timed out after 60s", none.clone()),
+            "PR을 열지 못했습니다 · git push가 60초 안에 끝나지 않았습니다"
+        );
+        assert_eq!(pr(None, "e", none), "PR을 열지 못했습니다 · e");
     }
 
     #[test]
@@ -4824,6 +4925,7 @@ mod tests {
                 Reason::SetupFailed,
                 "x · 워크트리 준비가 실패해 워커를 띄우지 않았습니다 · 로그를 보세요",
             ),
+            (Reason::Timeout, "x · 시간 안에 끝나지 않았습니다"),
             (Reason::TestFailed, "x · english"),
             (Reason::FetchFailed, "x · english"),
             (Reason::ReplyFailed, "x · english"),
@@ -4836,7 +4938,7 @@ mod tests {
             assert_eq!(plain(reason.clone()), want, "{reason}");
         }
         // 알려진 이유는 모두 위에서 다룬다(늘면 여기도 늘린다).
-        assert_eq!(Reason::KNOWN.len(), 24);
+        assert_eq!(Reason::KNOWN.len(), 25);
         assert_eq!(
             rpc_error_text(
                 "워커 부르기 실패",
