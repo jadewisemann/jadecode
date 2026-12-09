@@ -16,6 +16,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use jc_core::cli_args::{all_values, flag, has_flag};
 use jc_core::proto::body::{CardStageChanged, CardStatusChanged, EventBody};
 use jc_core::proto::status::default_path;
 use jc_core::proto::{CardStatus, Method, Source};
@@ -81,7 +82,7 @@ fn main() -> Result<()> {
         }
         Some("init") => {
             let dir = args.get(1).context("init <dir>")?;
-            let name = flag_value(&args, "--name").unwrap_or_else(|| {
+            let name = flag(&args, "--name").unwrap_or_else(|| {
                 PathBuf::from(dir)
                     .file_name()
                     .unwrap_or_default()
@@ -105,8 +106,8 @@ fn main() -> Result<()> {
             match args.get(1).map(|s| s.as_str()) {
                 Some("add") => {
                     let name = args.get(2).context("project add <name>")?;
-                    let repo = flag_value(&args, "--repo");
-                    let repo_path = flag_value(&args, "--repo-path");
+                    let repo = flag(&args, "--repo");
+                    let repo_path = flag(&args, "--repo-path");
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
                             &sock,
@@ -134,8 +135,8 @@ fn main() -> Result<()> {
             match args.get(1).map(|s| s.as_str()) {
                 Some("add") => {
                     let title = args.get(2).context("card add <title>")?;
-                    let project = flag_value(&args, "--project").context("--project <p>")?;
-                    let path: Vec<String> = flag_value(&args, "--path")
+                    let project = flag(&args, "--project").context("--project <p>")?;
+                    let path: Vec<String> = flag(&args, "--path")
                         .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
                         .unwrap_or_else(default_path);
                     let repos: Vec<RepoRef> = all_values(&args, "--repo")
@@ -145,12 +146,12 @@ fn main() -> Result<()> {
                             RepoRef {
                                 repo: repo.to_string(),
                                 branch: branch.to_string(),
-                                base: flag_value(&args, "--base").unwrap_or_else(|| "main".into()),
+                                base: flag(&args, "--base").unwrap_or_else(|| "main".into()),
                             }
                         })
                         .collect();
                     let depends_on = all_values(&args, "--after");
-                    let parent = flag_value(&args, "--parent");
+                    let parent = flag(&args, "--parent");
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
                             &sock,
@@ -177,7 +178,7 @@ fn main() -> Result<()> {
                     Ok(())
                 }
                 Some("list") => {
-                    let project = flag_value(&args, "--project");
+                    let project = flag(&args, "--project");
                     for c in ws.cards()? {
                         if let Some(p) = &project {
                             if !c.rel.starts_with(&format!("work/{p}/")) {
@@ -373,12 +374,10 @@ fn main() -> Result<()> {
         // 앱이 부르는 경로: 워크스페이스 확인 → 서버가 없으면 띄운다 → (선택) 앱 열기.
         // 사용자가 터미널을 열 필요가 없게 하는 것이 목적이다.
         Some("run") => {
-            let ws_dir = flag_value(&args, "--ws")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-                    PathBuf::from(home).join("jc/work")
-                });
+            let ws_dir = flag(&args, "--ws").map(PathBuf::from).unwrap_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                PathBuf::from(home).join("jc/work")
+            });
             // 1) 워크스페이스
             if !ws_dir.join("jadecode.toml").exists() {
                 std::fs::create_dir_all(&ws_dir)?;
@@ -453,7 +452,7 @@ fn main() -> Result<()> {
         }
         Some("server") => {
             let ws = open_ws()?;
-            let fsync = flag_value(&args, "--fsync")
+            let fsync = flag(&args, "--fsync")
                 .map(|s| s.parse::<Fsync>())
                 .transpose()?
                 .unwrap_or(Fsync::Batch);
@@ -462,7 +461,7 @@ fn main() -> Result<()> {
                 watch: !has_flag(&args, "--no-watch"),
                 ..Default::default()
             };
-            if let Some(port) = flag_value(&args, "--port") {
+            if let Some(port) = flag(&args, "--port") {
                 let port: u16 = port.parse()?;
                 rt().block_on(jc_server::serve(
                     ws.root.clone(),
@@ -471,7 +470,7 @@ fn main() -> Result<()> {
                     |b| println!("{}", b.endpoint()),
                 ))
             } else {
-                let sock = flag_value(&args, "--socket")
+                let sock = flag(&args, "--socket")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| default_socket(&ws.root));
                 rt().block_on(jc_server::serve(
@@ -484,10 +483,10 @@ fn main() -> Result<()> {
         }
         Some("tail") => {
             let ws = open_ws()?;
-            let topics: Vec<String> = flag_value(&args, "--topics")
+            let topics: Vec<String> = flag(&args, "--topics")
                 .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
                 .unwrap_or_default();
-            let limit: u64 = flag_value(&args, "--limit")
+            let limit: u64 = flag(&args, "--limit")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(20);
             let evs = jc_core::store::read_tail(&ws.root, &topics, limit)?;
@@ -501,10 +500,9 @@ fn main() -> Result<()> {
             let sock = socket_path(&ws, &args);
             if args.get(1).map(|s| s.as_str()) == Some("add") {
                 let name = args.get(2).context("bot add <name> --agent <a>")?;
-                let agent =
-                    flag_value(&args, "--agent").context("--agent claude|opencode|omp|pi")?;
+                let agent = flag(&args, "--agent").context("--agent claude|opencode|omp|pi")?;
                 jc_driver::AgentKind::parse(&agent)?;
-                let model = flag_value(&args, "--model");
+                let model = flag(&args, "--model");
                 let dir = ws.root.join("bots").join(name);
                 if dir.exists() {
                     bail!("bot exists: {name}");
@@ -627,8 +625,8 @@ fn main() -> Result<()> {
                 }
                 Some("start") => {
                     let bot = args.get(2).context("instance start <bot> --project <p>")?;
-                    let project = flag_value(&args, "--project").context("--project <p>")?;
-                    let role = flag_value(&args, "--role").unwrap_or_else(|| {
+                    let project = flag(&args, "--project").context("--project <p>")?;
+                    let role = flag(&args, "--role").unwrap_or_else(|| {
                         if bot == "orchestrator" {
                             "orchestrator".into()
                         } else {
@@ -636,16 +634,16 @@ fn main() -> Result<()> {
                         }
                     });
                     let mut params = json!({"role": role, "project": project, "bot": bot});
-                    if let Some(c) = flag_value(&args, "--card") {
+                    if let Some(c) = flag(&args, "--card") {
                         params["card"] = json!(c);
                     }
-                    if let Some(m) = flag_value(&args, "--model") {
+                    if let Some(m) = flag(&args, "--model") {
                         params["model"] = json!(m);
                     }
-                    if let Some(i) = flag_value(&args, "--id") {
+                    if let Some(i) = flag(&args, "--id") {
                         params["id"] = json!(i);
                     }
-                    if let Some(a) = flag_value(&args, "--agent") {
+                    if let Some(a) = flag(&args, "--agent") {
                         params["agent"] = json!(a);
                     }
                     let out = rt().block_on(rpc_call(&sock, Method::InstanceStart, params))?;
@@ -862,20 +860,9 @@ fn open_ws() -> Result<Workspace> {
     let dir = std::env::var("JADECODE_WORKSPACE")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
-    // 위로 올라가며 워크스페이스를 찾는다.
-    let mut d = dir.clone();
-    loop {
-        if d.join("jadecode.toml").exists() {
-            return Workspace::open(&d);
-        }
-        if !d.pop() {
-            return Workspace::open(&dir);
-        }
-    }
-}
-
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
+    // 위로 올라가며 워크스페이스를 찾는다. 없으면 시작 폴더를 연다(예전처럼).
+    let root = jc_core::workspace::find_root(&dir).unwrap_or(dir);
+    Workspace::open(&root)
 }
 
 /// 사람 답을 기다리는 권한 요청(오프라인: 색인을 직접 읽는다).
@@ -1218,28 +1205,9 @@ fn default_socket(root: &std::path::Path) -> PathBuf {
 }
 
 fn socket_path(ws: &Workspace, args: &[String]) -> PathBuf {
-    flag_value(args, "--socket")
+    flag(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_socket(&ws.root))
-}
-
-fn flag_value(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-}
-
-fn all_values(args: &[String], name: &str) -> Vec<String> {
-    let mut out = vec![];
-    for (i, a) in args.iter().enumerate() {
-        if a == name {
-            if let Some(v) = args.get(i + 1) {
-                out.push(v.clone());
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
