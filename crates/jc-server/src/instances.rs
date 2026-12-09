@@ -10,6 +10,15 @@
 use anyhow::{Context, Result};
 use jc_core::index;
 use jc_core::policy::{Policy, PERMISSION_TIMEOUT_MIN};
+use jc_core::proto::body::{
+    Actor, CardBlockedOnPermission, CardPermissionResolved, EventBody, InstanceBriefed,
+    InstanceExited, InstanceFailed, InstanceFileWritten, InstanceInit, InstanceMcpMissing,
+    InstanceOutput, InstanceRestarted, InstanceStarted, InstanceToolUse, InstanceTurnEnd,
+    InstanceTurnError, InstanceWakeDigest, MsgReport, PermissionRequested, PermissionResolved,
+    TurnUsage, MODE_ASK_HUMAN, MODE_AUTO_ALLOW,
+};
+use jc_core::proto::kind as k;
+use jc_core::proto::status::{CardStatus, Decision, InstanceState, ReportStatus, Source};
 use jc_core::topic::instance_topic;
 use jc_core::NewEvent;
 use jc_driver::acp::AcpPermission;
@@ -68,7 +77,7 @@ impl InstanceSpec {
 #[derive(Debug, Clone, Serialize)]
 pub struct InstanceInfo {
     pub id: String,
-    pub role: String,
+    pub role: Role,
     pub project: String,
     pub card: Option<String>,
     pub bot: String,
@@ -76,7 +85,7 @@ pub struct InstanceInfo {
     pub model: Option<String>,
     pub session_id: String,
     pub pid: u32,
-    pub state: String,
+    pub state: InstanceState,
     pub turns: u64,
     pub started_ms: u64,
     pub last_report: Option<String>,
@@ -445,6 +454,23 @@ async fn append_events(
         .map_err(|e| anyhow::anyhow!(e))
 }
 
+/// 카드 상태를 바꾸며 정해진 모양의 본문을 남기는 쓰기 명령. `Cmd` 모양은 그대로 두고 본문만 JSON으로 바꾼다.
+fn set_front_cmd<B: EventBody>(
+    card: String,
+    status: CardStatus,
+    body: &B,
+    reply: oneshot::Sender<Result<Vec<u64>, String>>,
+) -> crate::server::Cmd {
+    crate::server::Cmd::SetFrontRaw {
+        card,
+        status: Some(status.as_str().to_string()),
+        stage: None,
+        kind: B::KIND.to_string(),
+        body: serde_json::to_value(body).expect("event body serializes"),
+        reply,
+    }
+}
+
 impl Manager {
     /// 깨우기는 이벤트로 움직인다. 쓰기 스레드가 커밋 뒤 head를 올리면 `WAKE_DEBOUNCE` 동안 더 모은 뒤
     /// 한 번 읽는다. 다이제스트 턴이 끝났을 때(`WakeSent`)도 바로 다시 본다. `wake_interval` tick은
@@ -658,10 +684,13 @@ impl Manager {
                     tokio::spawn(async move {
                         let _ = append_events(
                             &store_cmd,
-                            vec![NewEvent::new(
+                            // `upto`는 마지막으로 고른 seq다(쪽 끝 `upto`가 아니다).
+                            vec![NewEvent::typed(
                                 format!("instance/{instance}"),
-                                "instance.wake_digest",
-                                json!({"events": events, "upto": last}),
+                                &InstanceWakeDigest {
+                                    events: events as u64,
+                                    upto: last,
+                                },
                             )],
                         )
                         .await;
@@ -760,7 +789,7 @@ impl Manager {
         spec.hooks = hooks.clone();
         let info = Arc::new(Mutex::new(InstanceInfo {
             id: spec.id.clone(),
-            role: spec.role.as_str().into(),
+            role: spec.role,
             project: spec.project.clone(),
             card: spec.card.clone(),
             bot: spec.bot.name.clone(),
@@ -768,7 +797,7 @@ impl Manager {
             model: spec.bot.model.clone(),
             session_id: spec.session_id.clone(),
             pid: 0,
-            state: "starting".into(),
+            state: InstanceState::Starting,
             turns: 0,
             started_ms: jc_core::event::now_ms(),
             last_report: None,
@@ -832,7 +861,7 @@ impl Manager {
     fn hooks_for(&self, spec: &InstanceSpec) -> SpawnHooks {
         let info = InstanceInfo {
             id: spec.id.clone(),
-            role: spec.role.as_str().into(),
+            role: spec.role,
             project: spec.project.clone(),
             card: spec.card.clone(),
             bot: spec.bot.name.clone(),
@@ -840,7 +869,7 @@ impl Manager {
             model: spec.bot.model.clone(),
             session_id: spec.session_id.clone(),
             pid: 0,
-            state: "starting".into(),
+            state: InstanceState::Starting,
             turns: 0,
             started_ms: jc_core::event::now_ms(),
             last_report: None,
@@ -888,10 +917,13 @@ impl Manager {
             // 동기 콜백이라 보내기는 태스크로 넘긴다(큐가 차도 버리지 않는다).
             let (tx, _rx) = oneshot::channel();
             let cmd = crate::server::Cmd::Append {
-                events: vec![NewEvent::new(
+                events: vec![NewEvent::typed(
                     topic.clone(),
-                    "instance.file_written",
-                    serde_json::json!({"instance": inst, "path": path, "ok": ok}),
+                    &InstanceFileWritten {
+                        instance: inst.clone(),
+                        path: path.to_string(),
+                        ok,
+                    },
                 )],
                 reply: tx,
             };
@@ -916,7 +948,7 @@ impl Manager {
         let orchestrators: Vec<InstanceInfo> = self
             .infos()
             .into_iter()
-            .filter(|i| i.role == "orchestrator" && i.state != "exited")
+            .filter(|i| i.role == Role::Orchestrator && i.state != InstanceState::Exited)
             .collect();
         if orchestrators.is_empty() {
             return;
@@ -1112,7 +1144,7 @@ fn pick_wake(
             continue;
         };
         // 자기 자신이 낸 이벤트는 깨우지 않는다.
-        if v["body"]["actor"]["role"].as_str() == Some("orchestrator") {
+        if v["body"]["actor"]["role"].as_str() == Some(Role::Orchestrator.as_str()) {
             continue;
         }
         // 자동 기록(report auto)은 깨우지 않는다(S3 규칙 1).
@@ -1145,7 +1177,7 @@ fn digest_text(project: &str, picked: &[(u64, String, Value)]) -> String {
             compact_body(b)
         ));
     }
-    if picked.iter().any(|p| p.1 == "intake.received") {
+    if picked.iter().any(|p| p.1 == k::INTAKE_RECEIVED) {
         s.push_str(
             "\n새 수집 항목(intake.received)이 있다. `intake_get`으로 원문을 읽고 `intake_triage`로 분류하라: \
              코드 작업이면 decision=card(제목, 2~5문장 brief, done_when을 직접 써서 원문 없이도 일할 수 있게), \
@@ -1196,22 +1228,22 @@ async fn launch(
     set_info(info, |i| i.pid = pid);
     let r = append_events(
         store_cmd,
-        vec![NewEvent::new(
+        vec![NewEvent::typed(
             spec.journal_topic(),
-            "instance.started",
-            json!({
-                "instance": spec.id,
-                "role": spec.role.as_str(),
-                "bot": spec.bot.name,
-                "bot_model": spec.bot.model,
-                "session_id": spec.session_id,
-                "pid": pid,
-                "agent": spec.agent.as_str(),
-                "protocol": spec.agent.protocol().as_str(),
-                "cwd": spec.cwd_label(),
-                "card": spec.card,
-                "policy": spec.policy.default_mode,
-            }),
+            &InstanceStarted {
+                instance: spec.id.clone(),
+                role: spec.role,
+                bot: spec.bot.name.clone(),
+                bot_model: spec.bot.model.clone(),
+                session_id: spec.session_id.clone(),
+                pid,
+                agent: spec.agent.as_str().into(),
+                protocol: spec.agent.protocol().as_str().into(),
+                cwd: spec.cwd_label(),
+                card: spec.card.clone(),
+                policy: spec.policy.default_mode.clone(),
+                project: None,
+            },
         )],
     )
     .await;
@@ -1322,13 +1354,15 @@ async fn run_instance(
     if !brief.is_empty() {
         match driver.prompt(&brief).await {
             Ok(()) => {
-                set_info(&info, |i| i.state = "busy".into());
+                set_info(&info, |i| i.state = InstanceState::Busy);
                 emit_instance(
                     &store_cmd,
-                    vec![NewEvent::new(
+                    vec![NewEvent::typed(
                         topic.clone(),
-                        "instance.briefed",
-                        json!({"instance":spec.id,"chars":brief.len()}),
+                        &InstanceBriefed {
+                            instance: spec.id.clone(),
+                            chars: brief.len() as u64,
+                        },
                     )],
                 )
                 .await;
@@ -1336,10 +1370,12 @@ async fn run_instance(
             Err(e) => {
                 emit_instance(
                     &store_cmd,
-                    vec![NewEvent::new(
+                    vec![NewEvent::typed(
                         topic.clone(),
-                        "instance.failed",
-                        json!({"instance":spec.id,"error":e.to_string()}),
+                        &InstanceFailed {
+                            instance: spec.id.clone(),
+                            error: e.to_string(),
+                        },
                     )],
                 )
                 .await;
@@ -1358,7 +1394,7 @@ async fn run_instance(
                     Some(InstMsg::Prompt { text, reply }) => {
                         match driver.prompt(&text).await {
                             Ok(_) => {
-                                set_info(&info, |i| i.state = "busy".into());
+                                set_info(&info, |i| i.state = InstanceState::Busy);
                                 last_report_in_turn = false;
                                 saw_tool_in_turn = false;
                                 let _ = reply.send(Ok(()));
@@ -1389,9 +1425,10 @@ async fn run_instance(
                     None => {
                         // 프로세스가 끝났다.
                         if stopping { break; }
-                        set_info(&info, |i| i.state = "exited".into());
-                        emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.exited",
-                            json!({"instance":spec.id,"turns":turns,"restarts":restarts,"reason":"process_end"}))]).await;
+                        set_info(&info, |i| i.state = InstanceState::Exited);
+                        emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceExited {
+                            instance: spec.id.clone(), turns: Some(turns), restarts: Some(restarts as u64),
+                            reason: "process_end".into() })]).await;
                         // claude가 한가할 때 stdin이 닫히면 정상 종료다. 아니면 다시 띄운다.
                         restarts += 1;
                         if restarts > MAX_RESTARTS {
@@ -1404,19 +1441,20 @@ async fn run_instance(
                             Ok(d) => {
                                 driver = d;
                                 set_info(&info, |i| {
-                                    i.state = "starting".into();
+                                    i.state = InstanceState::Starting;
                                     i.pid = driver.pid();
                                 });
-                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
-                                    json!({"instance":spec.id,"resume":true,"attempt":restarts,"pid":driver.pid()}))]).await;
+                                emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceRestarted {
+                                    instance: spec.id.clone(), resume: true, attempt: restarts as u64,
+                                    pid: driver.pid(), reason: None })]).await;
                                 // 재시작 전에 밀린 지시가 있으면 한 번 넣는다.
                                 if driver.prompt(&continue_prompt(&spec)).await.is_ok() {
-                                    set_info(&info, |i| i.state = "busy".into());
+                                    set_info(&info, |i| i.state = InstanceState::Busy);
                                 }
                             }
                             Err(e) => {
-                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
-                                    json!({"instance":spec.id,"error":e.to_string()}))]).await;
+                                emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceFailed {
+                                    instance: spec.id.clone(), error: e.to_string() })]).await;
                                 break;
                             }
                         }
@@ -1433,19 +1471,19 @@ async fn run_instance(
                                 };
                                 let model2 = model.clone();
                                 set_info(&info, |i| {
-                                    i.state = "idle".into();
+                                    i.state = InstanceState::Idle;
                                     if !model2.is_empty() {
                                         i.model = Some(model2);
                                     }
                                 });
-                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.init",
-                                    json!({"instance":spec.id,"session_id":session_id,"model":model,
-                                            "mcp_jadecode": jc.map(|m| m.status.clone()),
-                                            "mcp_connected": connected}))]).await;
+                                emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceInit {
+                                    instance: spec.id.clone(), session_id: session_id.clone(), model: model.clone(),
+                                    mcp_jadecode: jc.map(|m| m.status.clone()),
+                                    mcp_connected: connected })]).await;
                                 // MCP가 붙지 않았으면 첫 권한 요청에서 result 없이 죽는다(S2 H2). 바로 다시 띄운다.
                                 if !connected {
-                                    emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.mcp_missing",
-                                        json!({"instance":spec.id,"servers":mcp_servers}))]).await;
+                                    emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceMcpMissing {
+                                        instance: spec.id.clone(), servers: json!(mcp_servers) })]).await;
                                     restarts += 1;
                                     if restarts > MAX_RESTARTS {
                                         let pid = driver.pid();
@@ -1459,19 +1497,20 @@ async fn run_instance(
                                             driver = d;
                                             let pid = driver.pid();
                                             set_info(&info, |i| {
-                                                i.state = "starting".into();
+                                                i.state = InstanceState::Starting;
                                                 i.pid = pid;
                                             });
-                                            emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
-                                                json!({"instance":spec.id,"resume":true,"attempt":restarts,"pid":pid,"reason":"mcp_missing"}))]).await;
+                                            emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceRestarted {
+                                                instance: spec.id.clone(), resume: true, attempt: restarts as u64,
+                                                pid, reason: Some("mcp_missing".into()) })]).await;
                                             let text = if turns == 0 { build_brief(&spec) } else { continue_prompt(&spec) };
                                             if !text.is_empty() && driver.prompt(&text).await.is_ok() {
-                                                set_info(&info, |i| i.state = "busy".into());
+                                                set_info(&info, |i| i.state = InstanceState::Busy);
                                             }
                                         }
                                         Err(e) => {
-                                            emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
-                                                json!({"instance":spec.id,"error":e.to_string()}))]).await;
+                                            emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceFailed {
+                                                instance: spec.id.clone(), error: e.to_string() })]).await;
                                             break;
                                         }
                                     }
@@ -1484,20 +1523,22 @@ async fn run_instance(
                                         AssistantBlock::Text { text } => {
                                             if !text.trim().is_empty() {
                                                 last_text = Some(text.clone());
-                                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.output",
-                                                    json!({"instance":spec.id,"bot":spec.bot.name,"kind":"text","text":text}))]).await;
+                                                emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceOutput {
+                                                    instance: spec.id.clone(), bot: spec.bot.name.clone(),
+                                                    output_kind: "text".into(), text: text.clone() })]).await;
                                             }
                                         }
                                         AssistantBlock::ToolUse { name, input, .. } => {
                                             saw_tool_in_turn = true;
                                             if name.contains("report") { last_report_in_turn = true; }
-                                            emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.tool_use",
-                                                json!({"instance":spec.id,"bot":spec.bot.name,"tool":name,"input":input}))]).await;
+                                            emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceToolUse {
+                                                instance: spec.id.clone(), bot: spec.bot.name.clone(),
+                                                tool: name.clone(), input: input.clone() })]).await;
                                         }
                                         _ => {}
                                     }
                                 }
-                                set_info(&info, |i| i.state = "busy".into());
+                                set_info(&info, |i| i.state = InstanceState::Busy);
                             }
                             DriverEvent::Result { is_error, text, usage, num_turns, .. } => {
                                 turns += 1;
@@ -1506,30 +1547,31 @@ async fn run_instance(
                                     restarts = 0;
                                 }
                                 set_info(&info, |i| {
-                                    i.state = "idle".into();
+                                    i.state = InstanceState::Idle;
                                     i.turns = turns;
                                 });
                                 let summary = text.clone().or_else(|| last_text.clone());
-                                emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_end",
-                                    json!({"instance":spec.id,"turn":turns,"num_turns":num_turns,
-                                            "is_error":is_error,"usage":{"input":usage.input_tokens,"output":usage.output_tokens,
-                                                "cache_create":usage.cache_creation_input_tokens,"cache_read":usage.cache_read_input_tokens,
-                                                "cost_usd":usage.cost_usd,"model":usage.model},
-                                            "text":summary}))]).await;
+                                emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceTurnEnd {
+                                    instance: spec.id.clone(), turn: turns, num_turns: *num_turns,
+                                    is_error: *is_error, usage: TurnUsage { input: usage.input_tokens, output: usage.output_tokens,
+                                        cache_create: usage.cache_creation_input_tokens, cache_read: usage.cache_read_input_tokens,
+                                        cost_usd: usage.cost_usd, model: usage.model.clone() },
+                                    text: summary.clone() })]).await;
                                 // 도구 없는 턴은 "알겠다/기다리겠다"일 수 있다. 자동 보고는 깨우지 않는다(S3 규칙 1).
                                 if !last_report_in_turn && !saw_tool_in_turn {
                                     _idle_turns_without_report += 1;
                                     if let Some(t) = &summary {
-                                        emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "msg.report",
-                                            json!({"status":"progress","summary":t,"auto":true,
-                                                   "actor":{"role":"worker","instance":spec.id,"card":spec.card}}))]).await;
+                                        emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &MsgReport {
+                                            status: Some(ReportStatus::Progress), summary: t.clone(), evidence: None,
+                                            auto: Some(true),
+                                            actor: Actor::new(Role::Worker, spec.id.clone(), spec.card.clone()) })]).await;
                                     }
                                 } else if last_report_in_turn {
                                     _idle_turns_without_report = 0;
                                 }
                                 if *is_error {
-                                    emit_instance(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_error",
-                                        json!({"instance":spec.id,"turn":turns,"text":summary}))]).await;
+                                    emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceTurnError {
+                                        instance: spec.id.clone(), turn: turns, text: summary.clone() })]).await;
                                 }
                                 // 턴이 끝나면 큐에 쌓인 지시를 넣는다(오케스트레이터 메시지는 프롬프트로 온다).
                                 last_report_in_turn = false;
@@ -1542,16 +1584,20 @@ async fn run_instance(
             }
         }
     }
-    set_info(&info, |i| i.state = "exited".into());
+    set_info(&info, |i| i.state = InstanceState::Exited);
     // 사람이 멈춘 경우에도 남긴다. 남기지 않으면 일지·화면·오케스트레이터가 멈춘 줄 모른다
     // (e2e instance_stop이 잡았다).
     let reason = if stopping { "stopped" } else { "ended" };
     emit_instance(
         &store_cmd,
-        vec![NewEvent::new(
+        vec![NewEvent::typed(
             topic.clone(),
-            "instance.exited",
-            json!({"instance":spec.id,"turns":turns,"restarts":restarts,"reason":reason}),
+            &InstanceExited {
+                instance: spec.id.clone(),
+                turns: Some(turns),
+                restarts: Some(restarts as u64),
+                reason: reason.into(),
+            },
         )],
     )
     .await;
@@ -1570,9 +1616,9 @@ pub fn build_brief(spec: &InstanceSpec) -> String {
                 .parent()
                 .and_then(|b| b.parent())
                 .map(|root| root.join(card))
-                .filter(|d| d.join("task.md").exists())
+                .filter(|d| d.join(jc_core::taskmd::TASK_MD).exists())
                 .unwrap_or_else(|| spec.cwd.clone());
-            let p = card_dir.join("task.md");
+            let p = card_dir.join(jc_core::taskmd::TASK_MD);
             let doc = std::fs::read_to_string(&p).unwrap_or_default();
             let cs = jc_core::taskmd::card_state(&doc).ok();
             if card_dir == spec.cwd {
@@ -1768,7 +1814,7 @@ pub fn _ctx<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
 
 /// 카드 `task.md` 앞머리의 지금 상태.
 fn card_status(root: &Path, card: &str) -> Option<String> {
-    let doc = std::fs::read_to_string(root.join(card).join("task.md")).ok()?;
+    let doc = std::fs::read_to_string(root.join(card).join(jc_core::taskmd::TASK_MD)).ok()?;
     jc_core::taskmd::card_state(&doc)
         .ok()
         .map(|cs| cs.front.status)
@@ -1879,24 +1925,14 @@ async fn decide_permission_task(
         }
         rx.await.ok().and_then(|r| r.ok()).unwrap_or_default()
     }
-    async fn set_status(
+    async fn set_status<B: EventBody>(
         store_cmd: &mpsc::Sender<crate::server::Cmd>,
         card: String,
-        status: &str,
-        kind: &str,
-        body: Value,
+        status: CardStatus,
+        body: &B,
     ) {
         let (tx, _rx) = oneshot::channel();
-        let _ = store_cmd
-            .send(crate::server::Cmd::SetFrontRaw {
-                card,
-                status: Some(status.to_string()),
-                stage: None,
-                kind: kind.to_string(),
-                body,
-                reply: tx,
-            })
-            .await;
+        let _ = store_cmd.send(set_front_cmd(card, status, body, tx)).await;
     }
 
     // 사람이 정한 auto_allow(봇 폴더 밖 policy/). 없으면 모두 사람에게 묻는다.
@@ -1919,25 +1955,35 @@ async fn decide_permission_task(
         .any(|r| auto_allow_matches(r, &tool, &input));
 
     let requested = |mode: &str| {
-        NewEvent::new(
+        NewEvent::typed(
             topic.clone(),
-            "permission.requested",
-            json!({"instance":instance,"tool":tool,"tool_use_id":tool_use_id,"input":input,
-                   "mode": mode}),
+            &PermissionRequested {
+                instance: instance.clone(),
+                tool: tool.clone(),
+                tool_use_id: tool_use_id.clone(),
+                input: input.clone(),
+                mode: mode.to_string(),
+            },
         )
     };
     if auto {
-        let seq = emit(&store_cmd, requested("auto_allow"))
+        let seq = emit(&store_cmd, requested(MODE_AUTO_ALLOW))
             .await
             .first()
             .copied()
             .unwrap_or(0);
         let _ = emit(
             &store_cmd,
-            NewEvent::new(
+            NewEvent::typed(
                 topic,
-                "permission.resolved",
-                json!({"instance":instance,"tool":tool,"decision":"allow","source":"policy","request_seq":seq}),
+                &PermissionResolved {
+                    instance: instance.clone(),
+                    tool: tool.clone(),
+                    decision: Decision::Allow,
+                    source: Source::Policy,
+                    request_seq: seq,
+                    message: None,
+                },
             ),
         )
         .await;
@@ -1951,7 +1997,7 @@ async fn decide_permission_task(
     let (tx, rx) = oneshot::channel();
     let (seq, waiting) = {
         let _g = pending.gate.lock().await;
-        let seq = emit(&store_cmd, requested("ask_human"))
+        let seq = emit(&store_cmd, requested(MODE_ASK_HUMAN))
             .await
             .first()
             .copied()
@@ -1972,9 +2018,12 @@ async fn decide_permission_task(
         set_status(
             &store_cmd,
             card.clone(),
-            "waiting_human",
-            "card.blocked_on_permission",
-            json!({"instance":instance,"tool":tool,"request_seq":seq}),
+            CardStatus::WaitingHuman,
+            &CardBlockedOnPermission {
+                instance: instance.clone(),
+                tool: tool.clone(),
+                request_seq: seq,
+            },
         )
         .await;
     }
@@ -1991,12 +2040,22 @@ async fn decide_permission_task(
     let restarted = message == INSTANCE_RESTARTED;
     let _ = emit(
         &store_cmd,
-        NewEvent::new(
+        NewEvent::typed(
             topic,
-            "permission.resolved",
-            json!({"instance":instance,"tool":tool,"decision": if allow {"allow"} else {"deny"},
-                    "source": if stopped || restarted {"instance"} else if timed_out {"timeout"} else {"human"},
-                    "request_seq":seq,"message":message}),
+            &PermissionResolved {
+                instance: instance.clone(),
+                tool: tool.clone(),
+                decision: Decision::from_allow(allow),
+                source: if stopped || restarted {
+                    Source::Instance
+                } else if timed_out {
+                    Source::Timeout
+                } else {
+                    Source::Human
+                },
+                request_seq: seq,
+                message: Some(message.clone()),
+            },
         ),
     )
     .await;
@@ -2006,20 +2065,16 @@ async fn decide_permission_task(
     // (새 프로세스가 그새 다시 물었으면 사람 대기를 그대로 둔다).
     let touch = !stopped && !(restarted && pending.has_waiters(&instance));
     if let Some(card) = info.card.as_ref().filter(|_| touch) {
-        if card_status(&root, card).as_deref() == Some("waiting_human") {
-            set_status(
-                &store_cmd,
-                card.clone(),
-                if allow || restarted {
-                    "working"
-                } else {
-                    "blocked"
-                },
-                "card.permission_resolved",
-                json!({"instance":instance,"allow":allow,"request_seq":seq,
-                       "restarted":restarted}),
-            )
-            .await;
+        if card_status(&root, card).as_deref() == Some(CardStatus::WaitingHuman.as_str()) {
+            let body = CardPermissionResolved {
+                instance: Some(instance.clone()),
+                allow,
+                request_seq: Some(seq),
+                restarted: Some(restarted),
+                source: None,
+                to: None,
+            };
+            set_status(&store_cmd, card.clone(), body.status(), &body).await;
         }
     }
     PermissionDecision {
@@ -2066,22 +2121,31 @@ pub(crate) async fn sweep_orphans(
         .await??;
     let mut events = vec![];
     let mut cards = vec![];
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     for p in &perms {
         let b = &p["body"];
-        events.push(NewEvent::new(
+        events.push(NewEvent::typed(
             p["topic"].as_str().unwrap_or("global").to_string(),
-            "permission.resolved",
-            json!({"instance": b["instance"], "tool": b["tool"], "decision": "deny",
-                   "source": "restart", "request_seq": p["seq"],
-                   "message": "서버가 다시 시작되어 요청한 인스턴스가 없다"}),
+            &PermissionResolved {
+                instance: text(&b["instance"]),
+                tool: text(&b["tool"]),
+                decision: Decision::Deny,
+                source: Source::Restart,
+                request_seq: p["seq"].as_u64().unwrap_or_default(),
+                message: Some("서버가 다시 시작되어 요청한 인스턴스가 없다".into()),
+            },
         ));
     }
     for i in &insts {
         let b = &i["body"];
-        events.push(NewEvent::new(
+        events.push(NewEvent::typed(
             i["topic"].as_str().unwrap_or("global").to_string(),
-            "instance.exited",
-            json!({"instance": b["instance"], "reason": "server_restart"}),
+            &InstanceExited {
+                instance: text(&b["instance"]),
+                turns: None,
+                restarts: None,
+                reason: "server_restart".into(),
+            },
         ));
         if let Some(c) = b["card"].as_str() {
             cards.push(c.to_string());
@@ -2092,21 +2156,19 @@ pub(crate) async fn sweep_orphans(
         append_events(store_cmd, events).await?;
     }
     for card in cards {
-        if card_status(root, &card).as_deref() == Some("waiting_human")
+        if card_status(root, &card).as_deref() == Some(CardStatus::WaitingHuman.as_str())
             && perms
                 .iter()
                 .any(|p| p["topic"].as_str() == Some(jc_core::topic::card_topic(&card).as_str()))
         {
+            let body = CardPermissionResolved {
+                allow: false,
+                source: Some(Source::Restart),
+                ..Default::default()
+            };
             let (tx, rx) = oneshot::channel();
             let _ = store_cmd
-                .send(crate::server::Cmd::SetFrontRaw {
-                    card,
-                    status: Some("blocked".into()),
-                    stage: None,
-                    kind: "card.permission_resolved".into(),
-                    body: json!({"allow": false, "source": "restart"}),
-                    reply: tx,
-                })
+                .send(set_front_cmd(card, body.status(), &body, tx))
                 .await;
             let _ = rx.await;
         }
@@ -2130,7 +2192,7 @@ mod tests {
         // 큐를 채운다: 이제 try_send였다면 버려진다.
         let (r, _) = oneshot::channel();
         tx.try_send(crate::server::Cmd::Append {
-            events: vec![NewEvent::new("project/p1", "instance.output", json!({}))],
+            events: vec![NewEvent::typed("project/p1", &InstanceOutput::default())],
             reply: r,
         })
         .unwrap();
@@ -2138,10 +2200,12 @@ mod tests {
         let t = tokio::spawn(async move {
             emit_instance(
                 &tx2,
-                vec![NewEvent::new(
+                vec![NewEvent::typed(
                     "project/p1",
-                    "instance.turn_end",
-                    json!({"turn":1}),
+                    &InstanceTurnEnd {
+                        turn: 1,
+                        ..Default::default()
+                    },
                 )],
             )
             .await
@@ -2155,7 +2219,7 @@ mod tests {
             }
         }
         t.await.unwrap();
-        assert_eq!(kinds, ["instance.output", "instance.turn_end"]);
+        assert_eq!(kinds, [k::INSTANCE_OUTPUT, k::INSTANCE_TURN_END]);
     }
 
     #[test]
@@ -2163,7 +2227,15 @@ mod tests {
         let dir = jc_core::short_temp_root("jcw");
         let (ws, _) = jc_core::workspace::Workspace::init(&dir, "t").unwrap();
         let mut store = ws.store_with(jc_core::store::Fsync::Always).unwrap();
-        let ask = |n: u64| NewEvent::new("project/p1", "msg.ask", json!({ "n": n }));
+        let ask = |n: u64| {
+            NewEvent::typed(
+                "project/p1",
+                &jc_core::proto::body::MsgAsk {
+                    question: format!("q{n}"),
+                    ..Default::default()
+                },
+            )
+        };
         store.append(vec![ask(1)]).unwrap();
         let conn = index::open_index_ro(&dir).unwrap();
         let p1 = read_wake_rows(&conn, 0, WAKE_PAGE).unwrap();
