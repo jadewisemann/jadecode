@@ -72,6 +72,8 @@ for l in sys.stdin:
   [ -n "$ACK" ] && break
 done
 
+# 참고용 개수(합격 기준은 ack). 깨우는 종류는 등록부(proto::kind)가 정한다. 막힌 보고(msg.report
+# status=blocked)도 깨우므로, 이 시험처럼 워커가 없으면 질문 하나에 다이제스트 하나쯤이다.
 DIGESTS=$("$BIN" tail --limit 500 | python3 -c '
 import json,sys
 n=0

@@ -88,6 +88,8 @@ while [ $SECONDS -lt $DEADLINE ]; do
   sleep 4
   PEND=$("$BIN" permission list 2>/dev/null | head -1 | cut -f1)
   [ -n "${PEND:-}" ] && "$BIN" permission allow "$PEND" "full.sh auto-allow" >/dev/null 2>&1
+  # 다이제스트는 깨우는 종류 전부(보고 완료·막힌 보고·질문·단계 이동·종료 등)로 생기므로
+  # 개수는 실행마다 다르다. 합격 기준은 "하나 이상"과 ack뿐이다.
   DIGEST=$("$BIN" tail --limit 800 2>/dev/null | python3 -c '
 import json,sys
 n=0
