@@ -6,13 +6,15 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-serde.workspace = true
 serde_json.workspace = true
+jc-core.workspace = true
+jc-rpc.workspace = true
+
+# 시험용 가짜 서버만 쓴다(서버 호출은 jc-rpc가 한다).
+[dev-dependencies]
 tokio.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
-jc-core.workspace = true
-jc-rpc.workspace = true
 
 [[bin]]
 name = "jadecode-mcp"
