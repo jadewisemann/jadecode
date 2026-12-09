@@ -3,7 +3,10 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
-use jc_core::proto::body::{CardStatusChanged, InstanceTurnError, PermissionResolved};
+use jc_core::proto::body::{
+    CardStatusChanged, InstanceTurnError, MsgInstruction, MsgReply, PermissionResolved,
+};
+use jc_core::proto::kind::Group;
 use jc_core::proto::{kind, CardStatus, InstanceState, Role, DEFAULT_PATH};
 use jc_core::text::ellipsize;
 use std::collections::HashSet;
@@ -175,7 +178,7 @@ pub fn ordered_stages(s: &BoardSnapshot, project: Option<&str>) -> Vec<String> {
     out
 }
 
-/// 사람의 답을 기다리는 질문·올림·오류(뒤에 사람 말이나 답이 없는 것).
+/// 사람의 답을 기다리는 질문·올림·오류(뒤에 사람 말이나 그 봇에게 간 답이 없는 것).
 pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
     let mut out: Vec<EventRow> = vec![];
     let mut all: Vec<&EventRow> = s.messages.iter().chain(s.recent.iter()).collect();
@@ -183,11 +186,27 @@ pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
     all.dedup_by_key(|e| e.seq);
     for e in &all {
         match e.kind.as_str() {
-            kind::MSG_ASK | kind::MSG_ESCALATION | kind::MSG_ERROR | kind::MSG_PROPOSE => {
+            k if kind::group(k) == Group::Question => {
                 out.push((*e).clone());
             }
-            kind::MSG_HUMAN | kind::MSG_REPLY | kind::MSG_INSTRUCTION => {
-                out.retain(|q| q.topic != e.topic);
+            // 사람이 직접 한 말은 그 주제의 질문을 모두 닫는다(봇이 보낸 예전 `msg.human`은 아니다).
+            kind::MSG_HUMAN => {
+                if is_human_msg(e) {
+                    out.retain(|q| q.topic != e.topic);
+                }
+            }
+            // 봇끼리의 답·지시는 받는 봇(`to`)이 물은 것만 닫는다.
+            // 오케스트레이터가 다른 봇에게 지시해도 자기 질문은 열려 있다.
+            kind::MSG_REPLY | kind::MSG_INSTRUCTION => {
+                let to = e
+                    .body_as::<MsgReply>()
+                    .map(|m| m.0.to)
+                    .or_else(|| e.body_as::<MsgInstruction>().map(|m| m.0.to));
+                if let Some(to) = to {
+                    out.retain(|q| {
+                        q.topic != e.topic || speaker_of(q).as_deref() != Some(to.as_str())
+                    });
+                }
             }
             // 카드가 끝났으면 질문도 닫힌 것으로 본다.
             kind::CARD_STATUS_CHANGED
@@ -2000,6 +2019,90 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].seq, 2);
         assert_eq!(inbox(&s).len(), 1);
+    }
+
+    fn actor(role: &str, inst: &str, card: Option<&str>) -> serde_json::Value {
+        json!({"role":role,"instance":inst,"card":card})
+    }
+
+    fn direct(to: &str, from: serde_json::Value) -> serde_json::Value {
+        json!({"to":to,"text":"이렇게 해","reply_to":null,"actor":from})
+    }
+
+    /// 오케스트레이터가 워커에게 지시하면 그 워커의 질문은 닫힌다.
+    #[test]
+    fn instruction_to_the_asker_closes_its_question() {
+        let card = "project/p/card/c1";
+        let mut s = BoardSnapshot::default();
+        s.messages.push(ev(
+            1,
+            card,
+            "msg.ask",
+            json!({"question":"어느 쪽?","actor":actor("worker","w-1",Some("work/p/c1"))}),
+        ));
+        assert_eq!(open_questions(&s).len(), 1);
+        s.messages.push(ev(
+            2,
+            card,
+            "msg.instruction",
+            direct("w-1", actor("orchestrator", "o-1", None)),
+        ));
+        assert!(open_questions(&s).is_empty());
+    }
+
+    /// 오케스트레이터가 카드 없는 워커에게 지시해도(같은 프로젝트 주제) 자기 질문은 열려 있다.
+    #[test]
+    fn instruction_to_another_bot_keeps_own_question() {
+        let topic = "project/p";
+        let mut s = BoardSnapshot::default();
+        s.messages.push(ev(
+            1,
+            topic,
+            "msg.ask",
+            json!({"question":"배포할까요?","actor":actor("orchestrator","o-1",None)}),
+        ));
+        s.messages.push(ev(
+            2,
+            topic,
+            "msg.instruction",
+            direct("w-2", actor("orchestrator", "o-1", None)),
+        ));
+        s.messages.push(ev(
+            3,
+            topic,
+            "msg.reply",
+            direct("w-2", actor("orchestrator", "o-1", None)),
+        ));
+        let q = open_questions(&s);
+        assert_eq!(q.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(inbox(&s).len(), 1);
+    }
+
+    /// 사람이 직접 답하면 닫힌다. 봇이 보낸 예전 `msg.human`(`from`이 사람이 아님)은 닫지 않는다.
+    #[test]
+    fn human_message_closes_worker_question() {
+        let card = "project/p/card/c1";
+        let mut s = BoardSnapshot::default();
+        s.messages.push(ev(
+            1,
+            card,
+            "msg.ask",
+            json!({"question":"어느 쪽?","actor":actor("worker","w-1",Some("work/p/c1"))}),
+        ));
+        s.recent.push(ev(
+            2,
+            card,
+            "msg.human",
+            json!({"instance":"w-1","text":"계속","from":"orchestrator"}),
+        ));
+        assert_eq!(open_questions(&s).len(), 1);
+        s.recent.push(ev(
+            3,
+            card,
+            "msg.human",
+            json!({"instance":"w-1","text":"A로","from":"human"}),
+        ));
+        assert!(open_questions(&s).is_empty());
     }
 
     #[test]
