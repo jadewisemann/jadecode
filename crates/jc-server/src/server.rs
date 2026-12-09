@@ -2360,11 +2360,11 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
         .unwrap_or_default();
     for r in &repos {
         check_repo(&r.repo)?;
-        if r.branch.trim().starts_with('-') || r.base.trim().starts_with('-') {
-            return Err(Error::invalid_params(format!(
-                "bad branch/base for repo {}",
-                r.repo
-            )));
+        // git 인자로 넘어간다: 앞 `-`(옵션), NUL·줄바꿈을 막는다(워크트리를 열 때와 같은 규칙).
+        for (what, v) in [("branch", &r.branch), ("base", &r.base)] {
+            jc_core::names::check_git_ref(what, v).map_err(|e| {
+                Error::invalid_params(format!("bad {what} for repo {}: {e}", r.repo))
+            })?;
         }
     }
     // 레포를 안 정하면 프로젝트의 레포를 쓴다(브랜치는 워크트리를 열 때 카드 이름으로 정한다).

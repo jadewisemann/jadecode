@@ -1498,3 +1498,37 @@ async fn agent_instance_send_never_writes_msg_human() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 카드의 브랜치·기준은 git 인자가 된다: NUL·줄바꿈·앞 `-`는 카드를 만들 때 거절한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn card_add_rejects_bad_git_refs() {
+    let (h, _cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    let bad = [
+        json!({"repo": "app", "base": "a\nb"}),
+        json!({"repo": "app", "branch": "a\nb"}),
+        json!({"repo": "app", "branch": "x\u{0}y"}),
+        json!({"repo": "app", "base": "a\rb"}),
+        json!({"repo": "app", "base": " -x"}),
+    ];
+    for (i, repo) in bad.iter().enumerate() {
+        let r = call(
+            &mut ws,
+            1 + i as u64,
+            "card.add",
+            json!({"project": "p1", "title": format!("ref {i}"), "repos": [repo]}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], -32602, "{repo}: {r}");
+    }
+    let ok = call(
+        &mut ws,
+        20,
+        "card.add",
+        json!({"project": "p1", "title": "ok", "repos": [{"repo": "app", "branch": "feat/x", "base": "main"}]}),
+    )
+    .await;
+    assert!(ok["result"]["path"].is_string(), "{ok}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
