@@ -517,7 +517,9 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
         .unwrap_or("")
         .to_string();
     let (bubble, head, text, tone) = match e.kind.as_str() {
-        "msg.human" => (Bubble::Human, "나".to_string(), txt("text"), "info"),
+        "msg.human" if is_human_msg(e) => (Bubble::Human, "나".to_string(), txt("text"), "info"),
+        // 오케스트레이터가 보낸 말은 사람 말이 아니다(`from`으로 가른다).
+        "msg.human" => (Bubble::Notice, "지시".to_string(), txt("text"), "info"),
         "instance.output" => (Bubble::Agent, who.clone(), txt("text"), "muted"),
         "instance.tool_use" => (
             Bubble::Tool,
@@ -1144,6 +1146,11 @@ pub fn bot_look(bot: &str) -> BotLook {
     }
 }
 
+/// 사람이 직접 보낸 말인가. `from`이 없던 예전 기록은 사람 말로 본다.
+pub fn is_human_msg(e: &EventRow) -> bool {
+    e.kind == "msg.human" && e.body["from"].as_str().is_none_or(|f| f == "human")
+}
+
 /// 이벤트를 낸 인스턴스 id(사람·시스템이면 None).
 pub fn speaker_of(e: &EventRow) -> Option<String> {
     if e.kind == "msg.human" {
@@ -1184,6 +1191,10 @@ pub fn bot_of(e: &EventRow, map: &std::collections::HashMap<String, String>) -> 
     }
     if e.body["actor"]["role"].as_str() == Some("orchestrator") {
         return "orchestrator".into();
+    }
+    // `instance.send`에 `from`을 넘긴 봇(예: 오케스트레이터)의 말.
+    if e.kind == "msg.human" && !is_human_msg(e) {
+        return e.body["from"].as_str().unwrap_or("").to_string();
     }
     let Some(i) = speaker_of(e) else {
         return String::new();
@@ -1360,6 +1371,20 @@ pub fn chat_rows(
             });
             continue;
         }
+        // 봇이 `instance.send`로 보낸 말: 보낸 봇을 밝힌 시스템 줄로.
+        if e.kind == "msg.human" {
+            out.push(ChatRow::System {
+                seq: e.seq,
+                text: format!(
+                    "{} {} · {}",
+                    bot_look(&bot_of(e, map)).name,
+                    it.head,
+                    it.text
+                ),
+                tone: it.tone,
+            });
+            continue;
+        }
         let who = speaker_of(e);
         let speaking = matches!(it.bubble, Bubble::Agent | Bubble::Tool | Bubble::Notice)
             || e.kind == "instance.turn_end"
@@ -1469,7 +1494,7 @@ pub fn card_members(
 /// 대화 목록 미리보기: (누가, 무엇).
 pub fn chat_preview(e: &EventRow) -> (String, String) {
     let it = thread_item(e);
-    if e.kind == "msg.human" {
+    if is_human_msg(e) {
         return ("나".into(), short(&it.text, 120));
     }
     let who = bot_look(&bot_of(e, &Default::default())).name;
@@ -2177,6 +2202,33 @@ mod tests {
         )];
         let rows = chat_rows(&evs, &Default::default());
         assert!(matches!(&rows[0], ChatRow::Action(a) if a.title == "직접 만든 카드"));
+    }
+
+    #[test]
+    fn orchestrator_send_is_not_shown_as_human() {
+        let human = row(
+            1,
+            "msg.human",
+            serde_json::json!({"instance":"w-1","text":"봐 줘"}),
+        );
+        let orch = row(
+            2,
+            "msg.human",
+            serde_json::json!({"instance":"w-1","text":"테스트 돌려","from":"orchestrator"}),
+        );
+        assert_eq!(thread_item(&human).bubble, Bubble::Human);
+        assert_ne!(thread_item(&orch).bubble, Bubble::Human);
+        assert_eq!(chat_preview(&human).0, "나");
+        assert_eq!(chat_preview(&orch).0, "오케스트레이터");
+        let rows = chat_rows(&[human, orch], &Default::default());
+        assert!(matches!(rows[0], ChatRow::Human { .. }));
+        match &rows[1] {
+            ChatRow::System { text, .. } => {
+                assert!(text.starts_with("오케스트레이터"), "{text}");
+                assert!(text.ends_with("테스트 돌려"), "{text}");
+            }
+            r => panic!("{r:?}"),
+        }
     }
 
     #[test]
