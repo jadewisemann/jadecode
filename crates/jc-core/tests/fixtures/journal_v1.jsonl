@@ -73,3 +73,5 @@
 {"seq":73,"ts":1700000000073,"topic":"project/p1/card/c1","kind":"card.status_changed","body":{}}
 {"seq":74,"ts":1700000000074,"topic":"project/p1/card/c1","kind":"msg.ask","body":null}
 {"seq":75,"ts":1700000000075,"topic":"project/p1/card/c1","kind":"card.note","body":null}
+{"seq":76,"ts":1700000000076,"topic":"project/p1/card/c1","kind":"card.pr_opened","body":{"base":"main","branch":"jc/c1","draft":false,"number":12,"repo":"app","url":"https://github.com/o/r/pull/12"}}
+{"seq":77,"ts":1700000000077,"topic":"project/p1/card/c1","kind":"card.pr_status","body":{"checks":{"failing":0,"passing":3,"pending":1},"draft":false,"mergeable":"MERGEABLE","number":12,"review":"","state":"open","url":"https://github.com/o/r/pull/12"}}

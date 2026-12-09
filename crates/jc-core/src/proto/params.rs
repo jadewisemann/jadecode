@@ -8,7 +8,8 @@
 //! - 참·거짓 칸은 엄격하다(`"true"` 문자열은 오류).
 //! - 모양이 열린 결과는 `Value`다.
 
-use super::status::{default_path, ReportStatus, Role, DEFAULT_PATH};
+use super::body::{CardPrOpened, CardPrStatus, PrChecks};
+use super::status::{default_path, PrState, ReportStatus, Role, DEFAULT_PATH};
 use crate::taskmd::RepoRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -356,6 +357,16 @@ params_struct! {
     /// `connectors.sync {name?}`
     pub struct ConnectorsSyncParams {
         name: Option<String> => opt "string",
+    }
+
+    /// `card.pr_open {card, title?, body?, draft?, repo?}`. 제목·본문이 없으면 카드에서 만든다.
+    /// `repo`가 없으면 워크트리가 열린 첫 레포.
+    pub struct CardPrOpenParams {
+        card: String => req "string",
+        title: Option<String> => opt "string",
+        body: Option<String> => opt "string",
+        draft: Option<bool> => opt "boolean",
+        repo: Option<String> => opt "string",
     }
 }
 
@@ -756,6 +767,108 @@ pub struct IntakeReplyResult {
     pub seqs: Vec<u64>,
 }
 
+/// 카드의 PR: `card.pr_opened`·`card.pr_status`를 차례로 접은 것.
+/// `cards.list` 줄의 `pr`, `card.pr_open`·`card.pr_status` 결과의 `pr`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrInfo {
+    pub number: u64,
+    pub url: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub base: String,
+    pub state: PrState,
+    #[serde(default)]
+    pub draft: bool,
+    /// 체크 요약. 아직 확인하지 않았으면 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<PrChecks>,
+    #[serde(default)]
+    pub review: String,
+    #[serde(default)]
+    pub mergeable: String,
+    /// 마지막으로 접은 이벤트 seq.
+    #[serde(default)]
+    pub seq: u64,
+}
+
+impl PrInfo {
+    /// 이벤트 하나를 접는다. PR 이벤트가 아니거나 읽지 못하면 그대로다.
+    /// 새로 연 PR은 앞 PR을 바꾸고, 상태는 같은 번호의 PR에만 붙는다(앞에 연 기록이 없으면 상태로 만든다).
+    pub fn apply(cur: Option<PrInfo>, ev: &crate::event::Event) -> Option<PrInfo> {
+        if let Some(o) = ev.body_as::<CardPrOpened>() {
+            return Some(PrInfo {
+                number: o.number,
+                url: o.url,
+                repo: o.repo,
+                branch: o.branch,
+                base: o.base,
+                state: PrState::Open,
+                draft: o.draft,
+                checks: None,
+                review: String::new(),
+                mergeable: String::new(),
+                seq: ev.seq,
+            });
+        }
+        let Some(s) = ev.body_as::<CardPrStatus>() else {
+            return cur;
+        };
+        let mut p = match cur {
+            Some(p) if p.number == s.number => p,
+            _ => PrInfo {
+                number: s.number,
+                url: String::new(),
+                repo: String::new(),
+                branch: String::new(),
+                base: String::new(),
+                state: s.state,
+                draft: s.draft,
+                checks: None,
+                review: String::new(),
+                mergeable: String::new(),
+                seq: 0,
+            },
+        };
+        if !s.url.is_empty() {
+            p.url = s.url;
+        }
+        p.state = s.state;
+        p.draft = s.draft;
+        p.checks = Some(s.checks);
+        p.review = s.review;
+        p.mergeable = s.mergeable;
+        p.seq = ev.seq;
+        Some(p)
+    }
+
+    /// 이 상태가 마지막 상태 기록과 같은 요약인가(같으면 다시 남기지 않는다).
+    pub fn same_status(&self, s: &CardPrStatus) -> bool {
+        self.number == s.number
+            && self.state == s.state
+            && self.draft == s.draft
+            && self.checks == Some(s.checks)
+            && self.review == s.review
+            && self.mergeable == s.mergeable
+    }
+}
+
+/// `card.pr_open`·`card.pr_status` → `{path, pr, existing, changed, seqs}`.
+/// `existing`: 이미 열려 있던 PR을 찾았다. `changed`: 상태 요약이 바뀌어 `card.pr_status`를 남겼다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardPrResult {
+    pub path: String,
+    pub pr: PrInfo,
+    #[serde(default)]
+    pub existing: bool,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub seqs: Vec<u64>,
+}
+
 /// `msg.post` → `{kind, topic, seqs}`(`kind`는 남긴 이벤트 종류, `topic`은 남긴 주제).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MsgPostResult {
@@ -885,5 +998,84 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(serde_json::to_value(&p).unwrap(), json!({"card": "c"}));
+    }
+
+    fn ev<B: crate::proto::EventBody>(seq: u64, b: &B) -> crate::event::Event {
+        crate::event::Event {
+            seq,
+            ts: 0,
+            topic: "project/p/card/c".into(),
+            kind: B::KIND.into(),
+            body: serde_json::to_value(b).unwrap(),
+        }
+    }
+
+    #[test]
+    fn pr_info_folds_opened_then_status() {
+        let opened = CardPrOpened {
+            number: 7,
+            url: "https://example.com/o/r/pull/7".into(),
+            branch: "jc/c".into(),
+            base: "main".into(),
+            repo: "app".into(),
+            draft: true,
+        };
+        let p = PrInfo::apply(None, &ev(3, &opened)).unwrap();
+        assert_eq!(
+            (p.number, p.state, p.checks, p.seq),
+            (7, PrState::Open, None, 3)
+        );
+        let st = CardPrStatus {
+            number: 7,
+            url: String::new(),
+            state: PrState::Open,
+            draft: false,
+            checks: PrChecks {
+                passing: 2,
+                failing: 0,
+                pending: 1,
+            },
+            review: "APPROVED".into(),
+            mergeable: "MERGEABLE".into(),
+        };
+        let p = PrInfo::apply(Some(p), &ev(5, &st)).unwrap();
+        assert_eq!(
+            p.url, "https://example.com/o/r/pull/7",
+            "빈 url은 덮지 않는다"
+        );
+        assert_eq!(p.branch, "jc/c");
+        assert!(!p.draft);
+        assert_eq!(p.checks.unwrap().pending, 1);
+        assert!(p.same_status(&st));
+        let merged = CardPrStatus {
+            state: PrState::Merged,
+            ..st.clone()
+        };
+        assert!(!p.same_status(&merged));
+        let p = PrInfo::apply(Some(p), &ev(6, &merged)).unwrap();
+        assert_eq!((p.state, p.seq), (PrState::Merged, 6));
+        // 다른 번호의 상태는 새 PR로 본다(연 기록이 없어도 보인다).
+        let other = CardPrStatus { number: 9, ..st };
+        let q = PrInfo::apply(Some(p.clone()), &ev(8, &other)).unwrap();
+        assert_eq!((q.number, q.branch.as_str()), (9, ""));
+        // PR 이벤트가 아니면 그대로.
+        let note = crate::event::Event {
+            seq: 10,
+            ts: 0,
+            topic: "t".into(),
+            kind: "card.note".into(),
+            body: json!({}),
+        };
+        assert_eq!(PrInfo::apply(Some(p.clone()), &note), Some(p));
+        assert_eq!(PrInfo::apply(None, &note), None);
+    }
+
+    #[test]
+    fn pr_open_params() {
+        let p: CardPrOpenParams = from_params(&json!({"card": "c", "draft": true})).unwrap();
+        assert_eq!(p.draft, Some(true));
+        assert!(from_params::<CardPrOpenParams>(&json!({"card": "c", "draft": "yes"})).is_err());
+        let e = from_params::<CardPrOpenParams>(&json!({})).unwrap_err();
+        assert!(e.message.contains("params.card required"), "{}", e.message);
     }
 }

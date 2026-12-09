@@ -10,6 +10,7 @@ pub mod connectors;
 pub(crate) mod dispatch;
 pub mod instances;
 pub mod intake;
+pub mod pr;
 pub mod rpc;
 pub mod server;
 pub mod stages;

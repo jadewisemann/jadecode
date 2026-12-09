@@ -115,6 +115,8 @@ pub struct Shared {
     pub agent_bins: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// 연결 분류를 고정한다(시험용, `ServerConfig::peer_override`).
     pub peer_override: Option<Caller>,
+    /// PR(`gh` 경로, 카드별 잠금).
+    pub prs: crate::pr::Prs,
 }
 
 impl Shared {
@@ -149,6 +151,10 @@ pub struct ServerConfig {
     /// 시험용: 모든 연결을 이 분류로 본다(프로세스 트리를 보지 않는다). 운영에서는 `None`.
     #[doc(hidden)]
     pub peer_override: Option<Caller>,
+    /// `gh` 실행 파일(없으면 `JADECODE_GH`, 그다음 PATH의 `gh`).
+    pub gh_bin: Option<String>,
+    /// 열린 PR 상태를 다시 읽는 간격. 0이면 끈다. `JADECODE_PR_POLL_SEC`가 있으면 그 값이 먼저다.
+    pub pr_poll: Duration,
 }
 
 impl Default for ServerConfig {
@@ -163,6 +169,8 @@ impl Default for ServerConfig {
             wake_interval: Duration::from_secs(2),
             bins: Default::default(),
             peer_override: None,
+            gh_bin: None,
+            pr_poll: Duration::from_secs(60),
         }
     }
 }
@@ -730,10 +738,19 @@ where
         instances,
         agent_bins: std::sync::Mutex::new(config.bins.clone()),
         peer_override: config.peer_override,
+        prs: crate::pr::Prs::new(crate::pr::default_gh(config.gh_bin.as_deref())),
     });
 
     if std::env::var("JADECODE_NO_CONNECTORS").is_err() {
         spawn_connector_loop(shared.clone());
+    }
+    let pr_poll = std::env::var("JADECODE_PR_POLL_SEC")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(config.pr_poll);
+    if !pr_poll.is_zero() {
+        crate::pr::spawn_poll(shared.clone(), pr_poll);
     }
 
     // 종료는 이 한 곳에서만 한다. 외부 요청(`shutdown`)이면 정리한 뒤 돌아오고,
@@ -1348,7 +1365,7 @@ fn check_repo(s: &str) -> Result<(), Error> {
 /// 정확한 경로면 바로 쓴다. 온전한 ULID는 색인에서 찾으면 끝이다.
 /// 폴더 이름·ULID 앞부분은 아직 색인에 없는 카드(감시 지연)와도 겹칠 수 있으므로,
 /// 폴더를 훑어 색인에 없는 카드만 `task.md`를 읽어 함께 본다.
-fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
+pub(crate) fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
     let needle = needle.trim_end_matches('/');
     if needle.is_empty() {
         return Err(Error::invalid_params("card required"));
@@ -1428,6 +1445,8 @@ pub(crate) fn cards_list(sh: &Shared, p: CardsListParams) -> Result<CardsListRes
     }
     let stage = p.stage.as_deref();
     let conn = index::open_index_ro(&sh.root).ok();
+    // 카드의 PR(드문 종류라 한 번에 모아 접는다).
+    let prs = crate::pr::all_prs(&sh.root);
     let rows: Vec<Value> = card_rows(sh)?
         .into_iter()
         .filter(|r| {
@@ -1442,8 +1461,9 @@ pub(crate) fn cards_list(sh: &Shared, p: CardsListParams) -> Result<CardsListRes
                 .and_then(|c| index::last_chat_line(c, &card_topic(&r.path)).ok().flatten())
                 .and_then(|l| serde_json::from_str::<Value>(&l).ok())
                 .map(|v| json!({"seq":v["seq"],"ts":v["ts"],"topic":v["topic"],"kind":v["kind"],"body":v["body"]}));
+            let pr = prs.get(&card_topic(&r.path));
             json!({"path":r.path,"id":r.id,"title":r.title,"project":r.project,
-                   "stage":r.stage,"status":r.status,"last":last})
+                   "stage":r.stage,"status":r.status,"last":last,"pr":pr})
         })
         .collect();
     Ok(CardsListResult {

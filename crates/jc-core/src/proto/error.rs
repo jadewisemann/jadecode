@@ -57,6 +57,12 @@ pub enum Reason {
     NotFound,
     /// 여럿이 맞음.
     Ambiguous,
+    /// 카드에 PR을 열 레포 워크트리가 없음.
+    NoRepo,
+    /// 기준보다 앞선 커밋이 없음(PR에 올릴 것이 없다).
+    NoCommits,
+    /// `git push` 실패.
+    PushFailed,
     Other(String),
 }
 
@@ -83,6 +89,9 @@ impl Reason {
         Reason::GhFailed,
         Reason::NotFound,
         Reason::Ambiguous,
+        Reason::NoRepo,
+        Reason::NoCommits,
+        Reason::PushFailed,
     ];
 
     pub fn as_str(&self) -> &str {
@@ -107,6 +116,9 @@ impl Reason {
             Reason::GhFailed => "gh_failed",
             Reason::NotFound => "not_found",
             Reason::Ambiguous => "ambiguous",
+            Reason::NoRepo => "no_repo",
+            Reason::NoCommits => "no_commits",
+            Reason::PushFailed => "push_failed",
             Reason::Other(s) => s,
         }
     }

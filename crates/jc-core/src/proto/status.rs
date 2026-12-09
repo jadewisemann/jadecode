@@ -140,6 +140,27 @@ str_enum! {
     }
 }
 
+str_enum! {
+    /// PR 상태(`card.pr_status`의 `state`). gh가 주는 대문자 값은 `from_gh`로 읽는다.
+    pub enum PrState {
+        Open = "open",
+        Merged = "merged",
+        Closed = "closed",
+    }
+}
+
+impl PrState {
+    /// gh `state`(`OPEN`·`MERGED`·`CLOSED`). 모르는 값은 `None`.
+    pub fn from_gh(s: &str) -> Option<Self> {
+        PrState::parse(&s.trim().to_ascii_lowercase())
+    }
+
+    /// 아직 열려 있나(서버가 상태를 계속 확인한다).
+    pub fn is_open(&self) -> bool {
+        *self == PrState::Open
+    }
+}
+
 /// 인스턴스 역할. `orchestrator`가 아니면 모두 워커로 읽는다(예전 규칙).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Role {
@@ -205,5 +226,9 @@ mod tests {
             Role::Orchestrator
         );
         assert_eq!(Decision::from_allow(true).as_str(), "allow");
+        assert_eq!(PrState::from_gh("MERGED"), Some(PrState::Merged));
+        assert_eq!(PrState::from_gh(" open "), Some(PrState::Open));
+        assert_eq!(PrState::from_gh("DRAFT"), None);
+        assert!(PrState::Open.is_open() && !PrState::Closed.is_open());
     }
 }

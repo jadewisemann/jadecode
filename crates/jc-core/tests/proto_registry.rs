@@ -10,6 +10,9 @@ use jc_core::proto::{error_text, CardStatus, Reason, ReportStatus, Role, RpcErro
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+/// v1 뒤에 더한 종류(서버가 쓴다). 이름은 이제 고정이다.
+const ADDED_AFTER_V1: &[&str] = &["card.pr_opened", "card.pr_status"];
+
 /// 일지에 나온 적 있는 종류 전부(점 있는 50개 + 기본 `msg`). 이 목록은 줄기만 한다.
 const KNOWN_V1: &[&str] = &[
     "card.added",
@@ -240,13 +243,19 @@ fn names(specs: &[kind::KindSpec]) -> Vec<&'static str> {
 #[test]
 fn known_kinds_are_frozen() {
     assert_eq!(KNOWN_V1.len(), 51);
-    assert_eq!(kind::ALL.len(), 45, "실행 중에 쓰는 종류는 45개");
+    assert_eq!(
+        kind::ALL.len(),
+        47,
+        "실행 중에 쓰는 종류는 47개(v1 45개 + PR 2개)"
+    );
     let all = names(kind::ALL);
     assert_eq!(set(all.iter().copied()).len(), all.len(), "이름이 겹친다");
     let mut union = set(all.iter().copied());
     union.extend(kind::TEST_ONLY.iter().copied());
     union.insert(kind::DEFAULT_APPEND);
-    assert_eq!(union, set(KNOWN_V1.iter().copied()));
+    let mut want = set(KNOWN_V1.iter().copied());
+    want.extend(ADDED_AFTER_V1.iter().copied());
+    assert_eq!(union, want);
     for t in kind::TEST_ONLY {
         assert!(kind::spec(t).is_none(), "{t}는 등록하지 않는다");
     }
@@ -299,9 +308,10 @@ fn thread_is_old_rule_plus_file_invalid() {
     let probes = KNOWN_V1
         .iter()
         .copied()
+        .chain(ADDED_AFTER_V1.iter().copied())
         .chain(["msg.future", "other.kind", "card.future"]);
     for k in probes {
-        let want = old_is_thread(k) || k == "card.file_invalid";
+        let want = old_is_thread(k) || k == "card.file_invalid" || k == "card.pr_opened";
         assert_eq!(kind::is_thread(k), want, "{k}");
     }
     assert!(kind::is_thread("card.file_invalid"));
@@ -319,6 +329,26 @@ fn labels_are_old_labels_plus_file_invalid() {
         assert_eq!(kind::label(k), want, "{k}");
     }
     assert_eq!(old_label("card.file_invalid"), None);
+    for k in ADDED_AFTER_V1 {
+        assert_eq!(kind::label(k), None, "{k}");
+    }
+}
+
+#[test]
+fn pr_kinds_are_server_written_and_quiet() {
+    for k in ADDED_AFTER_V1 {
+        let s = kind::spec(k).unwrap();
+        assert_eq!(s.writer, Writer::Server, "{k}");
+        assert!(
+            matches!(s.wake, Wake::Never),
+            "{k}: 오케스트레이터를 깨우지 않는다"
+        );
+        assert!(!s.chat_preview && !s.conversation, "{k}");
+    }
+    assert!(
+        !kind::is_thread("card.pr_status"),
+        "상태 기록은 스레드에 보이지 않는다"
+    );
 }
 
 #[test]
@@ -413,10 +443,13 @@ fn every_registered_kind_has_a_body_except_free_ones() {
 #[test]
 fn method_names_are_frozen_in_order() {
     // 예전 39개는 그대로, 새 메서드는 끝에만 붙는다.
-    assert_eq!(Method::ALL.len(), 40);
+    assert_eq!(Method::ALL.len(), 42);
     let names = method::names();
     assert_eq!(&names[..OLD_METHOD_NAMES.len()], OLD_METHOD_NAMES);
-    assert_eq!(&names[OLD_METHOD_NAMES.len()..], &["msg.post"]);
+    assert_eq!(
+        &names[OLD_METHOD_NAMES.len()..],
+        &["msg.post", "card.pr_open", "card.pr_status"]
+    );
     for m in Method::ALL {
         assert_eq!(Method::parse(m.name()), Some(*m));
         assert_eq!(m.spec().name, m.name());
@@ -434,7 +467,7 @@ fn for_each_method_visits_every_method() {
         };
     }
     let rows: Vec<(Method, &str, &str, &str)> = jc_core::for_each_method!(collect);
-    assert_eq!(rows.len(), 40);
+    assert_eq!(rows.len(), 42);
     for (i, (m, n, p, _r)) in rows.iter().enumerate() {
         assert_eq!(Method::ALL[i], *m);
         assert_eq!(m.name(), *n);
@@ -451,7 +484,8 @@ fn method_flags() {
     for m in Method::ALL {
         let want = match m.name() {
             "permission.request" => Wait::Human,
-            "connectors.sync" | "connectors.test" | "intake.sync_github" => Wait::Long,
+            "connectors.sync" | "connectors.test" | "intake.sync_github" | "card.pr_open"
+            | "card.pr_status" => Wait::Long,
             "card.advance" => Wait::Gate,
             _ => Wait::Default,
         };
@@ -459,6 +493,9 @@ fn method_flags() {
     }
     assert_eq!(Wait::HUMAN_SECS, 1560);
     assert!(method::spec("card.approve").unwrap().human_only);
+    // PR 단계의 에이전트도 PR을 연다(사람만 하는 일이 아니다). 범위·초안은 서버가 정한다.
+    assert!(!method::spec("card.pr_open").unwrap().human_only);
+    assert!(!method::spec("card.pr_status").unwrap().human_only);
     assert!(method::spec("nope").is_none());
 }
 
@@ -488,9 +525,15 @@ fn old_error_text(e: &Value) -> String {
 #[test]
 fn reasons_round_trip() {
     let mut all: Vec<&str> = OLD_REASONS.to_vec();
-    all.extend(["not_found", "ambiguous"]);
-    assert_eq!(all.len(), 20);
-    assert_eq!(Reason::KNOWN.len(), 20);
+    all.extend([
+        "not_found",
+        "ambiguous",
+        "no_repo",
+        "no_commits",
+        "push_failed",
+    ]);
+    assert_eq!(all.len(), 23);
+    assert_eq!(Reason::KNOWN.len(), 23);
     for s in &all {
         let r = Reason::from(*s);
         assert!(!matches!(r, Reason::Other(_)), "{s}");

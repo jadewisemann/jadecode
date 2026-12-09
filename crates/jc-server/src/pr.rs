@@ -1,0 +1,930 @@
+//! 카드 PR(기준 C6): 카드 워크트리의 브랜치를 올리고 `gh`로 PR을 열고 상태를 확인한다.
+//!
+//! - `card.pr_open`: 이미 열린 PR이 있으면 그것을 돌려준다. 없으면 기준보다 앞선 커밋을 확인하고
+//!   `git push -u origin <브랜치>` → `gh pr create`. `card.pr_opened`를 남긴다.
+//! - `card.pr_status`: `gh pr view`로 상태·체크를 읽어 요약이 바뀔 때만 `card.pr_status`를 남긴다.
+//! - 열린 PR이 있는 카드는 서버가 주기적으로 상태를 다시 읽는다(`spawn_poll`). 병합·닫힘이면 멈춘다.
+//!
+//! git·gh는 셸을 거치지 않고 `sys::isolated_command`로 띄운다. 환경은 `sys::git_env`(도구 환경 +
+//! git·gh 인증 변수)뿐이고, 명령마다 시간 한도를 넘기면 프로세스 그룹째 죽인다.
+
+use crate::caller::Caller;
+use crate::dispatch::Cx;
+use crate::rpc::Error;
+use crate::server::Shared;
+use jc_core::proto::body::{CardPrOpened, CardPrStatus, MsgReportDone, PrChecks};
+use jc_core::proto::kind as k;
+use jc_core::proto::params::{CardPrOpenParams, CardPrResult, CardRefParams, PrInfo};
+use jc_core::proto::{PrState, Reason};
+use jc_core::taskmd::{read_card, RepoRef};
+use jc_core::topic::card_topic;
+use jc_core::NewEvent;
+use jc_driver::sys;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// `git push`·`git fetch` 한도.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+/// `gh` 한 번의 한도.
+const GH_TIMEOUT: Duration = Duration::from_secs(60);
+/// 로컬 git(브랜치·커밋 수) 한도.
+const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// 실패가 이어질 때 늘리는 간격의 상한(기본 간격의 배수).
+const MAX_BACKOFF: u32 = 16;
+/// 오류 문구에 싣는 출력 끝.
+const ERR_TAIL: usize = 600;
+
+/// `gh pr view`가 읽는 칸(상태 확인).
+const STATUS_FIELDS: &str = "number,url,state,isDraft,mergeable,statusCheckRollup,reviewDecision";
+/// 이미 열린 PR을 찾을 때 읽는 칸.
+const FIND_FIELDS: &str = "number,url,state,isDraft,headRefName,baseRefName";
+
+/// 서버가 쥐는 PR 설정과 카드별 잠금.
+pub struct Prs {
+    /// `gh` 실행 파일.
+    pub gh: String,
+    /// 같은 카드에 PR을 두 번 열지 않게 카드마다 하나씩 돈다.
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Prs {
+    pub fn new(gh: String) -> Self {
+        Self {
+            gh,
+            locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock_of(&self, rel: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .lock()
+            .unwrap()
+            .entry(rel.to_string())
+            .or_default()
+            .clone()
+    }
+}
+
+/// `gh`를 찾는다: 설정 → `JADECODE_GH` → PATH의 `gh`.
+pub fn default_gh(config: Option<&str>) -> String {
+    config
+        .map(str::to_string)
+        .or_else(|| std::env::var("JADECODE_GH").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "gh".to_string())
+}
+
+// ---------- 자식 프로세스 ----------
+
+/// 끝난 명령.
+struct Out {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl Out {
+    /// 오류 문구용 출력 끝(stderr, 없으면 stdout).
+    fn tail(&self) -> String {
+        let s = if self.stderr.trim().is_empty() {
+            &self.stdout
+        } else {
+            &self.stderr
+        };
+        jc_core::text::tail_bytes(s.trim(), ERR_TAIL).to_string()
+    }
+}
+
+enum RunErr {
+    /// 띄우지 못했다(없는 실행 파일 등).
+    Spawn(std::io::Error),
+    Timeout(Duration),
+}
+
+/// 셸 없이 띄우고 한도까지 기다린다. stdin은 비운다. 넘기면 그룹째 죽인다.
+async fn run(
+    bin: &str,
+    args: &[&str],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    limit: Duration,
+) -> Result<Out, RunErr> {
+    let mut cmd = tokio::process::Command::from(sys::isolated_command(
+        bin,
+        args,
+        Some(cwd),
+        env,
+        Stdio::null(),
+    ));
+    cmd.kill_on_drop(true);
+    let child = cmd.spawn().map_err(RunErr::Spawn)?;
+    let pid = child.id();
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(Ok(o)) => Ok(Out {
+            ok: o.status.success(),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }),
+        Ok(Err(e)) => Err(RunErr::Spawn(e)),
+        Err(_) => {
+            if let Some(p) = pid {
+                sys::kill_group(p as i32, libc::SIGKILL);
+            }
+            Err(RunErr::Timeout(limit))
+        }
+    }
+}
+
+/// git·gh에 넘길 환경.
+fn env() -> BTreeMap<String, String> {
+    sys::git_env(sys::parent_env(), &BTreeMap::new())
+}
+
+/// git 한 번. 실패는 `reason`으로 거절한다.
+async fn git(
+    dir: &Path,
+    args: &[&str],
+    env: &BTreeMap<String, String>,
+    limit: Duration,
+) -> Result<Out, Error> {
+    match run("git", args, dir, env, limit).await {
+        Ok(o) => Ok(o),
+        Err(RunErr::Spawn(e)) => Err(Error::internal(format!("git을 실행하지 못했다: {e}"))),
+        Err(RunErr::Timeout(t)) => Err(Error::internal(format!(
+            "git {} timed out after {}s",
+            args.first().unwrap_or(&""),
+            t.as_secs()
+        ))),
+    }
+}
+
+/// gh 한 번. 띄우지 못하면 `gh_missing`, 시간 초과는 `gh_failed`.
+async fn gh(
+    prs: &Prs,
+    dir: &Path,
+    args: &[&str],
+    env: &BTreeMap<String, String>,
+) -> Result<Out, Error> {
+    match run(&prs.gh, args, dir, env, GH_TIMEOUT).await {
+        Ok(o) => Ok(o),
+        Err(RunErr::Spawn(e)) => Err(Error::refused(
+            format!(
+                "gh CLI를 실행하지 못했다({}: {e}). gh를 설치하고 `gh auth login`을 하거나, \
+                 서버 환경에 GH_TOKEN을 두어야 한다",
+                prs.gh
+            ),
+            Reason::GhMissing,
+        )),
+        Err(RunErr::Timeout(t)) => Err(Error::refused(
+            format!("gh {} timed out after {}s", args.join(" "), t.as_secs()),
+            Reason::GhFailed,
+        )),
+    }
+}
+
+fn gh_failed(what: &str, o: &Out) -> Error {
+    Error::refused(format!("{what} 실패: {}", o.tail()), Reason::GhFailed)
+}
+
+// ---------- 순수 함수 ----------
+
+/// `gh pr view --json statusCheckRollup`을 통과·실패·진행 중 수로 접는다.
+/// CheckRun은 `status`·`conclusion`, StatusContext는 `state`를 본다.
+pub fn summarize_checks(rollup: &Value) -> PrChecks {
+    let mut c = PrChecks::default();
+    for r in rollup.as_array().into_iter().flatten() {
+        let up = |key: &str| r[key].as_str().unwrap_or("").to_ascii_uppercase();
+        let verdict = if r.get("state").is_some_and(|s| s.is_string()) && r.get("status").is_none()
+        {
+            up("state")
+        } else if up("status") != "COMPLETED" {
+            "PENDING".to_string()
+        } else {
+            up("conclusion")
+        };
+        match verdict.as_str() {
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => c.passing += 1,
+            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED"
+            | "STARTUP_FAILURE" | "STALE" => c.failing += 1,
+            _ => c.pending += 1,
+        }
+    }
+    c
+}
+
+/// `gh pr view --json ...` 결과를 상태 기록으로. 번호나 상태가 없으면 `None`.
+pub fn status_from_gh(v: &Value) -> Option<CardPrStatus> {
+    Some(CardPrStatus {
+        number: v["number"].as_u64()?,
+        url: v["url"].as_str().unwrap_or("").to_string(),
+        state: PrState::from_gh(v["state"].as_str()?)?,
+        draft: v["isDraft"].as_bool().unwrap_or(false),
+        checks: summarize_checks(&v["statusCheckRollup"]),
+        review: v["reviewDecision"].as_str().unwrap_or("").to_string(),
+        mergeable: v["mergeable"].as_str().unwrap_or("").to_string(),
+    })
+}
+
+/// `gh pr create`가 찍은 주소에서 번호를 읽는다(`.../pull/12`).
+pub fn number_from_url(url: &str) -> Option<u64> {
+    let (_, n) = url.trim().trim_end_matches('/').rsplit_once("/pull/")?;
+    n.split(['/', '#', '?']).next()?.parse().ok()
+}
+
+/// 출력에서 마지막 주소 줄.
+fn last_url(s: &str) -> Option<String> {
+    s.lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("https://") || l.starts_with("http://"))
+        .map(str::to_string)
+}
+
+/// `task.md` 본문에서 `## <이름>` 절의 글(다음 `## ` 앞까지). 비었으면 `None`.
+pub fn section(body: &str, names: &[&str]) -> Option<String> {
+    let mut out: Option<Vec<&str>> = None;
+    for line in body.lines() {
+        if let Some(h) = line.strip_prefix("## ") {
+            if out.is_some() {
+                break;
+            }
+            if names.iter().any(|n| h.trim() == *n) {
+                out = Some(vec![]);
+            }
+            continue;
+        }
+        if let Some(v) = out.as_mut() {
+            v.push(line);
+        }
+    }
+    out.map(|v| v.join("\n").trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// PR 본문 기본값: 카드 목표(수집함 카드는 할 일), 마지막 완료 보고, 카드 표시.
+pub fn default_body(task_body: &str, done_summary: Option<&str>, title: &str, id: &str) -> String {
+    let mut s = String::new();
+    if let Some(goal) = section(task_body, &["목표", "할 일"]) {
+        s.push_str("## 목표\n\n");
+        s.push_str(&goal);
+        s.push_str("\n\n");
+    }
+    if let Some(d) = done_summary.map(str::trim).filter(|d| !d.is_empty()) {
+        s.push_str("## 한 일\n\n");
+        s.push_str(d);
+        s.push_str("\n\n");
+    }
+    s.push_str(&format!("---\njadecode 카드: {title} (`{id}`)\n"));
+    s
+}
+
+/// 줄들을 카드 주제마다 접는다(주제 → PR).
+pub fn fold_lines(lines: &[String]) -> BTreeMap<String, PrInfo> {
+    let mut out: BTreeMap<String, PrInfo> = BTreeMap::new();
+    for l in lines {
+        let Ok(ev) = serde_json::from_str::<jc_core::event::Event>(l) else {
+            continue;
+        };
+        let cur = out.remove(&ev.topic);
+        if let Some(p) = PrInfo::apply(cur, &ev) {
+            out.insert(ev.topic.clone(), p);
+        }
+    }
+    out
+}
+
+const PR_KINDS: &[&str] = &[k::CARD_PR_OPENED, k::CARD_PR_STATUS];
+
+/// 색인에서 모든 카드의 PR(주제 → PR). `cards.list`와 주기 확인이 쓴다.
+pub fn all_prs(root: &Path) -> BTreeMap<String, PrInfo> {
+    let Ok(conn) = jc_core::index::open_index_ro(root) else {
+        return BTreeMap::new();
+    };
+    jc_core::index::lines_of_kinds(&conn, PR_KINDS, None)
+        .map(|l| fold_lines(&l))
+        .unwrap_or_default()
+}
+
+/// 카드 하나의 PR.
+fn pr_of(root: &Path, rel: &str) -> Result<Option<PrInfo>, Error> {
+    let conn = jc_core::index::open_index_ro(root).map_err(|e| Error::internal(e.to_string()))?;
+    let topic = card_topic(rel);
+    let lines = jc_core::index::lines_of_kinds(&conn, PR_KINDS, Some(&topic))
+        .map_err(|e| Error::internal(e.to_string()))?;
+    Ok(fold_lines(&lines).remove(&topic))
+}
+
+/// 카드의 마지막 완료 보고 요약.
+fn last_done(root: &Path, rel: &str) -> Option<String> {
+    let conn = jc_core::index::open_index_ro(root).ok()?;
+    let lines =
+        jc_core::index::lines_of_kinds(&conn, &[k::MSG_REPORT_DONE], Some(&card_topic(rel)))
+            .ok()?;
+    let ev: jc_core::event::Event = serde_json::from_str(lines.last()?).ok()?;
+    ev.body_as::<MsgReportDone>().map(|b| b.0.summary)
+}
+
+// ---------- 카드 · 워크트리 ----------
+
+/// 에이전트 연결은 자기 인스턴스의 프로젝트 카드만 다룬다(수집함과 같은 범위). 사람은 막지 않는다.
+/// 에이전트면 `true`(PR은 늘 초안으로 연다).
+async fn check_scope(cx: &Cx, rel: &str) -> Result<bool, Error> {
+    if cx.peer.kind().await != Caller::Agent {
+        return Ok(false);
+    }
+    let me = crate::server::calling_instance(cx).await?;
+    if jc_core::topic::project_of_rel(rel) != me.project {
+        return Err(Error::invalid_params(format!(
+            "card {rel} is not in your project {}",
+            me.project
+        ))
+        .with_reason(Reason::NotFound));
+    }
+    Ok(true)
+}
+
+/// PR을 열 레포와 그 워크트리. `want`가 있으면 그 레포만.
+fn pick_worktree(
+    root: &Path,
+    rel: &str,
+    repos: &[RepoRef],
+    want: Option<&str>,
+) -> Result<(RepoRef, PathBuf), Error> {
+    let card = root.join(rel);
+    let listed: Vec<&RepoRef> = repos
+        .iter()
+        .filter(|r| want.is_none_or(|w| r.repo == w))
+        .collect();
+    if listed.is_empty() {
+        return Err(Error::refused(
+            match want {
+                Some(w) => format!("카드에 레포 {w}가 없다"),
+                None => "카드에 레포가 없다(project.toml의 [[repos]]에 레포를 두고 카드를 만든다)"
+                    .to_string(),
+            },
+            Reason::NoRepo,
+        ));
+    }
+    for r in listed {
+        if crate::worktree::validate_name("repo", &r.repo).is_err() {
+            continue;
+        }
+        let wt = card.join(&r.repo);
+        if crate::worktree::is_git_repo(&wt) {
+            return Ok((r.clone(), wt));
+        }
+    }
+    Err(Error::refused(
+        "카드의 레포 워크트리가 아직 없다(워커를 시작하면 카드 폴더에 열린다)",
+        Reason::NoRepo,
+    ))
+}
+
+/// 워크트리가 있는 브랜치. 브랜치 위가 아니면 거절한다.
+async fn current_branch(wt: &Path, env: &BTreeMap<String, String>) -> Result<String, Error> {
+    let o = git(wt, &["rev-parse", "--abbrev-ref", "HEAD"], env, GIT_TIMEOUT).await?;
+    let b = o.stdout.trim().to_string();
+    if !o.ok || b.is_empty() || b == "HEAD" {
+        return Err(Error::refused(
+            "워크트리가 브랜치 위에 있지 않다(detached HEAD)",
+            Reason::State,
+        ));
+    }
+    jc_core::names::check_git_ref("branch", &b)
+        .map_err(|e| Error::refused(e.to_string(), Reason::State))?;
+    Ok(b)
+}
+
+async fn ref_exists(wt: &Path, r: &str, env: &BTreeMap<String, String>) -> bool {
+    git(
+        wt,
+        &["rev-parse", "--verify", "--quiet", r],
+        env,
+        GIT_TIMEOUT,
+    )
+    .await
+    .is_ok_and(|o| o.ok)
+}
+
+/// 기준 브랜치: 카드가 정한 것, 없으면 원격의 기본 브랜치(`origin/HEAD`), 그다음 main·master.
+async fn base_branch(
+    wt: &Path,
+    configured: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<String, Error> {
+    let b = configured.trim();
+    if !b.is_empty() {
+        return Ok(b.trim_start_matches("origin/").to_string());
+    }
+    if let Ok(o) = git(
+        wt,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+        env,
+        GIT_TIMEOUT,
+    )
+    .await
+    {
+        if let Some(b) = o.stdout.trim().strip_prefix("origin/").filter(|_| o.ok) {
+            return Ok(b.to_string());
+        }
+    }
+    for b in ["main", "master"] {
+        if ref_exists(wt, &format!("refs/remotes/origin/{b}"), env).await
+            || ref_exists(wt, &format!("refs/heads/{b}"), env).await
+        {
+            return Ok(b.to_string());
+        }
+    }
+    Err(Error::refused(
+        "기준 브랜치를 정하지 못했다(카드 repos[].base에 적는다)",
+        Reason::State,
+    ))
+}
+
+/// 기준보다 앞선 커밋 수. 원격 기준이 없으면 한 번 받아 오고, 그래도 없으면 로컬 기준을 본다.
+async fn commits_ahead(
+    wt: &Path,
+    base: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<u64, Error> {
+    let remote = format!("refs/remotes/origin/{base}");
+    if !ref_exists(wt, &remote, env).await {
+        let _ = git(wt, &["fetch", "--quiet", "origin", base], env, PUSH_TIMEOUT).await;
+    }
+    let base_ref = if ref_exists(wt, &remote, env).await {
+        remote
+    } else if ref_exists(wt, &format!("refs/heads/{base}"), env).await {
+        format!("refs/heads/{base}")
+    } else {
+        return Err(Error::refused(
+            format!("기준 브랜치 {base}를 찾지 못했다(origin/{base}도 {base}도 없다)"),
+            Reason::State,
+        ));
+    };
+    let o = git(
+        wt,
+        &["rev-list", "--count", &format!("{base_ref}..HEAD")],
+        env,
+        GIT_TIMEOUT,
+    )
+    .await?;
+    if !o.ok {
+        return Err(Error::internal(format!("git rev-list: {}", o.tail())));
+    }
+    Ok(o.stdout.trim().parse().unwrap_or(0))
+}
+
+/// 이 브랜치로 열린 PR이 있으면 그것(`gh pr view <브랜치>`).
+async fn find_open(
+    prs: &Prs,
+    wt: &Path,
+    branch: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<Value>, Error> {
+    let o = gh(prs, wt, &["pr", "view", branch, "--json", FIND_FIELDS], env).await?;
+    if !o.ok {
+        let msg = o.stderr.to_ascii_lowercase();
+        if msg.contains("no pull requests found") || msg.contains("no open pull requests") {
+            return Ok(None);
+        }
+        return Err(gh_failed("gh pr view", &o));
+    }
+    let v: Value = serde_json::from_str(o.stdout.trim()).map_err(|e| {
+        Error::refused(
+            format!("gh pr view 결과를 읽지 못했다: {e}"),
+            Reason::GhFailed,
+        )
+    })?;
+    let open = v["state"]
+        .as_str()
+        .and_then(PrState::from_gh)
+        .is_some_and(|s| s.is_open());
+    Ok(open.then_some(v))
+}
+
+// ---------- 메서드 ----------
+
+/// `card.pr_open {card, title?, body?, draft?, repo?}`
+pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Error> {
+    let sh = cx.sh.clone();
+    let rel = crate::server::resolve_card(&sh, &p.card)?;
+    let agent = check_scope(&cx, &rel).await?;
+    let lock = sh.prs.lock_of(&rel);
+    let _held = lock.lock().await;
+    let cs = read_card(&sh.root, &rel).map_err(|e| Error::internal(e.to_string()))?;
+    let front = cs.front;
+    let (repo, wt) = pick_worktree(&sh.root, &rel, &front.repos, p.repo.as_deref())?;
+    let env = env();
+    let branch = current_branch(&wt, &env).await?;
+    let base = base_branch(&wt, &repo.base, &env).await?;
+    jc_core::names::check_git_ref("base", &base)
+        .map_err(|e| Error::invalid_params(e.to_string()))?;
+    let topic = card_topic(&rel);
+
+    // 이미 열린 PR: 새로 열지 않고 돌려준다(기록이 없거나 다른 번호면 남긴다).
+    if let Some(v) = find_open(&sh.prs, &wt, &branch, &env).await? {
+        let number = v["number"].as_u64().unwrap_or(0);
+        let known = pr_of(&sh.root, &rel)?;
+        let mut seqs = vec![];
+        if known
+            .as_ref()
+            .is_none_or(|k| k.number != number || !k.state.is_open())
+        {
+            let ev = CardPrOpened {
+                number,
+                url: v["url"].as_str().unwrap_or("").to_string(),
+                branch: v["headRefName"].as_str().unwrap_or(&branch).to_string(),
+                base: v["baseRefName"].as_str().unwrap_or(&base).to_string(),
+                repo: repo.repo.clone(),
+                draft: v["isDraft"].as_bool().unwrap_or(false),
+            };
+            seqs = sh.append(vec![NewEvent::typed(&topic, &ev)]).await?;
+        }
+        return finish(&sh, &rel, seqs, true).await;
+    }
+
+    let ahead = commits_ahead(&wt, &base, &env).await?;
+    if ahead == 0 {
+        let dirty = git(&wt, &["status", "--porcelain"], &env, GIT_TIMEOUT)
+            .await
+            .is_ok_and(|o| !o.stdout.trim().is_empty());
+        return Err(Error::refused(
+            format!(
+                "브랜치 {branch}에 기준 {base}보다 앞선 커밋이 없다{}",
+                if dirty {
+                    "(커밋하지 않은 변경이 있다: 먼저 커밋한다)"
+                } else {
+                    ""
+                }
+            ),
+            Reason::NoCommits,
+        ));
+    }
+
+    let push = git(
+        &wt,
+        &["push", "--quiet", "-u", "origin", &branch],
+        &env,
+        PUSH_TIMEOUT,
+    )
+    .await?;
+    if !push.ok {
+        return Err(Error::refused(
+            format!("git push origin {branch} 실패: {}", push.tail()),
+            Reason::PushFailed,
+        ));
+    }
+
+    let title = p
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(&front.title)
+        .to_string();
+    let body = match p.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => b.to_string(),
+        None => {
+            let task_body =
+                std::fs::read_to_string(sh.root.join(&rel).join(jc_core::taskmd::TASK_MD))
+                    .ok()
+                    .and_then(|c| jc_core::taskmd::split_task(&c).ok())
+                    .map(|d| d.body)
+                    .unwrap_or_default();
+            default_body(
+                &task_body,
+                last_done(&sh.root, &rel).as_deref(),
+                &front.title,
+                &front.id,
+            )
+        }
+    };
+    // 에이전트가 여는 PR은 늘 초안이다(사람이 준비됨으로 바꾼다).
+    let draft = agent || p.draft.unwrap_or(false);
+    let mut args = vec![
+        "pr", "create", "--head", &branch, "--base", &base, "--title", &title, "--body", &body,
+    ];
+    if draft {
+        args.push("--draft");
+    }
+    let o = gh(&sh.prs, &wt, &args, &env).await?;
+    if !o.ok {
+        return Err(gh_failed("gh pr create", &o));
+    }
+    let (number, url) = match last_url(&o.stdout).and_then(|u| number_from_url(&u).map(|n| (n, u)))
+    {
+        Some(x) => x,
+        // 주소를 못 읽으면 브랜치로 다시 찾는다.
+        None => match find_open(&sh.prs, &wt, &branch, &env).await? {
+            Some(v) => (
+                v["number"].as_u64().unwrap_or(0),
+                v["url"].as_str().unwrap_or("").to_string(),
+            ),
+            None => return Err(gh_failed("gh pr create(주소 없음)", &o)),
+        },
+    };
+    let seqs = sh
+        .append(vec![NewEvent::typed(
+            &topic,
+            &CardPrOpened {
+                number,
+                url,
+                branch,
+                base,
+                repo: repo.repo,
+                draft,
+            },
+        )])
+        .await?;
+    finish(&sh, &rel, seqs, false).await
+}
+
+/// 열기를 마치고 상태를 한 번 읽어 둔다(실패해도 연 것은 돌려준다).
+async fn finish(
+    sh: &Shared,
+    rel: &str,
+    mut seqs: Vec<u64>,
+    existing: bool,
+) -> Result<CardPrResult, Error> {
+    let Some(info) = pr_of(&sh.root, rel)? else {
+        return Err(Error::internal("PR 기록을 다시 읽지 못했다"));
+    };
+    let (info, changed) = match refresh(sh, rel, info.clone()).await {
+        Ok((i, s)) => {
+            let changed = !s.is_empty();
+            seqs.extend(s);
+            (i, changed)
+        }
+        Err(e) => {
+            eprintln!("pr status after open {rel}: {e}");
+            (info, false)
+        }
+    };
+    Ok(CardPrResult {
+        path: rel.to_string(),
+        pr: info,
+        existing,
+        changed,
+        seqs,
+    })
+}
+
+/// 상태를 읽어 요약이 바뀌었으면 남긴다. (접은 PR, 남긴 seq)
+async fn refresh(sh: &Shared, rel: &str, info: PrInfo) -> Result<(PrInfo, Vec<u64>), Error> {
+    let card = sh.root.join(rel);
+    let dir = if !info.repo.is_empty()
+        && crate::worktree::validate_name("repo", &info.repo).is_ok()
+        && crate::worktree::is_git_repo(&card.join(&info.repo))
+    {
+        card.join(&info.repo)
+    } else {
+        card
+    };
+    // 주소가 있으면 레포 문맥 없이도 찾는다.
+    let target = if info.url.is_empty() {
+        info.number.to_string()
+    } else {
+        info.url.clone()
+    };
+    let o = gh(
+        &sh.prs,
+        &dir,
+        &["pr", "view", &target, "--json", STATUS_FIELDS],
+        &env(),
+    )
+    .await?;
+    if !o.ok {
+        return Err(gh_failed("gh pr view", &o));
+    }
+    let v: Value = serde_json::from_str(o.stdout.trim()).map_err(|e| {
+        Error::refused(
+            format!("gh pr view 결과를 읽지 못했다: {e}"),
+            Reason::GhFailed,
+        )
+    })?;
+    let Some(st) = status_from_gh(&v) else {
+        return Err(Error::refused(
+            "gh pr view 결과에 number·state가 없다",
+            Reason::GhFailed,
+        ));
+    };
+    if info.same_status(&st) {
+        return Ok((info, vec![]));
+    }
+    let seqs = sh
+        .append(vec![NewEvent::typed(card_topic(rel), &st)])
+        .await?;
+    let ev = jc_core::event::Event {
+        seq: seqs.last().copied().unwrap_or(0),
+        ts: 0,
+        topic: card_topic(rel),
+        kind: k::CARD_PR_STATUS.to_string(),
+        body: serde_json::to_value(&st).map_err(|e| Error::internal(e.to_string()))?,
+    };
+    let info = PrInfo::apply(Some(info), &ev).expect("status folds");
+    Ok((info, seqs))
+}
+
+/// `card.pr_status {card}`
+pub(crate) async fn status(cx: Cx, p: CardRefParams) -> Result<CardPrResult, Error> {
+    let sh = cx.sh.clone();
+    let rel = crate::server::resolve_card(&sh, &p.card)?;
+    check_scope(&cx, &rel).await?;
+    let lock = sh.prs.lock_of(&rel);
+    let _held = lock.lock().await;
+    let Some(info) = pr_of(&sh.root, &rel)? else {
+        return Err(Error::refused(
+            format!("카드 {rel}에 PR이 없다(card.pr_open으로 먼저 연다)"),
+            Reason::NotFound,
+        ));
+    };
+    let (pr, seqs) = refresh(&sh, &rel, info).await?;
+    Ok(CardPrResult {
+        path: rel,
+        pr,
+        existing: true,
+        changed: !seqs.is_empty(),
+        seqs,
+    })
+}
+
+// ---------- 주기 확인 ----------
+
+/// 다음 확인까지 기다릴 간격. 실패가 이어지면 두 배씩(상한 `MAX_BACKOFF`배).
+pub fn backoff(every: Duration, failures: u32) -> Duration {
+    let mul = 1u32
+        .checked_shl(failures)
+        .unwrap_or(u32::MAX)
+        .min(MAX_BACKOFF);
+    every.saturating_mul(mul)
+}
+
+/// 열린 PR이 있는 카드만 `every`마다 상태를 다시 읽는다. 병합·닫힘이면 그 카드는 멈춘다.
+/// 단계는 옮기지 않는다(병합으로 카드를 옮기는 규칙이 아직 없다).
+pub(crate) fn spawn_poll(sh: Arc<Shared>, every: Duration) {
+    tokio::spawn(async move {
+        // 카드 경로 → (다음 확인 시각, 이어진 실패 수)
+        let mut due: HashMap<String, (Instant, u32)> = HashMap::new();
+        loop {
+            tokio::time::sleep(every).await;
+            let root = sh.root.clone();
+            let Ok(open) = tokio::task::spawn_blocking(move || {
+                all_prs(&root)
+                    .into_iter()
+                    .filter(|(_, p)| p.state.is_open())
+                    .filter_map(|(t, p)| jc_core::topic::card_rel_from_topic(&t).map(|r| (r, p)))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            else {
+                continue;
+            };
+            due.retain(|rel, _| open.iter().any(|(r, _)| r == rel));
+            for (rel, info) in open {
+                let now = Instant::now();
+                if due.get(&rel).is_some_and(|(t, _)| *t > now) {
+                    continue;
+                }
+                let lock = sh.prs.lock_of(&rel);
+                let r = {
+                    let _held = lock.lock().await;
+                    refresh(&sh, &rel, info).await
+                };
+                let fails = match r {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        let n = due.get(&rel).map(|(_, f)| f + 1).unwrap_or(1);
+                        eprintln!("pr poll {rel}: {e} (failures {n})");
+                        n
+                    }
+                };
+                // 이번 확인 뒤 한 간격(성공) 또는 늘린 간격(실패) 뒤에 다시 본다.
+                let wait = backoff(every, fails).saturating_sub(every);
+                due.insert(rel, (Instant::now() + wait, fails));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn checks_summary_counts_each_kind() {
+        let rollup = json!([
+            {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SKIPPED"},
+            {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "TIMED_OUT"},
+            {"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""},
+            {"__typename": "CheckRun", "status": "QUEUED"},
+            {"__typename": "StatusContext", "state": "SUCCESS"},
+            {"__typename": "StatusContext", "state": "ERROR"},
+            {"__typename": "StatusContext", "state": "PENDING"},
+            {"__typename": "StatusContext", "state": "EXPECTED"},
+        ]);
+        let c = summarize_checks(&rollup);
+        assert_eq!((c.passing, c.failing, c.pending), (3, 3, 4));
+        assert_eq!(c.total(), 10);
+        assert_eq!(summarize_checks(&Value::Null), PrChecks::default());
+        assert_eq!(summarize_checks(&json!([])), PrChecks::default());
+    }
+
+    #[test]
+    fn status_from_gh_reads_fields() {
+        let v = json!({"number": 12, "url": "https://github.com/o/r/pull/12", "state": "MERGED",
+            "isDraft": false, "mergeable": "UNKNOWN", "reviewDecision": "APPROVED",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]});
+        let s = status_from_gh(&v).unwrap();
+        assert_eq!(s.number, 12);
+        assert_eq!(s.state, PrState::Merged);
+        assert_eq!(s.checks.passing, 1);
+        assert_eq!(s.review, "APPROVED");
+        // 리뷰 결정이 없으면 gh는 null을 준다.
+        let v = json!({"number": 3, "state": "OPEN", "reviewDecision": null});
+        let s = status_from_gh(&v).unwrap();
+        assert_eq!((s.review.as_str(), s.draft), ("", false));
+        assert!(status_from_gh(&json!({"state": "OPEN"})).is_none());
+        assert!(status_from_gh(&json!({"number": 1, "state": "WEIRD"})).is_none());
+    }
+
+    #[test]
+    fn number_and_url_from_create_output() {
+        assert_eq!(number_from_url("https://github.com/o/r/pull/12"), Some(12));
+        assert_eq!(number_from_url("https://github.com/o/r/pull/12/"), Some(12));
+        assert_eq!(number_from_url("https://ghe.example/o/r/pull/7#x"), Some(7));
+        assert_eq!(number_from_url("https://github.com/o/r/issues/3"), None);
+        let out = "Creating pull request for jc/c into main\n\nhttps://github.com/o/r/pull/5\n";
+        assert_eq!(
+            last_url(out).as_deref(),
+            Some("https://github.com/o/r/pull/5")
+        );
+        assert_eq!(last_url("nothing"), None);
+    }
+
+    #[test]
+    fn body_takes_goal_and_last_report() {
+        let body = "\n## 목표\n\n로그인 실패를 5회로 막는다.\n\n## 범위\n\napi만\n";
+        assert_eq!(
+            section(body, &["목표"]).as_deref(),
+            Some("로그인 실패를 5회로 막는다.")
+        );
+        assert_eq!(section(body, &["완료 조건"]), None);
+        assert_eq!(section("\n## 목표\n\n## 범위\n", &["목표"]), None, "빈 절");
+        let b = default_body(body, Some("throttle을 넣고 시험을 더했다"), "로그인", "01X");
+        assert!(
+            b.starts_with("## 목표\n\n로그인 실패를 5회로 막는다."),
+            "{b}"
+        );
+        assert!(
+            b.contains("## 한 일\n\nthrottle을 넣고 시험을 더했다"),
+            "{b}"
+        );
+        assert!(b.ends_with("jadecode 카드: 로그인 (`01X`)\n"), "{b}");
+        // 수집함에서 온 카드는 "할 일" 절을 쓴다.
+        let b = default_body("## 할 일\n\n버그 고치기\n\n## 출처\n\nx", None, "t", "i");
+        assert!(b.contains("버그 고치기") && !b.contains("한 일"), "{b}");
+        let b = default_body(jc_core::taskmd::DEFAULT_BODY, Some("  "), "t", "i");
+        assert_eq!(b, "---\njadecode 카드: t (`i`)\n");
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_cap() {
+        let s = Duration::from_secs(60);
+        assert_eq!(backoff(s, 0), s);
+        assert_eq!(backoff(s, 1), s * 2);
+        assert_eq!(backoff(s, 3), s * 8);
+        assert_eq!(backoff(s, 4), s * 16);
+        assert_eq!(backoff(s, 50), s * 16, "상한");
+    }
+
+    #[test]
+    fn fold_lines_groups_by_topic() {
+        let line = |seq: u64, topic: &str, kind: &str, body: Value| {
+            json!({"seq": seq, "ts": 0, "topic": topic, "kind": kind, "body": body}).to_string()
+        };
+        let opened = json!({"number": 1, "url": "u1", "branch": "b", "base": "main", "repo": "app", "draft": false});
+        let st = json!({"number": 1, "url": "u1", "state": "merged", "draft": false,
+            "checks": {"passing": 1, "failing": 0, "pending": 0}, "review": "", "mergeable": ""});
+        let lines = vec![
+            line(1, "project/p/card/a", k::CARD_PR_OPENED, opened.clone()),
+            line(2, "project/p/card/b", k::CARD_PR_OPENED, opened),
+            line(3, "project/p/card/a", k::CARD_PR_STATUS, st),
+            "not json".to_string(),
+        ];
+        let m = fold_lines(&lines);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["project/p/card/a"].state, PrState::Merged);
+        assert_eq!(m["project/p/card/b"].state, PrState::Open);
+    }
+}
