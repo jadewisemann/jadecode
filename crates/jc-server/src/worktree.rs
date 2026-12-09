@@ -183,6 +183,7 @@ pub fn ensure_card(root: &Path, card_rel: &str) -> Vec<(String, Result<PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jc_core::testkit::TempRoot;
 
     fn sh(dir: &Path, args: &[&str]) {
         let st = Command::new("git")
@@ -200,15 +201,15 @@ mod tests {
 
     #[test]
     fn opens_worktree_on_card_branch() {
-        let tmp = std::env::temp_dir().join(format!("jc-wt-{}", jc_core::ulid::uuid4()));
-        let src = tmp.join("src-repo");
+        let tmp = TempRoot::new("jcwt");
+        let src = tmp.path().join("src-repo");
         std::fs::create_dir_all(&src).unwrap();
         sh(&src, &["init", "-q", "-b", "main"]);
         std::fs::write(src.join("a.txt"), "a").unwrap();
         sh(&src, &["add", "."]);
         sh(&src, &["commit", "-qm", "init"]);
 
-        let root = tmp.join("ws");
+        let root = tmp.path().join("ws");
         std::fs::create_dir_all(root.join("work/p/c1")).unwrap();
         std::fs::write(
             root.join("work/p/project.toml"),
@@ -225,7 +226,6 @@ mod tests {
         assert_eq!(head, "jc/c1");
         // 두 번째는 그대로 둔다.
         ensure_one(&root, "p", "work/p/c1", "app", "", "").unwrap();
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -252,11 +252,11 @@ mod tests {
 
     #[test]
     fn ensure_one_refuses_absolute_or_parent_repo() {
-        let tmp = std::env::temp_dir().join(format!("jc-wt-{}", jc_core::ulid::uuid4()));
+        let tmp = TempRoot::new("jcwt");
         // 진짜 레포(작업 원본)를 흉내 낸다: `.git`이 있으면 레포로 본다.
-        let real = tmp.join("real-repo");
+        let real = tmp.path().join("real-repo");
         std::fs::create_dir_all(real.join(".git")).unwrap();
-        let root = tmp.join("ws");
+        let root = tmp.path().join("ws");
         std::fs::create_dir_all(root.join("work/p/c1")).unwrap();
         let abs = real.display().to_string();
         assert!(ensure_one(&root, "p", "work/p/c1", &abs, "", "").is_err());
@@ -266,6 +266,5 @@ mod tests {
         for bad in ["a\nb", "a\rb", "a\0b"] {
             assert!(ensure_one(&root, "p", "work/p/c1", "app", bad, "").is_err());
         }
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

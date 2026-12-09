@@ -666,6 +666,7 @@ pub async fn test(c: &Connector) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jc_core::testkit::TempRoot;
 
     fn slack() -> Connector {
         let f = json!({"token":"xoxb-123456789","team_id":"T1","channel_id":"C9"});
@@ -755,20 +756,19 @@ mod tests {
         let c = slack();
         let red = c.redacted();
         assert_eq!(red["env"]["SLACK_BOT_TOKEN"], "xoxb…");
-        let dir = std::env::temp_dir().join(format!("jc-conn-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        save(&dir, std::slice::from_ref(&c)).unwrap();
-        assert_eq!(load(&dir).unwrap(), vec![c]);
+        let tmp = TempRoot::new("jcconn");
+        let dir = tmp.path();
+        save(dir, std::slice::from_ref(&c)).unwrap();
+        assert_eq!(load(dir).unwrap(), vec![c]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let m = std::fs::metadata(config_path(&dir))
+            let m = std::fs::metadata(config_path(dir))
                 .unwrap()
                 .permissions()
                 .mode();
             assert_eq!(m & 0o777, 0o600);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -781,10 +781,8 @@ mod tests {
     /// 실제 MCP 서버처럼 도는 작은 셸 스크립트로 가져오기·답장을 확인한다.
     #[tokio::test]
     async fn talks_to_stdio_mcp_server() {
-        let dir = std::env::temp_dir().join(format!("jc-mcpfake-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("fake.py");
+        let tmp = TempRoot::new("jcmcp");
+        let script = tmp.path().join("fake.py");
         std::fs::write(
             &script,
             r#"import sys, json
@@ -836,6 +834,5 @@ for line in sys.stdin:
         assert_eq!(items[0].raw_id, "7");
         assert_eq!(items[0].title, "hello");
         reply(&c, "7", "done").await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
