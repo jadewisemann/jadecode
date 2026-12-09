@@ -15,5 +15,6 @@ pub use error::{error_text, Reason, RpcError};
 pub use method::{Method, MethodSpec, Wait};
 pub use params::{ParamSpec, Rpc};
 pub use status::{
-    CardStatus, Decision, InstanceState, PrState, ReportStatus, Role, Source, DEFAULT_PATH,
+    CardStatus, CleanupTrigger, Decision, InstanceState, KeepReason, PrState, ReportStatus, Role,
+    Source, DEFAULT_PATH,
 };

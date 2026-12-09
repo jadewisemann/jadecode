@@ -1076,11 +1076,90 @@ fn decode_corpus_v1() {
                 .kind
         })
         .collect();
+    // v1 뒤에 더한 종류는 이 모음에 없다(`server_worktree_lifecycle`이 모양을 고정한다).
+    let added = [
+        jc_core::proto::kind::CARD_WORKTREE_SETUP,
+        jc_core::proto::kind::CARD_WORKTREE_REMOVED,
+        jc_core::proto::kind::CARD_WORKTREE_PRESERVED,
+    ];
     for k in jc_core::proto::kind::ALL {
+        if added.contains(&k.name) {
+            assert!(!kinds.contains(k.name), "{}는 v1 뒤에 더했다", k.name);
+            continue;
+        }
         assert!(kinds.contains(k.name), "{} 줄이 없다", k.name);
     }
     for k in jc_core::proto::kind::TEST_ONLY {
         assert!(kinds.contains(*k), "{k} 줄이 없다");
     }
     assert!(kinds.contains(jc_core::proto::kind::DEFAULT_APPEND));
+}
+
+/// 워크트리 수명(C10) 종류. 새 종류라 예전 줄은 없다. 칸 이름과 순서를 여기서 고정한다.
+#[test]
+fn server_worktree_lifecycle() {
+    use jc_core::proto::{CleanupTrigger, KeepReason};
+    same(
+        &CardWorktreeSetup {
+            repo: "app".into(),
+            ok: false,
+            required: true,
+            steps: vec![
+                SetupStep {
+                    cmd: "pnpm install".into(),
+                    exit_code: Some(0),
+                    ms: 1200,
+                    detail: "exit 0".into(),
+                },
+                SetupStep {
+                    cmd: "sleep 9".into(),
+                    exit_code: None,
+                    ms: 600_000,
+                    detail: "timed out after 600s".into(),
+                },
+            ],
+            shared: vec![SharedLink {
+                path: "node_modules".into(),
+                ok: true,
+                detail: "linked".into(),
+            }],
+            log: ".jadecode/logs/worktree/p1/c1/app.log".into(),
+        },
+        json!({
+            "repo": "app", "ok": false, "required": true,
+            "steps": [
+                {"cmd": "pnpm install", "exit_code": 0, "ms": 1200, "detail": "exit 0"},
+                {"cmd": "sleep 9", "exit_code": null, "ms": 600000, "detail": "timed out after 600s"},
+            ],
+            "shared": [{"path": "node_modules", "ok": true, "detail": "linked"}],
+            "log": ".jadecode/logs/worktree/p1/c1/app.log",
+        }),
+    );
+    same(
+        &CardWorktreeRemoved {
+            repo: "app".into(),
+            path: "work/p1/c1/app".into(),
+            forced: false,
+            trigger: CleanupTrigger::Done,
+        },
+        json!({"repo": "app", "path": "work/p1/c1/app", "forced": false, "trigger": "done"}),
+    );
+    for (reason, s) in [
+        (KeepReason::Dirty, "dirty"),
+        (KeepReason::Unpushed, "unpushed"),
+        (KeepReason::Running, "running"),
+        (KeepReason::Error, "error"),
+    ] {
+        same(
+            &CardWorktreePreserved {
+                repo: "app".into(),
+                path: "work/p1/c1/app".into(),
+                reason,
+                detail: "1 changed file: a.txt".into(),
+                trigger: CleanupTrigger::Manual,
+            },
+            json!({"repo": "app", "path": "work/p1/c1/app", "reason": s,
+                "detail": "1 changed file: a.txt", "trigger": "manual"}),
+        );
+    }
 }

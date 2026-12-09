@@ -22,8 +22,8 @@ use jc_core::proto::body::{CardStageChanged, CardStatusChanged, EventBody};
 use jc_core::proto::method::m;
 use jc_core::proto::params::{
     CardAddParams, CardAdvanceParams, CardApproveParams, CardRefParams, CardSetStatusParams,
-    CardStageResult, CardsListParams, InstanceSendParams, InstanceStartParams, InstanceStopParams,
-    NoParams, PermissionResolveParams, ProjectAddParams,
+    CardStageResult, CardWorktreeCleanupParams, CardsListParams, InstanceSendParams,
+    InstanceStartParams, InstanceStopParams, NoParams, PermissionResolveParams, ProjectAddParams,
 };
 use jc_core::proto::status::default_path;
 use jc_core::proto::{CardStatus, Role, Rpc, Source};
@@ -53,6 +53,7 @@ fn usage() -> &'static str {
   card next <card>                       다음 단계로(서버가 단계 종료 조건을 확인한다)
   card approve <card> [note]             지금 단계를 사람이 승인(human 조건, 사람만)
   card gates <card>                      지금 단계의 종료 조건과 상태
+  card cleanup <card> [--force]          카드 워크트리 정리(깨끗하고 푸시·병합된 것만. --force는 사람만)
   server [--root <ws>] [--socket <p>] [--port <p>]
                                          서버 띄우기(기본 .jadecode/jadecode.sock). 이미 돌면 물러난다(75)
   service install [--root <ws>]          이 워크스페이스 서버를 상주 서비스로(launchd·systemd)
@@ -253,6 +254,21 @@ fn main() -> Result<()> {
                             },
                         )?
                     };
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                    Ok(())
+                }
+                // 워크트리 정리도 서버가 한다(지운 것·남긴 이유를 일지에 남긴다).
+                Some("cleanup") => {
+                    let needle = args.get(2).context("card cleanup <card> [--force]")?;
+                    let c = ws.find_card(needle)?;
+                    let cl = server_up(&ws, &args).context("서버가 떠 있지 않다")?;
+                    let out = call_raw::<m::CardWorktreeCleanup>(
+                        &cl,
+                        &CardWorktreeCleanupParams {
+                            card: c.rel.clone(),
+                            force: has_flag(&args, "--force").then_some(true),
+                        },
+                    )?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())
                 }

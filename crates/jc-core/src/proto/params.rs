@@ -223,6 +223,12 @@ params_struct! {
         note: Option<String> => opt "string",
     }
 
+    /// `card.worktree_cleanup {card, force?}` — `force`는 사람만(커밋하지 않은 작업도 지운다).
+    pub struct CardWorktreeCleanupParams {
+        card: String => req "string",
+        force: Option<bool> => opt "boolean",
+    }
+
     /// `card.append_event {card, kind?, body?}`
     pub struct CardAppendEventParams {
         card: String => req "string",
@@ -634,6 +640,30 @@ pub struct CardSetStatusResult {
     pub path: String,
     pub status: String,
     pub seqs: Vec<u64>,
+}
+
+/// 워크트리 하나의 정리 결과. `removed`가 거짓이면 `reason`이 남긴 이유다
+/// (워크트리가 없던 레포는 `removed: false`, `reason: None`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeCleanupRow {
+    pub repo: String,
+    pub removed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<super::status::KeepReason>,
+    pub detail: String,
+}
+
+/// `card.worktree_cleanup` → `{path, results}`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardWorktreeCleanupResult {
+    pub path: String,
+    pub results: Vec<WorktreeCleanupRow>,
+}
+
+impl CardWorktreeCleanupParams {
+    pub fn force(&self) -> bool {
+        self.force.unwrap_or(false)
+    }
 }
 
 /// `card.advance`·`card.approve` → `{path, stage, seqs}`

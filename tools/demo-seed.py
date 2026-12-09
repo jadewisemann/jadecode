@@ -337,6 +337,12 @@ def main():
         npm = {"instance": me["instance"], "tool": "Bash", "tool_use_id": "toolu_demo_1",
                "input": {"command": "npm test -- login"}, "mode": "ask_human"}
         for kind, body in [
+            # 워커를 띄우기 전에 서버가 새 워크트리를 준비한다(policy/stages.toml의 [worktree]).
+            ("card.worktree_setup", {"repo": "demo-app", "ok": True, "required": False,
+                                     "steps": [{"cmd": "pnpm install --frozen-lockfile", "exit_code": 0,
+                                                "ms": 8421, "detail": "exit 0"}],
+                                     "shared": [{"path": ".env.local", "ok": True, "detail": "linked"}],
+                                     "log": f".jadecode/logs/worktree/{parts[1]}/{parts[2]}/demo-app.log"}),
             ("instance.started", started(me["instance"], "worker", "worker", card=first, project="webapp")),
             ("msg.human", human(me, "iOS 17 사파리에서 로그인 버튼이 안 눌린다는 문의가 왔어요. 재현부터 해 주세요.")),
             ("instance.output", output(me, "재현해 보겠습니다. 먼저 로그인 폼 코드를 읽습니다.")),
@@ -398,6 +404,12 @@ def main():
         tdeps: [
             ("msg.report_done", {"status": "done", "summary": "보안 공지 2건에 해당하는 패키지를 올리고 테스트를 통과했습니다. PR #42를 열었습니다.",
                                  "actor": actor(wdeps)}),
+            # 카드가 끝났지만 브랜치를 아직 푸시하지 않아 워크트리를 남겼다(cleanup = "on_done").
+            ("card.worktree_preserved", {"repo": "demo-app", "path": f"{rels.get(tdeps)}/demo-app",
+                                         "reason": "unpushed",
+                                         "detail": "2 commits on jc/" + str(rels.get(tdeps, "")).split("/")[-1]
+                                                   + " not pushed or merged",
+                                         "trigger": "done"}),
         ],
     }
     starts = {t429: w429, tshot: wshot, tsort: wsort, tdeps: wdeps}

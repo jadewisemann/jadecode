@@ -76,6 +76,18 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 
 `gh`가 설치되고 `gh auth login`이 되어 있어야 한다. 다른 `gh`를 쓰려면 `JADECODE_GH=<경로>`, 다시 읽는 간격은 `JADECODE_PR_POLL_SEC`(기본 60초, `0`은 끔).
 
+### 워크트리를 준비하고, 끝나면 치운다
+
+같은 `policy/stages.toml`의 `[worktree]`에 셋업 명령(`pnpm install` 등), 공유 경로(`node_modules`, `.env.local`), 정리 방식(`cleanup = "on_done"`)을 적는다. 워커를 띄우기 전에 서버가 새 워크트리에서 셋업을 돌리고(API 키 없는 도구 환경, 명령마다 시간 상한, 출력은 `.jadecode/logs/worktree/`), 원본 체크아웃에서 추적하지 않는 공유 경로를 심볼릭 링크로 건다. 카드가 끝나면 깨끗하고 푸시·병합된 워크트리만 지우고, 커밋하지 않은 변경이나 푸시하지 않은 커밋이 있으면 남긴 채 이유를 카드 패널에 보인다. 끝난 카드에 아직 워커가 떠 있으면 남겼다가 워커가 멈출 때 다시 정리한다.
+
+```toml
+[worktree]
+setup = ["pnpm install --frozen-lockfile"]   # 셸 없이 돌린다. 셸이 필요하면 ["sh", "-c", "…"]
+setup_required = false                       # 참이면 셋업이 실패한 카드는 워커를 띄우지 않는다
+shared = ["node_modules", ".env.local"]
+cleanup = "on_done"                          # 기본은 "never"
+```
+
 ### 어디서든 <kbd>⌘J</kbd>로 맡기기
 
 <img src="docs/screenshots/zoom/quick-ask.png" alt="오케스트레이터에게 바로 맡기기" width="880">
@@ -99,7 +111,7 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 | <img src="docs/screenshots/latest/14-new-project.png" alt="새 프로젝트"><br><sub>새 프로젝트</sub> | <img src="docs/screenshots/latest/15-narrow.png" alt="좁은 창"><br><sub>좁은 창</sub> |
 | <img src="docs/screenshots/latest/16-card-gate.png" alt="카드 종료 조건"><br><sub>카드 · 종료 조건과 승인</sub> | <img src="docs/screenshots/latest/17-inbox-gate.png" alt="확인 요청의 단계 승인"><br><sub>확인 요청 · 단계 승인</sub> |
 | <img src="docs/screenshots/latest/18-card-review.png" alt="변경사항 줄 코멘트"><br><sub>카드 · 변경사항에 줄 코멘트</sub> | <img src="docs/screenshots/latest/19-card-pr.png" alt="열린 PR이 있는 카드"><br><sub>카드 · 열린 PR과 체크</sub> |
-| <img src="docs/screenshots/latest/20-pr-confirm.png" alt="PR 확인 줄"><br><sub>카드 · PR 열기 확인</sub> | |
+| <img src="docs/screenshots/latest/20-pr-confirm.png" alt="PR 확인 줄"><br><sub>카드 · PR 열기 확인</sub> | <img src="docs/screenshots/latest/21-card-worktree.png" alt="남긴 워크트리"><br><sub>카드 · 워크트리 셋업과 정리</sub> |
 
 </details>
 
@@ -266,6 +278,7 @@ $J top                               # 단계별 보드
 $J tail --limit 10
 $J permission list                   # 사람 답을 기다리는 권한 요청
 $J permission allow 42 "merge ok"    # 그 요청 승인
+$J card cleanup <카드>               # 카드 워크트리 정리(깨끗하고 푸시·병합된 것만, --force는 사람만)
 $J check                             # 일지·색인 전수 대조
 $J service install                   # 이 워크스페이스 서버를 launchd·systemd 서비스로(앱을 닫아도 돈다)
 
@@ -326,7 +339,7 @@ README와 랜딩 페이지의 그림은 스크립트 세 개로 다시 만든다
 ```sh
 sudo apt-get install -y xvfb openbox imagemagick mesa-vulkan-drivers fonts-noto-cjk python3-pil
 cargo build --release --workspace --features jc-client/ui --bins
-tools/screenshots.sh docs/screenshots/latest 2 1440x900   # 데모 데이터로 화면 21장(2880x1800)
+tools/screenshots.sh docs/screenshots/latest 2 1440x900   # 데모 데이터로 화면 22장(2880x1800)
 tools/crops.py docs/screenshots/latest docs/screenshots/zoom   # 요소 확대 조각
 tools/site-assets.py                                       # site/assets/ (WebP)
 ```
@@ -407,7 +420,8 @@ jadecode instance start fast --project api --card <카드> --agent omp
 - **깨우기**: 쓰기 스레드가 커밋한 뒤 올리는 head 알림을 받아 15ms 모은 다음, 오케스트레이터에게 다이제스트 사용자 턴으로 넣는다. 2초 주기 확인은 알림을 놓쳤을 때를 위한 안전망이다. 막힘 보고(`msg.report`의 `status: blocked`)는 깨우고, 도구 없는 턴의 자동 보고(`auto: true`)는 깨우지 않는다.
 - **프로토콜은 한 곳**: 이벤트 종류와 본문, RPC 메서드와 인자·결과·오류는 `crates/jc-core/src/proto`에만 정의한다. 선 이름과 기존 종류의 일지 바이트는 바꾸지 않는다(`tests/proto_registry.rs`, `tests/journal_compat.rs`). `crates/*/src`에 종류·메서드 이름을 따옴표로 다시 적으면 `jc-core/tests/proto_lint.rs`가, 시나리오와 `tools/` 스크립트가 등록되지 않은 이름을 쓰면 `jc-e2e/tests/scenario_names.rs`가 실패한다.
 - **에이전트의 말은 `msg.post`**: MCP 도구와 pi 확장은 말의 내용만 보낸다. 말한 쪽(`actor`)·주제·카드 상태는 서버가 연결의 프로세스로 정한다.
-- **자식 환경은 좁게**: 에이전트·단계 명령·커넥터 MCP 서버는 빈 환경에 고른 변수만 받고 자기 프로세스 그룹에서 돈다. 단계 명령과 커넥터에는 에이전트 API 키가 없다.
+- **자식 환경은 좁게**: 에이전트·단계 명령·워크트리 셋업 명령·커넥터 MCP 서버는 빈 환경에 고른 변수만 받고 자기 프로세스 그룹에서 돈다. 단계 명령·셋업 명령·커넥터에는 에이전트 API 키가 없다.
+- **일을 잃지 않게 치운다**: 카드 워크트리는 커밋하지 않은 변경이 없고 커밋이 다른 브랜치나 원격에 있을 때만 지운다. 아니면 남기고 `card.worktree_preserved`에 이유를 적는다. 강제로 지우는 것은 사람만 한다.
 
 ## 성능
 
@@ -439,7 +453,7 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 
 예외는 셋이다. CLI는 `--socket <p>`가 있으면 그 소켓을 쓰고, `server.json`의 TCP 주소·토큰은 `--tcp`를 줄 때만 쓴다(서버는 TCP 연결을 사람으로 보므로, 저절로 쓰면 에이전트 셸의 `jadecode permission allow`가 사람 승인이 된다). `jadecode-mcp`와 pi 확장은 서버가 띄울 때 넘긴 `--socket`을 쓴다. e2e 하니스는 자기가 띄운 서버에만 붙도록 `JADECODE_SOCKET`을 보지 않는다.
 
-**응답 대기 한도.** `JADECODE_RPC_TIMEOUT`(초, `0`은 끝없이)을 분명히 정하면 모든 메서드에 그 값을 쓴다. 정하지 않으면 메서드 표의 기다림을 따른다: 보통 30초, `permission.request`는 사람 답을 기다리므로 1560초, 바깥 서비스를 부르는 `intake.sync_github`·`connectors.sync`·`connectors.test`·`card.pr_open`·`card.pr_status`는 보통의 10배(300초), `card.advance`는 서버가 단계 명령마다 `timeout_sec`로 끊으므로 끝없이. 붙기와 WebSocket 인사도 이 한도 안에 든다. 숫자가 아닌 값은 정하지 않은 것으로 본다.
+**응답 대기 한도.** `JADECODE_RPC_TIMEOUT`(초, `0`은 끝없이)을 분명히 정하면 모든 메서드에 그 값을 쓴다. 정하지 않으면 메서드 표의 기다림을 따른다: 보통 30초, `permission.request`는 사람 답을 기다리므로 1560초, 바깥 서비스를 부르는 `intake.sync_github`·`connectors.sync`·`connectors.test`·`card.pr_open`·`card.pr_status`는 보통의 10배(300초), `card.advance`와 `instance.start`(새 워크트리의 셋업 명령)는 서버가 명령마다 `timeout_sec`로 끊으므로 끝없이. 붙기와 WebSocket 인사도 이 한도 안에 든다. 숫자가 아닌 값은 정하지 않은 것으로 본다.
 
 | 메서드 | 하는 일 |
 |---|---|
@@ -457,6 +471,7 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 | `permissions.pending` | 아직 답하지 않은 권한 요청 목록(인박스·`jadecode permission list`) |
 | `card.approve` `{card,note?}` / `card.exit_status` `{card}` | 지금 단계의 사람 승인 / 단계 종료 조건 점검표(`policy/stages.toml`) |
 | `card.pr_open` `{card,title?,body?,draft?,repo?}` / `card.pr_status` `{card}` | 카드 브랜치를 올리고 PR 열기(이미 열린 PR이 있으면 그것) / 체크를 다시 읽어 바뀌었으면 기록 |
+| `card.worktree_cleanup` `{card,force?}` | 카드 워크트리 정리. 깨끗하고 푸시·병합된 것만 지우고 아니면 이유와 함께 남긴다. `force`는 사람만 |
 | `bots.list` / `agents.list` / `policy.get` | 봇 정의 / 에이전트 백엔드 설치·버전 / 사람이 정한 값 |
 | `intake.add` / `intake.list` / `intake.get` / `intake.triage` / `intake.close` / `intake.reply` / `intake.sync_github` | 수집함(`docs/implementation.md`의 바깥 사이클) |
 | `connectors.list` / `connectors.presets` / `connectors.save` / `connectors.remove` / `connectors.sync` / `connectors.test` | 수집 커넥터(MCP) 설정·동기화 |
@@ -467,7 +482,7 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 
 `msg.post`는 부른 프로세스(또는 그 조상)가 서버가 띄운 살아 있는 인스턴스일 때만 받는다(아니면 `4000 instance`). 서버가 `actor {role, instance, card}`를 붙이고 주제를 정한다: 자기 말은 자기 카드 주제(카드가 없으면 프로젝트 주제), `reply`·`instruction`은 받는 인스턴스에 먼저 전하고(실패하면 `4000 instance`) 받는 쪽 주제에 남긴다. `report`는 카드 상태 칸도 바꾼다(`done` → `waiting_human`, `blocked` → `blocked`, `progress` → `working`). MCP 도구(`report`·`ask`·`propose`·`error`·`escalate`·`ack`·`send`·`reply`)와 pi 확장(`jadecode_report`·`jadecode_ask`·`jadecode_propose`)은 모두 이 길로 말한다. 그래서 부르는 쪽이 `actor`를 적어 보내도 서버는 무시한다.
 
-`permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`는 사람만 부를 수 있다.
+`permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`와 `card.worktree_cleanup`의 `force`는 사람만 부를 수 있다.
 서버는 소켓으로 붙은 프로세스가 자기 자손(에이전트)이면 `human_only`로 거절하고 `security.refused`를 남긴다.
 
 `events.append`·`card.append_event`로 넣는 종류는 쓰는 쪽이 정해져 있다(`jc_core::proto::kind::writer`).

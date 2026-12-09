@@ -63,6 +63,8 @@ pub enum Reason {
     NoCommits,
     /// `git push` 실패.
     PushFailed,
+    /// 워크트리 셋업이 실패했고 워커 시작 전에 꼭 필요하다(`setup_required`).
+    SetupFailed,
     Other(String),
 }
 
@@ -92,6 +94,7 @@ impl Reason {
         Reason::NoRepo,
         Reason::NoCommits,
         Reason::PushFailed,
+        Reason::SetupFailed,
     ];
 
     pub fn as_str(&self) -> &str {
@@ -119,6 +122,7 @@ impl Reason {
             Reason::NoRepo => "no_repo",
             Reason::NoCommits => "no_commits",
             Reason::PushFailed => "push_failed",
+            Reason::SetupFailed => "setup_failed",
             Reason::Other(s) => s,
         }
     }

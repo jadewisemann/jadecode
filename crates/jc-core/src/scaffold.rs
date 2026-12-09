@@ -102,6 +102,16 @@ pub const STAGES_TOML: &str = r#"# 단계 종료 조건(사람이 정하는 값)
 #
 # [project.api.stage.implement]
 # exit = [ { report = "done" }, { review = "reviewer" } ]
+#
+# 카드 워크트리의 수명. 명령을 돌리므로 봇이 고칠 수 없는 여기에 둔다.
+# [worktree]는 모든 프로젝트에, [project.<프로젝트>.worktree]는 그 프로젝트에서 같은 이름의 칸만 바꾼다.
+#
+# [worktree]
+# setup = ["pnpm install", ["cargo", "fetch"]]   # 새 워크트리에서 차례로 돌린다(셸 없이, 문자열은 셸 규칙으로 나눈다)
+# timeout_sec = 600                              # 명령 하나의 시간 상한
+# setup_required = false                         # 참이면 셋업이 실패한 카드는 워커를 띄우지 않는다
+# shared = ["node_modules", ".env.local"]        # 원본 체크아웃에서 워크트리로 심볼릭 링크(git이 추적하지 않는 것만)
+# cleanup = "on_done"                            # 카드가 끝나면 깨끗하고 푸시·병합된 워크트리를 지운다("never"가 기본)
 "#;
 
 pub const PERMISSIONS_ORCHESTRATOR: &str = r#"{

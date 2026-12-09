@@ -161,6 +161,12 @@ kinds! {
     CARD_STAGE_CHANGED = "card.stage_changed" => server().wake().thread();
     CARD_STATE_CHANGE_REJECTED = "card.state_change_rejected" => server().wake();
     CARD_STATUS_CHANGED = "card.status_changed" => server().thread();
+    /// 새 워크트리를 준비했다(공유 경로 링크·셋업 명령). 실패해도 워크트리는 남긴다.
+    CARD_WORKTREE_SETUP = "card.worktree_setup" => server().thread();
+    /// 워크트리를 지웠다(깨끗하고 푸시·병합된 것, 또는 사람이 강제로).
+    CARD_WORKTREE_REMOVED = "card.worktree_removed" => server().thread();
+    /// 워크트리를 지우지 않고 남겼다. `reason`이 이유다(더러움·푸시 안 됨 등).
+    CARD_WORKTREE_PRESERVED = "card.worktree_preserved" => server().thread();
     // ---- instance.* ----
     /// 감사용 기록(첫 브리프 길이). 화면에 보이지 않고 깨우지 않는다.
     INSTANCE_BRIEFED = "instance.briefed" => server();

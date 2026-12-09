@@ -131,6 +131,28 @@ str_enum! {
 }
 
 str_enum! {
+    /// 카드 워크트리를 지우지 않고 남긴 이유(`card.worktree_preserved`의 `reason`).
+    pub enum KeepReason {
+        /// 커밋하지 않은 변경이나 추적하지 않는 파일이 있다(공유 경로 링크는 빼고 센다).
+        Dirty = "dirty",
+        /// 브랜치의 커밋이 다른 브랜치·원격 어디에도 없다(푸시도 병합도 안 됨).
+        Unpushed = "unpushed",
+        /// 카드에 살아 있는 인스턴스가 있다.
+        Running = "running",
+        /// git으로 확인하지 못했다.
+        Error = "error",
+    }
+}
+
+str_enum! {
+    /// 워크트리 정리를 부른 것: 카드가 끝남(`done`) 또는 사람·봇의 `card.worktree_cleanup`(`manual`).
+    pub enum CleanupTrigger {
+        Done = "done",
+        Manual = "manual",
+    }
+}
+
+str_enum! {
     /// 인스턴스 상태(`instances.list`의 `state`).
     pub enum InstanceState {
         Starting = "starting",

@@ -99,6 +99,7 @@
   `project.toml`의 `[[repos]]`에 `path`가 남고, 새 카드는 그 레포를 갖는다. 워커를 시작하면
   `<카드>/<레포>`에 `git worktree add -b jc/<카드 폴더>`를 열고, 레포가 하나면 워커의 cwd가 그 워크트리다
   (카드 폴더는 함께 연다). 그래서 사람의 작업 폴더는 건드리지 않고, 변경사항 탭과 PR 버튼이 바로 동작한다.
+  새 워크트리의 셋업 명령·공유 경로·카드가 끝난 뒤의 정리는 [워크트리 수명](#워크트리-수명)에 있다.
 - **변경사항 탭**(`diff.rs`·`syntax.rs`·`ui/diff_view.rs`): `view_model::collect_diff`가 워크트리마다
   `git diff HEAD`(접두어·경로 이스케이프·외부 diff 설정과 상관없도록 옵션을 고정)와 추적하지 않는 새 파일의
   내용(`git diff --no-index /dev/null`, 30개·256KB까지, 넘으면 `?? 경로`만)을 모은다. `diff::parse`가 이를
@@ -213,7 +214,7 @@ CLI·`jadecode-mcp`·앱·e2e 하니스·서버 통합 시험이 같은 클라�
 응답 대기 한도(`Timeout::for_method`). 붙기와 WebSocket 인사도 한도 안에 든다.
 
 - `JADECODE_RPC_TIMEOUT`(초)을 분명히 정하면 모든 메서드에 그 값을 쓴다. `0`은 끝없이. pi 확장은 호출마다 이 값을 넘겨 자기 한도(보통 30초, 권한 1560초)를 지킨다.
-- 정하지 않았거나 숫자가 아니면 메서드 표의 기다림을 따른다. 보통 30초. `permission.request`는 사람 답을 기다리므로 1560초(서버 처리 상한 25분 + 1분, CLI 무응답 중단 1800초보다 짧다). 바깥 서비스를 부르는 `intake.sync_github`·`connectors.sync`·`connectors.test`는 보통의 10배(300초). `card.advance`는 끝없이 기다린다(단계 명령은 서버가 `timeout_sec`로 끊는다. 부른 쪽이 먼저 끊으면 서버는 카드를 옮겼는데 부른 쪽은 실패로 안다).
+- 정하지 않았거나 숫자가 아니면 메서드 표의 기다림을 따른다. 보통 30초. `permission.request`는 사람 답을 기다리므로 1560초(서버 처리 상한 25분 + 1분, CLI 무응답 중단 1800초보다 짧다). 바깥 서비스를 부르는 `intake.sync_github`·`connectors.sync`·`connectors.test`는 보통의 10배(300초). `card.advance`와 `instance.start`는 끝없이 기다린다(단계 명령과 새 워크트리의 셋업 명령은 서버가 `timeout_sec`로 끊는다. 부른 쪽이 먼저 끊으면 서버는 일을 마쳤는데 부른 쪽은 실패로 안다).
 
 예전에는 CLI만 30초 한도가 있어 pi의 권한 요청이 30초 뒤 거절로 끝났고, MCP와 e2e는 멈춘 서버를 끝없이 기다렸다.
 
@@ -229,17 +230,18 @@ MCP 도구 `report`·`ask`·`propose`·`error`·`escalate`·`ack`·`send`·`repl
 
 ### 자식 환경
 
-에이전트, 단계 명령, 커넥터 MCP 서버, `--version` 확인(아래 표의 네 가지)은 `jc_driver::sys::isolated_command`로 빈 환경에 고른 변수만 넣고 새 프로세스 그룹에서 띄운다(S1·S4). 끝낼 때는 그룹째 치워 자손이 남지 않는다.
+에이전트, 단계 명령, 워크트리 셋업 명령, 커넥터 MCP 서버, `--version` 확인(아래 표의 다섯 가지)은 `jc_driver::sys::isolated_command`로 빈 환경에 고른 변수만 넣고 새 프로세스 그룹에서 띄운다(S1·S4). 끝낼 때는 그룹째 치워 자손이 남지 않는다.
 
 | 자식 | 환경 |
 |---|---|
 | 에이전트(claude·opencode·omp·pi) | `sys::child_env`: 화이트리스트(`HOME`·`PATH`·`LANG`·`USER`·`SHELL`·`TERM`·`TMPDIR`) + 인증 변수(`AUTH_ENV`) + 서버가 정한 값 |
 | 단계 명령(`policy/stages.toml`) | `sys::tool_env`: 화이트리스트 + 빌드 도구(`CARGO_HOME`·`GOPATH`·`JAVA_HOME`·`VIRTUAL_ENV`·`CC` 등) + 네트워크(`HTTP(S)_PROXY`·`NO_PROXY`·CA 파일) + `LC_*` + 그 단계의 `env` 목록 |
+| 워크트리 셋업 명령(`[worktree] setup`) | `sys::tool_env`(더 넘기는 변수 없음) |
 | 커넥터 MCP 서버 | `sys::tool_env` + 그 커넥터의 `[connector.env]` |
 | `--version` 확인 | `sys::tool_env` |
 | 카드 PR의 `git`·`gh`(`jc-server/src/pr.rs`) | `sys::git_env`: `tool_env` + git·gh 인증(`GIT_AUTH_ENV`: `GH_TOKEN`·`GITHUB_TOKEN`·`GH_HOST`·`GH_CONFIG_DIR`·`XDG_CONFIG_HOME`·`SSH_AUTH_SOCK`·`GIT_SSH_COMMAND`·`GIT_CONFIG_GLOBAL`·작성자 이름과 메일 등) + 묻지 않기(`GIT_TERMINAL_PROMPT=0`·`GH_PROMPT_DISABLED=1`). 에이전트 API 키는 없다 |
 
-그 밖의 자식은 아직 서버 환경을 그대로 물려받는다: `git`(워크트리, `jc-server/src/worktree.rs`), `gh`(`intake.sync_github`), 실행 파일 찾기(`sh -c 'command -v …'`, `jc-driver/src/any.rs`), 리눅스 밖에서 부모 pid를 보는 `ps`(`jc-server/src/caller.rs`). 이들에게는 서버의 API 키와 세션 변수가 보인다.
+그 밖의 자식은 아직 서버 환경을 그대로 물려받는다: `git`(워크트리 열기·정리, `jc-server/src/worktree.rs`·`worktree_life.rs`), `gh`(`intake.sync_github`), 실행 파일 찾기(`sh -c 'command -v …'`, `jc-driver/src/any.rs`), 리눅스 밖에서 부모 pid를 보는 `ps`(`jc-server/src/caller.rs`). 이들에게는 서버의 API 키와 세션 변수가 보인다.
 
 도구 환경에는 에이전트 API 키가 없다. 단계 명령에 키가 필요하면 `stages.toml`의 그 단계에 `env = ["이름"]`으로 적는다. 부모 Claude Code 세션 변수(`CLAUDECODE*`·`CLAUDE_CODE_*`, 인증 변수는 빼고)는 어디에도 넘기지 않고, `env`에 적으면 `exit_config`로 거절한다. 예전에는 단계 명령과 커넥터가 서버 환경을 통째로 물려받아 서버의 API 키와 세션 변수가 그대로 보였다.
 
@@ -271,7 +273,7 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 
 ### 사람만 하는 일
 
-`permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`는 사람만 부를 수 있다(기준 C2, `jc-server/src/caller.rs`). 오케스트레이터 정책이 `Bash(jadecode:*)`를 허용하므로, 정책만으로는 오케스트레이터가 `jadecode permission allow <seq>`로 워커나 자기 권한 요청을 승인할 수 있었다. 그래서 서버가 연결 상대를 본다.
+`permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`는 사람만 부를 수 있다(기준 C2, `jc-server/src/caller.rs`). `card.worktree_cleanup`은 누구나 부르지만 `force`(커밋하지 않은 작업도 지운다)는 사람만 쓴다. 에이전트 연결이 `force`를 주면 `human_only`로 거절하고 `security.refused`를 남긴다. 오케스트레이터 정책이 `Bash(jadecode:*)`를 허용하므로, 정책만으로는 오케스트레이터가 `jadecode permission allow <seq>`로 워커나 자기 권한 요청을 승인할 수 있었다. 그래서 서버가 연결 상대를 본다.
 
 - 유닉스 소켓 연결은 상대 pid를 읽는다. 서버 자신(앱이 서버를 품은 경우)이거나 서버 프로세스의 자손이 아니면 사람, 자손이면 에이전트다. 에이전트가 띄운 셸·`jadecode` CLI·`jadecode-mcp`는 모두 서버의 자손이다. 부모는 리눅스에서 `/proc/<pid>/stat`, 그 밖에서 `ps -o ppid=`로 거슬러 올라가고 64단까지 본다(넘으면 에이전트로 본다). pid를 모르면 사람으로 보고 한 번 기록한다.
 - TCP 연결은 토큰을 냈으므로 사람으로 본다. 그래서 `jadecode` CLI는 `server.json`의 TCP 주소·토큰을 저절로 쓰지 않고 `--tcp`를 줄 때만 쓴다(없으면 기본 소켓). 저절로 쓰면 에이전트 셸의 `jadecode permission allow`가 TCP로 붙어 사람 승인이 된다.
@@ -342,6 +344,31 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 시험: 서버 시험 `jc-server/tests/pr.rs`(가짜 `gh` 스크립트 + 로컬 bare 원격: 새 PR, 초안·제목, 기존 PR, 앞선 커밋 없음, `gh` 없음, `gh` 실패·워크트리 없음, 바뀐 요약만 기록, 병합에서 읽기 멈춤, 실패 시 늦춤, 인스턴스가 아닌 에이전트 연결, 카드 브랜치가 아닌 워크트리에서 아무것도 올리지 않음, 카드 브랜치가 기준과 같음, 레포에 심은 훅·fsmonitor가 돌지 않고 명령 설정이 있으면 거절), 순수 함수 단위 시험(에이전트 범위, 위험한 설정, 주소), e2e `card_pr`·`card_pr_agent`(워커가 CLI로 기준 브랜치에 올리기·남의 카드 PR을 시도하면 거절, 자기 카드는 초안)(e2e 서버의 `gh`는 늘 `tools/fake-gh.sh`), 데모 데이터의 PR #42(`tools/demo-seed.py`, 서버 `gh`가 워크스페이스의 가짜일 때만).
 
 남은 것: 병합으로 단계 옮기기, 초안을 리뷰 요청으로 바꾸기, 이미 연 PR에 새 커밋 올리기(`card.pr_open`은 열린 PR이 있으면 푸시하지 않는다), 여러 레포 카드에서 레포를 고르는 화면(RPC의 `repo`만 있다), GitHub 밖의 호스트(`gh`가 지원하는 GitHub Enterprise만).
+
+## 워크트리 수명
+
+카드 워크트리를 열 때 준비하고, 카드가 끝나면 치운다(기준 C10, `jc-server/src/worktree_life.rs`). 설정은 단계 종료 조건과 같은 `policy/stages.toml`에 둔다. 셋업이 명령을 돌리므로 봇이 고칠 수 있는 `work/<p>/project.toml`에는 두지 않는다. `[worktree]`는 모든 프로젝트에, `[project.<p>.worktree]`는 그 프로젝트에서 적은 칸만 바꾼다(단계 항목과 달리 통째로 대신하지 않는다). 없으면 셋업·공유 없음, 정리 안 함이고 예전과 똑같이 움직인다.
+
+```toml
+[worktree]
+setup = ["pnpm install --frozen-lockfile", ["cargo", "fetch"]]
+timeout_sec = 600
+setup_required = false
+shared = ["node_modules", ".env.local"]
+cleanup = "on_done"                  # 또는 "never"(기본)
+[project.api.worktree]
+setup_required = true
+```
+
+- **언제** — `instance.start`가 워커를 띄우기 전에 카드의 레포 워크트리를 열고(`worktree::open_card`) 준비한다. 셋업은 이번에 새로 만든 워크트리, 또는 그 레포의 마지막 `card.worktree_setup`이 실패한 워크트리에서만 돌린다(다음 시작이 다시 시도한다). 카드마다 잠금을 두어 셋업과 정리가 겹치지 않는다. 그래서 `instance.start`는 `card.advance`처럼 끝없이 기다린다(명령마다 서버가 한도를 둔다).
+- **셋업 명령** — 항목은 인자 배열이거나 문자열이다. 문자열은 `shlex`로 셸 규칙대로 나눌 뿐 셸로 돌리지 않는다(`&&`·`|`·`$VAR`는 그대로 인자다). 셸이 필요하면 `["sh", "-c", "…"]`로 적는다. `sys::isolated_command`로 워크트리에서, 도구 환경(API 키 없음)·빈 stdin·자기 프로세스 그룹으로 돌리고, 명령마다 `timeout_sec`(기본 600초)을 넘기면 그룹째 죽인다. 명령이 제때 끝나도 그룹에 남은 배경 자손은 죽인다(셋업이 프로세스를 흘리지 않는다). 실패한 단계에서 멈춘다. 출력은 파이프가 아니라 `.jadecode/logs/worktree/<프로젝트>/<카드>/<레포>.log`로 바로 가고(매번 새로 쓴다), 그래서 자손이 출력을 쥐고 있어도 단계는 명령이 끝날 때 끝난다.
+- **결과** — `card.worktree_setup {repo, ok, required, steps:[{cmd, exit_code, ms, detail}], shared:[{path, ok, detail}], log}`(서버가 쓴다, 카드 스레드에 보인다). 셋업이 실패해도 워크트리는 지우지 않는다. `setup_required`면 워커를 띄우지 않고 `setup_failed`로 거절한다(메시지에 실패한 명령과 로그 경로). 아니면 워커는 그대로 뜬다. 설정 파일이 깨져 있으면 `exit_config`로 거절한다.
+- **공유 경로** — 원본 체크아웃(`project.toml`의 `path`, 없으면 `repository/<레포>`)에 그 경로가 있고 git이 추적하지 않으면 워크트리의 같은 자리에 심볼릭 링크를 건다. 워커를 띄울 때마다 확인하고, 이미 같은 링크면 그대로 둔다. 절대 경로·`..`·`.`·`.git`, 원본에서 레포 밖으로 풀리는 경로(링크된 조상 포함), 워크트리 밖으로 풀리는 자리, 워크트리에 이미 다른 것이 있는 자리는 경로마다 거절하고 결과에 이유를 적는다. 공통 `info/exclude`는 원본 체크아웃과 모든 워크트리가 함께 읽으므로, 원본에서 이미 무시하는 경로(`git check-ignore`)일 때만 `/<경로>`를 한 번 더한다. `node_modules/`처럼 폴더에만 맞는 규칙은 심볼릭 링크를 못 가리므로 이 줄이 링크를 추적하지 않는 파일로 보이거나 `git add -A`로 커밋되는 것을 막는다. 원본의 `git status`는 그대로다(원래 무시하던 경로다). 원본에서 무시하지 않는 경로는 exclude를 건드리지 않고, 그 링크는 워크트리에서 추적하지 않는 파일로 보인다(정리는 링크를 세지 않는다).
+- **정리** — `cleanup = "on_done"`이면 서버가 head 알림을 따라가다 카드가 `done`이 되면(`card.status_changed`, 파일을 고쳐 생긴 `card.reconciled`) 레포마다 판단한다. 이미 `done`이던 카드를 고친 것(`from`·`prev.status`가 `done`)은 다시 보지 않는다. 감시는 시작 복구가 남긴 `card.reconciled`부터 보므로 서버가 꺼진 동안 `done`이 된 카드도 정리한다. 카드에 살아 있는 인스턴스(한가한 워커 포함)가 있으면 `running`으로 남기고, 그 카드의 인스턴스가 끝나면(`instance.exited`, 다시 띄우는 `process_end`는 빼고) 카드가 아직 `done`이고 마지막 정리 결과가 `running`일 때 다시 정리한다. 공유 경로 자리에 링크가 아닌 진짜 파일·폴더가 있으면(git이 무시해도, 설정에서 빠져 exclude 표시만 남은 경로도) `dirty`, 공유 링크 말고 커밋하지 않은 변경·추적하지 않는 파일이 있으면 `dirty`, 브랜치의 커밋이 다른 로컬 브랜치나 원격 추적 브랜치 어디에도 없으면(`git rev-list HEAD --not --exclude=<브랜치> --branches --remotes`) `unpushed`, git으로 확인하지 못하면 `error`로 남기고 `card.worktree_preserved {repo, path, reason, detail, trigger}`를 쓴다. 모두 통과하면 공유 링크를 걷고 `git worktree remove`, `git worktree prune` 뒤 `card.worktree_removed {repo, path, forced, trigger}`. git이 지우기를 거절하면(잠긴 워크트리 등) 걷은 링크를 다시 건다. 브랜치는 지우지 않는다.
+- **손으로** — `card.worktree_cleanup {card, force?}`(CLI `jadecode card cleanup <card> [--force]`)는 설정과 상관없이 같은 판단으로 정리하고 레포마다 `{repo, removed, reason?, detail}`을 돌려준다. `force`는 `dirty`·`unpushed`를 넘어 `git worktree remove --force`로 지운다(사람만). `running`과 `error`는 `force`로도 넘지 않는다.
+- **앱** — 카드 패널의 단계 진행 아래(종료 조건 상자 다음)에 레포마다 마지막 셋업·정리 결과를 한 줄로 보인다(`view_model::worktree_lines`): 셋업 완료(명령 수·걸린 시간·공유 수), 셋업 실패(실패한 명령과 종료 코드·시간 초과, 필수면 "워커를 띄우지 않습니다", 둘째 줄에 로그 경로), 남김(이유, 끝난 카드의 봇 때문에 남겼으면 "봇이 끝나면 다시 정리합니다"), 정리함. 같은 줄이 카드 대화에도 시스템 줄로 남는다.
+
+한계: 정리는 카드가 `done`이 될 때와 손으로 부를 때만 한다. 이 코드에는 카드 보관·삭제가 없어서 그때의 정리도 없다. squash 병합처럼 커밋이 그대로 들어가지 않은 병합은 `unpushed`로 보고 남긴다(잃는 쪽보다 남기는 쪽을 고른다). 앱의 워크트리 줄은 카드 대화 이력(최근 600건)에서 읽으므로, 출력이 아주 많은 카드에서는 오래된 셋업 결과가 밀려 보이지 않을 수 있다. 셋업이 실패했어도 필수가 아니면 워커가 뜨고, 다음 시작마다 셋업을 다시 돈다.
 
 ## 명세 대비 남은 것
 

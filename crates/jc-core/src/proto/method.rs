@@ -1,7 +1,7 @@
 //! RPC 메서드 표. 이름·인자 형·결과 형·성질(사람만, 기다림)을 한 곳에 둔다.
 //!
 //! 순서는 예전 `Method::names()`(핵심 26개 뒤에 수집함·커넥터 13개)와 같고 새 메서드는 끝에 붙인다
-//! (`msg.post`, `card.pr_open`, `card.pr_status`).
+//! (`msg.post`, `card.pr_open`, `card.pr_status`, `card.worktree_cleanup`).
 //! `server.info`가 이 순서로 메서드를 알려 준다.
 
 use super::params::*;
@@ -15,8 +15,9 @@ pub enum Wait {
     Long,
     /// 사람 답을 기다린다(권한 요청).
     Human,
-    /// 단계 종료 조건 명령을 돌리고 답한다. 명령마다 서버가 한도(`timeout_sec`)를 두므로
-    /// 부르는 쪽은 끝없이 기다린다(보통 한도로 끊으면 서버는 카드를 옮기는데 부른 쪽은 실패로 안다).
+    /// 단계 종료 조건 명령(`card.advance`)이나 새 워크트리의 셋업 명령(`instance.start`)을 돌리고 답한다.
+    /// 명령마다 서버가 한도(`timeout_sec`)를 두므로 부르는 쪽은 끝없이 기다린다
+    /// (보통 한도로 끊으면 서버는 일을 마쳤는데 부른 쪽은 실패로 안다).
     Gate,
 }
 
@@ -58,7 +59,7 @@ macro_rules! __jc_method_table {
             (ProjectAdd, "project.add", $crate::proto::params::ProjectAddParams, $crate::proto::params::ProjectAddResult; human = false, wait = Default),
             (ProjectsList, "projects.list", $crate::proto::params::NoParams, $crate::__serde_json::Value; human = false, wait = Default),
             (InstancesList, "instances.list", $crate::proto::params::NoParams, $crate::__serde_json::Value; human = false, wait = Default),
-            (InstanceStart, "instance.start", $crate::proto::params::InstanceStartParams, $crate::__serde_json::Value; human = false, wait = Default),
+            (InstanceStart, "instance.start", $crate::proto::params::InstanceStartParams, $crate::__serde_json::Value; human = false, wait = Gate),
             (InstanceSend, "instance.send", $crate::proto::params::InstanceSendParams, $crate::proto::params::InstanceSendResult; human = false, wait = Default),
             (InstanceStop, "instance.stop", $crate::proto::params::InstanceStopParams, $crate::proto::params::InstanceStopResult; human = false, wait = Default),
             (PermissionRequest, "permission.request", $crate::proto::params::PermissionRequestParams, $crate::__serde_json::Value; human = false, wait = Human),
@@ -84,6 +85,7 @@ macro_rules! __jc_method_table {
             // 에이전트도 부를 수 있다(일을 끝낸 워커). 워커는 자기 카드만, 오케스트레이터는 자기 프로젝트 카드만, 늘 초안으로 연다.
             (CardPrOpen, "card.pr_open", $crate::proto::params::CardPrOpenParams, $crate::proto::params::CardPrResult; human = false, wait = Long),
             (CardPrStatus, "card.pr_status", $crate::proto::params::CardRefParams, $crate::proto::params::CardPrResult; human = false, wait = Long),
+            (CardWorktreeCleanup, "card.worktree_cleanup", $crate::proto::params::CardWorktreeCleanupParams, $crate::proto::params::CardWorktreeCleanupResult; human = false, wait = Default),
         }
     };
 }

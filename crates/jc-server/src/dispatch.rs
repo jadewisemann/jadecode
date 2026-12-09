@@ -317,6 +317,8 @@ macro_rules! handler {
     // PR
     ($a:tt, CardPrOpen) => { run!($a, CardPrOpen, crate::pr::open) };
     ($a:tt, CardPrStatus) => { run!($a, CardPrStatus, crate::pr::status) };
+    // 워크트리
+    ($a:tt, CardWorktreeCleanup) => { run!($a, CardWorktreeCleanup, server::card_worktree_cleanup) };
 }
 
 /// 메서드 표를 펼쳐 `match Method`를 만든다(`_` 갈래 없음).

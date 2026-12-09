@@ -103,6 +103,25 @@ pub fn ensure_one(
     branch: &str,
     base: &str,
 ) -> Result<PathBuf> {
+    open_one(root, project, card_rel, repo, branch, base).map(|o| o.path)
+}
+
+/// 연 워크트리. `created`면 이번에 새로 만들었다(셋업 명령을 돌릴 차례).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub path: PathBuf,
+    pub created: bool,
+}
+
+/// `ensure_one`과 같고, 새로 만들었는지도 알려 준다.
+pub fn open_one(
+    root: &Path,
+    project: &str,
+    card_rel: &str,
+    repo: &str,
+    branch: &str,
+    base: &str,
+) -> Result<Opened> {
     // task.md는 손으로 고칠 수 있으므로 여기서도 검사한다.
     validate_name("레포", repo)?;
     validate_ref("브랜치", branch.trim())?;
@@ -113,7 +132,10 @@ pub fn ensure_one(
         bail!("레포 워크트리가 카드 폴더 밖이다: {}", wt.display());
     }
     if is_git_repo(&wt) {
-        return Ok(wt);
+        return Ok(Opened {
+            path: wt,
+            created: false,
+        });
     }
     let Some(src) = source_of(root, project, repo) else {
         bail!(
@@ -151,11 +173,22 @@ pub fn ensure_one(
             &["worktree", "add", "-b", &branch, &wt_s, base.trim()],
         )?;
     }
-    Ok(wt)
+    Ok(Opened {
+        path: wt,
+        created: true,
+    })
 }
 
 /// 카드의 모든 레포 워크트리를 연다. 실패한 레포는 이유를 돌려준다(카드 폴더만으로도 일은 시작한다).
 pub fn ensure_card(root: &Path, card_rel: &str) -> Vec<(String, Result<PathBuf, String>)> {
+    open_card(root, card_rel)
+        .into_iter()
+        .map(|(repo, r)| (repo, r.map(|o| o.path)))
+        .collect()
+}
+
+/// `ensure_card`와 같고, 레포마다 새로 만들었는지도 알려 준다.
+pub fn open_card(root: &Path, card_rel: &str) -> Vec<(String, Result<Opened, String>)> {
     let Ok(content) = std::fs::read_to_string(root.join(card_rel).join("task.md")) else {
         return vec![];
     };
@@ -166,7 +199,7 @@ pub fn ensure_card(root: &Path, card_rel: &str) -> Vec<(String, Result<PathBuf, 
         .repos
         .iter()
         .map(|r| {
-            let res = ensure_one(
+            let res = open_one(
                 root,
                 &cs.front.project,
                 card_rel,
@@ -177,6 +210,17 @@ pub fn ensure_card(root: &Path, card_rel: &str) -> Vec<(String, Result<PathBuf, 
             .map_err(|e| format!("{e:#}"));
             (r.repo.clone(), res)
         })
+        .collect()
+}
+
+/// 카드에 적힌 레포 이름들(경로 한 칸으로 쓸 수 있는 것만).
+pub fn card_repos(root: &Path, card_rel: &str) -> Vec<String> {
+    let repos: Vec<String> = jc_core::taskmd::read_card(root, card_rel)
+        .map(|cs| cs.front.repos.into_iter().map(|r| r.repo).collect())
+        .unwrap_or_default();
+    repos
+        .into_iter()
+        .filter(|r| validate_name("repo", r).is_ok())
         .collect()
 }
 

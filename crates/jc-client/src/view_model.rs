@@ -4,11 +4,15 @@
 
 use crate::board::{BoardSnapshot, Card, EventRow};
 use jc_core::proto::body::{
-    CardExitChecked, CardStatusChanged, InstanceTurnError, MsgInstruction, MsgReply,
+    CardExitChecked, CardStatusChanged, CardWorktreePreserved, CardWorktreeRemoved,
+    CardWorktreeSetup, InstanceTurnError, MsgInstruction, MsgReply, SetupStep,
 };
 use jc_core::proto::kind::Group;
 use jc_core::proto::params::{CardPrResult, ExitCondition, PrInfo};
-use jc_core::proto::{kind, CardStatus, Decision, InstanceState, PrState, Role, DEFAULT_PATH};
+use jc_core::proto::{
+    kind, CardStatus, CleanupTrigger, Decision, InstanceState, KeepReason, PrState, Role,
+    DEFAULT_PATH,
+};
 use jc_core::text::ellipsize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -1184,6 +1188,18 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
                 "muted",
             )
         }
+        // 워크트리 셋업·정리. 레포 이름을 앞에 붙인다.
+        kind::CARD_WORKTREE_SETUP | kind::CARD_WORKTREE_PRESERVED | kind::CARD_WORKTREE_REMOVED
+            if worktree_event(e).is_some() =>
+        {
+            let (text, _, tone) = worktree_event(e).unwrap_or_default();
+            (
+                Bubble::System,
+                String::new(),
+                format!("{} {text}", txt("repo")).trim().to_string(),
+                tone,
+            )
+        }
         k => {
             let (head, text) = crate::format::event_line(e);
             let tone = match k {
@@ -2278,6 +2294,131 @@ pub fn service_hint(v: &crate::local::ServiceView) -> Option<&'static str> {
     }
 }
 
+// ---------- 워크트리 수명 ----------
+
+/// 카드 패널의 워크트리 한 줄(레포마다 마지막 셋업·정리 이벤트).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeLine {
+    pub repo: String,
+    /// 한 줄 설명.
+    pub text: String,
+    /// 서버가 남긴 자세한 설명(실패한 명령·남긴 파일). 없으면 빈 글.
+    pub detail: String,
+    /// 색 키: "ok" "warn" "err" "muted".
+    pub tone: &'static str,
+}
+
+/// 셋업 단계의 서버 설명(`exit 1`, `timed out after 600s`, `failed to start: …`)을 짧은 한국어로.
+fn setup_step_text(s: &SetupStep) -> String {
+    let d = s.detail.as_str();
+    if let Some(sec) = d
+        .strip_prefix("timed out after ")
+        .and_then(|r| r.strip_suffix('s'))
+    {
+        return format!("시간 초과({sec}초)");
+    }
+    if d.starts_with("failed to start") {
+        return "실행하지 못함".into();
+    }
+    match s.exit_code {
+        Some(c) => format!("종료 코드 {c}"),
+        None => "신호로 끝남".into(),
+    }
+}
+
+/// 걸린 시간(밀리초)을 짧게.
+fn short_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}초", ms as f64 / 1000.0)
+    } else {
+        format!("{}분 {}초", ms / 60_000, (ms % 60_000) / 1000)
+    }
+}
+
+/// 남긴 이유.
+pub fn keep_reason_label(r: KeepReason) -> &'static str {
+    match r {
+        KeepReason::Dirty => "커밋하지 않은 변경이 있습니다",
+        KeepReason::Unpushed => "푸시·병합하지 않은 커밋이 있습니다",
+        KeepReason::Running => "아직 일하는 봇이 있습니다",
+        KeepReason::Error => "git으로 확인하지 못했습니다",
+    }
+}
+
+/// 워크트리 이벤트 하나의 (한 줄, 자세히, 색). 워크트리 종류가 아니거나 본문이 어긋나면 `None`.
+pub fn worktree_event(e: &EventRow) -> Option<(String, String, &'static str)> {
+    match e.kind.as_str() {
+        kind::CARD_WORKTREE_SETUP => {
+            let b = e.body_as::<CardWorktreeSetup>()?;
+            let bad_links = b.shared.iter().filter(|l| !l.ok).count();
+            let links = b.shared.len() - bad_links;
+            let mut text = if b.ok {
+                let total: u64 = b.steps.iter().map(|s| s.ms).sum();
+                if b.steps.is_empty() {
+                    "워크트리를 준비했습니다".to_string()
+                } else {
+                    format!("셋업 완료 · 명령 {}개 · {}", b.steps.len(), short_ms(total))
+                }
+            } else {
+                let last = b.steps.last();
+                let mut t = format!(
+                    "셋업 실패 · {}",
+                    last.map(|s| format!("`{}` {}", ellipsize(&s.cmd, 40), setup_step_text(s)))
+                        .unwrap_or_default()
+                );
+                if b.required {
+                    t.push_str(" · 워커를 띄우지 않습니다");
+                }
+                t
+            };
+            if links > 0 {
+                text.push_str(&format!(" · 공유 {links}개"));
+            }
+            if bad_links > 0 {
+                text.push_str(&format!(" · 공유 {bad_links}개 못 걸음"));
+            }
+            let mut detail: Vec<String> = b
+                .shared
+                .iter()
+                .filter(|l| !l.ok)
+                .map(|l| format!("{}: {}", l.path, l.detail))
+                .collect();
+            if !b.ok && !b.log.is_empty() {
+                detail.push(format!("로그 {}", b.log));
+            }
+            let tone = if !b.ok {
+                "err"
+            } else if bad_links > 0 {
+                "warn"
+            } else {
+                "ok"
+            };
+            Some((text, detail.join(" · "), tone))
+        }
+        kind::CARD_WORKTREE_PRESERVED => {
+            let b = e.body_as::<CardWorktreePreserved>()?;
+            let mut text = format!("워크트리를 남겼습니다 · {}", keep_reason_label(b.reason));
+            // 끝난 카드의 봇이 멈추면 서버가 다시 정리한다.
+            if b.reason == KeepReason::Running && b.trigger == CleanupTrigger::Done {
+                text.push_str(" · 봇이 끝나면 다시 정리합니다");
+            }
+            Some((text, b.detail, "warn"))
+        }
+        kind::CARD_WORKTREE_REMOVED => {
+            let b = e.body_as::<CardWorktreeRemoved>()?;
+            let text = if b.forced {
+                "워크트리를 강제로 지웠습니다"
+            } else {
+                "워크트리를 정리했습니다"
+            };
+            Some((text.to_string(), String::new(), "muted"))
+        }
+        _ => None,
+    }
+}
+
 /// 설치가 끝난 뒤 알릴 말.
 pub fn service_installed_text(r: &jc_server::service::Installed) -> String {
     use jc_server::service::Change;
@@ -2291,6 +2432,32 @@ pub fn service_installed_text(r: &jc_server::service::Installed) -> String {
         Some(n) => format!("{head} · {n}"),
         None => head.to_string(),
     }
+}
+
+/// 카드 이벤트에서 레포마다 마지막 워크트리 상태를 뽑는다(처음 나온 레포 순서).
+pub fn worktree_lines(events: &[EventRow]) -> Vec<WorktreeLine> {
+    let mut out: Vec<(u64, WorktreeLine)> = vec![];
+    for e in events {
+        let Some((text, detail, tone)) = worktree_event(e) else {
+            continue;
+        };
+        let repo = e.body["repo"].as_str().unwrap_or("").to_string();
+        let line = WorktreeLine {
+            repo: repo.clone(),
+            text,
+            detail,
+            tone,
+        };
+        match out.iter_mut().find(|(_, l)| l.repo == repo) {
+            Some((seq, l)) if e.seq >= *seq => {
+                *seq = e.seq;
+                *l = line;
+            }
+            Some(_) => {}
+            None => out.push((e.seq, line)),
+        }
+    }
+    out.into_iter().map(|(_, l)| l).collect()
 }
 
 #[cfg(test)]
@@ -3673,5 +3840,163 @@ mod tests {
         assert_eq!(t.tone, "ok");
         assert!(kind::is_thread("card.pr_opened"));
         assert!(!kind::is_thread("card.pr_status"));
+    }
+
+    fn wt_setup(seq: u64, body: serde_json::Value) -> EventRow {
+        ev(seq, "project/p/card/c", kind::CARD_WORKTREE_SETUP, body)
+    }
+
+    #[test]
+    fn worktree_lines_map_setup_results() {
+        let ok = wt_setup(
+            1,
+            json!({"repo": "app", "ok": true, "required": false,
+                "steps": [{"cmd": "pnpm install", "exit_code": 0, "ms": 1500, "detail": "exit 0"},
+                          {"cmd": "cargo fetch", "exit_code": 0, "ms": 500, "detail": "exit 0"}],
+                "shared": [{"path": "node_modules", "ok": true, "detail": "linked"}],
+                "log": ".jadecode/logs/worktree/p/c/app.log"}),
+        );
+        let l = worktree_lines(&[ok]);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].repo, "app");
+        assert_eq!(l[0].text, "셋업 완료 · 명령 2개 · 2.0초 · 공유 1개");
+        assert_eq!(l[0].tone, "ok");
+        assert_eq!(l[0].detail, "");
+
+        let failed = wt_setup(
+            2,
+            json!({"repo": "app", "ok": false, "required": true,
+                "steps": [{"cmd": "pnpm install", "exit_code": 1, "ms": 30, "detail": "exit 1"}],
+                "shared": [{"path": "../x", "ok": false, "detail": ".. is refused"}],
+                "log": ".jadecode/logs/worktree/p/c/app.log"}),
+        );
+        let l = worktree_lines(&[failed]);
+        assert_eq!(
+            l[0].text,
+            "셋업 실패 · `pnpm install` 종료 코드 1 · 워커를 띄우지 않습니다 · 공유 1개 못 걸음"
+        );
+        assert_eq!(l[0].tone, "err");
+        assert_eq!(
+            l[0].detail,
+            "../x: .. is refused · 로그 .jadecode/logs/worktree/p/c/app.log"
+        );
+
+        let timeout = wt_setup(
+            3,
+            json!({"repo": "api", "ok": false, "required": false,
+                "steps": [{"cmd": "make", "exit_code": null, "ms": 600000, "detail": "timed out after 600s"}],
+                "shared": [], "log": "l"}),
+        );
+        assert_eq!(
+            worktree_lines(&[timeout])[0].text,
+            "셋업 실패 · `make` 시간 초과(600초)"
+        );
+        let nostart = wt_setup(
+            4,
+            json!({"repo": "api", "ok": false, "required": false,
+                "steps": [{"cmd": "nope", "exit_code": null, "ms": 1, "detail": "failed to start: No such file"}],
+                "shared": [], "log": "l"}),
+        );
+        assert_eq!(
+            worktree_lines(&[nostart])[0].text,
+            "셋업 실패 · `nope` 실행하지 못함"
+        );
+        let links_only = wt_setup(
+            5,
+            json!({"repo": "api", "ok": true, "required": false, "steps": [],
+                "shared": [{"path": "a", "ok": true, "detail": "linked"},
+                           {"path": "b", "ok": false, "detail": "tracked by git"}], "log": ""}),
+        );
+        let l = worktree_lines(&[links_only]);
+        assert_eq!(
+            l[0].text,
+            "워크트리를 준비했습니다 · 공유 1개 · 공유 1개 못 걸음"
+        );
+        assert_eq!(l[0].tone, "warn");
+        assert_eq!(l[0].detail, "b: tracked by git");
+    }
+
+    #[test]
+    fn worktree_lines_keep_the_last_event_per_repo() {
+        let t = "project/p/card/c";
+        let setup = wt_setup(
+            1,
+            json!({"repo": "app", "ok": true, "required": false, "steps": [], "shared": [], "log": ""}),
+        );
+        let kept = ev(
+            5,
+            t,
+            kind::CARD_WORKTREE_PRESERVED,
+            json!({"repo": "app", "path": "work/p/c/app", "reason": "unpushed",
+                "detail": "2 commits on jc/c not pushed or merged", "trigger": "done"}),
+        );
+        let other = ev(
+            6,
+            t,
+            kind::CARD_WORKTREE_PRESERVED,
+            json!({"repo": "api", "path": "work/p/c/api", "reason": "dirty",
+                "detail": "1 uncommitted or untracked file: a.txt", "trigger": "manual"}),
+        );
+        let l = worktree_lines(&[setup.clone(), kept.clone(), other.clone()]);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].repo, "app");
+        assert_eq!(
+            l[0].text,
+            "워크트리를 남겼습니다 · 푸시·병합하지 않은 커밋이 있습니다"
+        );
+        assert_eq!(l[0].detail, "2 commits on jc/c not pushed or merged");
+        assert_eq!(l[0].tone, "warn");
+        assert_eq!(
+            l[1].text,
+            "워크트리를 남겼습니다 · 커밋하지 않은 변경이 있습니다"
+        );
+        let removed = ev(
+            7,
+            t,
+            kind::CARD_WORKTREE_REMOVED,
+            json!({"repo": "app", "path": "work/p/c/app", "forced": true, "trigger": "manual"}),
+        );
+        // 순서가 섞여 와도 seq가 큰 것이 이긴다.
+        let l = worktree_lines(&[removed, setup, kept, other]);
+        assert_eq!(l[0].text, "워크트리를 강제로 지웠습니다");
+        assert_eq!(l[0].tone, "muted");
+        for r in KeepReason::ALL {
+            assert!(!keep_reason_label(*r).is_empty());
+        }
+        // 다른 종류·어긋난 본문은 건너뛴다.
+        let bad = ev(8, t, kind::CARD_WORKTREE_PRESERVED, json!({"repo": "x"}));
+        let note = ev(9, t, kind::CARD_NOTE, json!({"repo": "x"}));
+        assert!(worktree_lines(&[bad, note]).is_empty());
+    }
+
+    #[test]
+    fn worktree_events_are_thread_lines() {
+        let e = ev(
+            1,
+            "project/p/card/c",
+            kind::CARD_WORKTREE_PRESERVED,
+            json!({"repo": "app", "path": "work/p/c/app", "reason": "running",
+                "detail": "an instance is still running", "trigger": "done"}),
+        );
+        assert!(is_thread_event(&e.kind));
+        let it = thread_item(&e);
+        assert_eq!(it.bubble, Bubble::System);
+        assert_eq!(
+            it.text,
+            "app 워크트리를 남겼습니다 · 아직 일하는 봇이 있습니다 · 봇이 끝나면 다시 정리합니다"
+        );
+        assert_eq!(it.tone, "warn");
+        // 손으로 부른 정리는 다시 하지 않는다.
+        let manual = ev(
+            2,
+            "project/p/card/c",
+            kind::CARD_WORKTREE_PRESERVED,
+            json!({"repo": "app", "path": "work/p/c/app", "reason": "running",
+                "detail": "an instance is still running", "trigger": "manual"}),
+        );
+        assert_eq!(
+            thread_item(&manual).text,
+            "app 워크트리를 남겼습니다 · 아직 일하는 봇이 있습니다"
+        );
     }
 }

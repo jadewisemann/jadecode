@@ -667,6 +667,8 @@ where
     eprintln!("recovery: {}", serde_json::to_string(&stats)?);
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(4096);
     let (head_tx, head_rx) = watch::channel(st.last_seq());
+    // 정리 감시는 복구가 남길 `card.reconciled`와 시작 정리(`instance.exited`)부터 본다.
+    let before_reconcile = st.last_seq();
     if !reconcile.is_empty() {
         st.append(reconcile)?;
         // BatchGroup이면 아직 fsync·색인 커밋 전이다. 확정한 뒤에만 head를 올린다.
@@ -756,6 +758,8 @@ where
     if !pr_poll.is_zero() {
         crate::pr::spawn_poll(shared.clone(), pr_poll);
     }
+    // 카드가 끝나면 워크트리를 정리한다(`[worktree] cleanup = "on_done"`일 때만).
+    crate::worktree_life::spawn_done_watch(shared.clone(), before_reconcile);
 
     // 종료는 이 한 곳에서만 한다. 외부 요청(`shutdown`)이면 정리한 뒤 돌아오고,
     // Ctrl-C·SIGTERM이면 정리한 뒤 신호의 기본 동작처럼 프로세스를 끝낸다(앱에 묻힌 서버도 같다).
@@ -1878,6 +1882,10 @@ pub(crate) async fn instance_start(cx: Cx, p: InstanceStartParams) -> Result<Val
         }
         Role::Orchestrator => None,
     };
+    // 워크트리를 열고 준비한다(공유 링크, 새 워크트리의 셋업 명령). 셋업이 꼭 필요한데 실패하면 거절한다.
+    if let Some(c) = &card {
+        crate::worktree_life::prepare_card(sh, c).await?;
+    }
     let id = p.id.clone().unwrap_or_else(|| {
         let tag = match role {
             Role::Worker => "w",
@@ -1893,6 +1901,38 @@ pub(crate) async fn instance_start(cx: Cx, p: InstanceStartParams) -> Result<Val
     }
     let info = sh.instances.start(spec).await.map_err(start_error)?;
     Ok(json!({"instance": info}))
+}
+
+/// `card.worktree_cleanup {card, force?}` → `{path, results}`. 레포마다 지웠는지, 남겼으면 왜인지.
+/// `force`는 사람만 쓸 수 있다(커밋하지 않은 작업도 지운다). 에이전트 연결이 쓰면 `human_only`로
+/// 거절하고 `security.refused`를 남긴다. `force` 없이는 누구나 부를 수 있다(지워도 잃는 것이 없을 때만 지운다).
+pub(crate) async fn card_worktree_cleanup(
+    cx: Cx,
+    p: CardWorktreeCleanupParams,
+) -> Result<CardWorktreeCleanupResult, Error> {
+    let sh = &cx.sh;
+    let force = p.force();
+    if force && cx.peer.kind().await == Caller::Agent {
+        let _ = sh
+            .append(vec![NewEvent::typed(
+                "global",
+                &SecurityRefused {
+                    method: rpc::Method::CardWorktreeCleanup.name().to_string(),
+                    pid: cx.peer.pid,
+                    reason: Reason::HumanOnly,
+                },
+            )])
+            .await;
+        return Err(Error::refused(
+            "card.worktree_cleanup with force is a human-only action (it deletes uncommitted work)",
+            Reason::HumanOnly,
+        ));
+    }
+    let rel = resolve_card(sh, &p.card)?;
+    let results =
+        crate::worktree_life::cleanup_card(sh, &rel, force, jc_core::proto::CleanupTrigger::Manual)
+            .await?;
+    Ok(CardWorktreeCleanupResult { path: rel, results })
 }
 
 /// 시작 실패를 RPC 오류로. 같은 id가 살아 있으면 `exists` 거절(부른 쪽이 고칠 일),
