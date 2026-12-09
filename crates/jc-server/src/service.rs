@@ -849,6 +849,14 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// 서비스 이름을 환경에서 꺼내고 지운다. 서버가 띄우는 자식(에이전트, 단계 명령, git 등)이
+/// 물려받아 제가 띄운 서버를 서비스라고 적지 않게 한다. 다른 스레드를 띄우기 전에 부른다.
+pub fn take_service_env() -> Option<String> {
+    let v = std::env::var(SERVICE_ENV).ok().filter(|s| !s.is_empty());
+    std::env::remove_var(SERVICE_ENV);
+    v
+}
+
 fn remove_if_exists(p: &Path) -> Result<()> {
     match std::fs::remove_file(p) {
         Ok(()) => Ok(()),
@@ -1274,6 +1282,14 @@ mod tests {
         let (mut s, _tmp) = temp_spec(Platform::Launchd);
         s.env.push(("X".into(), "a\u{7}b".into()));
         assert!(check(&s).is_err());
+    }
+
+    #[test]
+    fn take_service_env_clears_it() {
+        std::env::set_var(SERVICE_ENV, "jadecode-x-1");
+        assert_eq!(take_service_env().as_deref(), Some("jadecode-x-1"));
+        assert!(std::env::var_os(SERVICE_ENV).is_none());
+        assert_eq!(take_service_env(), None);
     }
 
     #[test]

@@ -412,13 +412,12 @@ fn main() -> Result<()> {
                 .map(|s| s.parse::<Fsync>())
                 .transpose()?
                 .unwrap_or(Fsync::Batch);
+            // 서비스 유닛이 넣어 준 이름(앱이 상주 서버인지 알아본다). 자식이 물려받지 않게 환경에서 지운다.
+            let service = jc_server::service::take_service_env();
             let config = jc_server::ServerConfig {
                 fsync,
                 watch: !has_flag(&args, "--no-watch"),
-                // 서비스 유닛이 넣어 준 이름(앱이 상주 서버인지 알아본다).
-                service: std::env::var(jc_server::service::SERVICE_ENV)
-                    .ok()
-                    .filter(|s| !s.is_empty()),
+                service,
                 ..Default::default()
             };
             let rt = tokio::runtime::Builder::new_multi_thread()
