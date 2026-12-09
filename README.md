@@ -189,8 +189,8 @@ jadecode agents     # claude·opencode·omp·pi 설치·버전 확인
 
 ```sh
 cargo build --workspace --bins
-cargo test --workspace                      # 230개 남짓. e2e 시나리오 11개 포함(2초 안쪽)
-tools/gate.sh                               # 관문: fmt · clippy · 빌드 · 전체 테스트 (--bench, --cov, --ui)
+cargo test --workspace                      # 500개 남짓. e2e 시나리오 14개 포함(2초 안쪽)
+tools/gate.sh                               # 관문: fmt · clippy · 빌드 · 전체 테스트 · 키 순서 모드(--bench, --cov, --ui)
 
 J=target/debug/jadecode
 export JADECODE_MCP=$PWD/target/debug/jadecode-mcp   # 서버가 인스턴스에 붙일 MCP
