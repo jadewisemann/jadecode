@@ -1580,7 +1580,9 @@ fn check_repo(s: &str) -> Result<(), Error> {
 }
 
 /// 카드 폴더를 찾는다(상대 경로·폴더 이름·ULID·ULID 앞부분).
-/// 정확한 경로면 바로, 아니면 색인으로 찾는다. 색인에 없을 때만 모든 `task.md`를 읽는다.
+/// 정확한 경로면 바로 쓴다. 온전한 ULID는 색인에서 찾으면 끝이다.
+/// 폴더 이름·ULID 앞부분은 아직 색인에 없는 카드(감시 지연)와도 겹칠 수 있으므로,
+/// 폴더를 훑어 색인에 없는 카드만 `task.md`를 읽어 함께 본다.
 fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
     let needle = needle.trim_end_matches('/');
     if needle.is_empty() {
@@ -1590,32 +1592,45 @@ fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
     if is_card_rel(needle) && has_task(needle) {
         return Ok(needle.to_string());
     }
-    if let Ok(conn) = index::open_index_ro(&sh.root) {
-        if let Ok(hits) = index_card_hits(&conn, needle) {
-            let hits: Vec<String> = hits.into_iter().filter(|c| has_task(c)).collect();
-            if !hits.is_empty() {
-                return pick_card(hits, needle);
-            }
-        }
+    let indexed: Vec<(String, String)> = index::open_index_ro(&sh.root)
+        .ok()
+        .and_then(|conn| index_card_ids(&conn).ok())
+        .unwrap_or_default();
+    let mut hits: Vec<String> = indexed
+        .iter()
+        .filter(|(path, id)| card_matches(path, id, needle) && has_task(path))
+        .map(|(path, _)| path.clone())
+        .collect();
+    if jc_core::ulid::is_ulid(needle) && !hits.is_empty() {
+        return pick_card(hits, needle);
     }
+    let known: std::collections::HashSet<&str> = indexed.iter().map(|(p, _)| p.as_str()).collect();
     let layout = index::scan_layout(&sh.root).map_err(|e| Error::internal(e.to_string()))?;
-    let mut hits: Vec<String> = vec![];
     for c in layout.cards {
-        let dir = c.rsplit('/').next().unwrap_or("").to_string();
-        if dir == needle || c == needle {
+        if known.contains(c.as_str()) {
+            continue;
+        }
+        if card_matches(&c, "", needle) {
             hits.push(c);
             continue;
         }
         let p = sh.root.join(&c).join("task.md");
         if let Ok(content) = std::fs::read_to_string(p) {
             if let Ok(cs) = card_state(&content) {
-                if cs.front.id == needle || cs.front.id.starts_with(needle) {
+                if card_matches("", &cs.front.id, needle) {
                     hits.push(c);
                 }
             }
         }
     }
     pick_card(hits, needle)
+}
+
+/// 카드가 찾는 말에 맞는가(경로·폴더 이름·ULID·ULID 앞부분). 빈 칸은 보지 않는다.
+fn card_matches(path: &str, id: &str, needle: &str) -> bool {
+    let dir = path.rsplit('/').next().unwrap_or("");
+    (!path.is_empty() && (dir == needle || path == needle))
+        || (!id.is_empty() && id.starts_with(needle))
 }
 
 /// `work/<p>` 또는 `work/<p>/<c>` 모양의 카드 경로인가(`..` 등은 아니다).
@@ -1628,19 +1643,11 @@ fn is_card_rel(s: &str) -> bool {
             .all(|p| crate::worktree::validate_name("card", p).is_ok())
 }
 
-/// 색인에서 카드 찾기(폴더 이름·경로·ULID·ULID 앞부분). 폴더 훑기와 같은 규칙이다.
-fn index_card_hits(conn: &rusqlite::Connection, needle: &str) -> rusqlite::Result<Vec<String>> {
+/// 색인에 든 카드 (경로, ULID) 전부.
+fn index_card_ids(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, String)>> {
     let mut st = conn.prepare_cached("SELECT path, COALESCE(id,'') FROM cards ORDER BY path")?;
     let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut hits = vec![];
-    for row in rows {
-        let (path, id) = row?;
-        let dir = path.rsplit('/').next().unwrap_or("");
-        if dir == needle || path == needle || id == needle || id.starts_with(needle) {
-            hits.push(path);
-        }
-    }
-    Ok(hits)
+    rows.collect()
 }
 
 fn pick_card(mut hits: Vec<String>, needle: &str) -> Result<String, Error> {
