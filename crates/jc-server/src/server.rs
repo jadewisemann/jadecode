@@ -9,6 +9,7 @@ use jc_core::proto::body::{
     Actor, CardAdded, CardApproved, CardCreated, CardExitChecked, CardStageChanged,
     CardStatusChanged, MsgAsk, MsgHuman, ProjectCreated, SecurityRefused,
 };
+use jc_core::proto::kind::{self as k, Writer};
 use jc_core::proto::{CardStatus, Reason, Role, Source};
 use jc_core::store::{Fsync, Store};
 use jc_core::taskmd::{card_state, read_card, Front, TASK_MD};
@@ -1066,6 +1067,32 @@ fn check_kind(kind: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// 쓰는 쪽 등급 검사(등록부의 `Writer`).
+/// - `ServerOnly`(`card.approved` 등)는 누구도 넣을 수 없다.
+/// - `Server`(`instance.started`·`permission.resolved`·`card.stage_changed`·`msg.human` 등)는
+///   에이전트 연결이 넣을 수 없다. 넣게 두면 리뷰 관문을 통과한 척하거나, 권한 요청을 닫거나,
+///   단계 진입 seq를 옮기거나, 사람 말인 척할 수 있다.
+/// - 자동 보고(`msg.report`의 `auto: true`)도 서버만 쓴다.
+///
+/// 연결 분류(프로세스 표 읽기)는 이 경우에만 한다. 사람·에이전트가 보통 쓰는 종류는 비용이 없다.
+async fn check_writer(peer: &Peer, kind: &str, body: &Value) -> Result<(), Error> {
+    check_kind(kind)?;
+    let server_tier = k::writer(kind) == Writer::Server;
+    let auto = k::is_auto_report(kind, body);
+    if !(server_tier || auto) || peer.kind().await != Caller::Agent {
+        return Ok(());
+    }
+    let what = if auto {
+        format!("automatic {kind} (auto: true)")
+    } else {
+        format!("event kind {kind}")
+    };
+    Err(Error::refused(
+        format!("{what} is written by the server; agent connections cannot append it"),
+        Reason::Reserved,
+    ))
+}
+
 /// 살아 있는 구독 수를 센다(작업이 끝나거나 중단되면 줄어든다).
 struct LiveSub(Arc<Shared>);
 
@@ -1236,8 +1263,13 @@ where
                 let topic = params["topic"].as_str().unwrap_or("").to_string();
                 let kind = params["kind"].as_str().unwrap_or("msg").to_string();
                 let body = params.get("body").cloned().unwrap_or(Value::Null);
+                let peer = peer.clone();
                 spawn_req(permit, async move {
-                    let resp = match check_body(&body).and_then(|_| check_kind(&kind)) {
+                    let checked = match check_body(&body) {
+                        Ok(()) => check_writer(&peer, &kind, &body).await,
+                        Err(e) => Err(e),
+                    };
+                    let resp = match checked {
                         Err(e) => rpc::err(&id, e),
                         Ok(()) => match append(sh2, vec![NewEvent::new(topic, kind, body)]).await {
                             Ok(seqs) => rpc::ok(&id, json!({"seqs": seqs, "seq": seqs.last()})),
@@ -1470,8 +1502,9 @@ where
             }
             Method::CardAppendEvent => {
                 let sh2 = sh.clone();
+                let peer = peer.clone();
                 spawn_req(permit, async move {
-                    let resp = match card_append(sh2.clone(), &params).await {
+                    let resp = match card_append(sh2.clone(), &peer, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -1749,7 +1782,7 @@ fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
     }))
 }
 
-async fn card_append(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
+async fn card_append(sh: Arc<Shared>, peer: &Peer, params: &Value) -> Result<Value, Error> {
     let needle = require_str(params, "card")?;
     let rel = resolve_card(&sh, &needle)?;
     let kind = params
@@ -1762,9 +1795,10 @@ async fn card_append(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             "kind must start with card./msg./instance.",
         ));
     }
-    check_kind(&kind)?;
     let body = params.get("body").cloned().unwrap_or(Value::Null);
     check_body(&body)?;
+    // 앞 글자 검사 뒤에 쓰는 쪽 등급을 본다.
+    check_writer(peer, &kind, &body).await?;
     let seqs = append(
         sh.clone(),
         vec![NewEvent::new(card_topic(&rel), kind.clone(), body)],
