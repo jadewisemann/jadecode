@@ -1135,12 +1135,18 @@ where
     end
 }
 
-/// `server.info` — 이름·판·메서드 목록(표 순서)·작업 공간.
+/// `server.info` — 이름·판·메서드 목록(표 순서)·메서드별 인자 칸·작업 공간.
+/// `params`는 `{메서드: [{name, required, ty}]}`(뒤에 더한 칸이다. `methods`는 그대로).
 pub(crate) async fn server_info(cx: Cx, _: NoParams) -> Result<Value, Error> {
+    let params: serde_json::Map<String, Value> = rpc::Method::ALL
+        .iter()
+        .map(|m| (m.name().to_string(), json!(m.params_spec())))
+        .collect();
     Ok(json!({
         "name": "jadecode",
         "version": jc_core::version::VERSION,
         "methods": rpc::names(),
+        "params": params,
         "workspace": cx.sh.root.display().to_string(),
         "transport": "websocket+jsonrpc2",
     }))

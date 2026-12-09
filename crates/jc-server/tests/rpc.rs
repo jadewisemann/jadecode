@@ -198,6 +198,24 @@ async fn info_lists_methods() {
     ];
     assert_eq!(r["result"]["methods"], json!(want.as_slice()), "{r}");
     assert_eq!(r["result"]["name"], "jadecode");
+    // 메서드마다 인자 칸(이름·필수·형)을 알려 준다.
+    let params = &r["result"]["params"];
+    assert_eq!(params.as_object().unwrap().len(), want.len(), "{params}");
+    assert_eq!(
+        params["card.advance"],
+        json!([
+            {"name": "card", "required": true, "ty": "string"},
+            {"name": "to", "required": false, "ty": "string"},
+            {"name": "expect_stage", "required": false, "ty": "string"},
+        ]),
+        "{params}"
+    );
+    assert_eq!(params["server.info"], json!([]));
+    assert!(params["permission.resolve"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["name"] == "allow" && f["required"] == true));
     // 짧은 임시 경로를 쓰므로 이름 규칙 대신 "그 워크스페이스"인지만 본다.
     assert_eq!(
         r["result"]["workspace"].as_str().unwrap(),
