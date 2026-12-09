@@ -1205,36 +1205,45 @@ impl Workspace {
         let pr_confirm =
             (self.pr_confirm.as_deref() == Some(path.as_str()) && !pr_busy).then(|| {
                 let c = path.clone();
+                let buttons =
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            txt(FS_XS, FAINT)
+                                .flex_1()
+                                .child("브랜치를 올리고 PR을 엽니다 · Esc 취소"),
+                        )
+                        .child(
+                            btn_sm("pr-cancel", "취소", Btn::Ghost).on_click(cx.listener(
+                                |this, _: &ClickEvent, window, cx| {
+                                    this.pr_confirm = None;
+                                    window.focus(&this.focus);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(btn_sm("pr-confirm", "PR 열기", Btn::Primary).on_click(
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let t = this.pr_title.read(cx).text();
+                                this.open_pr(c.clone(), t, cx);
+                                window.focus(&this.focus);
+                            }),
+                        ));
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
+                    .flex_col()
                     .gap(px(8.))
-                    .p(px(8.))
+                    .p(px(10.))
                     .rounded(px(10.))
                     .bg(rgb(SURF))
                     .border_1()
                     .border_color(rgb(LINE))
-                    .child(txt(FS_XS, MUTED).flex_none().child("PR 제목"))
-                    .child(div().flex_1().min_w(px(120.)).child(self.pr_title.clone()))
-                    .child(
-                        btn_sm("pr-confirm", "PR 열기", Btn::Primary).on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| {
-                                let t = this.pr_title.read(cx).text();
-                                this.open_pr(c.clone(), t, cx);
-                                window.focus(&this.focus);
-                            },
-                        )),
-                    )
-                    .child(
-                        btn_sm("pr-cancel", "취소", Btn::Ghost).on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| {
-                                this.pr_confirm = None;
-                                window.focus(&this.focus);
-                                cx.notify();
-                            },
-                        )),
-                    )
+                    .child(txt(FS_XS, MUTED).child("PR 제목"))
+                    .child(div().w_full().child(self.pr_title.clone()))
+                    .child(buttons)
             });
 
         // 참여 봇: 누르면 그 봇에게 말한다.
@@ -1380,18 +1389,21 @@ impl Workspace {
                             .font_family(MONO)
                             .text_size(px(12.))
                             .child(format!("jc/{slug}")),
-                    )
-                    .children(card.pr.as_ref().map(|pr| {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child("·")
-                            .child(pr_badge(pr, "panel-pr".to_string()))
-                            .child(vm::pr_hint(pr))
-                    })),
+                    ),
             )
+            // PR 줄: 번호·체크 알약(누르면 브라우저)과 체크·리뷰 설명.
+            .children(card.pr.as_ref().map(|pr| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(FS_SUB))
+                    .text_color(rgb(FAINT))
+                    .child(pr_badge(pr, "panel-pr".to_string()))
+                    .child(vm::pr_hint(pr))
+            }))
             .child(parts::stage_path(&stages, &card.stage, format::stage_label))
             .children(gate_box)
             .child(acts)

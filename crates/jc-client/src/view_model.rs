@@ -613,9 +613,9 @@ pub fn pr_title_default(card_title: &str) -> String {
 /// `card.pr_open` 답 알림.
 pub fn pr_opened_text(r: &CardPrResult) -> String {
     if r.existing {
-        format!("이미 열린 PR {}이 있습니다", pr_number(&r.pr))
+        format!("이미 열린 PR이 있습니다 · {}", pr_number(&r.pr))
     } else {
-        format!("PR {}을 열었습니다", pr_number(&r.pr))
+        format!("PR을 열었습니다 · {}", pr_number(&r.pr))
     }
 }
 
@@ -1127,7 +1127,7 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             Bubble::System,
             String::new(),
             format!(
-                "PR #{}을 열었습니다 · {} → {}",
+                "PR을 열었습니다 · #{} · {} → {}",
                 b["number"].as_u64().unwrap_or(0),
                 txt("branch"),
                 txt("base")
@@ -3466,12 +3466,12 @@ mod tests {
             changed: false,
             seqs: vec![],
         };
-        assert_eq!(pr_opened_text(&r), "PR #123을 열었습니다");
+        assert_eq!(pr_opened_text(&r), "PR을 열었습니다 · #123");
         let r = CardPrResult {
             existing: true,
             ..r
         };
-        assert_eq!(pr_opened_text(&r), "이미 열린 PR #123이 있습니다");
+        assert_eq!(pr_opened_text(&r), "이미 열린 PR이 있습니다 · #123");
     }
 
     #[test]
@@ -3508,7 +3508,7 @@ mod tests {
             serde_json::json!({"number":7,"url":"u","branch":"jc/c","base":"main","repo":"app","draft":false}),
         );
         let t = thread_item(&e);
-        assert_eq!(t.text, "PR #7을 열었습니다 · jc/c → main");
+        assert_eq!(t.text, "PR을 열었습니다 · #7 · jc/c → main");
         assert_eq!(t.tone, "ok");
         assert!(kind::is_thread("card.pr_opened"));
         assert!(!kind::is_thread("card.pr_status"));

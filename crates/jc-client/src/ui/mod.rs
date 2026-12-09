@@ -3010,7 +3010,7 @@ impl Workspace {
             wait(2500).await;
             // 이름은 그대로 둔다(문서·잘라 내기 표가 이름으로 찾는다). 새 화면은 번호를 이어 붙이고,
             // 창을 줄이는 15번은 늘 마지막에 찍는다.
-            const STEPS: [&str; 17] = [
+            const STEPS: [&str; 19] = [
                 "01-orchestrator",
                 "02-quick-ask",
                 "03-inbox",
@@ -3027,6 +3027,8 @@ impl Workspace {
                 "14-new-project",
                 "16-card-gate",
                 "17-inbox-gate",
+                "18-card-pr",
+                "19-pr-confirm",
                 "15-narrow",
             ];
             // 수집함에 데모 항목을 넣는다.
@@ -3146,7 +3148,30 @@ impl Workspace {
                                     this.inbox_scroll.scroll_to_item(n);
                                 }
                             }
+                            16 => {
+                                // 열린 PR이 있는 카드(데모의 의존성 카드, #42 체크 통과).
+                                let with_pr = snap
+                                    .cards
+                                    .iter()
+                                    .find(|c| c.pr.is_some())
+                                    .map(|c| c.path.clone());
+                                this.go(Nav::Board, window, cx);
+                                if let Some(p) = with_pr {
+                                    this.card_tab = CardTab::Thread;
+                                    this.open_card(p, cx);
+                                }
+                            }
+                            17 => {
+                                // PR 단추를 한 번 누른 상태: 카드 제목을 채운 확인 줄.
+                                if let Some(c) = first.as_ref().and_then(|p| snap.card_by_path(p)) {
+                                    let (p, t) = (c.path.clone(), c.title.clone());
+                                    this.card_tab = CardTab::Thread;
+                                    this.open_card(p.clone(), cx);
+                                    this.ask_pr(p, &t, window, cx);
+                                }
+                            }
                             _ => {
+                                this.pr_confirm = None;
                                 this.go(Nav::Orchestrator, window, cx);
                                 window.resize(size(px(860.), px(640.)));
                             }
