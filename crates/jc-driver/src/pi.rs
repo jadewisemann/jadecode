@@ -114,9 +114,42 @@ function rpcAsync(method: string, params: unknown): Promise<string> {
   });
 }
 
-function inRoots(p: string): boolean {
-  const abs = path.resolve(process.cwd(), p);
+function underRoots(abs: string): boolean {
   return ROOTS.some((r: string) => abs === r || abs.startsWith(r.endsWith(path.sep) ? r : r + path.sep));
+}
+
+// pi처럼 앞의 `@`를 떼고 `~`를 홈으로 편 뒤, 링크를 푼 실제 경로로 본다.
+function inRoots(p: string): boolean {
+  let s = p.startsWith("@") ? p.slice(1) : p;
+  if (s === "~") s = os.homedir();
+  else if (s.startsWith("~/")) s = os.homedir() + s.slice(1);
+  else if (s.startsWith("~")) return false;
+  const abs = path.resolve(process.cwd(), s);
+  try {
+    // 끝이 링크면(끊긴 링크 포함) 묻는다.
+    if (fs.lstatSync(abs).isSymbolicLink()) return false;
+  } catch {}
+  // 가장 가까운 존재하는 조상의 실제 경로에 나머지를 붙인다.
+  let base = abs;
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      fs.lstatSync(base);
+      break;
+    } catch {
+      const up = path.dirname(base);
+      if (up === base) return false;
+      rest.unshift(path.basename(base));
+      base = up;
+    }
+  }
+  let real: string;
+  try {
+    real = path.join(fs.realpathSync(base), ...rest);
+  } catch {
+    return false;
+  }
+  return underRoots(real);
 }
 
 // 명령 경계에서 시작하는 접두어인가(`git push`가 `cat git_push.md`에 걸리지 않게).
@@ -217,6 +250,8 @@ import type {{ ExtensionAPI }} from "@mariozechner/pi-coding-agent";
 import {{ Type }} from "typebox";
 import {{ spawnSync, execFile }} from "node:child_process";
 import * as path from "node:path";
+import * as fs from "node:fs";
+import * as os from "node:os";
 
 const SOCKET = {socket_js};
 const JADECODE_BIN = {bin_js};
@@ -867,6 +902,14 @@ esac
         .unwrap();
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
+        // 카드 폴더 안의 링크: 바깥 폴더로 가는 것과 끊긴 것.
+        let card = d.join("card");
+        std::fs::create_dir_all(card.join("sub")).unwrap();
+        std::fs::create_dir_all(d.join("outside")).unwrap();
+        std::os::unix::fs::symlink(d.join("outside"), card.join("link")).unwrap();
+        std::os::unix::fs::symlink(d.join("nofile"), card.join("dangling")).unwrap();
+        let mut g = gate();
+        g.roots.push(card.clone());
         let ext = d.join("ext.ts");
         write_extension(
             &ext,
@@ -876,14 +919,16 @@ esac
             "p",
             bin.to_str().unwrap(),
             Path::new("/tmp/ws"),
-            &gate(),
+            &g,
         )
         .unwrap();
+        let c = card.display().to_string();
         let src = std::fs::read_to_string(&ext).unwrap().replace(
             "import { Type } from \"typebox\";",
             "const Type: any = new Proxy({}, { get: () => () => ({}) });",
         );
         let harness = r#"
+const C = process.env.JC_CARD as string;
 let handler: any = null;
 (globalThis as any).__ext({ registerTool() {}, on(_e: string, f: any) { handler = f; } });
 const local = [
@@ -899,6 +944,13 @@ const local = [
   ["read", { path: "/etc/hosts" }],
   ["jadecode_report", {}],
   ["webfetch", {}],
+  ["write", { path: "~/x" }],
+  ["write", { path: "@/etc/x" }],
+  ["edit", { path: C + "/link/a.txt" }],
+  ["write", { path: C + "/dangling" }],
+  ["write", { path: C + "/sub/../link/b.txt" }],
+  ["write", { path: C + "/sub/new/b.txt" }],
+  ["edit", { path: "@" + C + "/sub/c.txt" }],
 ].map(([n, i]) => localDecision(n as string, i));
 const gated = [];
 for (const [n, i] of [["bash", { command: "git -C . push" }], ["write", { path: "/etc/x" }], ["bash", { command: "git status" }]]) {
@@ -915,6 +967,7 @@ console.log(JSON.stringify({ local, gated }));
         let out = std::process::Command::new("node")
             .args(["--experimental-strip-types", "--no-warnings"])
             .arg(&run)
+            .env("JC_CARD", &c)
             .output()
             .unwrap();
         assert!(
@@ -927,7 +980,7 @@ console.log(JSON.stringify({ local, gated }));
             v["local"],
             json!([
                 "allow", "deny", "ask", "deny", "allow", "deny", "ask", "allow", "ask", "allow",
-                "allow", "ask"
+                "allow", "ask", "ask", "ask", "ask", "ask", "ask", "allow", "allow"
             ])
         );
         assert_eq!(v["gated"][0]["block"], true);
