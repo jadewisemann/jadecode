@@ -1730,6 +1730,8 @@ pub fn build_spec(
         bot.model = Some(m);
     }
     let agent = jc_driver::AgentKind::parse(&bot.agent)?;
+    // 명령·통과 변수·화면 이름을 띄우기 전에 확인한다(빈 command, PATH에 없는 실행 파일 등).
+    jc_driver::agent::check_bot(agent, &bot, std::env::var_os("PATH"))?;
     let bot_bin = bot.bin.clone();
     let policy = PermissionPolicy::load(root, &bot.policy)?;
     let cwd = match &card {
@@ -2384,6 +2386,52 @@ mod tests {
         )
         .unwrap();
         assert!(mgr.start(spec).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_spec_checks_acp_bot_fields() {
+        let dir = jc_core::short_temp_root("jcacp");
+        let (mut ws, _) = jc_core::workspace::Workspace::init(&dir, "t").unwrap();
+        ws.add_project("p1", None).unwrap();
+        let bot = |name: &str, body: &str| {
+            let d = dir.join("bots").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("bot.toml"), format!("name = \"{name}\"\n{body}")).unwrap();
+            std::fs::write(d.join("instructions.md"), "x").unwrap();
+        };
+        bot(
+            "gen",
+            "agent = \"acp\"\ncommand = [\"sh\", \"-c\", \"exit 0\"]\nenv = [\"FOO_KEY\"]\n",
+        );
+        bot("nocmd", "agent = \"acp\"\n");
+        bot(
+            "missing",
+            "agent = \"acp\"\ncommand = [\"jc-no-such-acp-agent\"]\n",
+        );
+        bot("cx", "agent = \"codex\"\n");
+        let spec = |b: &str| {
+            build_spec(
+                &dir,
+                "o1".into(),
+                Role::Orchestrator,
+                "p1".into(),
+                None,
+                b,
+                None,
+            )
+        };
+        let s = spec("gen").unwrap();
+        assert_eq!(s.agent, jc_driver::AgentKind::Acp);
+        assert_eq!(s.agent.protocol().as_str(), "acp");
+        let e = spec("nocmd").unwrap_err().to_string();
+        assert!(e.contains("command"), "{e}");
+        let e = spec("missing").unwrap_err().to_string();
+        // 띄우기 전에 거절하고, 까닭 이름은 not_found로 가른다.
+        assert!(e.contains("jc-no-such-acp-agent"), "{e}");
+        assert_eq!(jc_driver::failure_code(&anyhow::anyhow!(e)), "not_found");
+        // 프리셋은 설치 여부를 띄울 때 본다.
+        assert_eq!(spec("cx").unwrap().agent, jc_driver::AgentKind::Codex);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

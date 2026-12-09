@@ -1916,6 +1916,9 @@ pub(crate) async fn instance_start(cx: Cx, p: InstanceStartParams) -> Result<Val
     if let Some(a) = p.agent.as_deref() {
         spec.agent =
             jc_driver::AgentKind::parse(a).map_err(|e| Error::invalid_params(e.to_string()))?;
+        // 바꾼 종류로 다시 확인한다(`acp`는 봇 정의의 command가 있어야 한다).
+        jc_driver::agent::check_bot(spec.agent, &spec.bot, std::env::var_os("PATH"))
+            .map_err(|e| Error::invalid_params(e.to_string()))?;
     }
     let info = sh.instances.start(spec).await.map_err(start_error)?;
     Ok(json!({"instance": info}))
@@ -2323,6 +2326,7 @@ pub(crate) fn bots_list(sh: &Shared, _: NoParams) -> Result<Value, Error> {
                     "name": spec.name, "dir": name, "title": spec.title,
                     "agent": spec.agent, "model": spec.model, "policy": spec.policy,
                     "instructions": spec.instructions, "skills": spec.skills,
+                    "agent_name": spec.agent_name, "command": spec.command,
                 })),
                 Err(e) => out.push(json!({"name": name, "dir": name, "error": e.to_string()})),
             }
@@ -2653,14 +2657,33 @@ fn spawn_connector_loop(sh: Arc<Shared>) {
 /// `agents.list` — 지원 백엔드와 설치 여부.
 pub(crate) fn agents_list(sh: &Shared, _: NoParams) -> Result<Value, Error> {
     let bins = sh.agent_bins.lock().unwrap().clone();
-    let rows: Vec<Value> = jc_driver::AgentKind::all()
+    let mut rows: Vec<Value> = jc_driver::AgentKind::all()
         .iter()
         .map(|k| {
             let explicit = bins.get(k.as_str()).map(|s| s.as_str());
             jc_driver::any::probe(*k, explicit)
         })
         .collect();
+    // 일반 ACP는 실행 파일이 봇마다 다르므로 `agent = "acp"` 봇마다 한 줄씩 붙인다.
+    rows.extend(acp_bots(&sh.root).iter().map(jc_driver::any::probe_bot));
     Ok(json!({"agents": rows, "default": "claude"}))
+}
+
+/// `agent = "acp"`인 봇 정의(이름순). 읽지 못하는 봇은 건너뛴다(`bots.list`가 오류를 보인다).
+fn acp_bots(root: &std::path::Path) -> Vec<jc_driver::spec::BotSpec> {
+    let Ok(rd) = std::fs::read_dir(root.join("bots")) else {
+        return vec![];
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.iter()
+        .filter_map(|d| jc_driver::spec::BotSpec::load(d).ok())
+        .filter(|b| jc_driver::AgentKind::parse(&b.agent).ok() == Some(jc_driver::AgentKind::Acp))
+        .collect()
 }
 
 #[cfg(test)]
