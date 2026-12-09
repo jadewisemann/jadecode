@@ -2,7 +2,7 @@
 //!
 //! 바이너리가 먼저 있어야 한다: `cargo build --workspace --bins`. `python3`이 없으면 건너뛴다.
 
-use jc_core::proto::Method;
+use jc_core::proto::{kind, Method};
 use jc_e2e::World;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -86,5 +86,46 @@ fn rpc_failure_prints_the_error_frame() {
     assert!(err.contains("-32602"), "오류 코드가 보여야 한다: {err}");
     assert!(err.contains("no-such-card"), "오류 글이 보여야 한다: {err}");
     drop(w);
+    cleanup();
+}
+
+/// 데모 본문은 실제 생산자 모양이다. 예전에는 `instance.started`·`turn_end`에 `instance`가 없어
+/// 화면이 줄을 버렸고, `msg.ask`·`error`·`report_done`은 `text` 칸으로 써서 모양이 어긋났다.
+#[test]
+fn seed_writes_producer_shaped_bodies() {
+    if !have_python() {
+        eprintln!("python3 없음: 건너뛴다");
+        return;
+    }
+    let w = world("demo_seed_shapes");
+    let out = Command::new("python3")
+        .arg(seed_script())
+        .arg(&w.root)
+        .arg(&w.bins.jadecode)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "demo-seed 실패: {err}");
+    assert!(!err.contains("rpc fail"), "{err}");
+    let stats = w.rpc(Method::ServerStats.name(), json!({})).unwrap();
+    assert!(stats["appended"].as_u64().unwrap_or(0) > 30, "{stats}");
+    assert_eq!(stats["malformed_bodies"], 0, "{stats}");
+    // 화면이 인스턴스를 알아보는 칸.
+    let tail = w
+        .rpc(Method::EventsTail.name(), json!({"limit": 1000}))
+        .unwrap();
+    let evs: Vec<_> = tail["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e["kind"] == kind::INSTANCE_STARTED || e["kind"] == kind::INSTANCE_TURN_END)
+        .collect();
+    assert_eq!(evs.len(), 5, "{evs:?}");
+    for e in &evs {
+        assert!(e["body"]["instance"].is_string(), "{e}");
+    }
+    drop(w);
+    let _ = std::fs::remove_dir_all(base().join("demo-app"));
     cleanup();
 }
