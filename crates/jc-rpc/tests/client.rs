@@ -275,6 +275,71 @@ fn call_frame_returns_raw_text() {
     });
 }
 
+/// 나눈 연결: 답을 기다리지 않고 셋을 먼저 다 보낸다. 서버는 셋을 다 받은 뒤에야 답하므로,
+/// 하나씩 주고받으면 여기서 멈춘다. 받는 쪽은 쌓인 알림·알림·id null 오류를 글자 그대로 준다.
+#[test]
+fn split_pipelines_raw_frames() {
+    let _g = env_lock();
+    rt().block_on(async {
+        let (ep, _dir) = serve_unix(|mut ws| async move {
+            // 첫 요청(쌓일 알림을 만드는 호출)에는 알림 뒤에 답한다.
+            let first = next_req(&mut ws).await.unwrap();
+            send(&mut ws, note(1)).await;
+            send(
+                &mut ws,
+                json!({"jsonrpc":"2.0","id":first["id"],"result":{}}),
+            )
+            .await;
+            let mut reqs = vec![];
+            for _ in 0..3 {
+                reqs.push(next_req(&mut ws).await.unwrap());
+            }
+            send(&mut ws, note(2)).await;
+            for r in &reqs {
+                send(
+                    &mut ws,
+                    json!({"jsonrpc":"2.0","id":r["id"],"result":r["params"]}),
+                )
+                .await;
+            }
+            send(
+                &mut ws,
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse"}}),
+            )
+            .await;
+            let _ = ws.close(None).await;
+        });
+        let mut c = Client::connect(&ep).await.unwrap();
+        c.call("events.subscribe", json!({})).await.unwrap();
+        assert_eq!(c.buffered(), 1);
+        let (mut w, mut r) = c.into_split();
+        for i in 0..3 {
+            w.send(json!({"jsonrpc":"2.0","id":10 + i,"method":"m","params":{"i":i}}).to_string())
+                .await
+                .unwrap();
+        }
+        let mut got: Vec<Value> = vec![];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), r.next()).await {
+                Ok(Ok(t)) => got.push(serde_json::from_str(&t).unwrap()),
+                Ok(Err(e)) => {
+                    assert!(matches!(e, ClientError::Closed), "{e:?}");
+                    break;
+                }
+                Err(_) => panic!("멈췄다: {got:?}"),
+            }
+        }
+        assert_eq!(got.len(), 6, "{got:?}");
+        assert_eq!(got[0], note(1), "쌓아 둔 알림이 먼저");
+        assert_eq!(got[1], note(2));
+        for i in 0..3 {
+            assert_eq!(got[2 + i]["id"], json!(10 + i as u64));
+            assert_eq!(got[2 + i]["result"]["i"], json!(i));
+        }
+        assert!(got[5]["id"].is_null());
+    });
+}
+
 #[test]
 fn closed_and_connect_errors_are_connection_lost() {
     let _g = env_lock();

@@ -6,6 +6,7 @@
 use crate::endpoint::Endpoint;
 use crate::error::ClientError;
 use crate::timeout::{within, Timeout};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::proto::method::m;
 use jc_core::proto::params::{EventsSubscribeParams, EventsSubscribeResult};
@@ -141,6 +142,15 @@ impl Client {
         let _ = self.ws.close(None).await;
     }
 
+    /// 보내기와 받기를 나눈다. 답을 기다리지 않고 요청을 잇달아 보내고(파이프라인) 답은 따로 읽을 때 쓴다
+    /// (`rpc-stream`의 부하·크래시 시험). 프레임은 글자 그대로 오가고 id 맞추기·알림 쌓기는 하지 않는다.
+    /// 이미 쌓아 둔 알림은 받는 쪽이 먼저 돌려준다.
+    pub fn into_split(self) -> (FrameSink, FrameStream) {
+        let (w, r) = self.ws.split();
+        let pending = self.notes.into_iter().map(|v| v.to_string()).collect();
+        (FrameSink { ws: w }, FrameStream { ws: r, pending })
+    }
+
     /// 요청을 보내고 같은 id의 응답 프레임을 기다린다. 사이에 온 알림은 쌓는다.
     async fn exchange(&mut self, id: u64, req: String) -> Result<String, ClientError> {
         self.ws
@@ -175,6 +185,50 @@ impl Client {
                 _ if v.get("method").is_some() => Frame::Note(v),
                 _ => Frame::Other,
             });
+        }
+    }
+}
+
+/// 나눈 연결의 보내는 쪽. 프레임 글자를 그대로 보낸다(id는 부르는 쪽이 정한다).
+pub struct FrameSink {
+    ws: SplitSink<Ws, Message>,
+}
+
+impl FrameSink {
+    /// 프레임 하나를 보낸다. 끊겼으면 `Closed`.
+    pub async fn send(&mut self, frame: String) -> Result<(), ClientError> {
+        self.ws
+            .send(Message::text(frame))
+            .await
+            .map_err(|_| ClientError::Closed)
+    }
+
+    /// 닫기 프레임을 보낸다(실패해도 그만).
+    pub async fn close(mut self) {
+        let _ = self.ws.close().await;
+    }
+}
+
+/// 나눈 연결의 받는 쪽. 응답·알림·id가 null인 오류를 가리지 않고 글자 그대로 돌려준다.
+pub struct FrameStream {
+    ws: SplitStream<Ws>,
+    pending: VecDeque<String>,
+}
+
+impl FrameStream {
+    /// 다음 글자 프레임(한도 없음, 부르는 쪽이 `within` 등으로 감싼다). 끊기면 `Closed`.
+    pub async fn next(&mut self) -> Result<String, ClientError> {
+        if let Some(t) = self.pending.pop_front() {
+            return Ok(t);
+        }
+        loop {
+            match self.ws.next().await {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {
+                    return Err(ClientError::Closed)
+                }
+                Some(Ok(Message::Text(t))) => return Ok(t.to_string()),
+                Some(Ok(_)) => continue,
+            }
         }
     }
 }
