@@ -499,6 +499,7 @@ pub fn arc_tools(handle: Handle) -> Arc<Tools> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jc_core::testkit::TempRoot;
 
     fn worker() -> Tools {
         Tools::new(Handle {
@@ -590,13 +591,19 @@ mod tests {
 
     type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
 
+    /// 가짜 서버 하나. 폴더(`root`)가 살아 있는 동안 소켓이 남는다.
+    struct Fake {
+        _root: TempRoot,
+        sock: PathBuf,
+        log: CallLog,
+    }
+
     /// 가짜 jadecode 서버: 받은 (method, params)를 적는다. `fail_send`면 instance.send에 오류로 답한다.
-    fn fake_server(fail_send: bool) -> (PathBuf, CallLog) {
+    fn fake_server(fail_send: bool) -> Fake {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
-        let dir = std::env::temp_dir().join(format!("jc-mcp-{}", jc_core::ulid::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("s.sock");
+        let root = TempRoot::new("jcmcp");
+        let sock = root.path().join("s.sock");
         let log: CallLog = Arc::default();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (l2, s2) = (log.clone(), sock.clone());
@@ -630,7 +637,11 @@ mod tests {
             });
         });
         ready_rx.recv().unwrap();
-        (sock, log)
+        Fake {
+            _root: root,
+            sock,
+            log,
+        }
     }
 
     fn orchestrator(socket: PathBuf) -> Tools {
@@ -645,8 +656,9 @@ mod tests {
 
     #[test]
     fn send_failure_is_reported_and_not_journaled() {
-        let (sock, log) = fake_server(true);
-        let t = orchestrator(sock);
+        let f = fake_server(true);
+        let t = orchestrator(f.sock.clone());
+        let log = &f.log;
         let r = t.call("send", &json!({"instance": "gone", "text": "do it"}));
         assert_eq!(r["isError"], true, "{r}");
         let log = log.lock().unwrap();
@@ -656,8 +668,9 @@ mod tests {
 
     #[test]
     fn send_is_attributed_to_the_orchestrator() {
-        let (sock, log) = fake_server(false);
-        let t = orchestrator(sock);
+        let f = fake_server(false);
+        let t = orchestrator(f.sock.clone());
+        let log = &f.log;
         let r = t.call("reply", &json!({"instance": "w1", "text": "yes"}));
         assert_eq!(r["isError"], false, "{r}");
         let log = log.lock().unwrap();
@@ -670,8 +683,9 @@ mod tests {
     /// 보낸 말은 받는 쪽 주제(서버가 알려 준 카드 주제)에 남는다. 내 프로젝트 주제가 아니다.
     #[test]
     fn send_is_journaled_on_the_recipient_topic() {
-        let (sock, log) = fake_server(false);
-        let t = orchestrator(sock);
+        let f = fake_server(false);
+        let t = orchestrator(f.sock.clone());
+        let log = &f.log;
         let r = t.call("send", &json!({"instance": "w1", "text": "go"}));
         assert_eq!(r["isError"], false, "{r}");
         let log = log.lock().unwrap();
@@ -709,8 +723,9 @@ mod tests {
     /// 본문 형으로 바꾼 뒤에도 보고·질문 본문은 예전 `json!` 모양(칸·순서·값) 그대로다.
     #[test]
     fn report_and_ask_bodies_keep_the_old_shape() {
-        let (sock, log) = fake_server(false);
-        let t = worker_on(sock, Some("work/p1/c1"));
+        let f = fake_server(false);
+        let t = worker_on(f.sock.clone(), Some("work/p1/c1"));
+        let log = &f.log;
         let r = t.call(
             "report",
             &json!({"status": "done", "summary": "s", "evidence": ["a.txt"]}),
@@ -735,7 +750,7 @@ mod tests {
                 json!({"status": "progress", "summary": "p", "evidence": [], "actor": actor}),
             ),
         ];
-        let got = appends(&log);
+        let got = appends(log);
         assert_eq!(got.len(), old.len(), "{got:?}");
         for (g, (kind, body)) in got.iter().zip(old) {
             assert_eq!(g["topic"], "project/p1/card/c1");
@@ -757,8 +772,9 @@ mod tests {
     /// 카드 없는 워커의 보고도 프로젝트 주제에 남는다(`global`이면 오케스트레이터를 깨우지 못한다).
     #[test]
     fn cardless_worker_reports_to_the_project_topic() {
-        let (sock, log) = fake_server(false);
-        let t = worker_on(sock, None);
+        let f = fake_server(false);
+        let t = worker_on(f.sock.clone(), None);
+        let log = &f.log;
         for (tool, args) in [
             ("report", json!({"status": "done", "summary": "s"})),
             ("ask", json!({"question": "q"})),
@@ -767,7 +783,7 @@ mod tests {
             let r = t.call(tool, &args);
             assert_eq!(r["isError"], false, "{tool}: {r}");
         }
-        let got = appends(&log);
+        let got = appends(log);
         assert_eq!(got.len(), 3, "{got:?}");
         for g in &got {
             assert_eq!(g["topic"], "project/p1", "{g}");
@@ -784,8 +800,9 @@ mod tests {
     /// 빈 요약으로는 사람에게 올리지 않는다(ask·propose와 같다).
     #[test]
     fn escalate_needs_a_summary() {
-        let (sock, log) = fake_server(false);
-        let t = orchestrator(sock);
+        let f = fake_server(false);
+        let t = orchestrator(f.sock.clone());
+        let log = &f.log;
         for args in [json!({}), json!({"summary": ""}), json!({"summary": 3})] {
             let r = t.call("escalate", &args);
             assert_eq!(r["isError"], true, "{args}: {r}");
@@ -797,7 +814,7 @@ mod tests {
         assert!(log.lock().unwrap().is_empty(), "아무것도 남기지 않는다");
         let r = t.call("escalate", &json!({"summary": "merge?"}));
         assert_eq!(r["isError"], false, "{r}");
-        let got = appends(&log);
+        let got = appends(log);
         assert_eq!(got[0]["kind"], "msg.escalation");
         assert_eq!(got[0]["body"]["summary"], "merge?");
     }
@@ -805,8 +822,9 @@ mod tests {
     /// 주제 없이 읽으면 내 프로젝트 주제를 묻는다(다른 프로젝트 이벤트까지 읽지 않게).
     #[test]
     fn read_event_defaults_to_the_project_topic() {
-        let (sock, log) = fake_server(false);
-        let t = orchestrator(sock);
+        let f = fake_server(false);
+        let t = orchestrator(f.sock.clone());
+        let log = &f.log;
         let r = t.call("read_event", &json!({}));
         assert_eq!(r["isError"], false, "{r}");
         let r = t.call("read_event", &json!({"topics": ["global"], "limit": 5}));
