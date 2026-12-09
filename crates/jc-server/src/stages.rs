@@ -705,6 +705,22 @@ exit = [ { command = "make check" } ]
         assert!(!env.contains_key("CLAUDECODE"));
     }
 
+    /// 명령은 이 프로세스의 환경을 물려받지 않는다. cargo가 시험 프로세스에 넣는
+    /// `CARGO_PKG_NAME`은 도구 환경 목록에 없으니 명령에서 보이면 환경을 안 비운 것이다.
+    #[tokio::test]
+    async fn command_does_not_inherit_the_real_parent_env() {
+        assert!(
+            std::env::var_os("CARGO_PKG_NAME").is_some(),
+            "cargo test sets CARGO_PKG_NAME"
+        );
+        let d = std::env::temp_dir();
+        let env = command_env(sys::parent_env(), &[]);
+        assert!(!env.contains_key("CARGO_PKG_NAME"));
+        let r = run_command("printenv CARGO_PKG_NAME", &d, 10, &env).await;
+        assert_eq!(r["exit_code"], 1, "{r}");
+        assert_eq!(r["output"].as_str().unwrap(), "", "{r}");
+    }
+
     /// stdin을 읽는 명령도 멈추지 않는다(stdin은 비어 있다).
     #[tokio::test]
     async fn command_reading_stdin_finishes() {
