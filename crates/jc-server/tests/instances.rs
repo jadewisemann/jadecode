@@ -539,3 +539,130 @@ async fn concurrent_intake_add_and_triage_do_not_duplicate() {
     assert_eq!(r["error"]["data"]["reason"], "state", "{r}");
     t.abort();
 }
+
+/// 이벤트 꼬리에서 `kind`인 마지막 이벤트를 기다린다.
+async fn wait_event(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    topic: &str,
+    kind: &str,
+    secs: u64,
+) -> Value {
+    let t0 = std::time::Instant::now();
+    let mut id = 5000;
+    loop {
+        id += 1;
+        let tail = call(ws, id, "events.tail", json!({"topics":[topic],"limit":200})).await;
+        if let Some(e) = tail["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == kind)
+        {
+            return e.clone();
+        }
+        if t0.elapsed() > Duration::from_secs(secs) {
+            panic!("no {kind} on {topic}: {tail}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn card_status(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    card: &str,
+) -> String {
+    let r = call(ws, 7000, "card.get", json!({"card": card})).await;
+    r["result"]["status"].as_str().unwrap_or("").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_is_resolved_and_stop_cancels_pending() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "wk", "connected")).await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w1"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let path = r["result"]["instance"]["card"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let topic = format!("project/p1/card/{}", path.trim_start_matches("work/p1/"));
+    wait_for_file(&dir.join("wk.log"), "[jadecode]", 10).await;
+
+    // 사람이 답하면 그 답이 돌아간다.
+    let s2 = socket.clone();
+    let asker = tokio::spawn(async move {
+        let mut ws2 = connect(&s2).await;
+        call(
+            &mut ws2,
+            1,
+            "permission.request",
+            json!({"instance":"w1","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t1"}),
+        )
+        .await
+    });
+    let ev = wait_event(&mut ws, &topic, "permission.requested", 10).await;
+    let seq = ev["seq"].as_u64().unwrap();
+    let r = call(
+        &mut ws,
+        2,
+        "permission.resolve",
+        json!({"request_seq": seq, "allow": true, "message": "ok"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), asker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "allow", "{d}");
+    // 요청 seq가 없으면(0) 받지 않는다.
+    let r = call(&mut ws, 3, "permission.resolve", json!({"allow": true})).await;
+    assert_eq!(r["error"]["code"], 4000, "{r}");
+
+    // 답을 기다리는 중에 인스턴스를 멈추면 대기는 거절로 끝나고 카드는 건드리지 않는다.
+    let s3 = socket.clone();
+    let asker = tokio::spawn(async move {
+        let mut ws3 = connect(&s3).await;
+        call(
+            &mut ws3,
+            1,
+            "permission.request",
+            json!({"instance":"w1","tool_name":"Bash","input":{"command":"rm -rf x"},"tool_use_id":"t2"}),
+        )
+        .await
+    });
+    // 두 번째 요청이 일지에 남은 뒤(첫 답의 "working"은 그보다 먼저 쓰였다) 카드가 사람 대기가 된다.
+    let t0 = std::time::Instant::now();
+    loop {
+        let ev = wait_event(&mut ws, &topic, "permission.requested", 10).await;
+        if ev["body"]["tool_use_id"] == "t2" {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "no second request");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    loop {
+        if card_status(&mut ws, &path).await == "waiting_human" {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "card never waited");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r = call(&mut ws, 4, "instance.stop", json!({"instance":"w1"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), asker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "deny", "{d}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(card_status(&mut ws, &path).await, "waiting_human");
+    t.abort();
+}

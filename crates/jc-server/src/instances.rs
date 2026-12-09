@@ -184,7 +184,7 @@ impl InstanceManager {
         let mgr = Manager {
             root: root.clone(),
             live: HashMap::new(),
-            pending_perms: Arc::new(Mutex::new(HashMap::new())),
+            pending_perms: Arc::new(PermTable::default()),
             store_cmd: store_cmd.clone(),
             claude_bin,
             mcp_bin,
@@ -297,8 +297,75 @@ impl InstanceManager {
     }
 }
 
-/// 권한 대기자들: 요청 seq → 답을 기다리는 송신자.
-type PendingPerms = Arc<Mutex<HashMap<u64, oneshot::Sender<(bool, String)>>>>;
+/// 권한 답(허용, 메시지)을 받는 쪽.
+type PermReply = oneshot::Sender<(bool, String)>;
+
+/// 권한 대기자들: 요청 seq → (인스턴스, 답을 기다리는 송신자).
+#[derive(Default)]
+struct PermTable {
+    /// `permission.requested`를 남기고 대기자를 넣는 동안 잡는다. 답(resolve)도 이것을 거쳐
+    /// 이벤트를 본 빠른 답이 대기자보다 먼저 도착하지 않게 한다.
+    gate: tokio::sync::Mutex<()>,
+    state: Mutex<PermState>,
+}
+
+#[derive(Default)]
+struct PermState {
+    waiters: HashMap<u64, (String, PermReply)>,
+    /// 살아 있는 인스턴스. 멈춘 뒤 들어오는 대기는 받지 않는다.
+    live: std::collections::HashSet<String>,
+}
+
+impl PermTable {
+    fn register(&self, instance: &str) {
+        self.state.lock().unwrap().live.insert(instance.to_string());
+    }
+
+    /// 인스턴스가 멈추거나 끝나면 그 인스턴스의 대기를 모두 거절로 끝낸다.
+    fn cancel_instance(&self, instance: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.live.remove(instance);
+        let keys: Vec<u64> = st
+            .waiters
+            .iter()
+            .filter(|(_, (i, _))| i == instance)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in keys {
+            if let Some((_, tx)) = st.waiters.remove(&k) {
+                let _ = tx.send((false, INSTANCE_STOPPED.to_string()));
+            }
+        }
+    }
+
+    /// 대기자를 넣는다. 인스턴스가 이미 멈췄으면 넣지 않고 거짓을 돌려준다.
+    fn insert(&self, seq: u64, instance: &str, tx: PermReply) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if !st.live.contains(instance) {
+            return false;
+        }
+        st.waiters.insert(seq, (instance.to_string(), tx));
+        true
+    }
+
+    fn take(&self, seq: u64) -> Option<PermReply> {
+        self.state
+            .lock()
+            .unwrap()
+            .waiters
+            .remove(&seq)
+            .map(|(_, tx)| tx)
+    }
+
+    fn len(&self) -> usize {
+        self.state.lock().unwrap().waiters.len()
+    }
+}
+
+/// 인스턴스가 멈춰 권한 대기를 끝낼 때의 메시지.
+const INSTANCE_STOPPED: &str = "instance stopped";
+
+type PendingPerms = Arc<PermTable>;
 
 struct Manager {
     root: PathBuf,
@@ -380,6 +447,7 @@ impl Manager {
                 let _ = reply.send(r);
             }
             ManagerMsg::Stop { instance, reply } => {
+                self.pending_perms.cancel_instance(&instance);
                 let r = match self.live.remove(&instance) {
                     Some(l) => {
                         let (tx, rx) = oneshot::channel();
@@ -434,14 +502,21 @@ impl Manager {
                 message,
                 reply,
             } => {
-                let taken = self.pending_perms.lock().unwrap().remove(&request_seq);
-                let r = match taken {
-                    Some(tx) => tx
-                        .send((allow, message))
-                        .map_err(|_| anyhow::anyhow!("waiter gone")),
-                    None => Err(anyhow::anyhow!("no pending permission {request_seq}")),
-                };
-                let _ = reply.send(r);
+                // 요청을 남기는 중이면 대기자가 들어갈 때까지 기다린다(관리자 루프는 막지 않는다).
+                let table = self.pending_perms.clone();
+                tokio::spawn(async move {
+                    let taken = {
+                        let _g = table.gate.lock().await;
+                        table.take(request_seq)
+                    };
+                    let r = match taken {
+                        Some(tx) => tx
+                            .send((allow, message))
+                            .map_err(|_| anyhow::anyhow!("waiter gone")),
+                        None => Err(anyhow::anyhow!("no pending permission {request_seq}")),
+                    };
+                    let _ = reply.send(r);
+                });
             }
             ManagerMsg::Stats { reply } => {
                 let (tx, rx) = oneshot::channel();
@@ -451,7 +526,7 @@ impl Manager {
                     .await;
                 let mut v = rx.await.unwrap_or_else(|_| json!({}));
                 v["instances"] = json!(self.infos());
-                v["pending_permissions"] = json!(self.pending_perms.lock().unwrap().len());
+                v["pending_permissions"] = json!(self.pending_perms.len());
                 v["manager_uptime_ms"] =
                     json!(jc_core::event::now_ms().saturating_sub(self.started));
                 let _ = reply.send(v);
@@ -546,6 +621,7 @@ impl Manager {
             last_report: None,
         }));
         let (tx, rx) = mpsc::channel::<InstMsg>(128);
+        self.pending_perms.register(&spec.id);
         self.live.insert(
             spec.id.clone(),
             Live {
@@ -1377,6 +1453,14 @@ pub fn _ctx<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
     r.context("instances")
 }
 
+/// 카드 `task.md` 앞머리의 지금 상태.
+fn card_status(root: &Path, card: &str) -> Option<String> {
+    let doc = std::fs::read_to_string(root.join(card).join("task.md")).ok()?;
+    jc_core::taskmd::card_state(&doc)
+        .ok()
+        .map(|cs| cs.front.status)
+}
+
 /// auto_allow 규칙 하나가 이 도구 호출에 맞는지 본다.
 /// - `Tool` : 그 도구는 모두 허용.
 /// - `Bash:cmd` / `Bash:cmd *` : 명령이 `cmd`이거나 `cmd `로 시작하고, 이어 붙이기·치환·리다이렉트가 없을 때만.
@@ -1524,18 +1608,20 @@ async fn decide_permission_task(
         .iter()
         .any(|r| auto_allow_matches(r, &tool, &input));
 
-    let seqs = emit(
-        &store_cmd,
+    let requested = |mode: &str| {
         NewEvent::new(
             topic.clone(),
             "permission.requested",
             json!({"instance":instance,"tool":tool,"tool_use_id":tool_use_id,"input":input,
-                   "mode": if auto {"auto_allow"} else {"ask_human"}}),
-        ),
-    )
-    .await;
-    let seq = *seqs.first().unwrap_or(&0);
+                   "mode": mode}),
+        )
+    };
     if auto {
+        let seq = emit(&store_cmd, requested("auto_allow"))
+            .await
+            .first()
+            .copied()
+            .unwrap_or(0);
         let _ = emit(
             &store_cmd,
             NewEvent::new(
@@ -1551,8 +1637,28 @@ async fn decide_permission_task(
             seq: Some(seq),
         };
     }
+    // 요청을 남기고 대기자를 넣는 일은 한 덩어리다(빠른 답이 먼저 와서 놓치지 않게).
+    let (tx, rx) = oneshot::channel();
+    let (seq, waiting) = {
+        let _g = pending.gate.lock().await;
+        let seq = emit(&store_cmd, requested("ask_human"))
+            .await
+            .first()
+            .copied()
+            .unwrap_or(0);
+        (seq, seq != 0 && pending.insert(seq, &instance, tx))
+    };
+    if seq == 0 {
+        // 일지에 남지 않은 요청은 사람에게 보일 수 없다. 바로 거절한다.
+        return PermissionDecision {
+            allow: false,
+            message: "권한 요청을 기록하지 못했다".into(),
+            seq: None,
+        };
+    }
     // 사람에게 올린다: 카드를 "사람 대기"로 두고 이벤트를 남긴다(오케스트레이터도 깨어난다).
-    if let Some(card) = &info.card {
+    // 그새 멈춘 인스턴스면 대기자가 없어 아래에서 바로 거절로 끝난다.
+    if let Some(card) = info.card.as_ref().filter(|_| waiting) {
         set_status(
             &store_cmd,
             card.clone(),
@@ -1562,34 +1668,38 @@ async fn decide_permission_task(
         )
         .await;
     }
-    let (tx, rx) = oneshot::channel();
-    pending.lock().unwrap().insert(seq, tx);
     let timeout = Duration::from_secs(timeout_min.max(1) * 60);
     let answered = tokio::time::timeout(timeout, rx).await;
-    pending.lock().unwrap().remove(&seq);
+    pending.take(seq);
     let (allow, message) = match answered {
         Ok(Ok((a, m))) => (a, m),
-        _ => (false, "사람 응답 시간 초과".to_string()),
+        Ok(Err(_)) => (false, INSTANCE_STOPPED.to_string()),
+        Err(_) => (false, "사람 응답 시간 초과".to_string()),
     };
+    let stopped = message == INSTANCE_STOPPED;
     let _ = emit(
         &store_cmd,
         NewEvent::new(
             topic,
             "permission.resolved",
             json!({"instance":instance,"tool":tool,"decision": if allow {"allow"} else {"deny"},
-                   "source":"human","request_seq":seq,"message":message}),
+                   "source": if stopped {"instance"} else {"human"},"request_seq":seq,"message":message}),
         ),
     )
     .await;
-    if let Some(card) = &info.card {
-        set_status(
-            &store_cmd,
-            card.clone(),
-            if allow { "working" } else { "blocked" },
-            "card.permission_resolved",
-            json!({"instance":instance,"allow":allow,"request_seq":seq}),
-        )
-        .await;
+    // 멈춘 인스턴스의 대기거나, 그새 카드 상태가 바뀌었으면 카드를 건드리지 않는다
+    // (같은 카드에서 새 인스턴스가 일하고 있을 수 있다).
+    if let Some(card) = info.card.as_ref().filter(|_| !stopped) {
+        if card_status(&root, card).as_deref() == Some("waiting_human") {
+            set_status(
+                &store_cmd,
+                card.clone(),
+                if allow { "working" } else { "blocked" },
+                "card.permission_resolved",
+                json!({"instance":instance,"allow":allow,"request_seq":seq}),
+            )
+            .await;
+        }
     }
     PermissionDecision {
         allow,
