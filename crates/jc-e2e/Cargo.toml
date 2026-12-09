@@ -14,11 +14,14 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 libc.workspace = true
-jc-mcp.workspace = true
 jc-core.workspace = true
 jc-rpc.workspace = true
 # 세션 환경 변수 이름(`sys::SESSION_ENV`).
 jc-driver.workspace = true
+
+[dev-dependencies]
+# 시험 전용: MCP 도구 표(`jc_mcp::Tools`). 실행기는 jadecode-mcp 바이너리를 target/에서 찾는다(`Bins::locate`).
+jc-mcp.workspace = true
 
 [[bin]]
 name = "jc-fake-agent"

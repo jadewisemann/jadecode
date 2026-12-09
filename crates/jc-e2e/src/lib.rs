@@ -15,7 +15,9 @@
 //! 서버·MCP·CLI는 실제 바이너리를 띄운다. `cargo llvm-cov`로 돌리면 자식 프로세스 커버리지도 모인다.
 
 use anyhow::{anyhow, bail, Context, Result};
+use jc_rpc::{BlockingClient, Endpoint, Timeout};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -76,6 +78,23 @@ pub struct World {
     marks: BTreeMap<String, Instant>,
     pub metrics: BTreeMap<String, u128>,
     keep: bool,
+    /// 마지막으로 쓴 클라이언트. 주소가 바뀌면 새로 만든다.
+    client: RefCell<Option<BlockingClient>>,
+}
+
+/// e2e 호출 한도. 메서드 표(`JADECODE_RPC_TIMEOUT`)를 따르되 끝없이 기다리지는 않는다.
+/// 멈춘 서버는 시나리오를 걸어 두지 않고 실패시킨다.
+fn rpc_timeout(env: Option<&str>, method: &str) -> Timeout {
+    match Timeout::for_method_with(env, method) {
+        Timeout::Infinite => Timeout::for_method_with(None, method),
+        t => t,
+    }
+}
+
+/// 한 번 부른다. 한도는 `rpc_timeout`.
+fn rpc_call(c: &BlockingClient, method: &str, params: Value) -> Result<Value> {
+    let env = std::env::var(jc_rpc::TIMEOUT_ENV).ok();
+    Ok(c.call_within(method, params, rpc_timeout(env.as_deref(), method))?)
 }
 
 fn now_tag() -> String {
@@ -172,11 +191,13 @@ impl World {
             marks: BTreeMap::new(),
             metrics: BTreeMap::new(),
             keep: std::env::var("JC_E2E_KEEP").ok().as_deref() == Some("1"),
+            client: RefCell::new(None),
         })
     }
 
-    pub fn socket(&self) -> PathBuf {
-        self.root.join(".jadecode").join("jadecode.sock")
+    /// 이 워크스페이스의 서버 주소. 다른 클라이언트와 같은 규칙(`Endpoint::discover`)으로 찾는다.
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint::discover(&self.root)
     }
 
     pub fn start_server(&mut self) -> Result<()> {
@@ -253,7 +274,12 @@ impl World {
     }
 
     pub fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        jc_mcp::rpc_client::call(&self.socket(), method, params)
+        let ep = self.endpoint();
+        let mut slot = self.client.borrow_mut();
+        if slot.as_ref().map(|c| c.endpoint() != &ep).unwrap_or(true) {
+            *slot = Some(BlockingClient::new(ep));
+        }
+        rpc_call(slot.as_ref().expect("client"), method, params)
     }
 
     /// CLI를 실제로 실행한다(사람이 터미널에서 하는 것과 같다).
@@ -405,13 +431,13 @@ impl World {
                 self.start_server()?;
             }
             // 쓰는 스레드와 죽이는 시점을 겹친다. 죽이는 시점은 라운드마다 다르다.
-            let sock = self.socket();
+            let client = BlockingClient::new(self.endpoint());
             let t = topic.clone();
             let writer = std::thread::spawn(move || {
                 let mut got = vec![];
                 for i in 0..per {
-                    match jc_mcp::rpc_client::call(
-                        &sock,
+                    match rpc_call(
+                        &client,
                         "events.append",
                         json!({"topic": t, "kind": "test.crash", "body": {"round": round, "i": i}}),
                     ) {
@@ -748,8 +774,7 @@ pub fn run_file(path: &Path) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::json_subset;
-    use serde_json::json;
+    use super::*;
 
     #[test]
     fn subset_matching() {
@@ -761,5 +786,43 @@ mod tests {
             &json!({"l": [{"x": 1}]}),
             &json!({"l": [{"x": 0}, {"x": 1, "y": 2}]})
         ));
+    }
+
+    #[test]
+    fn rpc_timeout_never_waits_forever() {
+        let thirty = Timeout::Total(Duration::from_secs(30));
+        assert_eq!(rpc_timeout(None, "events.tail"), thirty);
+        // 0(끝없이)은 메서드 표의 한도로 바꾼다.
+        assert_eq!(rpc_timeout(Some("0"), "events.tail"), thirty);
+        assert_eq!(
+            rpc_timeout(Some("0"), "permission.request"),
+            Timeout::Total(Duration::from_secs(1560))
+        );
+        // 분명히 정한 값은 따른다.
+        assert_eq!(
+            rpc_timeout(Some("5"), "events.tail"),
+            Timeout::Total(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn silent_server_fails_within_budget() {
+        // 받기만 하고 답하지 않는 서버: 시나리오가 걸리지 않고 오류가 난다.
+        let dir = jc_core::testkit::TempRoot::new("e2e-silent");
+        let sock = dir.path().join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let hold = std::thread::spawn(move || l.accept().map(|(s, _)| s));
+        let c = BlockingClient::new(Endpoint::unix(&sock));
+        let t0 = Instant::now();
+        let err = c
+            .call_within(
+                "events.tail",
+                json!({}),
+                Timeout::Total(Duration::from_millis(300)),
+            )
+            .unwrap_err();
+        assert!(matches!(err, jc_rpc::ClientError::Timeout { .. }), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        drop(hold);
     }
 }
