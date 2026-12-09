@@ -15,6 +15,11 @@
 use crate::rpc::Error;
 use crate::server::Shared;
 use jc_core::index;
+use jc_core::proto::body::{CardFromIntake, IntakeClosed, IntakeReceived, IntakeTriaged};
+use jc_core::proto::kind as k;
+use jc_core::proto::CardStatus;
+use jc_core::text::ellipsize;
+pub use jc_core::topic::intake_topic;
 use jc_core::NewEvent;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -53,11 +58,6 @@ impl Drop for ReplyingGuard {
     }
 }
 
-/// 수집 주제.
-pub fn intake_topic(project: &str) -> String {
-    format!("project/{project}/intake")
-}
-
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct IntakeItem {
     pub id: String,
@@ -93,7 +93,7 @@ pub fn fold(events: &[Value], card_done: impl Fn(&str) -> bool) -> Vec<IntakeIte
         }
         let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
         match e["kind"].as_str().unwrap_or("") {
-            "intake.received" => {
+            k::INTAKE_RECEIVED => {
                 if idx.contains_key(&id) {
                     continue;
                 }
@@ -118,7 +118,7 @@ pub fn fold(events: &[Value], card_done: impl Fn(&str) -> bool) -> Vec<IntakeIte
                     ts: e["ts"].as_u64().unwrap_or(0),
                 });
             }
-            "intake.triaged" => {
+            k::INTAKE_TRIAGED => {
                 if let Some(i) = idx.get(&id).map(|&k| &mut items[k]) {
                     match b["decision"].as_str() {
                         Some("card") => {
@@ -131,7 +131,7 @@ pub fn fold(events: &[Value], card_done: impl Fn(&str) -> bool) -> Vec<IntakeIte
                     }
                 }
             }
-            "intake.closed" => {
+            k::INTAKE_CLOSED => {
                 if let Some(i) = idx.get(&id).map(|&k| &mut items[k]) {
                     i.state = "closed".into();
                 }
@@ -208,7 +208,7 @@ fn read_items(root: &Path, project: Option<&str>) -> Result<Vec<IntakeItem>, Err
     let cards = index::card_rows(&conn).map_err(|e| Error::internal(e.to_string()))?;
     let done: HashSet<String> = cards
         .into_iter()
-        .filter(|r| r.status == "done")
+        .filter(|r| r.status == CardStatus::Done.as_str())
         .map(|r| r.path)
         .collect();
     Ok(fold(&rows, |c| done.contains(c)))
@@ -307,12 +307,19 @@ pub async fn add_many(
             x if x.is_empty() => "memo".to_string(),
             x => x,
         };
-        events.push(NewEvent::new(
+        events.push(NewEvent::typed(
             intake_topic(project),
-            "intake.received",
-            json!({"id": id, "source": source, "title": s(p, "title"), "body": p["body"].as_str().unwrap_or(""),
-                   "url": s(p, "url"), "from": s(p, "from"), "external_id": external_id,
-                   "connector": s(p, "connector"), "raw_id": s(p, "raw_id")}),
+            &IntakeReceived {
+                id: id.clone(),
+                source,
+                title: s(p, "title"),
+                body: p["body"].as_str().unwrap_or("").to_string(),
+                url: s(p, "url"),
+                from: s(p, "from"),
+                external_id,
+                connector: s(p, "connector"),
+                raw_id: s(p, "raw_id"),
+            },
         ));
         fresh.push(out.len());
         out.push(json!({"id": id}));
@@ -346,10 +353,15 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     match decision {
         "archive" => {
             let seqs = sh
-                .append(vec![NewEvent::new(
+                .append(vec![NewEvent::typed(
                     intake_topic(&item.project),
-                    "intake.triaged",
-                    json!({"id": id, "decision": "archive", "note": params["note"].as_str().unwrap_or("")}),
+                    &IntakeTriaged {
+                        id: id.clone(),
+                        decision: "archive".into(),
+                        note: Some(params["note"].as_str().unwrap_or("").to_string()),
+                        card: None,
+                        brief: None,
+                    },
                 )])
                 .await?;
             Ok(json!({"id": id, "decision": "archive", "seqs": seqs}))
@@ -364,7 +376,7 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .map(String::from)
-                .unwrap_or_else(|| short(&item.body, 600));
+                .unwrap_or_else(|| ellipsize(&item.body, 600));
             let done_when = params["done_when"].as_str().unwrap_or("");
             let body = card_body(&item, &brief, done_when);
             let created = crate::server::card_add(
@@ -375,15 +387,24 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             let card = created["path"].as_str().unwrap_or("").to_string();
             let seqs = sh
                 .append(vec![
-                    NewEvent::new(
+                    NewEvent::typed(
                         intake_topic(&item.project),
-                        "intake.triaged",
-                        json!({"id": id, "decision": "card", "card": card, "brief": brief}),
+                        &IntakeTriaged {
+                            id: id.clone(),
+                            decision: "card".into(),
+                            note: None,
+                            card: Some(card.clone()),
+                            brief: Some(brief.clone()),
+                        },
                     ),
-                    NewEvent::new(
+                    NewEvent::typed(
                         jc_core::topic::card_topic(&card),
-                        "card.from_intake",
-                        json!({"intake": id, "source": item.source, "url": item.url, "from": item.from}),
+                        &CardFromIntake {
+                            intake: id.clone(),
+                            source: item.source.clone(),
+                            url: item.url.clone(),
+                            from: item.from.clone(),
+                        },
                     ),
                 ])
                 .await?;
@@ -403,10 +424,14 @@ pub async fn close(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     let _g = lock.lock().await;
     let item = find_bg(&sh, &id).await?;
     let seqs = sh
-        .append(vec![NewEvent::new(
+        .append(vec![NewEvent::typed(
             intake_topic(&item.project),
-            "intake.closed",
-            json!({"id": id, "note": params["note"].as_str().unwrap_or("")}),
+            &IntakeClosed {
+                id: id.clone(),
+                note: params["note"].as_str().unwrap_or("").to_string(),
+                reply: None,
+                via: None,
+            },
         )])
         .await?;
     Ok(json!({"id": id, "seqs": seqs}))
@@ -464,10 +489,14 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         .map_err(|e| Error::refused(format!("{e:#}"), "reply_failed"))?;
     let _g = lock.lock().await;
     let seqs = sh
-        .append(vec![NewEvent::new(
+        .append(vec![NewEvent::typed(
             intake_topic(&item.project),
-            "intake.closed",
-            json!({"id": id, "note": "replied", "reply": text, "via": item.connector}),
+            &IntakeClosed {
+                id: id.clone(),
+                note: "replied".into(),
+                reply: Some(text.clone()),
+                via: Some(item.connector.clone()),
+            },
         )])
         .await?;
     Ok(json!({"id": id, "sent": true, "seqs": seqs}))
@@ -574,17 +603,6 @@ pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error
             .count()
     };
     Ok(json!({"seen": issues.len(), "added": added}))
-}
-
-fn short(s: &str, n: usize) -> String {
-    let t = s.trim();
-    if t.chars().count() <= n {
-        t.to_string()
-    } else {
-        let mut x: String = t.chars().take(n).collect();
-        x.push('…');
-        x
-    }
 }
 
 #[cfg(test)]
