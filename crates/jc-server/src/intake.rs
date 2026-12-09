@@ -18,6 +18,7 @@ use crate::server::{check_project, Shared};
 use jc_core::index;
 use jc_core::proto::body::{CardFromIntake, IntakeClosed, IntakeReceived, IntakeTriaged};
 use jc_core::proto::kind as k;
+use jc_core::proto::params::CardAddParams;
 use jc_core::proto::{CardStatus, Reason};
 use jc_core::text::ellipsize;
 pub use jc_core::topic::intake_topic;
@@ -396,10 +397,15 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             let body = card_body(&item, &brief, done_when);
             let created = crate::server::card_add(
                 sh.clone(),
-                &json!({"project": item.project, "title": title, "body": body}),
+                CardAddParams {
+                    project: item.project.clone(),
+                    title,
+                    body: Some(body),
+                    ..Default::default()
+                },
             )
             .await?;
-            let card = created["path"].as_str().unwrap_or("").to_string();
+            let card = created.path;
             let seqs = sh
                 .append(vec![
                     NewEvent::typed(

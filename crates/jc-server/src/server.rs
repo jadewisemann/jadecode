@@ -12,8 +12,11 @@ use jc_core::proto::body::{
 };
 use jc_core::proto::kind::{self as k, Writer};
 use jc_core::proto::params::{
-    from_params, CardAddParams, EventsAppendParams, EventsAppendResult, EventsHeadResult,
-    EventsPage, EventsTailParams, NoParams, PermissionResolveParams,
+    from_params, CardAddParams, CardAddResult, CardAdvanceParams, CardAppendEventParams,
+    CardAppendEventResult, CardApproveParams, CardRefParams, CardSetStatusParams,
+    CardSetStatusResult, CardStageResult, CardsListParams, CardsListResult, EventsAppendParams,
+    EventsAppendResult, EventsHeadResult, EventsPage, EventsTailParams, NoParams,
+    PermissionResolveParams,
 };
 use jc_core::proto::{CardStatus, Reason, Role, Source};
 use jc_core::store::{Fsync, Store};
@@ -1189,16 +1192,6 @@ pub(crate) async fn legacy(
                 let _ = out.send(rpc::ok(&id, v)).await;
             });
         }
-        Method::CardAdd => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match card_add(sh2, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
         Method::IntakeAdd
         | Method::IntakeList
         | Method::IntakeGet
@@ -1343,80 +1336,6 @@ pub(crate) async fn legacy(
             let sh2 = sh.clone();
             spawn_req(permit, async move {
                 let resp = match crate::dispatch::blocking(move || projects_list(&sh2)).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::CardsList => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match crate::dispatch::blocking(move || cards_list(&sh2, &params)).await
-                {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::CardGet => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match crate::dispatch::blocking(move || card_get(&sh2, &params)).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::CardAppendEvent => {
-            let sh2 = sh.clone();
-            let peer = peer.clone();
-            spawn_req(permit, async move {
-                let resp = match card_append(sh2.clone(), &peer, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::CardSetStatus => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match card_set_status(&sh2, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::CardAdvance => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match card_advance(&sh2, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::CardApprove => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match card_approve(&sh2, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::CardExitStatus => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match crate::dispatch::blocking(move || card_exit_status(&sh2, &params))
-                    .await
-                {
                     Ok(v) => rpc::ok(&id, v),
                     Err(e) => rpc::err(&id, e),
                 };
@@ -1637,12 +1556,13 @@ fn card_rows(sh: &Shared) -> Result<Vec<CardRow>, Error> {
     index::card_rows(&conn).map_err(|e| Error::internal(e.to_string()))
 }
 
-fn cards_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let project = params.get("project").and_then(|v| v.as_str());
+/// `cards.list {project?, stage?}`
+pub(crate) fn cards_list(sh: &Shared, p: CardsListParams) -> Result<CardsListResult, Error> {
+    let project = p.project.as_deref();
     if let Some(p) = project {
         check_project(p)?;
     }
-    let stage = params.get("stage").and_then(|v| v.as_str());
+    let stage = p.stage.as_deref();
     let conn = index::open_index_ro(&sh.root).ok();
     let rows: Vec<Value> = card_rows(sh)?
         .into_iter()
@@ -1662,12 +1582,15 @@ fn cards_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
                    "stage":r.stage,"status":r.status,"last":last})
         })
         .collect();
-    Ok(json!({"cards": rows, "head_seq": *sh.head.borrow()}))
+    Ok(CardsListResult {
+        cards: rows,
+        head_seq: *sh.head.borrow(),
+    })
 }
 
-fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let needle = require_str(params, "card")?;
-    let rel = resolve_card(sh, &needle)?;
+/// `card.get {card}`
+pub(crate) fn card_get(sh: &Shared, p: CardRefParams) -> Result<Value, Error> {
+    let rel = resolve_card(sh, &p.card)?;
     let content = std::fs::read_to_string(sh.root.join(&rel).join(TASK_MD))
         .map_err(|e| Error::internal(e.to_string()))?;
     let cs = card_state(&content).map_err(|e| Error::internal(e.to_string()))?;
@@ -1695,29 +1618,33 @@ fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
     }))
 }
 
-async fn card_append(sh: Arc<Shared>, peer: &Peer, params: &Value) -> Result<Value, Error> {
-    let needle = require_str(params, "card")?;
-    let rel = resolve_card(&sh, &needle)?;
-    let kind = params
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("card.note")
-        .to_string();
+/// `card.append_event {card, kind?, body?}` — 카드 주제에 남긴다. 종류는 `card.`·`msg.`·`instance.`로 시작해야 한다.
+pub(crate) async fn card_append(
+    cx: Cx,
+    p: CardAppendEventParams,
+) -> Result<CardAppendEventResult, Error> {
+    let sh = cx.sh;
+    let rel = resolve_card(&sh, &p.card)?;
+    let kind = p.kind().to_string();
     if !kind.starts_with("card.") && !kind.starts_with("msg.") && !kind.starts_with("instance.") {
         return Err(Error::invalid_params(
             "kind must start with card./msg./instance.",
         ));
     }
-    let body = params.get("body").cloned().unwrap_or(Value::Null);
+    let body = p.body();
     check_body(&body)?;
     // 앞 글자 검사 뒤에 쓰는 쪽 등급을 본다.
-    check_writer(peer, &kind, &body).await?;
+    check_writer(&cx.peer, &kind, &body).await?;
     let seqs = append(
         sh.clone(),
         vec![NewEvent::new(card_topic(&rel), kind.clone(), body)],
     )
     .await?;
-    Ok(json!({"path": rel, "kind": kind, "seqs": seqs}))
+    Ok(CardAppendEventResult {
+        path: rel,
+        kind,
+        seqs,
+    })
 }
 
 /// 쓰기 스레드에 명령을 보내고 응답을 기다린다.
@@ -1735,9 +1662,16 @@ async fn writer_call<T>(
         .map_err(Error::internal)
 }
 
-async fn card_set_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let needle = require_str(params, "card")?;
-    let status = require_str(params, "status")?;
+/// `card.set_status {card, status}`
+pub(crate) async fn card_set_status(
+    cx: Cx,
+    p: CardSetStatusParams,
+) -> Result<CardSetStatusResult, Error> {
+    let sh = &cx.sh;
+    let CardSetStatusParams {
+        card: needle,
+        status,
+    } = p;
     if CardStatus::parse(&status).is_none() {
         let ok: Vec<&str> = CardStatus::ALL.iter().map(|s| s.as_str()).collect();
         return Err(Error::invalid_params(format!(
@@ -1753,7 +1687,11 @@ async fn card_set_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
         reply,
     })
     .await?;
-    Ok(json!({"path": rel, "status": status, "seqs": seqs}))
+    Ok(CardSetStatusResult {
+        path: rel,
+        status,
+        seqs,
+    })
 }
 
 /// 다음 단계로 옮긴다. 경로 끝이면 거절한다(완료는 별도 사람 절차).
@@ -1763,14 +1701,11 @@ async fn card_set_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
 /// 하나라도 못 채우면 옮기지 않고 `card.exit_checked(ok=false)`를 남긴 뒤 `exit_unmet`으로 거절한다.
 /// 조건이 있는 단계를 건너뛰는 이동(`to`로 두 칸 이상)도 거절한다. 뒤로 옮기는 것은 막지 않는다.
 /// 조건이 없으면 예전과 똑같이 움직인다.
-async fn card_advance(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let needle = require_str(params, "card")?;
-    let rel = resolve_card(sh, &needle)?;
-    let to = params.get("to").and_then(|v| v.as_str()).map(String::from);
-    let mut expect_stage = params
-        .get("expect_stage")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+pub(crate) async fn card_advance(cx: Cx, p: CardAdvanceParams) -> Result<CardStageResult, Error> {
+    let sh = &cx.sh;
+    let rel = resolve_card(sh, &p.card)?;
+    let to = p.to;
+    let mut expect_stage = p.expect_stage;
     if let Some(gate) = exit_gate(sh, &rel, to.as_deref(), expect_stage.as_deref()).await? {
         // 확인한 단계에서만 옮긴다(그새 다른 이동이 있었으면 `stale`로 거절된다).
         expect_stage = Some(gate);
@@ -1783,7 +1718,11 @@ async fn card_advance(sh: &Shared, params: &Value) -> Result<Value, Error> {
     })
     .await?;
     match r {
-        Advanced::Moved { stage, seqs } => Ok(json!({"path": rel, "stage": stage, "seqs": seqs})),
+        Advanced::Moved { stage, seqs } => Ok(CardStageResult {
+            path: rel,
+            stage,
+            seqs,
+        }),
         Advanced::Refused { message, reason } => Err(Error::refused(message, reason)),
     }
 }
@@ -1886,15 +1825,11 @@ async fn exit_gate(
 
 /// `card.approve {card, note?}` — 사람이 지금 단계를 승인한다. `human = true` 조건을 채운다.
 /// 사람만 부를 수 있다(에이전트 연결은 handle_ws에서 거절된다).
-async fn card_approve(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let needle = require_str(params, "card")?;
-    let rel = resolve_card(sh, &needle)?;
+pub(crate) async fn card_approve(cx: Cx, p: CardApproveParams) -> Result<CardStageResult, Error> {
+    let sh = &cx.sh;
+    let rel = resolve_card(sh, &p.card)?;
     let front = read_front(sh, &rel)?;
-    let note = params
-        .get("note")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let note = p.note().to_string();
     let seqs = sh
         .append(vec![NewEvent::typed(
             card_topic(&rel),
@@ -1905,14 +1840,17 @@ async fn card_approve(sh: &Shared, params: &Value) -> Result<Value, Error> {
             },
         )])
         .await?;
-    Ok(json!({"path": rel, "stage": front.stage, "seqs": seqs}))
+    Ok(CardStageResult {
+        path: rel,
+        stage: front.stage,
+        seqs,
+    })
 }
 
 /// `card.exit_status {card}` — 지금 단계의 종료 조건과 상태. 명령은 돌리지 않는다
 /// (마지막 `card.exit_checked`의 결과를 보여 주고, 없으면 "not run").
-fn card_exit_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let needle = require_str(params, "card")?;
-    let rel = resolve_card(sh, &needle)?;
+pub(crate) fn card_exit_status(sh: &Shared, p: CardRefParams) -> Result<Value, Error> {
+    let rel = resolve_card(sh, &p.card)?;
     let front = read_front(sh, &rel)?;
     let conds = match crate::stages::load(&sh.root, &project_of(&rel), &front.stage) {
         Ok(c) => c,
@@ -2281,8 +2219,8 @@ fn policy_get(sh: &Shared) -> Result<Value, Error> {
 
 /// `card.add {project, title, path?, repos?, depends_on?, parent?, body?}`
 /// `repos`의 항목이 `{repo, branch?, base?}` 모양이 아니면 -32602다(조용히 빼지 않는다).
-pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
-    let p: CardAddParams = from_params(params)?;
+/// 수집함 분류(`intake.triage`)도 이 길로 카드를 만든다.
+pub(crate) async fn card_add(sh: Arc<Shared>, p: CardAddParams) -> Result<CardAddResult, Error> {
     let path = p.path();
     let CardAddParams {
         project,
@@ -2364,7 +2302,11 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
             ),
         ])
         .await?;
-    Ok(json!({"path": rel, "id": id, "seqs": seqs}))
+    Ok(CardAddResult {
+        path: rel,
+        id,
+        seqs,
+    })
 }
 
 /// `project.add {name, repo?}`

@@ -224,7 +224,6 @@ impl Conn {
     }
 
     /// 막히는 처리기(색인·파일 읽기)를 블로킹 풀에서 돌린다.
-    #[allow(dead_code)]
     async fn run_blocking<M, F>(&mut self, id: Value, params: Value, f: F) -> Flow
     where
         M: Rpc,
@@ -241,13 +240,12 @@ impl Conn {
 
 /// 비동기 처리기 `async fn(Cx, 인자) -> Result<결과, Error>`.
 macro_rules! run {
-    (($cn:ident, $id:ident, $p:ident), $v:ident, $f:path) => {
+    (($cn:ident, $id:ident, $p:ident), $v:ident, $f:expr) => {
         $cn.run::<m::$v, _, _>($id, $p, $f).await
     };
 }
 
 /// 막히는 처리기 `fn(&Shared, 인자) -> Result<결과, Error>`(블로킹 풀).
-#[allow(unused_macros)]
 macro_rules! blocking {
     (($cn:ident, $id:ident, $p:ident), $v:ident, $f:path) => {
         $cn.run_blocking::<m::$v, _>($id, $p, $f).await
@@ -264,21 +262,23 @@ macro_rules! conn {
     };
 }
 
-/// 메서드마다 처리기 하나.
+/// 메서드마다 처리기 하나(한 줄에 하나).
+#[rustfmt::skip]
 macro_rules! handler {
     // 일지
-    ($a:tt, EventsAppend) => {
-        run!($a, EventsAppend, server::events_append)
-    };
-    ($a:tt, EventsSubscribe) => {
-        conn!($a, EventsSubscribe, subscribe)
-    };
-    ($a:tt, EventsHead) => {
-        run!($a, EventsHead, server::events_head)
-    };
-    ($a:tt, EventsTail) => {
-        run!($a, EventsTail, server::events_tail)
-    };
+    ($a:tt, EventsAppend) => { run!($a, EventsAppend, server::events_append) };
+    ($a:tt, EventsSubscribe) => { conn!($a, EventsSubscribe, subscribe) };
+    ($a:tt, EventsHead) => { run!($a, EventsHead, server::events_head) };
+    ($a:tt, EventsTail) => { run!($a, EventsTail, server::events_tail) };
+    // 카드
+    ($a:tt, CardsList) => { blocking!($a, CardsList, server::cards_list) };
+    ($a:tt, CardGet) => { blocking!($a, CardGet, server::card_get) };
+    ($a:tt, CardSetStatus) => { run!($a, CardSetStatus, server::card_set_status) };
+    ($a:tt, CardAdvance) => { run!($a, CardAdvance, server::card_advance) };
+    ($a:tt, CardApprove) => { run!($a, CardApprove, server::card_approve) };
+    ($a:tt, CardExitStatus) => { blocking!($a, CardExitStatus, server::card_exit_status) };
+    ($a:tt, CardAppendEvent) => { run!($a, CardAppendEvent, server::card_append) };
+    ($a:tt, CardAdd) => { run!($a, CardAdd, |cx: Cx, p| server::card_add(cx.sh, p)) };
     // 옮기는 중: 예전 `server.rs`의 큰 `match`가 처리한다.
     (($cn:ident, $id:ident, $p:ident), $v:ident) => {
         server::legacy($cn, Method::$v, $id, $p).await
