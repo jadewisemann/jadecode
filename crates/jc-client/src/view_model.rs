@@ -2740,20 +2740,10 @@ fn short_ms(ms: u64) -> String {
     }
 }
 
-/// 남긴 이유.
-pub fn keep_reason_label(r: KeepReason) -> &'static str {
-    match r {
-        KeepReason::Dirty => "커밋하지 않은 변경이 있습니다",
-        KeepReason::Unpushed => "푸시·병합하지 않은 커밋이 있습니다",
-        KeepReason::Running => "아직 일하는 봇이 있습니다",
-        KeepReason::Error => "git으로 확인하지 못했습니다",
-    }
-}
-
-/// 대화 줄에 쓰는 짧은 남긴 이유(대화 알약은 폭이 좁다).
+/// 남긴 이유. 대화 알약과 카드 패널 머리 줄이 함께 쓰므로 짧게(자세한 것은 `keep_detail`).
 pub fn keep_reason_short(r: KeepReason) -> &'static str {
     match r {
-        KeepReason::Dirty => "커밋 안 한 변경",
+        KeepReason::Dirty => "커밋하지 않은 변경",
         KeepReason::Unpushed => "올리지 않은 커밋",
         KeepReason::Running => "봇이 일하는 중",
         KeepReason::Error => "git 확인 실패",
@@ -2919,12 +2909,17 @@ pub fn worktree_event(e: &EventRow) -> Option<(String, String, &'static str)> {
         }
         kind::CARD_WORKTREE_PRESERVED => {
             let b = e.body_as::<CardWorktreePreserved>()?;
-            let mut text = format!("워크트리를 남겼습니다 · {}", keep_reason_label(b.reason));
+            // 머리 줄은 패널 폭에 들게 짧게, 자세한 것은 아래 줄에.
+            let text = format!("워크트리 남김 · {}", keep_reason_short(b.reason));
+            let mut detail = keep_detail(&b);
             // 끝난 카드의 봇이 멈추면 서버가 다시 정리한다.
             if b.reason == KeepReason::Running && b.trigger == CleanupTrigger::Done {
-                text.push_str(" · 봇이 끝나면 다시 정리합니다");
+                if !detail.is_empty() {
+                    detail.push_str(" · ");
+                }
+                detail.push_str("봇이 끝나면 다시 정리합니다");
             }
-            Some((text, keep_detail(&b), "warn"))
+            Some((text, detail, "warn"))
         }
         kind::CARD_WORKTREE_REMOVED => {
             let b = e.body_as::<CardWorktreeRemoved>()?;
@@ -4762,18 +4757,12 @@ mod tests {
         let l = worktree_lines(&[setup.clone(), kept.clone(), other.clone()]);
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].repo, "app");
-        assert_eq!(
-            l[0].text,
-            "워크트리를 남겼습니다 · 푸시·병합하지 않은 커밋이 있습니다"
-        );
+        assert_eq!(l[0].text, "워크트리 남김 · 올리지 않은 커밋");
         // 예전 일지(새 칸 없음)는 영어 글을 읽어 옮긴다.
         assert_eq!(l[0].detail, "jc/c 브랜치의 커밋 2개");
         assert_eq!(l[1].detail, "커밋하지 않은 파일 1개: a.txt");
         assert_eq!(l[0].tone, "warn");
-        assert_eq!(
-            l[1].text,
-            "워크트리를 남겼습니다 · 커밋하지 않은 변경이 있습니다"
-        );
+        assert_eq!(l[1].text, "워크트리 남김 · 커밋하지 않은 변경");
         let removed = ev(
             7,
             t,
@@ -4784,9 +4773,6 @@ mod tests {
         let l = worktree_lines(&[removed, setup, kept, other]);
         assert_eq!(l[0].text, "워크트리를 강제로 지웠습니다");
         assert_eq!(l[0].tone, "muted");
-        for r in KeepReason::ALL {
-            assert!(!keep_reason_label(*r).is_empty());
-        }
         // 다른 종류·어긋난 본문은 건너뛴다.
         let bad = ev(8, t, kind::CARD_WORKTREE_PRESERVED, json!({"repo": "x"}));
         let note = ev(9, t, kind::CARD_NOTE, json!({"repo": "x"}));
@@ -4809,13 +4795,10 @@ mod tests {
             it.text,
             "app 워크트리 남김 · 봇이 일하는 중 · 봇이 끝나면 다시 정리"
         );
-        // 카드 패널은 긴 이유를 쓰고, 봇이 돈다는 자세한 글은 이름과 겹쳐 뺀다.
+        // 카드 패널은 짧은 머리 줄 + 다시 정리한다는 말을 아래 줄에.
         let l = worktree_lines(std::slice::from_ref(&e));
-        assert_eq!(
-            l[0].text,
-            "워크트리를 남겼습니다 · 아직 일하는 봇이 있습니다 · 봇이 끝나면 다시 정리합니다"
-        );
-        assert_eq!(l[0].detail, "");
+        assert_eq!(l[0].text, "워크트리 남김 · 봇이 일하는 중");
+        assert_eq!(l[0].detail, "봇이 끝나면 다시 정리합니다");
         assert_eq!(it.tone, "warn");
         // 손으로 부른 정리는 다시 하지 않는다.
         let manual = ev(
@@ -4829,9 +4812,19 @@ mod tests {
             thread_item(&manual).text,
             "app 워크트리 남김 · 봇이 일하는 중"
         );
-        for r in KeepReason::ALL {
-            assert!(!keep_reason_short(*r).is_empty());
-        }
+        let labels: Vec<_> = KeepReason::ALL
+            .iter()
+            .map(|r| keep_reason_short(*r))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "커밋하지 않은 변경",
+                "올리지 않은 커밋",
+                "봇이 일하는 중",
+                "git 확인 실패"
+            ]
+        );
     }
 
     fn kept(reason: &str, detail: &str, extra: serde_json::Value) -> CardWorktreePreserved {
