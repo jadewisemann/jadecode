@@ -31,11 +31,18 @@ pub struct InstanceBriefed {
     pub chars: u64,
 }
 
-/// `instance.failed`
+/// `instance.failed`. `error`는 드라이버의 원문이다. 새로 더한 칸으로 클라이언트가 글을 만든다:
+/// `phase`(`brief`·`respawn`·`mcp_respawn`), `code`(`jc_driver::failure_code`), `agent`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceFailed {
     pub instance: String,
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// `instance.exited`. 재시작 정리는 `{instance, reason: "server_restart"}`만 쓴다.
@@ -119,12 +126,15 @@ pub struct InstanceTurnEnd {
     pub text: Option<String>,
 }
 
-/// `instance.turn_error` — 실패한 턴. 내용은 `text`다.
+/// `instance.turn_error` — 실패한 턴. 내용은 `text`다. `subtype`(새로 더함)은 에이전트 CLI가 준
+/// 끝 종류(`error_max_turns`·`error_during_execution` 등)다.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceTurnError {
     pub instance: String,
     pub turn: u64,
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
 }
 
 /// `instance.wake_digest` — 오케스트레이터에게 넣은 이벤트 수와 마지막 seq.

@@ -429,8 +429,21 @@ fn instance_lifecycle() {
         &InstanceFailed {
             instance: id.clone(),
             error: e.to_string(),
+            ..Default::default()
         },
         json!({"instance":id,"error":e.to_string()}),
+    );
+    // 새 칸은 있을 때만 끝에 붙는다.
+    same(
+        &InstanceFailed {
+            instance: id.clone(),
+            error: "spawn claude: No such file or directory (os error 2)".into(),
+            phase: Some("respawn".into()),
+            code: Some("not_found".into()),
+            agent: Some("claude".into()),
+        },
+        json!({"instance":id,"error":"spawn claude: No such file or directory (os error 2)",
+            "phase":"respawn","code":"not_found","agent":"claude"}),
     );
     // instance.exited process_end·stopped·ended
     let (turns, restarts): (u64, u32) = (3, 1);
@@ -569,10 +582,20 @@ fn instance_turns() {
                 instance: id.clone(),
                 turn: turns,
                 text: summary.clone(),
+                subtype: None,
             },
             json!({"instance":id,"turn":turns,"text":summary}),
         );
     }
+    same(
+        &InstanceTurnError {
+            instance: id.clone(),
+            turn: turns,
+            text: None,
+            subtype: Some("error_max_turns".into()),
+        },
+        json!({"instance":id,"turn":turns,"text":null,"subtype":"error_max_turns"}),
+    );
 }
 
 #[test]

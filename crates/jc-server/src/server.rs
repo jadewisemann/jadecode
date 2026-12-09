@@ -1955,13 +1955,18 @@ pub(crate) async fn card_worktree_cleanup(
 
 /// 시작 실패를 RPC 오류로. 같은 id가 살아 있으면 `exists` 거절(부른 쪽이 고칠 일),
 /// 나머지(띄우기 실패 등)는 서버 쪽 문제(-32603).
+/// 에이전트를 띄우지 못한 까닭은 `data.failure`(`jc_driver::failure_code`)에 싣는다(앱이 한국어로 옮긴다).
 fn start_error(e: anyhow::Error) -> Error {
     let m = e.to_string();
     if m.starts_with("instance exists") {
-        Error::refused(m, Reason::Exists)
-    } else {
-        Error::internal(m)
+        return Error::refused(m, Reason::Exists);
     }
+    let mut err = Error::internal(m);
+    let code = jc_driver::failure_code(&e);
+    if code != "other" {
+        err.data = Some(serde_json::json!({ "failure": code }));
+    }
+    err
 }
 
 /// `instance.send {instance, text, from?}` → `{instance, sent, topic}`

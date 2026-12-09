@@ -1480,6 +1480,20 @@ async fn instance_start_twice_is_an_exists_refusal() {
     assert!(r.get("result").is_some(), "{r}");
 }
 
+/// 에이전트 실행 파일이 없으면 서버 오류(-32603)에 까닭 이름(`data.failure`)을 싣는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_start_without_the_agent_names_the_failure() {
+    let (h, cards) = setup_opts(
+        Opts::new(&["implement"]).claude_bin(|d| d.join("no-such-claude").display().to_string()),
+    )
+    .await;
+    let mut ws = h.client().await;
+    let p = json!({"role":"worker","project":"p1","bot":"worker","card":cards[0].rel,"id":"w8"});
+    let r = ws.call("instance.start", p).await;
+    assert_eq!(r["error"]["code"], -32603, "{r}");
+    assert_eq!(r["error"]["data"]["failure"], "not_found", "{r}");
+}
+
 /// 정수 칸은 숫자 문자열도 받는다(MCP가 모델이 준 인자를 그대로 넘긴다). `"30"`은 30개다.
 #[tokio::test(flavor = "multi_thread")]
 async fn events_tail_takes_a_numeric_string_limit() {

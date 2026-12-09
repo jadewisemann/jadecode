@@ -5,8 +5,8 @@
 use crate::board::{BoardSnapshot, Card, EventRow};
 use jc_core::proto::body::{
     CardExitChecked, CardFileInvalid, CardStatusChanged, CardWorktreePreserved,
-    CardWorktreeRemoved, CardWorktreeSetup, InstanceTurnError, MsgInstruction, MsgReply, SetupStep,
-    SharedLink,
+    CardWorktreeRemoved, CardWorktreeSetup, InstanceFailed, InstanceTurnError, MsgInstruction,
+    MsgReply, SetupStep, SharedLink,
 };
 use jc_core::proto::kind::Group;
 use jc_core::proto::params::{CardPrResult, ExitCondition, PrInfo};
@@ -715,7 +715,10 @@ pub fn refusal_reason_text(r: &RpcError) -> String {
     let stage = field("stage").map(crate::format::stage_label);
     let msg = ellipsize(&r.message, 160);
     let Some(reason) = r.reason() else {
-        return msg;
+        // 에이전트를 띄우지 못한 서버 오류는 까닭 이름을 싣는다.
+        return field("failure")
+            .and_then(|c| driver_failure_text(c, None))
+            .unwrap_or(msg);
     };
     match reason {
         Reason::Stale => match stage {
@@ -1097,6 +1100,82 @@ pub fn file_invalid_text(b: &CardFileInvalid) -> String {
     }
 }
 
+/// 에이전트를 띄우거나 몰다 실패한 까닭(`jc_driver::failure_code`). 모르는 이름이면 `None`.
+pub fn driver_failure_text(code: &str, agent: Option<&str>) -> Option<String> {
+    let who = agent
+        .filter(|a| !a.is_empty())
+        .map(crate::format::agent_label)
+        .unwrap_or_else(|| "에이전트".into());
+    Some(match code {
+        "not_found" => format!("{who} 실행 파일을 찾지 못했습니다"),
+        "permission_denied" => format!("{who}를 실행할 권한이 없습니다"),
+        "spawn_failed" => format!("{who}를 실행하지 못했습니다"),
+        "no_cwd" => "작업 폴더가 없습니다".into(),
+        "timeout" => "에이전트가 답하지 않았습니다(시간 초과)".into(),
+        "closed" => "에이전트 프로세스가 끝났습니다".into(),
+        "protocol" => "에이전트 답을 읽지 못했습니다".into(),
+        _ => return None,
+    })
+}
+
+/// `instance.failed` 한 줄(언제 · 왜). 새 칸이 없는 예전 일지는 원문 글로 까닭을 찾는다.
+/// 실행 인자 목록(`spawn claude ["-p", …]`)은 보이지 않는다.
+pub fn instance_failed_text(b: &InstanceFailed) -> String {
+    let head = match b.phase.as_deref() {
+        Some("brief") => "봇에게 첫 지시를 넣지 못했습니다",
+        Some("respawn") | Some("mcp_respawn") => "봇을 다시 띄우지 못했습니다",
+        _ => "봇을 띄우지 못했습니다",
+    };
+    let raw = b.error.trim();
+    let code = b.code.clone().unwrap_or_else(|| {
+        // 예전 원문은 바깥 글(`spawn <bin> [인자]`)만 남아 io 원인이 없다.
+        match jc_driver::failure_code(&anyhow::anyhow!(raw.to_string())) {
+            "other" if raw.starts_with("spawn ") => "spawn_failed".into(),
+            c => c.into(),
+        }
+    });
+    // 예전 글 `opencode not found in PATH`·`spawn /x/claude …`에서 에이전트 이름을 읽는다.
+    let legacy_agent = raw
+        .strip_suffix(" not found in PATH")
+        .or_else(|| {
+            raw.strip_prefix("spawn ")
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|bin| bin.rsplit('/').next())
+        })
+        .filter(|_| b.agent.is_none());
+    let why =
+        driver_failure_text(&code, b.agent.as_deref().or(legacy_agent)).unwrap_or_else(|| {
+            // 모르는 까닭: 원문 첫 줄만(실행 인자 목록은 뗀다).
+            let first = raw.lines().next().unwrap_or("");
+            let first = match first.strip_prefix("spawn ") {
+                Some(r) => r.split(" [").next().unwrap_or(r),
+                None => first,
+            };
+            ellipsize(first, 100)
+        });
+    if why.is_empty() {
+        head.to_string()
+    } else {
+        format!("{head} · {why}")
+    }
+}
+
+/// 실패한 턴 한 줄. 알려진 끝 종류는 한국어로, 내용은 한 줄로 줄여 뒤에 붙인다. 빈 줄은 없다.
+pub fn turn_error_text(t: &InstanceTurnError) -> String {
+    let head = match t.subtype.as_deref() {
+        Some("error_max_turns") => "턴 한도에 닿았습니다",
+        Some("error_during_execution") => "실행 중 오류",
+        _ => "턴 오류",
+    };
+    let text = t.text.as_deref().unwrap_or("").trim();
+    let first = text.lines().next().unwrap_or("").trim();
+    match (head, first.is_empty()) {
+        ("턴 오류", true) => "턴이 오류로 끝났습니다".into(),
+        (h, true) => h.to_string(),
+        (h, false) => format!("{h} · {}", ellipsize(first, 120)),
+    }
+}
+
 /// 도구 호출 입력에서 사람이 알아볼 한 줄을 뽑는다.
 pub fn tool_summary(tool: &str, input: &serde_json::Value) -> String {
     let detail = input["command"]
@@ -1165,16 +1244,11 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             };
             (Bubble::System, String::new(), t, tone)
         }
-        // 실패 내용은 `text`에 있다.
+        // 실패 내용은 `text`에, 끝 종류는 `subtype`에 있다.
         kind::INSTANCE_TURN_ERROR => (
             Bubble::System,
             String::new(),
-            format!(
-                "턴 오류: {}",
-                e.body_as::<InstanceTurnError>()
-                    .and_then(|t| t.text)
-                    .unwrap_or_default()
-            ),
+            turn_error_text(&e.body_as::<InstanceTurnError>().unwrap_or_default()),
             "err",
         ),
         kind::INSTANCE_STARTED => (
@@ -1234,7 +1308,12 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
         kind::INSTANCE_FAILED => (
             Bubble::System,
             String::new(),
-            format!("인스턴스 실패: {}", txt("error")),
+            instance_failed_text(&e.body_as::<InstanceFailed>().unwrap_or_else(|| {
+                InstanceFailed {
+                    error: txt("error"),
+                    ..Default::default()
+                }
+            })),
             "err",
         ),
         kind::INSTANCE_RESTARTED => (Bubble::System, String::new(), "다시 띄움".into(), "warn"),
@@ -3318,13 +3397,97 @@ mod tests {
             json!({"instance":"w-1","turn":2,"text":"rate limited"}),
         );
         let it = thread_item(&e);
-        assert_eq!(it.text, "턴 오류: rate limited");
+        assert_eq!(it.text, "턴 오류 · rate limited");
         assert_eq!(it.tone, "err");
         // 채팅에서도 그 봇의 턴 끝 줄로 보인다.
         let rows = chat_rows(&[e], &Default::default());
         assert!(
-            matches!(&rows[0], ChatRow::System { text, .. } if text == "턴 오류: rate limited"),
+            matches!(&rows[0], ChatRow::System { text, .. } if text == "턴 오류 · rate limited"),
             "{rows:?}"
+        );
+        let text = |b: serde_json::Value| {
+            thread_item(&ev(3, "project/a/card/1", "instance.turn_error", b)).text
+        };
+        // 알려진 끝 종류는 한국어로. 내용이 없어도 빈 줄이 아니다.
+        assert_eq!(
+            text(json!({"instance":"w-1","turn":2,"text":null,"subtype":"error_max_turns"})),
+            "턴 한도에 닿았습니다"
+        );
+        assert_eq!(
+            text(
+                json!({"instance":"w-1","turn":2,"text":"API Error: 529 {\"type\":\"error\"}\nmore",
+                "subtype":"error_during_execution"})
+            ),
+            "실행 중 오류 · API Error: 529 {\"type\":\"error\"}"
+        );
+        assert_eq!(
+            text(json!({"instance":"w-1","turn":2,"text":"","subtype":"error_new"})),
+            "턴이 오류로 끝났습니다"
+        );
+        assert_eq!(
+            text(json!({"instance":"w-1","turn":2,"text":null})),
+            "턴이 오류로 끝났습니다"
+        );
+    }
+
+    #[test]
+    fn instance_failures_read_in_korean() {
+        let text = |b: serde_json::Value| {
+            thread_item(&ev(3, "project/a/card/1", "instance.failed", b)).text
+        };
+        assert_eq!(
+            text(
+                json!({"instance":"w-1","error":"spawn /usr/local/bin/claude [\"-p\", \"--output-format\"]: No such file or directory (os error 2)",
+                "phase":"respawn","code":"not_found","agent":"claude"})
+            ),
+            "봇을 다시 띄우지 못했습니다 · Claude Code 실행 파일을 찾지 못했습니다"
+        );
+        assert_eq!(
+            text(
+                json!({"instance":"w-1","error":"acp response timeout: deadline has elapsed",
+                "phase":"brief","code":"timeout","agent":"opencode"})
+            ),
+            "봇에게 첫 지시를 넣지 못했습니다 · 에이전트가 답하지 않았습니다(시간 초과)"
+        );
+        for (code, want) in [
+            ("permission_denied", "OpenCode를 실행할 권한이 없습니다"),
+            ("spawn_failed", "OpenCode를 실행하지 못했습니다"),
+            ("no_cwd", "작업 폴더가 없습니다"),
+            ("closed", "에이전트 프로세스가 끝났습니다"),
+            ("protocol", "에이전트 답을 읽지 못했습니다"),
+        ] {
+            assert_eq!(
+                text(
+                    json!({"instance":"w-1","error":"x","phase":"mcp_respawn","code":code,"agent":"opencode"})
+                ),
+                format!("봇을 다시 띄우지 못했습니다 · {want}")
+            );
+        }
+        assert_eq!(driver_failure_text("other", None), None);
+        // 예전 일지(새 칸 없음): 원문 글로 까닭을 찾고, 실행 인자 목록은 보이지 않는다.
+        assert_eq!(
+            text(json!({"instance":"w-1","error":"opencode not found in PATH"})),
+            "봇을 띄우지 못했습니다 · OpenCode 실행 파일을 찾지 못했습니다"
+        );
+        assert_eq!(
+            text(json!({"instance":"w-1","error":"acp response timeout"})),
+            "봇을 띄우지 못했습니다 · 에이전트가 답하지 않았습니다(시간 초과)"
+        );
+        let s = text(
+            json!({"instance":"w-1","error":"spawn /usr/local/bin/claude [\"-p\", \"--output-format\", \"stream-json\"]"}),
+        );
+        assert_eq!(
+            s,
+            "봇을 띄우지 못했습니다 · Claude Code를 실행하지 못했습니다"
+        );
+        assert!(!s.contains("stream-json"));
+        assert_eq!(
+            text(json!({"instance":"w-1","error":"boom"})),
+            "봇을 띄우지 못했습니다 · boom"
+        );
+        assert_eq!(
+            text(json!({"instance":"w-1","error":""})),
+            "봇을 띄우지 못했습니다"
         );
     }
 
@@ -4690,6 +4853,15 @@ mod tests {
         assert_eq!(
             rpc_error_text("보내기 실패", &internal),
             "보내기 실패 · boom"
+        );
+        let mut spawn = RpcError::internal("opencode not found in PATH");
+        spawn.data = Some(json!({"failure": "not_found"}));
+        assert_eq!(
+            rpc_error_text(
+                "워커 부르기 실패",
+                &anyhow::Error::from(ClientError::Rpc(spawn))
+            ),
+            "워커 부르기 실패 · 에이전트 실행 파일을 찾지 못했습니다"
         );
         // 연결 오류.
         let io = |k| {

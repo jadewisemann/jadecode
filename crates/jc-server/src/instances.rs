@@ -1307,6 +1307,17 @@ fn continue_prompt(spec: &InstanceSpec) -> String {
 ///   빠지면 일지·화면·오케스트레이터 깨우기가 어긋나고 되살릴 길이 없다.
 /// - 출력 조각(instance.output)도 같은 길로 넣는다. 한 인스턴스 안에서 순서가 섞이지 않고,
 ///   쓰기 큐는 묶여 있어(4096) 차면 이 루프만 기다린다. 쓰기 스레드는 밀리지 않는다.
+/// `instance.failed` 본문. 원문은 원인까지(`{e:#}`), 화면 글은 `code`로 클라이언트가 만든다.
+fn instance_failed(spec: &InstanceSpec, phase: &str, e: &anyhow::Error) -> InstanceFailed {
+    InstanceFailed {
+        instance: spec.id.clone(),
+        error: format!("{e:#}"),
+        phase: Some(phase.to_string()),
+        code: Some(jc_driver::failure_code(e).to_string()),
+        agent: Some(spec.agent.as_str().to_string()),
+    }
+}
+
 async fn emit_instance(store_cmd: &mpsc::Sender<crate::server::Cmd>, events: Vec<NewEvent>) {
     if events.is_empty() {
         return;
@@ -1363,10 +1374,7 @@ async fn run_instance(
                     &store_cmd,
                     vec![NewEvent::typed(
                         topic.clone(),
-                        &InstanceFailed {
-                            instance: spec.id.clone(),
-                            error: e.to_string(),
-                        },
+                        &instance_failed(&spec, "brief", &e),
                     )],
                 )
                 .await;
@@ -1444,8 +1452,8 @@ async fn run_instance(
                                 }
                             }
                             Err(e) => {
-                                emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceFailed {
-                                    instance: spec.id.clone(), error: e.to_string() })]).await;
+                                emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(),
+                                    &instance_failed(&spec, "respawn", &e))]).await;
                                 break;
                             }
                         }
@@ -1500,8 +1508,8 @@ async fn run_instance(
                                             }
                                         }
                                         Err(e) => {
-                                            emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceFailed {
-                                                instance: spec.id.clone(), error: e.to_string() })]).await;
+                                            emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(),
+                                                &instance_failed(&spec, "mcp_respawn", &e))]).await;
                                             break;
                                         }
                                     }
@@ -1531,7 +1539,7 @@ async fn run_instance(
                                 }
                                 set_info(&info, |i| i.state = InstanceState::Busy);
                             }
-                            DriverEvent::Result { is_error, text, usage, num_turns, .. } => {
+                            DriverEvent::Result { is_error, text, usage, num_turns, subtype, .. } => {
                                 turns += 1;
                                 // 건강한 턴이 끝나면 재시작 횟수를 다시 센다(며칠에 걸친 드문 죽음으로 멈추지 않게).
                                 if !*is_error {
@@ -1563,7 +1571,8 @@ async fn run_instance(
                                 }
                                 if *is_error {
                                     emit_instance(&store_cmd, vec![NewEvent::typed(topic.clone(), &InstanceTurnError {
-                                        instance: spec.id.clone(), turn: turns, text: summary.clone() })]).await;
+                                        instance: spec.id.clone(), turn: turns, text: summary.clone(),
+                                        subtype: Some(subtype.clone()).filter(|s| !s.is_empty()) })]).await;
                                 }
                                 // 턴이 끝나면 큐에 쌓인 지시를 넣는다(오케스트레이터 메시지는 프롬프트로 온다).
                                 last_report_in_turn = false;
