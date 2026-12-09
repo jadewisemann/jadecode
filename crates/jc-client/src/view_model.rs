@@ -316,14 +316,6 @@ pub fn gate_label(kind: &str) -> String {
     }
 }
 
-/// 서버 설명 끝의 일지 번호(`approved #12` → `#12`).
-fn seq_ref(detail: &str) -> Option<&str> {
-    detail
-        .split_whitespace()
-        .last()
-        .filter(|w| w.len() > 1 && w.starts_with('#') && w[1..].bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// 서버의 명령 결과 글(`exit 1`, `timed out after 600s`, `failed to start: …`, `wait failed: …`,
 /// `killed by signal`)을 짧은 한국어로. 셋업 명령과 단계 조건이 함께 쓴다. 모르는 모양이면 `None`.
 pub fn run_result_text(detail: &str) -> Option<String> {
@@ -393,11 +385,6 @@ pub fn gate_row(c: &ExitCondition) -> GateRow {
         None => GateState::NotRun,
     };
     let met = state == GateState::Met;
-    // 통과한 일지 조건은 근거 번호를 붙인다.
-    let with_ref = |word: &str| match seq_ref(&c.detail) {
-        Some(r) => format!("{word} {r}"),
-        None => word.to_string(),
-    };
     let (arg, detail) = match c.kind.as_str() {
         "command" => (
             c.command.clone().unwrap_or_default(),
@@ -405,12 +392,16 @@ pub fn gate_row(c: &ExitCondition) -> GateRow {
         ),
         "report" => {
             // 완료 보고가 아니면 상태를 적는다(진행·막힘 보고).
-            let st = c.report.clone().unwrap_or_default();
-            let arg = if st == "done" { String::new() } else { st };
+            let arg = match c.report.as_deref().unwrap_or("") {
+                "done" => String::new(),
+                "progress" => "진행".into(),
+                "blocked" => "막힘".into(),
+                other => other.to_string(),
+            };
             (
                 arg,
                 if met {
-                    with_ref("받음")
+                    "받음".into()
                 } else {
                     "아직 없음".into()
                 },
@@ -422,7 +413,7 @@ pub fn gate_row(c: &ExitCondition) -> GateRow {
                 .map(|b| bot_look(b).name)
                 .unwrap_or_default(),
             if met {
-                with_ref("받음")
+                "받음".into()
             } else {
                 "아직 없음".into()
             },
@@ -430,7 +421,7 @@ pub fn gate_row(c: &ExitCondition) -> GateRow {
         "human" => (
             String::new(),
             if met {
-                with_ref("승인됨")
+                "승인됨".into()
             } else {
                 "승인 대기".into()
             },
@@ -843,7 +834,7 @@ pub fn refusal_reason_text(r: &RpcError) -> String {
         Reason::Instance => "봇이 이미 끝났거나 없습니다".into(),
         Reason::Permission => "이미 답했거나 사라진 권한 요청입니다".into(),
         Reason::ExitConfig => format!("설정 파일 오류 · {msg}"),
-        Reason::ExitUnmet => "단계 종료 조건을 채우지 못했습니다".into(),
+        Reason::ExitUnmet => "단계 종료 조건을 충족하지 못했습니다".into(),
         Reason::Exists => "이미 있습니다".into(),
         Reason::State => "지금 상태에서는 할 수 없습니다".into(),
         Reason::NotFound => "찾지 못했습니다".into(),
@@ -4083,7 +4074,7 @@ mod tests {
             flat,
             vec![
                 (GateState::Met, "명령", "git diff --check", "통과"),
-                (GateState::Met, "완료 보고", "", "받음 #31"),
+                (GateState::Met, "완료 보고", "", "받음"),
                 (GateState::Unmet, "리뷰", "리뷰어", "아직 없음"),
                 (GateState::Unmet, "사람 승인", "", "승인 대기"),
             ]
@@ -4103,10 +4094,10 @@ mod tests {
         assert_eq!(more[0].detail, "아직 돌리지 않음");
         assert_eq!(more[1].state, GateState::Failed);
         assert_eq!(more[1].detail, "시간 초과(600초)");
-        assert_eq!(more[2].detail, "승인됨 #52");
+        assert_eq!(more[2].detail, "승인됨");
         assert_eq!(
             (more[3].arg.as_str(), more[3].detail.as_str()),
-            ("progress", "아직 없음")
+            ("진행", "아직 없음")
         );
         assert_eq!(
             (more[4].label.as_str(), more[4].arg.as_str()),
@@ -4973,7 +4964,7 @@ mod tests {
                 "x · 이미 답했거나 사라진 권한 요청입니다",
             ),
             (Reason::ExitConfig, "x · 설정 파일 오류 · english"),
-            (Reason::ExitUnmet, "x · 단계 종료 조건을 채우지 못했습니다"),
+            (Reason::ExitUnmet, "x · 단계 종료 조건을 충족하지 못했습니다"),
             (Reason::Exists, "x · 이미 있습니다"),
             (Reason::State, "x · 지금 상태에서는 할 수 없습니다"),
             (Reason::NotFound, "x · 찾지 못했습니다"),

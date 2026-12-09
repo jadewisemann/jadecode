@@ -184,7 +184,7 @@ fn gate_folded(summary: String) -> Div {
         )
         .child(txt(FS_SM, MUTED).min_w(px(0.)).truncate().child(summary))
         .child(div().flex_1().min_w(px(8.)))
-        .child(txt(FS_XS, 0x86e2b6).flex_none().child("채움"))
+        .child(txt(FS_XS, 0x86e2b6).flex_none().child("충족"))
 }
 
 /// 조건 줄 안에 들어가는 작은 승인 단추. 보내고 답을 기다리는 동안은 누를 수 없다.
@@ -1075,7 +1075,7 @@ impl Workspace {
                         .child(txt(FS_XS, 0x86e2b6).font_weight(W_BOLD).child("✓"))
                         .child(
                             txt(FS_XS, MUTED)
-                                .child(format!("종료 조건 {total}개를 모두 채웠습니다")),
+                                .child(format!("종료 조건 {total}개를 모두 충족했습니다")),
                         ),
                 ),
             );
@@ -1117,7 +1117,7 @@ impl Workspace {
                         .child(
                             div()
                                 .text_color(rgb(0xffd08a))
-                                .child(format!("{met}/{total} 채움")),
+                                .child(format!("{met}/{total} 충족")),
                         ),
                 )
                 .children(folded.map(gate_folded))
