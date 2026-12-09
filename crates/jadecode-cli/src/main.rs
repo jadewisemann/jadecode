@@ -966,12 +966,22 @@ async fn rpc_call(socket: &Path, method: &str, params: Value) -> Result<Value> {
 }
 
 /// 서버가 살아 있으면 RPC를 쓴다(쓰기 프로세스는 하나여야 한다).
+/// 소켓 파일만 보지 않고 실제로 붙어 본다(SIGTERM·크래시 뒤 남은 소켓이면 오프라인으로).
 fn server_up(ws: &Workspace, args: &[String]) -> Option<PathBuf> {
     let p = socket_path(ws, args);
-    if p.exists() {
-        Some(p)
-    } else {
-        None
+    match std::os::unix::net::UnixStream::connect(&p) {
+        Ok(_) => Some(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            // 쓰기 잠금을 잡을 수 있을 때만 지운다(막 뜨는 서버의 소켓을 지우지 않게).
+            if let Ok(lock) = jc_core::store::acquire_writer_lock(&ws.root) {
+                let _ = std::fs::remove_file(&p);
+                drop(lock);
+            }
+            None
+        }
+        // 권한 등 그 밖의 오류는 RPC 경로에서 그대로 보이게 한다.
+        Err(_) => Some(p),
     }
 }
 
@@ -1132,6 +1142,25 @@ mod tests {
         assert!(r.is_err());
         assert!(t0.elapsed() < Duration::from_millis(900));
         h.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_socket_falls_back_to_offline() {
+        let dir = test_dir("stale-sock");
+        let (ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
+        let sock = dir.join("s.sock");
+        let args: Vec<String> = vec!["--socket".into(), sock.display().to_string()];
+        // 소켓 없음
+        assert_eq!(server_up(&ws, &args), None);
+        // 살아 있는 서버
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert_eq!(server_up(&ws, &args), Some(sock.clone()));
+        // 죽은 서버가 남긴 소켓: 오프라인으로 가고 소켓은 치운다
+        drop(l);
+        assert!(sock.exists());
+        assert_eq!(server_up(&ws, &args), None);
+        assert!(!sock.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
