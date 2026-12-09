@@ -1,0 +1,39 @@
+name = "권한 요청이 대기 중일 때 서버가 죽으면, 다시 뜬 서버가 그 요청을 정리한다(기준 G7)"
+
+[bots]
+worker = [
+  { on = "", once = true, do = [ { bash = "touch needs-approval.txt" } ] },
+]
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "재시작 시험", path = ["implement"] }
+save = { card = "/path" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "worker" }
+
+[[step]]
+permission = { match = { tool = "Bash" } }
+save = { req = "/seq" }
+
+[[step]]
+server = "kill"
+
+[[step]]
+server = "start"
+
+# 죽은 인스턴스의 요청이 인박스에 유령으로 남지 않는다.
+[[step]]
+wait = { kind = "permission.resolved", body = { request_seq = "${req}", source = "restart" }, timeout_ms = 5000 }
+
+[[step]]
+wait = { kind = "instance.exited", topic = "${card_topic}", timeout_ms = 5000 }
+
+[[step]]
+check = true

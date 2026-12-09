@@ -1,0 +1,43 @@
+name = "긴 턴 도중 사람이 인스턴스를 멈춘다"
+
+[bots]
+worker = [
+  { on = "", do = [ { say = "오래 걸리는 일을 한다." }, { sleep_ms = 60000 } ] },
+]
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "멈춤 시험", path = ["implement"] }
+save = { card = "/path" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "worker" }
+save = { worker = "/instance/id" }
+
+[[step]]
+wait = { kind = "instance.init", topic = "${card_topic}" }
+
+[[step]]
+mark = "stop"
+
+[[step]]
+rpc = "instance.stop"
+params = { instance = "${worker}" }
+
+[[step]]
+wait = { kind = "instance.exited", topic = "${card_topic}", timeout_ms = 15000 }
+
+[[step]]
+span = { from = "stop", name = "stop_to_exited_ms", max_ms = 10000 }
+
+[[step]]
+rpc = "instances.list"
+expect = { }
+
+[[step]]
+check = true

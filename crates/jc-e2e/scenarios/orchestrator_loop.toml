@@ -1,0 +1,75 @@
+name = "사람 → 오케스트레이터 → 카드와 워커 → 보고 → 깨우기 다이제스트 → ack와 단계 이동"
+
+[bots]
+orchestrator = [
+  # 사람 요청: 카드를 만들고 워커를 붙인다.
+  { on = "요청#1", do = [
+    { mcp = "card_add", args = { project = "${project}", title = "hello.txt 쓰기", path = ["implement", "verify"] }, save = "card", pick = "/path" },
+    { mcp = "instance_start", args = { card = "${card}", bot = "worker" } },
+    { say = "카드를 만들고 워커를 붙였다." },
+  ] },
+  # 깨우기: 워커 보고를 보고 다음 단계로 옮긴 뒤 처리한 seq를 남긴다.
+  { on = "msg.report_done", capture = { upto = "마지막 seq: " }, do = [
+    { mcp = "card_advance", args = { card = "${card}" } },
+    { mcp = "ack", args = { upto = "${upto}" } },
+  ] },
+  { on = "", do = [ { say = "준비됐다." } ] },
+]
+worker = [
+  { on = "", once = true, do = [
+    { write = "hello.txt", content = "hello from jadecode\n" },
+    { mcp = "report", args = { status = "done", summary = "hello.txt를 썼다" } },
+  ] },
+]
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "orchestrator", project = "api", bot = "orchestrator" }
+save = { orch = "/instance/id" }
+
+# 첫 턴(브리프)이 끝나야 사람 말을 받는다.
+[[step]]
+wait = { kind = "instance.turn_end", body = { instance = "${orch}" } }
+
+[[step]]
+mark = "human"
+
+[[step]]
+rpc = "instance.send"
+params = { instance = "${orch}", text = "요청#1: API 프로젝트에 hello.txt를 쓰는 카드를 만들어 진행해라." }
+
+[[step]]
+wait = { kind = "msg.human", body = { instance = "${orch}" } }
+
+[[step]]
+wait = { kind = "instance.started", body = { role = "worker" } }
+save = { worker = "/body/instance" }
+
+[[step]]
+span = { from = "human", name = "human_to_worker_started_ms" }
+
+[[step]]
+wait = { kind = "msg.report_done" }
+save = { card = "/body/actor/card" }
+
+[[step]]
+file = { path = "${card}/hello.txt", contains = "hello from jadecode" }
+
+[[step]]
+wait = { kind = "instance.wake_digest" }
+
+[[step]]
+wait = { kind = "card.stage_changed", topic = "${card_topic}", body = { from = "implement", to = "verify" } }
+
+[[step]]
+wait = { kind = "msg.ack", body = { actor = { role = "orchestrator" } } }
+
+[[step]]
+span = { from = "human", name = "human_to_ack_ms" }
+
+[[step]]
+check = true

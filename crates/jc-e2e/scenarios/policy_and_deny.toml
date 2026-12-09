@@ -1,0 +1,45 @@
+name = "정책 거절(묻지 않음)과 사람 거절 → 워커가 막혔다고 보고"
+
+[bots]
+worker = [
+  { on = "", once = true, do = [
+    # 기본 정책이 막는 명령: 사람에게 묻지 않고 바로 거절된다.
+    { bash = "git push origin main" },
+    # 정책 밖 명령: 사람에게 묻고, 사람이 거절한다.
+    { bash = "touch should-not-exist.txt" },
+    { mcp = "report", args = { status = "blocked", summary = "필요한 명령이 거절됐다" } },
+  ] },
+]
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "거절 시험", path = ["implement"] }
+save = { card = "/path" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "worker" }
+
+[[step]]
+permission = { match = { tool = "Bash", input = { command = "touch should-not-exist.txt" } }, allow = false, message = "안 된다" }
+
+[[step]]
+wait = { kind = "msg.report", topic = "${card_topic}", body = { status = "blocked" } }
+
+[[step]]
+absent = { kind = "permission.requested", body = { input = { command = "git push origin main" } } }
+
+[[step]]
+file = { path = "${card}/should-not-exist.txt", exists = false }
+
+[[step]]
+rpc = "card.get"
+params = { card = "${card}" }
+expect = { front = { status = "blocked" } }
+
+[[step]]
+check = true

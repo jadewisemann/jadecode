@@ -1,0 +1,58 @@
+name = "카드 → 워커 → 파일 쓰기 → 권한 요청 → 사람 승인 → 보고"
+
+# 워커 대본: 첫 메시지(브리프)를 받으면 파일을 쓰고, 정책 밖 명령을 실행하려 권한을 묻고, 끝을 보고한다.
+[bots]
+worker = [
+  { on = "", once = true, do = [
+    { say = "카드를 읽고 시작한다." },
+    { mcp = "read_card" },
+    { write = "greet.sh", content = "#!/bin/sh\necho hello jadecode\n", mode = 493 },
+    { bash = "sh ./greet.sh > out.txt" },
+    { mcp = "report", args = { status = "done", summary = "greet.sh를 만들고 실행했다", evidence = ["out.txt"] } },
+  ] },
+  { on = "", do = [ { say = "추가 지시를 받았다." } ] },
+]
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "greet.sh 만들기", path = ["implement", "verify"] }
+save = { card = "/path" }
+
+[[step]]
+mark = "start"
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "worker" }
+save = { worker = "/instance/id" }
+
+# Bash는 워커 정책에 없으므로 사람에게 온다. 인박스에서 승인하는 것과 같다.
+[[step]]
+permission = { match = { tool = "Bash" }, allow = true, message = "좋다" }
+
+[[step]]
+wait = { kind = "msg.report_done", topic = "${card_topic}", body = { status = "done" } }
+
+[[step]]
+span = { from = "start", name = "start_to_report_ms" }
+
+[[step]]
+file = { path = "${card}/greet.sh", contains = "hello jadecode" }
+
+[[step]]
+file = { path = "${card}/out.txt", contains = "hello jadecode" }
+
+[[step]]
+wait = { kind = "permission.resolved", body = { decision = "allow", source = "human", message = "좋다" } }
+
+[[step]]
+rpc = "card.get"
+params = { card = "${card}" }
+expect = { front = { status = "waiting_human" } }
+
+[[step]]
+check = true

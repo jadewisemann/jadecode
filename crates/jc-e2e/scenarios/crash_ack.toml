@@ -1,0 +1,7 @@
+name = "kill -9를 반복해도 응답받은 seq는 하나도 사라지지 않는다(기준 G4)"
+
+[[step]]
+crash_ack = { rounds = 12, per_round = 60 }
+
+[[step]]
+check = true

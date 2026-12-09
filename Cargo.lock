@@ -2943,6 +2943,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jc-e2e"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jc-core",
+ "jc-mcp",
+ "libc",
+ "serde",
+ "serde_json",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
 name = "jc-mcp"
 version = "0.1.0"
 dependencies = [

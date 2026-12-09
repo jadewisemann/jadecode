@@ -1,0 +1,36 @@
+name = "task.md 앞머리를 밖에서 바꾸면 되돌리고 기록한다. 본문 편집은 그대로 둔다(기준 G8)"
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "앞머리 보호", path = ["implement"] }
+save = { card = "/path" }
+
+# 사람이 본문을 고친다: 허용.
+[[step]]
+write_file = { path = "${card}/task.md", replace = ["## 목표\n", "## 목표\n\n사람이 쓴 목표 한 줄\n"] }
+
+[[step]]
+sleep_ms = 400
+
+[[step]]
+absent = { kind = "card.state_change_rejected", topic = "${card_topic}" }
+
+# 누군가 상태 칸을 직접 바꾼다: 서버가 되돌린다.
+[[step]]
+write_file = { path = "${card}/task.md", replace = ["status: idle", "status: done"] }
+
+[[step]]
+wait = { kind = "card.state_change_rejected", topic = "${card_topic}" }
+
+[[step]]
+file = { path = "${card}/task.md", contains = "status: idle" }
+
+[[step]]
+file = { path = "${card}/task.md", contains = "사람이 쓴 목표 한 줄" }
+
+[[step]]
+check = true

@@ -1,0 +1,69 @@
+name = "수집함 → 오케스트레이터 분류 → 카드와 워커 → 회신은 사람 승인 뒤에만"
+
+[bots]
+orchestrator = [
+  { on = "intake.received", capture = { item = "id=" }, do = [
+    { mcp = "intake_get", args = { id = "${item}" } },
+    { mcp = "intake_triage", args = { id = "${item}", decision = "card", title = "로그인 오류 고치기", brief = "로그인 버튼이 500을 낸다. 원인을 찾아 고친다.", done_when = "fix.txt가 있다" }, save = "card", pick = "/card" },
+    { mcp = "instance_start", args = { card = "${card}", bot = "worker" } },
+  ] },
+  { on = "", do = [ { say = "대기한다." } ] },
+]
+worker = [
+  { on = "", once = true, do = [
+    { write = "fix.txt", content = "fixed\n" },
+    { mcp = "report", args = { status = "done", summary = "고쳤다" } },
+  ] },
+]
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "orchestrator", project = "api", bot = "orchestrator" }
+save = { orch = "/instance/id" }
+
+[[step]]
+wait = { kind = "instance.turn_end", body = { instance = "${orch}" } }
+
+[[step]]
+rpc = "intake.add"
+params = { project = "api", title = "로그인 안 됨", body = "로그인 버튼을 누르면 500이 뜹니다", source = "memo", from = "고객" }
+save = { item = "/id" }
+
+[[step]]
+wait = { kind = "intake.triaged", body = { id = "${item}", decision = "card" } }
+save = { card = "/body/card" }
+
+[[step]]
+wait = { kind = "card.from_intake", topic = "${card_topic}", body = { intake = "${item}" } }
+
+[[step]]
+wait = { kind = "msg.report_done", topic = "${card_topic}" }
+
+[[step]]
+file = { path = "${card}/fix.txt" }
+
+# 직접 넣은 항목은 보낼 곳이 없어 회신이 거절된다. 봇이 아니라 사람만 회신을 보낸다.
+[[step]]
+rpc = "intake.reply"
+params = { id = "${item}", text = "고쳤습니다" }
+expect_error = "직접 넣은 항목"
+
+[[step]]
+rpc = "intake.close"
+params = { id = "${item}", note = "사람이 확인함" }
+
+[[step]]
+wait = { kind = "intake.closed", body = { id = "${item}" } }
+
+# 같은 항목을 다시 분류할 수 없다.
+[[step]]
+rpc = "intake.triage"
+params = { id = "${item}", decision = "archive" }
+expect_error = "already"
+
+[[step]]
+check = true

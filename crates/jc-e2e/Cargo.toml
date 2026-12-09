@@ -1,0 +1,22 @@
+[package]
+name = "jc-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# 끝에서 끝까지 시험: 대본대로 움직이는 가짜 에이전트와 시나리오 실행기.
+# 실제 LLM 없이 사람 → 오케스트레이터 → 카드 → 워커 → 권한 → 보고 → 깨우기를 결정적으로 돈다.
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+libc.workspace = true
+jc-mcp.workspace = true
+jc-core.workspace = true
+
+[[bin]]
+name = "jc-fake-agent"
+path = "src/bin/jc-fake-agent.rs"
