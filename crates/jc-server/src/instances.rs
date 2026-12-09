@@ -653,14 +653,19 @@ impl Manager {
         let topic = spec.journal_topic();
         let inst = spec.id.clone();
         let on_file: jc_driver::any::FileHook = Arc::new(move |path: &str, ok: bool| {
+            // 동기 콜백이라 보내기는 태스크로 넘긴다(큐가 차도 버리지 않는다).
             let (tx, _rx) = oneshot::channel();
-            let _ = store_cmd2.try_send(crate::server::Cmd::Append {
+            let cmd = crate::server::Cmd::Append {
                 events: vec![NewEvent::new(
                     topic.clone(),
                     "instance.file_written",
                     serde_json::json!({"instance": inst, "path": path, "ok": ok}),
                 )],
                 reply: tx,
+            };
+            let store_cmd = store_cmd2.clone();
+            tokio::spawn(async move {
+                let _ = store_cmd.send(cmd).await;
             });
         });
         SpawnHooks {
@@ -943,12 +948,19 @@ async fn run_instance(
     let mut _idle_turns_without_report = 0u32;
     let _ = started_seq;
 
-    fn emit(store_cmd: &mpsc::Sender<crate::server::Cmd>, events: Vec<NewEvent>) {
+    // 정본 일지에 넣는 이벤트라 큐가 차도 버리지 않고 기다린다.
+    async fn emit(store_cmd: &mpsc::Sender<crate::server::Cmd>, events: Vec<NewEvent>) {
         if events.is_empty() {
             return;
         }
         let (tx, _rx) = oneshot::channel();
-        let _ = store_cmd.try_send(crate::server::Cmd::Append { events, reply: tx });
+        if store_cmd
+            .send(crate::server::Cmd::Append { events, reply: tx })
+            .await
+            .is_err()
+        {
+            eprintln!("jadecode: 쓰기 스레드가 없어 인스턴스 이벤트를 남기지 못했다");
+        }
     }
 
     let topic = spec.journal_topic();
@@ -965,7 +977,8 @@ async fn run_instance(
                         "instance.briefed",
                         json!({"instance":spec.id,"chars":brief.len()}),
                     )],
-                );
+                )
+                .await;
             }
             Err(e) => {
                 emit(
@@ -975,7 +988,8 @@ async fn run_instance(
                         "instance.failed",
                         json!({"instance":spec.id,"error":e.to_string()}),
                     )],
-                );
+                )
+                .await;
                 return;
             }
         }
@@ -1012,7 +1026,7 @@ async fn run_instance(
                         if stopping { break; }
                         set_info(&info, |i| i.state = "exited".into());
                         emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.exited",
-                            json!({"instance":spec.id,"turns":turns,"restarts":restarts,"reason":"process_end"}))]);
+                            json!({"instance":spec.id,"turns":turns,"restarts":restarts,"reason":"process_end"}))]).await;
                         // claude가 한가할 때 stdin이 닫히면 정상 종료다. 아니면 다시 띄운다.
                         restarts += 1;
                         if restarts > 5 { break; }
@@ -1026,7 +1040,7 @@ async fn run_instance(
                                     i.pid = driver.pid();
                                 });
                                 emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.restarted",
-                                    json!({"instance":spec.id,"resume":true,"attempt":restarts,"pid":driver.pid()}))]);
+                                    json!({"instance":spec.id,"resume":true,"attempt":restarts,"pid":driver.pid()}))]).await;
                                 // 재시작 전에 밀린 지시가 있으면 한 번 넣는다.
                                 let pending = format!(
                                     "[jadecode] 이전 프로세스가 끝나 같은 세션으로 다시 이어 붙였다. 카드 `{}` 작업을 이어서 하라. 진행 상황을 `report`로 남겨라.",
@@ -1038,7 +1052,7 @@ async fn run_instance(
                             }
                             Err(e) => {
                                 emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.failed",
-                                    json!({"instance":spec.id,"error":e.to_string()}))]);
+                                    json!({"instance":spec.id,"error":e.to_string()}))]).await;
                                 break;
                             }
                         }
@@ -1063,11 +1077,11 @@ async fn run_instance(
                                 emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.init",
                                     json!({"instance":spec.id,"session_id":session_id,"model":model,
                                             "mcp_jadecode": jc.map(|m| m.status.clone()),
-                                            "mcp_connected": connected}))]);
+                                            "mcp_connected": connected}))]).await;
                                 // MCP가 붙지 않았으면 첫 권한 요청에서 result 없이 죽는다(S2 H2). 바로 다시 띄운다.
                                 if !connected {
                                     emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.mcp_missing",
-                                        json!({"instance":spec.id,"servers":mcp_servers}))]);
+                                        json!({"instance":spec.id,"servers":mcp_servers}))]).await;
                                     stopping = false;
                                     let mut cfg_driver = spec.driver_config.clone();
                                     cfg_driver.resume = true;
@@ -1088,14 +1102,14 @@ async fn run_instance(
                                             if !text.trim().is_empty() {
                                                 last_text = Some(text.clone());
                                                 emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.output",
-                                                    json!({"instance":spec.id,"bot":spec.bot.name,"kind":"text","text":text}))]);
+                                                    json!({"instance":spec.id,"bot":spec.bot.name,"kind":"text","text":text}))]).await;
                                             }
                                         }
                                         AssistantBlock::ToolUse { name, input, .. } => {
                                             saw_tool_in_turn = true;
                                             if name.contains("report") { last_report_in_turn = true; }
                                             emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.tool_use",
-                                                json!({"instance":spec.id,"bot":spec.bot.name,"tool":name,"input":input}))]);
+                                                json!({"instance":spec.id,"bot":spec.bot.name,"tool":name,"input":input}))]).await;
                                         }
                                         _ => {}
                                     }
@@ -1114,21 +1128,21 @@ async fn run_instance(
                                             "is_error":is_error,"usage":{"input":usage.input_tokens,"output":usage.output_tokens,
                                                 "cache_create":usage.cache_creation_input_tokens,"cache_read":usage.cache_read_input_tokens,
                                                 "cost_usd":usage.cost_usd,"model":usage.model},
-                                            "text":summary}))]);
+                                            "text":summary}))]).await;
                                 // 도구 없는 턴은 "알겠다/기다리겠다"일 수 있다. 자동 보고는 깨우지 않는다(S3 규칙 1).
                                 if !last_report_in_turn && !saw_tool_in_turn {
                                     _idle_turns_without_report += 1;
                                     if let Some(t) = &summary {
                                         emit(&store_cmd, vec![NewEvent::new(topic.clone(), "msg.report",
                                             json!({"status":"progress","summary":t,"auto":true,
-                                                   "actor":{"role":"worker","instance":spec.id,"card":spec.card}}))]);
+                                                   "actor":{"role":"worker","instance":spec.id,"card":spec.card}}))]).await;
                                     }
                                 } else if last_report_in_turn {
                                     _idle_turns_without_report = 0;
                                 }
                                 if *is_error {
                                     emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_error",
-                                        json!({"instance":spec.id,"turn":turns,"text":summary}))]);
+                                        json!({"instance":spec.id,"turn":turns,"text":summary}))]).await;
                                 }
                                 // 턴이 끝나면 큐에 쌓인 지시를 넣는다(오케스트레이터 메시지는 프롬프트로 온다).
                                 last_report_in_turn = false;
@@ -1150,7 +1164,8 @@ async fn run_instance(
                 "instance.exited",
                 json!({"instance":spec.id,"turns":turns,"restarts":restarts}),
             )],
-        );
+        )
+        .await;
     }
     let _ = root;
 }
