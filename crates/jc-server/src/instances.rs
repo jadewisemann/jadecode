@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -194,6 +194,7 @@ impl InstanceManager {
         claude_bin: String,
         mcp_bin: PathBuf,
         socket: PathBuf,
+        head: watch::Receiver<u64>,
         wake_interval: Duration,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<ManagerMsg>(512);
@@ -212,7 +213,7 @@ impl InstanceManager {
             shutting_down: false,
             started: jc_core::event::now_ms(),
         };
-        tokio::spawn(mgr.run(rx, wake_interval));
+        tokio::spawn(mgr.run(rx, head, wake_interval));
         spawn_signal_shutdown(tx.downgrade());
         Self { tx, instances_dir }
     }
@@ -441,14 +442,45 @@ async fn append_events(
 }
 
 impl Manager {
-    async fn run(mut self, mut rx: mpsc::Receiver<ManagerMsg>, wake_interval: Duration) {
+    /// 깨우기는 이벤트로 움직인다. 쓰기 스레드가 커밋 뒤 head를 올리면 `WAKE_DEBOUNCE` 동안 더 모은 뒤
+    /// 한 번 읽는다. 다이제스트 턴이 끝났을 때(`WakeSent`)도 바로 다시 본다. `wake_interval` tick은
+    /// 알림을 놓쳤을 때를 위한 안전망일 뿐이다.
+    async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<ManagerMsg>,
+        mut head: watch::Receiver<u64>,
+        wake_interval: Duration,
+    ) {
         let mut tick = tokio::time::interval(wake_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut head_open = true;
+        let mut due: Option<tokio::time::Instant> = None;
         loop {
+            let wait = async {
+                match due {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 msg = rx.recv() => {
                     let Some(msg) = msg else { break };
+                    let rewake = matches!(msg, ManagerMsg::WakeSent { .. });
                     self.handle(msg).await;
+                    if rewake {
+                        due.get_or_insert_with(tokio::time::Instant::now);
+                    }
+                }
+                changed = head.changed(), if head_open => {
+                    if changed.is_err() {
+                        head_open = false;
+                    } else {
+                        due.get_or_insert_with(|| tokio::time::Instant::now() + WAKE_DEBOUNCE);
+                    }
+                }
+                _ = wait => {
+                    due = None;
+                    self.wake_loop().await;
                 }
                 _ = tick.tick() => {
                     self.wake_loop().await;
@@ -631,7 +663,7 @@ impl Manager {
                         .await;
                     });
                 }
-                // 못 넣었으면 커서를 그대로 두고 다음 tick에 다시 시도한다(이벤트는 남아 있다).
+                // 못 넣었으면 커서를 그대로 두고 다시 시도한다(이벤트는 남아 있다).
             }
             ManagerMsg::Stats { reply } => {
                 let store_cmd = self.store_cmd.clone();
@@ -975,7 +1007,10 @@ fn is_wake_kind(kind: &str) -> bool {
     WAKE_KINDS.contains(&kind)
 }
 
-/// 한 tick에 읽는 깨우기 후보 상한.
+/// head가 오른 뒤 깨우기 전에 기다리는 시간. 한 턴이 연달아 쓰는 이벤트를 다이제스트 하나로 묶는다.
+const WAKE_DEBOUNCE: Duration = Duration::from_millis(15);
+
+/// 한 번에 읽는 깨우기 후보 상한.
 const WAKE_PAGE: usize = 500;
 
 /// 깨우기 후보 한 쪽.
@@ -2112,6 +2147,7 @@ mod tests {
             script.display().to_string(),
             PathBuf::from("/nonexistent-mcp"),
             dir.join("s.sock"),
+            watch::channel(0).1,
             Duration::from_millis(300),
         );
         let spec = build_spec(

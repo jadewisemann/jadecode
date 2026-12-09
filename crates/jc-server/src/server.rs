@@ -124,7 +124,7 @@ pub struct ServerConfig {
     pub mcp_bin: Option<PathBuf>,
     /// `claude` 바이너리 경로(없으면 PATH).
     pub claude_bin: Option<String>,
-    /// 오케스트레이터 깨우기 모으기 간격.
+    /// 오케스트레이터 깨우기 안전망 간격. 평소에는 head 알림으로 바로 깨운다.
     pub wake_interval: Duration,
     /// 백엔드별 실행 파일 경로(`jadecode.toml`의 `[agents]`).
     pub bins: std::collections::BTreeMap<String, String>,
@@ -139,7 +139,7 @@ impl Default for ServerConfig {
             mcp_socket: PathBuf::new(),
             mcp_bin: None,
             claude_bin: None,
-            wake_interval: Duration::from_millis(300),
+            wake_interval: Duration::from_secs(2),
             bins: Default::default(),
         }
     }
@@ -669,6 +669,7 @@ where
         claude_bin,
         mcp_bin,
         socket_for_mcp,
+        head_rx.clone(),
         config.wake_interval,
     );
     let shared = Arc::new(Shared {
