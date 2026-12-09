@@ -3,11 +3,9 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
-use jc_core::proto::body::{
-    CardStatusChanged, InstanceTurnError, MsgInstruction, MsgReply, PermissionResolved,
-};
+use jc_core::proto::body::{CardStatusChanged, InstanceTurnError, MsgInstruction, MsgReply};
 use jc_core::proto::kind::Group;
-use jc_core::proto::{kind, CardStatus, InstanceState, Role, DEFAULT_PATH};
+use jc_core::proto::{kind, CardStatus, Decision, InstanceState, Role, DEFAULT_PATH};
 use jc_core::text::ellipsize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -700,10 +698,12 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             "warn",
         ),
         // 생산자는 `allow`가 아니라 `decision`을 쓴다.
+        // `instance`·`tool`이 없는 예전 줄(데모 시드·옛 일지)도 있으니 `decision`만 본다.
         kind::PERMISSION_RESOLVED => {
-            let allowed = e
-                .body_as::<PermissionResolved>()
-                .is_some_and(|p| p.decision.is_allow());
+            let allowed = b["decision"]
+                .as_str()
+                .and_then(Decision::parse)
+                .is_some_and(|d| d.is_allow());
             (
                 Bubble::System,
                 String::new(),
@@ -2234,6 +2234,10 @@ mod tests {
         let policy = json!({"instance":"w-1","tool":"Read","decision":"allow","source":"policy","request_seq":3});
         let p = thread_item(&ev(4, "project/a/card/1", "permission.resolved", policy));
         assert_eq!(p.text, "권한 #3 승인됨");
+        // 데모 시드·옛 일지의 줄에는 `instance`·`tool`이 없다.
+        let legacy = json!({"decision":"allow","source":"human","message":"","request_seq":3});
+        let l = thread_item(&ev(5, "project/a/card/1", "permission.resolved", legacy));
+        assert_eq!(l.text, "권한 #3 승인됨");
     }
 
     /// task.md를 읽지 못하면 스레드에 그 까닭이 보인다.
