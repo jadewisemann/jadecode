@@ -39,7 +39,29 @@ pub const AUTH_ENV: &[&str] = &[
     "ZAI_API_KEY",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
     "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "CLOUD_ML_REGION",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    // 인증·백엔드 선택 변수만 고른다(세션 변수 `CLAUDE_CODE_SESSION_ID` 등은 계속 끊는다).
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    // 사내 프록시·CA 뒤에서도 API에 닿게 한다.
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
 ];
 
 #[derive(Debug, Clone)]
@@ -608,6 +630,12 @@ mod tests {
             assert!(e.contains_key("DEEPSEEK_API_KEY"));
         }
         assert!(!e.contains_key("CLAUDE_CODE_SESSION_ID"));
+        // 임시 AWS 자격 증명·프록시도 넘어간다.
+        std::env::set_var("AWS_SESSION_TOKEN", "tok");
+        std::env::set_var("HTTPS_PROXY", "http://proxy:3128");
+        let e = c.env();
+        assert_eq!(e.get("AWS_SESSION_TOKEN").map(String::as_str), Some("tok"));
+        assert!(e.contains_key("HTTPS_PROXY"));
         assert!(e.contains_key("HOME"));
         assert!(e.contains_key("PATH"));
     }
