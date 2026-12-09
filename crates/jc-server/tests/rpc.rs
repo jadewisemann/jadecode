@@ -1744,3 +1744,35 @@ async fn events_append_needs_a_topic() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// `repos`의 항목이 객체가 아니거나 `repo`가 없으면 -32602다. 예전에는 조용히 빼고 카드를 만들었다.
+#[tokio::test(flavor = "multi_thread")]
+async fn card_add_refuses_malformed_repos() {
+    let (h, _cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    for (i, repos) in [
+        json!(["app"]),
+        json!([{"repo": "app"}, 7]),
+        json!([{"branch": "x"}]),
+        json!("app"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = call(
+            &mut ws,
+            1 + i as u64,
+            "card.add",
+            json!({"project": "p1", "title": format!("bad {i}"), "repos": repos}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], -32602, "{repos}: {r}");
+        let msg = r["error"]["message"].as_str().unwrap();
+        assert!(msg.starts_with("params.repos: "), "{r}");
+    }
+    // 아무 카드도 생기지 않았다
+    let l = call(&mut ws, 20, "cards.list", json!({"project": "p1"})).await;
+    assert_eq!(l["result"]["cards"].as_array().unwrap().len(), 2, "{l}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}

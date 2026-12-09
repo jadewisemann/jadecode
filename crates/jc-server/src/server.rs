@@ -10,7 +10,9 @@ use jc_core::proto::body::{
     CardStatusChanged, MsgAsk, MsgHuman, PermissionRequested, ProjectCreated, SecurityRefused,
 };
 use jc_core::proto::kind::{self as k, Writer};
-use jc_core::proto::params::{from_params, EventsAppendParams, PermissionResolveParams};
+use jc_core::proto::params::{
+    from_params, CardAddParams, EventsAppendParams, PermissionResolveParams,
+};
 use jc_core::proto::{CardStatus, Reason, Role, Source};
 use jc_core::store::{Fsync, Store};
 use jc_core::taskmd::{card_state, read_card, Front, TASK_MD};
@@ -2388,26 +2390,21 @@ fn policy_get(sh: &Shared) -> Result<Value, Error> {
 // ---------- 생성 RPC(서버가 돌 때 CLI가 쓴다) ----------
 
 /// `card.add {project, title, path?, repos?, depends_on?, parent?, body?}`
+/// `repos`의 항목이 `{repo, branch?, base?}` 모양이 아니면 -32602다(조용히 빼지 않는다).
 pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
-    let project = require_str(params, "project")?;
+    let p: CardAddParams = from_params(params)?;
+    let path = p.path();
+    let CardAddParams {
+        project,
+        title,
+        repos,
+        depends_on,
+        parent,
+        body,
+        ..
+    } = p;
     check_project(&project)?;
-    let title = require_str(params, "title")?;
-    let path: Vec<String> = params["path"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_else(jc_core::proto::status::default_path);
-    let mut repos: Vec<jc_core::taskmd::RepoRef> = params["repos"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|r| serde_json::from_value(r.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut repos = repos.unwrap_or_default();
     for r in &repos {
         check_repo(&r.repo)?;
         // git 인자로 넘어간다: 앞 `-`(옵션), NUL·줄바꿈을 막는다(워크트리를 열 때와 같은 규칙).
@@ -2428,22 +2425,7 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
             })
             .collect();
     }
-    let depends_on: Vec<String> = params["depends_on"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let parent = params
-        .get("parent")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let body = params
-        .get("body")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let depends_on = depends_on.unwrap_or_default();
     let nc = jc_core::NewCard {
         project,
         title,
