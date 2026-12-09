@@ -9,7 +9,8 @@
 
 use anyhow::{Context, Result};
 use jc_core::index;
-use jc_core::topic::card_topic;
+use jc_core::policy::{Policy, PERMISSION_TIMEOUT_MIN};
+use jc_core::topic::instance_topic;
 use jc_core::NewEvent;
 use jc_driver::acp::AcpPermission;
 use jc_driver::any::{AgentDriver, SpawnHooks};
@@ -26,28 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Worker,
-    Orchestrator,
-}
-
-impl Role {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Role::Worker => "worker",
-            Role::Orchestrator => "orchestrator",
-        }
-    }
-    pub fn parse(s: &str) -> Self {
-        if s == "orchestrator" {
-            Role::Orchestrator
-        } else {
-            Role::Worker
-        }
-    }
-}
+/// 인스턴스 역할. 프로토콜 정의를 그대로 쓴다(`server.rs`가 `instances::Role`로 부른다).
+pub use jc_core::proto::status::Role;
 
 #[derive(Debug, Clone)]
 pub struct InstanceSpec {
@@ -77,10 +58,7 @@ pub struct InstanceSpec {
 
 impl InstanceSpec {
     pub fn journal_topic(&self) -> String {
-        match (&self.card, self.role) {
-            (Some(c), _) => card_topic(c),
-            (None, _) => format!("project/{}", self.project),
-        }
+        instance_topic(self.card.as_deref(), &self.project)
     }
     pub fn cwd_label(&self) -> String {
         self.cwd.display().to_string()
@@ -614,7 +592,7 @@ impl Manager {
                     .iter()
                     .find(|i| i.id == instance)
                     .map(|i| self.permission_timeout_for(i))
-                    .unwrap_or(25);
+                    .unwrap_or(PERMISSION_TIMEOUT_MIN);
                 tokio::spawn(async move {
                     let d = decide_permission_task(
                         root,
@@ -929,13 +907,8 @@ impl Manager {
     }
 
     fn permission_timeout_for(&self, _info: &InstanceInfo) -> u64 {
-        // S2: 처리기 상한(25분) < CLI 무응답 중단(1800초).
-        std::fs::read_to_string(self.root.join("policy/policy.toml"))
-            .ok()
-            .and_then(|s| s.parse::<toml::Table>().ok())
-            .and_then(|t| t.get("permission_timeout_min").and_then(|v| v.as_integer()))
-            .map(|x| x.clamp(1, 25) as u64)
-            .unwrap_or(25)
+        // S2: 처리기 상한(25분) < CLI 무응답 중단(1800초). 묶는 규칙은 jc_core::policy에 있다.
+        Policy::load(&self.root).permission_timeout_min
     }
 
     /// 깨우는 이벤트를 모아 오케스트레이터에게 다이제스트 턴으로 넣는다(S3).
@@ -1755,7 +1728,7 @@ pub fn build_spec(
         cwd,
         add_dirs,
         auto_allow: vec![],
-        permission_timeout_min: 25,
+        permission_timeout_min: PERMISSION_TIMEOUT_MIN,
         agent,
         bin: bot_bin.clone(),
         driver_config: DriverConfig {
@@ -1891,10 +1864,7 @@ async fn decide_permission_task(
             seq: None,
         };
     };
-    let topic = match &info.card {
-        Some(c) => card_topic(c),
-        None => format!("project/{}", info.project),
-    };
+    let topic = instance_topic(info.card.as_deref(), &info.project);
     async fn emit(store_cmd: &mpsc::Sender<crate::server::Cmd>, ev: NewEvent) -> Vec<u64> {
         let (tx, rx) = oneshot::channel();
         if store_cmd
