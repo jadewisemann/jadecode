@@ -57,6 +57,8 @@ fn call_rpc(w: &World, method: &str, params: &str) -> (bool, String) {
                 m.ws, m.jc = sys.argv[2], sys.argv[3]\n\
                 sys.exit(0 if m.rpc(sys.argv[4], json.loads(sys.argv[5])) else 1)\n";
     let out = Command::new("python3")
+        // 모듈로 읽으면 tools/__pycache__를 만든다. 저장소를 더럽히지 않게 막는다.
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .arg("-c")
         .arg(code)
         .arg(seed_script())
