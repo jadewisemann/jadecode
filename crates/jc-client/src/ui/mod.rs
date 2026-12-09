@@ -34,7 +34,8 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 use input::{InputEvent, TextInput};
-use jc_core::proto::kind;
+use jc_core::proto::body::CardStatusChanged;
+use jc_core::proto::{kind, CardStatus};
 use parts::Btn;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1238,12 +1239,15 @@ fn status_pill(status: &str, needs: bool) -> Div {
     if needs {
         return pill("확인 필요", Tone::Wait);
     }
-    match status {
-        "working" => pill("일하는 중", Tone::Work),
-        "done" => pill("끝남", Tone::Done),
-        "blocked" | "failed" => pill(format::status_label(status), Tone::Err),
-        "waiting_human" => pill("확인 필요", Tone::Wait),
-        _ => pill("대기", Tone::Idle),
+    // 사람 대기는 "확인 필요"로 쓴다(`format::status_label`은 "사람 대기"). 문구는 일부러 다르다.
+    match CardStatus::parse(status) {
+        Some(CardStatus::Working) => pill("일하는 중", Tone::Work),
+        Some(CardStatus::Done) => pill("끝남", Tone::Done),
+        Some(CardStatus::Blocked | CardStatus::Failed) => {
+            pill(format::status_label(status), Tone::Err)
+        }
+        Some(CardStatus::WaitingHuman) => pill("확인 필요", Tone::Wait),
+        Some(CardStatus::Idle) | None => pill("대기", Tone::Idle),
     }
 }
 
@@ -1841,8 +1845,8 @@ impl Workspace {
         let mut top = self.last_done_seq;
         for e in snap.recent.iter().filter(|e| {
             e.seq > self.last_done_seq
-                && e.kind == kind::CARD_STATUS_CHANGED
-                && e.body["to"].as_str() == Some("done")
+                && e.body_as::<CardStatusChanged>()
+                    .is_some_and(|b| b.to == CardStatus::Done.as_str())
         }) {
             top = top.max(e.seq);
             if self.notify_done {
@@ -2377,8 +2381,8 @@ impl Workspace {
         let connected = self.live.connected.load(Ordering::Relaxed);
         let waiting = self.inbox().len();
         let orch_busy = snap.instances.iter().any(|i| {
-            i.role == "orchestrator"
-                && (i.state == "busy" || i.state == "starting")
+            i.is_orchestrator()
+                && i.is_active()
                 && self.project.as_deref().is_none_or(|p| i.project == p)
         });
 

@@ -1,7 +1,7 @@
 //! 화면에 쓰는 작은 서식 도구. UI와 분리해 테스트한다.
 
 use crate::board::{EventRow, Instance};
-use jc_core::proto::kind;
+use jc_core::proto::{kind, CardStatus};
 
 /// 단계 이름을 화면용으로(영문 키 → 한국어 라벨, 모르면 그대로).
 pub fn stage_label(s: &str) -> String {
@@ -18,25 +18,27 @@ pub fn stage_label(s: &str) -> String {
 
 /// 상태 배지(아이콘 + 색 키). 색은 UI가 정한다.
 pub fn status_badge(s: &str) -> (&'static str, &'static str) {
-    match s {
-        "working" => ("●", "working"),
-        "blocked" => ("■", "blocked"),
-        "waiting_human" => ("◐", "waiting"),
-        "done" => ("✓", "done"),
-        "failed" => ("✕", "failed"),
-        _ => ("○", "idle"),
+    match CardStatus::parse(s) {
+        Some(CardStatus::Working) => ("●", "working"),
+        Some(CardStatus::Blocked) => ("■", "blocked"),
+        Some(CardStatus::WaitingHuman) => ("◐", "waiting"),
+        Some(CardStatus::Done) => ("✓", "done"),
+        Some(CardStatus::Failed) => ("✕", "failed"),
+        Some(CardStatus::Idle) | None => ("○", "idle"),
     }
 }
 
+/// 상태 이름. 카드 상태가 아니면(인스턴스 상태 `busy` 등) 그대로 쓴다.
+/// 목록 알약(`ui::status_pill`)은 사람 대기를 "확인 필요"로 쓴다. 두 문구는 일부러 그대로 둔다.
 pub fn status_label(s: &str) -> String {
-    match s {
-        "working" => "작업 중".into(),
-        "blocked" => "막힘".into(),
-        "waiting_human" => "사람 대기".into(),
-        "done" => "끝남".into(),
-        "failed" => "실패".into(),
-        "idle" => "대기".into(),
-        other => other.to_string(),
+    match CardStatus::parse(s) {
+        Some(CardStatus::Working) => "작업 중".into(),
+        Some(CardStatus::Blocked) => "막힘".into(),
+        Some(CardStatus::WaitingHuman) => "사람 대기".into(),
+        Some(CardStatus::Done) => "끝남".into(),
+        Some(CardStatus::Failed) => "실패".into(),
+        Some(CardStatus::Idle) => "대기".into(),
+        None => s.to_string(),
     }
 }
 
@@ -123,6 +125,10 @@ mod tests {
         assert_eq!(status_label("waiting_human"), "사람 대기");
         assert_eq!(agent_label("opencode"), "OpenCode");
         assert_eq!(status_badge("blocked").0, "■");
+        assert_eq!(status_badge("unknown").1, "idle");
+        // 카드 상태가 아닌 값(인스턴스 상태)은 그대로.
+        assert_eq!(status_label("busy"), "busy");
+        assert_eq!(status_label("idle"), "대기");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::proto::body::{self as proto_body, Decoded, EventBody};
-use jc_core::proto::kind;
+use jc_core::proto::{kind, CardStatus, InstanceState, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -35,6 +35,30 @@ pub struct Instance {
     pub card: Option<String>,
     pub project: String,
     pub turns: u64,
+}
+
+impl Instance {
+    /// 역할. `orchestrator`가 아니면 워커다.
+    pub fn role_of(&self) -> Role {
+        Role::parse(&self.role)
+    }
+
+    pub fn is_orchestrator(&self) -> bool {
+        self.role_of() == Role::Orchestrator
+    }
+
+    /// 상태. 모르는 값이면 `None`.
+    pub fn live_state(&self) -> Option<InstanceState> {
+        InstanceState::parse(&self.state)
+    }
+
+    /// 일하는 중인가(띄우는 중 포함).
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.live_state(),
+            Some(InstanceState::Busy | InstanceState::Starting)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -179,7 +203,7 @@ impl BoardSnapshot {
         if ev.kind == kind::INSTANCE_OUTPUT || ev.kind == kind::INSTANCE_TOOL_USE {
             if let Some(id) = ev.body["instance"].as_str() {
                 if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
-                    i.state = "busy".into();
+                    i.state = InstanceState::Busy.as_str().into();
                 }
             }
         }
@@ -207,14 +231,14 @@ impl BoardSnapshot {
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
                         .to_string(),
-                    status: "idle".into(),
+                    status: CardStatus::Idle.as_str().into(),
                     last: None,
                 });
             }
             kind::CARD_STAGE_CHANGED => {
                 if let Some(c) = self.card_mut(&ev.topic) {
                     c.stage = ev.body["to"].as_str().unwrap_or(&c.stage).to_string();
-                    c.status = "idle".into();
+                    c.status = CardStatus::Idle.as_str().into();
                 }
             }
             kind::CARD_STATUS_CHANGED => {
@@ -225,13 +249,19 @@ impl BoardSnapshot {
             // 권한 관문이 앞머리 상태를 바꾼다(본문에 `to`가 없다).
             kind::CARD_BLOCKED_ON_PERMISSION => {
                 if let Some(c) = self.card_mut(&ev.topic) {
-                    c.status = "waiting_human".into();
+                    c.status = CardStatus::WaitingHuman.as_str().into();
                 }
             }
             kind::CARD_PERMISSION_RESOLVED => {
                 if let Some(c) = self.card_mut(&ev.topic) {
                     let allow = ev.body["allow"].as_bool() == Some(true);
-                    c.status = if allow { "working" } else { "blocked" }.into();
+                    c.status = if allow {
+                        CardStatus::Working
+                    } else {
+                        CardStatus::Blocked
+                    }
+                    .as_str()
+                    .into();
                 }
             }
             kind::CARD_FILE_CHANGED | kind::CARD_RECONCILED => {
@@ -251,9 +281,12 @@ impl BoardSnapshot {
                 }
                 self.instances.push(Instance {
                     id,
-                    role: ev.body["role"].as_str().unwrap_or("worker").into(),
+                    role: ev.body["role"]
+                        .as_str()
+                        .unwrap_or(Role::Worker.as_str())
+                        .into(),
                     agent: ev.body["agent"].as_str().unwrap_or("claude").into(),
-                    state: "starting".into(),
+                    state: InstanceState::Starting.as_str().into(),
                     bot: ev.body["bot"].as_str().unwrap_or("").into(),
                     card: ev.body["card"].as_str().map(String::from),
                     project: ev.body["project"].as_str().unwrap_or("").into(),
@@ -268,14 +301,14 @@ impl BoardSnapshot {
             kind::INSTANCE_INIT => {
                 if let Some(id) = ev.body["instance"].as_str() {
                     if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
-                        i.state = "idle".into();
+                        i.state = InstanceState::Idle.as_str().into();
                     }
                 }
             }
             kind::INSTANCE_TURN_END => {
                 if let Some(id) = ev.body["instance"].as_str() {
                     if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
-                        i.state = "idle".into();
+                        i.state = InstanceState::Idle.as_str().into();
                         i.turns = ev.body["turn"].as_u64().unwrap_or(i.turns);
                     }
                 }
@@ -605,7 +638,10 @@ impl Board {
                     title: v["title"].as_str().unwrap_or("").to_string(),
                     project: v["project"].as_str().unwrap_or("").to_string(),
                     stage: v["stage"].as_str().unwrap_or("").to_string(),
-                    status: v["status"].as_str().unwrap_or("idle").to_string(),
+                    status: v["status"]
+                        .as_str()
+                        .unwrap_or(CardStatus::Idle.as_str())
+                        .to_string(),
                     last: serde_json::from_value(v["last"].clone()).ok(),
                 })
             })
@@ -672,7 +708,7 @@ impl Board {
         }
         let waiting: Vec<String> = cards
             .iter()
-            .filter(|c| c.status == "waiting_human")
+            .filter(|c| c.status == CardStatus::WaitingHuman.as_str())
             .map(|c| jc_core::topic::card_topic(&c.path))
             .collect();
         let mut out = vec![];
@@ -1296,6 +1332,8 @@ mod tests {
             json!({"instance":"i1","role":"worker","agent":"omp","bot":"worker","card":"work/api/c1","project":"api"})));
         assert_eq!(b.snapshot.instances[0].agent, "omp");
         assert_eq!(b.snapshot.instances[0].state, "starting");
+        assert!(b.snapshot.instances[0].is_active());
+        assert!(!b.snapshot.instances[0].is_orchestrator());
         b.apply(&ev(
             2,
             "instance/i1",

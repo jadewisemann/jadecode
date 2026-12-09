@@ -3,6 +3,7 @@
 use super::chat::{md_view, Scope};
 use super::pages::{head_title, page_head};
 use super::*;
+use jc_core::proto::{CardStatus, InstanceState};
 use parts::{btn, btn_sm, pill, seg, seg_item, txt, W_BOLD, W_MEDIUM, W_SEMI};
 
 /// 열 머리: 이름 · 개수 · (바깥 루프면) 꼬리표.
@@ -75,7 +76,7 @@ impl Workspace {
         let mut v: Vec<(vm::BotLook, vm::Mood)> = snap
             .instances_of(&c.path)
             .into_iter()
-            .filter(|i| i.role != "orchestrator")
+            .filter(|i| !i.is_orchestrator())
             .map(|i| {
                 (
                     vm::bot_look(&i.bot),
@@ -421,10 +422,11 @@ impl Workspace {
                 project: it.project.clone(),
             };
             // 오케스트레이터가 이 항목을 분류하는 중인가(맡긴 뒤 일하는 중).
-            let triaging = snap
-                .instances
-                .iter()
-                .any(|x| x.role == "orchestrator" && x.project == it.project && x.state == "busy");
+            let triaging = snap.instances.iter().any(|x| {
+                x.is_orchestrator()
+                    && x.project == it.project
+                    && x.live_state() == Some(InstanceState::Busy)
+            });
             let mut t = tile((if incoming { "kc-new" } else { "kc-reply" }, i), open)
                 .when(incoming, |d| {
                     d.on_drag(drag, |d, _offset, _w, cx| {
@@ -837,7 +839,7 @@ impl Workspace {
                 }),
             ));
         }
-        if card.status != "done" {
+        if card.status != CardStatus::Done.as_str() {
             acts = acts.child(btn_sm("advance", "다음 단계", Btn::Secondary).on_click(
                 cx.listener(move |this, _: &ClickEvent, _w, cx| {
                     this.send(Action::Advance(c1.clone()));
@@ -894,14 +896,14 @@ impl Workspace {
                     },
                 )),
             );
-        if card.status != "done" {
+        if card.status != CardStatus::Done.as_str() {
             let c5 = path.clone();
             acts = acts.child(
                 btn_sm("mark-done", "끝내기", Btn::Ghost).on_click(cx.listener(
                     move |this, _: &ClickEvent, _w, cx| {
                         this.send(Action::SetStatus {
                             card: c5.clone(),
-                            status: "done".into(),
+                            status: CardStatus::Done.as_str().into(),
                         });
                         cx.notify();
                     },

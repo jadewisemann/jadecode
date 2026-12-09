@@ -1,6 +1,7 @@
 //! 겹쳐 뜨는 것: 새 카드·새 프로젝트 대화상자, ⌘J 빠른 입력, ⌘K 명령 팔레트, 토스트.
 
 use super::*;
+use jc_core::proto::InstanceState;
 use parts::{btn, kbd, seg, seg_item, txt, W_MEDIUM, W_SEMI};
 
 /// 명령 팔레트 한 줄.
@@ -177,7 +178,9 @@ impl Workspace {
                     );
                 }
                 let orch_busy = snap.instances.iter().any(|i| {
-                    i.role == "orchestrator" && i.project == target && i.state == "busy"
+                    i.is_orchestrator()
+                        && i.project == target
+                        && i.live_state() == Some(InstanceState::Busy)
                 });
                 dialog_base(640.)
                     .child(

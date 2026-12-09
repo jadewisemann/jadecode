@@ -3,7 +3,8 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
-use jc_core::proto::kind;
+use jc_core::proto::body::CardStatusChanged;
+use jc_core::proto::{kind, CardStatus, InstanceState, Role};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -83,15 +84,18 @@ impl<'a> AttentionCtx<'a> {
     }
 
     fn of(&self, c: &Card) -> Attention {
-        if c.status == "done" {
+        let status = CardStatus::parse(&c.status);
+        if status == Some(CardStatus::Done) {
             return Attention::Done;
         }
-        if matches!(c.status.as_str(), "blocked" | "waiting_human" | "failed")
-            || self.need.contains(card_topic(&c.path).as_str())
+        if matches!(
+            status,
+            Some(CardStatus::Blocked | CardStatus::WaitingHuman | CardStatus::Failed)
+        ) || self.need.contains(card_topic(&c.path).as_str())
         {
             return Attention::NeedsYou;
         }
-        if c.status == "working" || self.busy.contains(c.path.as_str()) {
+        if status == Some(CardStatus::Working) || self.busy.contains(c.path.as_str()) {
             return Attention::Running;
         }
         Attention::Idle
@@ -188,7 +192,10 @@ pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
                 out.retain(|q| q.topic != e.topic);
             }
             // 카드가 끝났으면 질문도 닫힌 것으로 본다.
-            kind::CARD_STATUS_CHANGED if e.body["to"].as_str() == Some("done") => {
+            kind::CARD_STATUS_CHANGED
+                if e.body_as::<CardStatusChanged>()
+                    .is_some_and(|b| b.to == CardStatus::Done.as_str()) =>
+            {
                 out.retain(|q| q.topic != e.topic);
             }
             _ => {}
@@ -1232,7 +1239,7 @@ pub fn bot_of(e: &EventRow, map: &std::collections::HashMap<String, String>) -> 
     if let Some(b) = e.body["bot"].as_str().filter(|b| !b.is_empty()) {
         return b.to_string();
     }
-    if e.body["actor"]["role"].as_str() == Some("orchestrator") {
+    if e.body["actor"]["role"].as_str().map(Role::parse) == Some(Role::Orchestrator) {
         return "orchestrator".into();
     }
     // 예전 일지: `instance.send`에 `from`을 넘긴 봇의 말이 `msg.human`으로 남았다.
@@ -1508,7 +1515,7 @@ pub fn card_members(
     let mut out: Vec<(String, Option<crate::board::Instance>)> = vec![];
     for i in live
         .iter()
-        .filter(|i| i.card.as_deref() == Some(card) && i.role != "orchestrator")
+        .filter(|i| i.card.as_deref() == Some(card) && !i.is_orchestrator())
     {
         if !out.iter().any(|(b, _)| b == &i.bot) {
             out.push((i.bot.clone(), Some(i.clone())));
@@ -1613,14 +1620,14 @@ pub fn mood_of(card_status: &str, needs_you: bool, instance_state: Option<&str>)
     if needs_you {
         return Mood::Wait;
     }
-    match card_status {
-        "blocked" | "failed" => return Mood::Stuck,
-        "done" => return Mood::Done,
-        "waiting_human" => return Mood::Wait,
+    match CardStatus::parse(card_status) {
+        Some(CardStatus::Blocked | CardStatus::Failed) => return Mood::Stuck,
+        Some(CardStatus::Done) => return Mood::Done,
+        Some(CardStatus::WaitingHuman) => return Mood::Wait,
         _ => {}
     }
-    match instance_state {
-        Some("busy" | "starting") => Mood::Work,
+    match instance_state.and_then(InstanceState::parse) {
+        Some(InstanceState::Busy | InstanceState::Starting) => Mood::Work,
         _ => Mood::Rest,
     }
 }
