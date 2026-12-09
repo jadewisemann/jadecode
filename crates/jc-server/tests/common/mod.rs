@@ -357,7 +357,7 @@ impl Client {
         let mut out = vec![Value::Null; n];
         let mut got = 0;
         while got < n {
-            let v = self.next_frame().await;
+            let v = self.next_reply().await;
             match v["id"].as_u64() {
                 Some(id) if (base..self.next).contains(&id) => {
                     out[(id - base) as usize] = v;
@@ -378,11 +378,11 @@ impl Client {
     /// 날 줄을 보내고 다음 응답 하나를 받는다(알림은 쌓아 둔다).
     pub async fn send_raw(&mut self, text: &str) -> Value {
         self.send(text).await;
-        self.next_frame().await
+        self.next_reply().await
     }
 
-    /// 다음 응답 프레임. 그 사이에 온 알림은 쌓아 둔다.
-    async fn next_frame(&mut self) -> Value {
+    /// 다음 응답 프레임(id가 무엇이든). 그 사이에 온 알림은 쌓아 둔다.
+    pub async fn next_reply(&mut self) -> Value {
         loop {
             let text = tokio::time::timeout(CALL_WAIT, self.rx.next())
                 .await
