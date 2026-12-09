@@ -363,7 +363,7 @@ CI에서는 `CODESIGN_IDENTITY`·`NOTARY_PROFILE` 저장소 비밀로 같은 일
   서버는 경로가 한도를 넘으면 **원인이 담긴 오류**로 끝나게 했으며(`"유닉스 소켓 경로가 너무 길다(N자 > 103자)"`),
   기본 소켓이 너무 길면 사용자 전용 폴더(보통 `/tmp/jc-<uid>`)의 `jc-<워크스페이스>-<해시>.sock`으로 자동 물러난다.
   클라이언트는 모두 `JADECODE_SOCKET` 다음으로 `.jadecode/server.json`의 `socket` 값을 본다(서버가 실제로 연 곳, [서버 찾기](#rpc-클라이언트-하나-jc-rpc)).
-- 실측: 121자 경로에서 `jadecode server`가 `/tmp/jc-ws.sock`으로 뜨고 RPC가 동작한다.
+- 실측: 121자 경로에서 `jadecode server`가 사용자 전용 폴더의 `jc-<이름>-<해시>.sock`으로 뜨고 RPC가 동작한다(예전에는 공유 `/tmp`의 `jc-<이름>.sock`이었다).
 
 ## 이 컨테이너에서 발견한 것
 
