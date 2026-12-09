@@ -152,3 +152,85 @@ pub fn project_color(slug: &str) -> u32 {
         .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     P[(h as usize) % P.len()]
 }
+
+#[cfg(test)]
+mod contrast_tests {
+    //! 기준 G11: 글자색과 면 색의 대비가 WCAG AA를 만족한다(회귀 방지).
+    use super::*;
+
+    fn luminance(c: u32) -> f64 {
+        let ch = |shift: u32| {
+            let v = ((c >> shift) & 0xff) as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+    }
+
+    fn ratio(a: u32, b: u32) -> f64 {
+        let (x, y) = (luminance(a), luminance(b));
+        let (hi, lo) = if x > y { (x, y) } else { (y, x) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// `alpha()`로 만든 반투명 색을 바탕 위에 섞은 결과.
+    fn over(rgba: u32, bg: u32) -> u32 {
+        let a = (rgba & 0xff) as f64 / 255.0;
+        let fg = rgba >> 8;
+        [16u32, 8, 0].iter().fold(0, |acc, s| {
+            let f = ((fg >> s) & 0xff) as f64;
+            let b = ((bg >> s) & 0xff) as f64;
+            acc | (((f * a + b * (1.0 - a)).round() as u32) << s)
+        })
+    }
+
+    const SURFACES: [(&str, u32); 7] = [
+        ("BG", BG),
+        ("SIDEBAR", SIDEBAR),
+        ("PANEL", PANEL),
+        ("SURF", SURF),
+        ("RAISED", RAISED),
+        ("HOVER", HOVER),
+        ("HUMAN_BUBBLE", HUMAN_BUBBLE),
+    ];
+
+    #[test]
+    fn text_meets_wcag_aa_on_every_surface() {
+        // 본문과 보조 글(MUTED)은 4.5:1, 흐린 글(FAINT)과 색 글자는 3:1.
+        let body = [("TEXT", TEXT), ("BODY", BODY), ("MUTED", MUTED)];
+        let large = [
+            ("FAINT", FAINT),
+            ("ACCENT", ACCENT),
+            ("BLUE", BLUE),
+            ("GREEN", GREEN),
+            ("AMBER", AMBER),
+            ("RED", RED),
+            ("TEAL", TEAL),
+        ];
+        for (sn, s) in SURFACES {
+            for (tn, t) in body {
+                let r = ratio(t, s);
+                assert!(r >= 4.5, "{tn} on {sn}: {r:.2}");
+            }
+            for (tn, t) in large {
+                let r = ratio(t, s);
+                assert!(r >= 3.0, "{tn} on {sn}: {r:.2}");
+            }
+        }
+        assert!(ratio(ON_ACCENT, ACCENT) >= 4.5);
+    }
+
+    #[test]
+    fn status_pills_are_readable() {
+        for tone in [Tone::Idle, Tone::Work, Tone::Wait, Tone::Done, Tone::Err] {
+            let (bg, fg, _) = tone.colors();
+            for (sn, s) in SURFACES {
+                let r = ratio(fg, over(bg, s));
+                assert!(r >= 4.5, "{tone:?} pill on {sn}: {r:.2}");
+            }
+        }
+    }
+}
