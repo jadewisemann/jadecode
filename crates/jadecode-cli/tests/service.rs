@@ -155,7 +155,13 @@ fn launchd_install_writes_plist_and_bootstraps() {
 
     let (ok, out, _) = e.run("launchd", &["service", "uninstall", "--root", &ws]);
     assert!(ok);
-    assert!(out.contains("dry-run: launchctl bootout gui/"), "{out}");
+    // 올라가 있을 때만 bootout한다(dry-run은 아무것도 올라가 있지 않다고 본다).
+    assert!(
+        out.contains("dry-run: launchctl print gui/")
+            && out.contains(&format!("/dev.jadewisemann.{id}\n")),
+        "{out}"
+    );
+    assert!(!out.contains("bootout"), "{out}");
     assert!(!plist.exists());
 }
 

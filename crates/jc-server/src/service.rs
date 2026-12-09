@@ -723,20 +723,39 @@ fn linger_note() -> Option<String> {
 }
 
 /// 내리고 유닛 파일을 지운다. 서버는 SIGTERM으로 정상 종료한다. 유닛 파일이 있었으면 true.
-/// 설치돼 있지 않아도 오류가 아니다(다시 불러도 된다).
+/// 설치돼 있지 않아도 오류가 아니다(다시 불러도 된다). 워크스페이스가 없어도 된다.
+/// 서비스 관리자가 내리지 못하면 유닛 파일을 남기고 오류를 낸다(서버가 계속 도는데 지웠다고 하지 않게).
 pub fn uninstall(spec: &Spec, runner: &mut dyn Runner) -> Result<bool> {
     let unit = spec.unit_path();
     let had = unit.exists();
     match spec.platform {
         Platform::Launchd => {
-            // 올라가 있지 않으면 실패한다. 상관없다.
-            runner.run(&cmd(&["launchctl", "bootout", &spec.target()]));
+            // 올라가 있지 않으면 bootout은 실패하므로 올라가 있을 때만 부른다.
+            if status(spec, runner).loaded {
+                let out = runner.run(&cmd(&["launchctl", "bootout", &spec.target()]));
+                if !out.ok() {
+                    bail!(
+                        "launchctl bootout 실패: {} (유닛은 남겨 두었다: {})",
+                        out.reason(),
+                        unit.display()
+                    );
+                }
+            }
             remove_if_exists(&unit)?;
         }
         Platform::Systemd => {
             let label = spec.label();
-            runner.run(&systemctl(&["disable", "--now", &label]));
+            // 유닛 파일이 없으면 systemd도 모른다. 있으면 끄기에 성공해야 지운다.
+            let out = runner.run(&systemctl(&["disable", "--now", &label]));
+            if had && !out.ok() {
+                bail!(
+                    "systemctl --user disable --now 실패: {} (유닛은 남겨 두었다: {})",
+                    out.reason(),
+                    unit.display()
+                );
+            }
             remove_if_exists(&unit)?;
+            // 이미 끄고 지웠다. 다시 읽기에 실패해도 다음 daemon-reload 때 사라진다.
             runner.run(&systemctl(&["daemon-reload"]));
         }
     }
@@ -1109,11 +1128,52 @@ mod tests {
             }
         );
 
-        // 내리기는 bootout 뒤 파일을 지운다.
-        let mut r = DryRun::new(false);
+        // 내리기는 올라가 있으면 bootout 뒤 파일을 지운다.
+        let mut r = DryRun::answering(|_| RunOut::success("state = running\npid = 9\n"));
         assert!(uninstall(&s, &mut r).unwrap());
-        assert_eq!(r.calls, [format!("launchctl bootout {target}")]);
+        assert_eq!(
+            r.calls,
+            [
+                format!("launchctl print {target}"),
+                format!("launchctl bootout {target}")
+            ]
+        );
         assert!(!s.unit_path().exists());
+        // 올라가 있지 않으면 bootout을 부르지 않는다(실패해도 상관없는 호출을 하지 않는다).
+        let mut r = DryRun::answering(|_| RunOut::failure(113, "Could not find service"));
+        assert!(!uninstall(&s, &mut r).unwrap());
+        assert_eq!(r.calls, [format!("launchctl print {target}")]);
+    }
+
+    /// 서비스 관리자가 내리지 못하면 유닛을 남기고 오류를 낸다.
+    #[test]
+    fn uninstall_keeps_unit_when_manager_fails() {
+        let (s, _tmp) = temp_spec(Platform::Systemd);
+        install(&s, &mut DryRun::new(false)).unwrap();
+        let mut r = DryRun::answering(|a| {
+            if a[2] == "disable" {
+                RunOut::failure(1, "Failed to connect to bus: No medium found")
+            } else {
+                RunOut::default()
+            }
+        });
+        let e = uninstall(&s, &mut r).unwrap_err().to_string();
+        assert!(
+            e.contains("No medium found") && e.contains("남겨 두었다"),
+            "{e}"
+        );
+        assert!(s.unit_path().exists());
+        assert!(!r.calls.iter().any(|c| c.contains("daemon-reload")));
+
+        let (s, _tmp) = temp_spec(Platform::Launchd);
+        install(&s, &mut DryRun::new(false)).unwrap();
+        let mut r = DryRun::answering(|a| match a[1].as_str() {
+            "print" => RunOut::success("state = running\npid = 9\n"),
+            _ => RunOut::failure(5, "Boot-out failed: 5: Input/output error"),
+        });
+        let e = uninstall(&s, &mut r).unwrap_err().to_string();
+        assert!(e.contains("Input/output error"), "{e}");
+        assert!(s.unit_path().exists());
     }
 
     /// 워크스페이스를 지운 뒤에도 같은 이름으로 찾아 내리고, 목록에서 남은 유닛을 알아본다.
