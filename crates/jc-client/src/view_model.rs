@@ -1270,6 +1270,40 @@ pub fn turn_error_text(t: &InstanceTurnError) -> String {
     }
 }
 
+/// 턴 끝 한 줄: `1번째 턴 완료 · 토큰 9,732 · $0.031`. 0인 값은 뺀다.
+pub fn turn_end_text(turn: u64, tokens: u64, cost: f64, is_error: bool) -> String {
+    let end = if is_error {
+        "오류로 끝남"
+    } else {
+        "완료"
+    };
+    let mut t = if turn > 0 {
+        format!("{turn}번째 턴 {end}")
+    } else {
+        format!("턴 {end}")
+    };
+    if tokens > 0 {
+        t.push_str(&format!(" · 토큰 {}", thousands(tokens)));
+    }
+    if cost > 0.0 {
+        t.push_str(&format!(" · ${cost:.3}"));
+    }
+    t
+}
+
+/// 세 자리마다 쉼표(`9732` → `9,732`).
+pub fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// 도구 호출 입력에서 사람이 알아볼 한 줄을 뽑는다.
 pub fn tool_summary(tool: &str, input: &serde_json::Value) -> String {
     let detail = input["command"]
@@ -1321,19 +1355,14 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             let u = &b["usage"];
             let tokens = u["input"].as_u64().unwrap_or(0) + u["output"].as_u64().unwrap_or(0);
             let cost = u["cost_usd"].as_f64().unwrap_or(0.0);
-            let mut t = format!("턴 {} 끝", b["turn"].as_u64().unwrap_or(0));
-            if tokens > 0 {
-                t.push_str(&format!(" · {tokens} 토큰"));
-            }
-            if cost > 0.0 {
-                t.push_str(&format!(" · ${cost:.3}"));
-            }
-            let tone = if b["is_error"].as_bool() == Some(true) {
-                "err"
-            } else {
-                "muted"
-            };
-            (Bubble::System, String::new(), t, tone)
+            let err = b["is_error"].as_bool() == Some(true);
+            let t = turn_end_text(b["turn"].as_u64().unwrap_or(0), tokens, cost, err);
+            (
+                Bubble::System,
+                String::new(),
+                t,
+                if err { "err" } else { "muted" },
+            )
         }
         // 실패 내용은 `text`에, 끝 종류는 `subtype`에 있다.
         kind::INSTANCE_TURN_ERROR => (
@@ -5221,5 +5250,35 @@ mod tests {
         assert_eq!(n["r-7"], "리뷰어");
         assert_eq!(n["x-1"], "linter");
         assert_eq!(n.len(), 5);
+    }
+
+    #[test]
+    fn turn_end_lines_read_naturally() {
+        assert_eq!(
+            turn_end_text(1, 9732, 0.0312, false),
+            "1번째 턴 완료 · 토큰 9,732 · $0.031"
+        );
+        assert_eq!(turn_end_text(3, 0, 0.0, false), "3번째 턴 완료");
+        assert_eq!(
+            turn_end_text(2, 120, 0.0, true),
+            "2번째 턴 오류로 끝남 · 토큰 120"
+        );
+        assert_eq!(turn_end_text(0, 0, 0.0, false), "턴 완료");
+        for (n, want) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1,000"),
+            (9732, "9,732"),
+            (1234567, "1,234,567"),
+        ] {
+            assert_eq!(thousands(n), want);
+        }
+        let e = ev(
+            9,
+            "project/a/card/1",
+            "instance.turn_end",
+            json!({"instance":"w-1","turn":1,"usage":{"input":9000,"output":732,"cost_usd":0.0312}}),
+        );
+        assert_eq!(thread_item(&e).text, "1번째 턴 완료 · 토큰 9,732 · $0.031");
     }
 }
