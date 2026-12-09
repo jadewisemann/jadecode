@@ -14,6 +14,7 @@
 //!
 //! 조건 종류:
 //! - `command`: 카드 작업 폴더(첫 레포 워크트리, 없으면 카드 폴더)에서 `sh -c`로 돌려 종료 코드 0이면 통과.
+//!   환경은 도구 환경(화이트리스트·빌드 도구·프록시·`LC_*`)만 넘긴다. API 키·부모 세션 변수는 없고 stdin은 비어 있다.
 //! - `report`: 지금 단계에 들어온 뒤 카드 주제에 그 상태의 보고(`done`이면 `msg.report_done`)가 있으면 통과.
 //! - `review`: 지금 단계에 들어온 뒤 그 이름의 봇으로 띄운 인스턴스가 `msg.report_done`을 남겼으면 통과.
 //! - `human`: 지금 단계에 들어온 뒤 그 단계의 `card.approved`가 있으면 통과. `card.approved`는
@@ -24,9 +25,13 @@
 
 use jc_core::proto::kind::{self as k, Writer};
 use jc_core::proto::ReportStatus;
+use jc_driver::sys;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 pub const STAGES_FILE: &str = "policy/stages.toml";
@@ -271,22 +276,36 @@ pub fn check_event(
     })
 }
 
-/// 명령 조건 하나를 돌린다. 시간을 넘기면 프로세스 그룹째 죽인다.
-pub async fn run_command(command: &str, dir: &Path, timeout_sec: u64) -> Value {
+/// 단계 명령 환경: 도구 환경([`sys::tool_env`]). 서버의 인증 변수·부모 세션 변수는 넘기지 않는다.
+pub fn command_env<I, K, V>(parent: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    sys::tool_env(parent, &BTreeMap::new())
+}
+
+/// 명령 조건 하나를 `env`만 둔 환경에서 돌린다. stdin은 비운다. 시간을 넘기면 프로세스 그룹째 죽인다.
+pub async fn run_command(
+    command: &str,
+    dir: &Path,
+    timeout_sec: u64,
+    env: &BTreeMap<String, String>,
+) -> Value {
     let mut base = Cond::Command {
         command: command.to_string(),
         timeout_sec,
     }
     .fields();
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
+    let mut cmd = tokio::process::Command::from(sys::isolated_command(
+        "sh",
+        ["-c", command],
+        Some(dir),
+        env,
+        Stdio::null(),
+    ));
+    cmd.kill_on_drop(true);
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -320,9 +339,7 @@ pub async fn run_command(command: &str, dir: &Path, timeout_sec: u64) -> Value {
         Err(_) => {
             // 셸은 kill_on_drop으로 죽지만 손자 프로세스가 남을 수 있어 그룹째 죽인다.
             if let Some(p) = pid {
-                unsafe {
-                    libc::kill(-(p as i32), libc::SIGKILL);
-                }
+                sys::kill_group(p as i32, libc::SIGKILL);
             }
             base["ok"] = json!(false);
             base["detail"] = json!(format!("timed out after {timeout_sec}s"));
@@ -366,13 +383,14 @@ pub async fn evaluate(
     .await
     .map_err(|e| e.to_string())??;
     let dir = work_dir(root, card_rel);
+    let env = command_env(sys::parent_env());
     for (i, cond) in conds.iter().enumerate() {
         if let Cond::Command {
             command,
             timeout_sec,
         } = cond
         {
-            out[i] = Some(run_command(command, &dir, *timeout_sec).await);
+            out[i] = Some(run_command(command, &dir, *timeout_sec, &env).await);
         }
     }
     Ok(out.into_iter().flatten().collect())
@@ -533,25 +551,69 @@ exit = []
         }
     }
 
+    /// 시험용 부모 환경: 실제 PATH(셸을 찾게) + 넘기면 안 되는 변수들.
+    fn fake_parent(more: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut v = vec![
+            (
+                "PATH".to_string(),
+                std::env::var("PATH").unwrap_or_default(),
+            ),
+            ("CARGO_HOME".to_string(), "/opt/cargo-x".to_string()),
+            ("ANTHROPIC_API_KEY".to_string(), "sk-secret".to_string()),
+            ("CLAUDECODE".to_string(), "1".to_string()),
+        ];
+        v.extend(more.iter().map(|(k, x)| (k.to_string(), x.to_string())));
+        v
+    }
+
     #[tokio::test]
     async fn command_exit_code_output_and_timeout() {
         let d = std::env::temp_dir();
-        let ok = run_command("echo hi; echo err >&2", &d, 10).await;
+        let env = command_env(sys::parent_env());
+        let ok = run_command("echo hi; echo err >&2", &d, 10, &env).await;
         assert_eq!(ok["ok"], true, "{ok}");
         assert_eq!(ok["exit_code"], 0);
         assert!(ok["output"].as_str().unwrap().contains("hi"));
         assert!(ok["output"].as_str().unwrap().contains("err"));
-        let fail = run_command("exit 3", &d, 10).await;
+        let fail = run_command("exit 3", &d, 10, &env).await;
         assert_eq!(fail["ok"], false);
         assert_eq!(fail["exit_code"], 3);
         assert_eq!(fail["detail"], "exit 3");
         let t0 = std::time::Instant::now();
-        let slow = run_command("sleep 30", &d, 1).await;
+        let slow = run_command("sleep 30", &d, 1, &env).await;
         assert_eq!(slow["ok"], false);
         assert!(slow["detail"].as_str().unwrap().contains("timed out"));
         assert!(t0.elapsed() < Duration::from_secs(10));
         // 긴 출력은 끝부분만
-        let long = run_command("yes x | head -c 10000", &d, 10).await;
+        let long = run_command("yes x | head -c 10000", &d, 10, &env).await;
         assert!(long["output"].as_str().unwrap().len() <= OUTPUT_TAIL);
+    }
+
+    /// 단계 명령은 빌드 도구 변수는 받고, 서버의 API 키·부모 세션 변수는 받지 않는다.
+    #[tokio::test]
+    async fn command_env_keeps_toolchain_and_drops_keys() {
+        let d = std::env::temp_dir();
+        let env = command_env(fake_parent(&[]));
+        let r = run_command("printenv CARGO_HOME", &d, 10, &env).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["output"].as_str().unwrap().trim(), "/opt/cargo-x");
+        for var in ["ANTHROPIC_API_KEY", "CLAUDECODE"] {
+            let r = run_command(&format!("printenv {var}"), &d, 10, &env).await;
+            // printenv는 없는 변수에 1로 끝나고 아무것도 찍지 않는다
+            assert_eq!(r["exit_code"], 1, "{var}: {r}");
+            assert_eq!(r["output"].as_str().unwrap(), "", "{var}: {r}");
+        }
+    }
+
+    /// stdin을 읽는 명령도 멈추지 않는다(stdin은 비어 있다).
+    #[tokio::test]
+    async fn command_reading_stdin_finishes() {
+        let d = std::env::temp_dir();
+        let env = command_env(fake_parent(&[]));
+        let t0 = std::time::Instant::now();
+        let r = run_command("cat; read x; echo done", &d, 5, &env).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(r["output"].as_str().unwrap().contains("done"));
+        assert!(t0.elapsed() < Duration::from_secs(4));
     }
 }
