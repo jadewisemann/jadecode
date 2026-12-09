@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# 설치 스크립트 시험: install.sh(한 줄 설치)와 tools/archive-install.sh(아카이브 안 install.sh).
+# 네트워크 없이 가짜 릴리즈 폴더(file://)로 돌린다. GitHub Releases 는 건드리지 않는다.
+#
+# 확인하는 것
+#   1. 두 스크립트의 install_bins 블록이 같다
+#   2. 바이너리가 0755 로 들어가고 임시 파일이 남지 않는다
+#   3. 복사·권한 설정이 중간에 실패하면 기존 바이너리를 하나도 바꾸지 않는다
+#   4. 실행 중인 바이너리(ETXTBSY)도 바꿔 넣고, 돌던 프로세스는 계속 돈다
+#   5. 아카이브에 바이너리가 빠졌으면 아무것도 바꾸지 않는다
+#   6. 한 줄 설치: 체크섬이 맞으면 설치, 틀리면 아무것도 바꾸지 않는다
+#
+# 사용: tools/install-test.sh
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT_SH="$ROOT/install.sh"
+ARCHIVE_SH="$ROOT/tools/archive-install.sh"
+BINS="jadecode jadecode-mcp jadecode-client jc-bench"
+
+T=$(mktemp -d)
+SLEEPER=""
+cleanup() {
+  if [ -n "$SLEEPER" ]; then kill "$SLEEPER" 2>/dev/null || true; fi
+  rm -rf "$T"
+}
+trap cleanup EXIT
+
+pass=0
+ok() { pass=$((pass + 1)); echo "ok   $*"; }
+fail() { echo "FAIL $*" >&2; exit 1; }
+
+# 가짜 바이너리: 버전 문자열만 찍는 셸 스크립트.
+fake_bins() { # fake_bins <폴더> <버전>
+  mkdir -p "$1"
+  for b in $BINS; do
+    printf '#!/bin/sh\necho %s-%s\n' "$b" "$2" > "$1/$b"
+    chmod 0644 "$1/$b"
+  done
+}
+# 대상 폴더에 임시 파일이 남았는지.
+no_leftovers() { # no_leftovers <폴더> <설명>
+  local left
+  left=$(find "$1" -maxdepth 1 -name '.*.jadecode-new.*' | head -1)
+  [ -z "$left" ] || fail "$2: 임시 파일이 남았다: $left"
+}
+mode_755() { # mode_755 <파일>
+  local m
+  m=$(ls -l "$1" | cut -c1-10)
+  [ "$m" = "-rwxr-xr-x" ] || fail "$1 권한이 0755 가 아니다: $m"
+}
+same_bins() { # same_bins <원본> <대상>
+  for b in $BINS; do cmp -s "$1/$b" "$2/$b" || fail "$2/$b 가 $1/$b 와 다르다"; done
+}
+# 백그라운드 프로세스가 exec 를 마칠 때까지 기다린다(/proc 가 없으면 잠깐 쉰다).
+wait_exec() { # wait_exec <pid> <실행 파일>
+  local i
+  for i in $(seq 1 50); do
+    if [ ! -d /proc ]; then sleep 0.3; return; fi
+    [ "$(readlink "/proc/$1/exe" 2>/dev/null)" = "$2" ] && return
+    sleep 0.05
+  done
+}
+block() { sed -n '/^# >>> install_bins/,/^# <<< install_bins/p' "$1"; }
+
+# ---------- 1. 블록이 같다 ----------
+[ -n "$(block "$ROOT_SH")" ] || fail "install.sh 에 install_bins 블록이 없다"
+diff <(block "$ROOT_SH") <(block "$ARCHIVE_SH") >/dev/null \
+  || fail "install.sh 와 tools/archive-install.sh 의 install_bins 블록이 다르다"
+ok "install_bins 블록이 두 스크립트에서 같다"
+
+# ---------- 2·3. 함수 단위 ----------
+# shellcheck source=/dev/null
+. <(block "$ARCHIVE_SH")
+
+fake_bins "$T/v1" v1
+fake_bins "$T/v2" v2
+# shellcheck disable=SC2086
+install_bins "$T/v1" "$T/unit" $BINS || fail "install_bins 실패"
+same_bins "$T/v1" "$T/unit"
+for b in $BINS; do mode_755 "$T/unit/$b"; done
+no_leftovers "$T/unit" "정상 설치"
+ok "install_bins: 0755, 임시 파일 없음"
+
+# 원본에 없는 이름은 건너뛴다(한 줄 설치의 동작).
+install_bins "$T/v2" "$T/unit-skip" jadecode not-there || fail "없는 이름에서 실패"
+[ -f "$T/unit-skip/jadecode" ] && [ ! -e "$T/unit-skip/not-there" ] || fail "없는 이름을 건너뛰지 않았다"
+ok "install_bins: 원본에 없는 이름은 건너뛴다"
+
+# 마지막 바이너리의 chmod 가 실패하면: 반환 1, 기존 v1 그대로, 임시 파일 없음.
+chmod() { case "$*" in *jc-bench*) return 1 ;; *) command chmod "$@" ;; esac; }
+# shellcheck disable=SC2086
+if install_bins "$T/v2" "$T/unit" $BINS 2>/dev/null; then fail "chmod 실패인데 성공했다"; fi
+unset -f chmod
+same_bins "$T/v1" "$T/unit"
+no_leftovers "$T/unit" "chmod 실패"
+ok "install_bins: chmod 실패 시 기존 바이너리 유지, 임시 파일 정리"
+
+# 중간 바이너리의 cp 가 실패해도 같다.
+cp() { case "$*" in *jadecode-client*) return 1 ;; *) command cp "$@" ;; esac; }
+# shellcheck disable=SC2086
+if install_bins "$T/v2" "$T/unit" $BINS 2>/dev/null; then fail "cp 실패인데 성공했다"; fi
+unset -f cp
+same_bins "$T/v1" "$T/unit"
+no_leftovers "$T/unit" "cp 실패"
+ok "install_bins: cp 실패 시 기존 바이너리 유지, 임시 파일 정리"
+
+# ---------- 4. 아카이브 install.sh: 실행 중인 바이너리 ----------
+pkg="$T/pkg/jadecode-vtest-x"
+fake_bins "$pkg" v2
+install -m 0755 "$ARCHIVE_SH" "$pkg/install.sh"
+dest="$T/prefix"
+mkdir -p "$dest"
+fake_bins "$dest" v1
+# 진짜 실행 파일(sleep)을 jadecode 자리에 두고 띄운다. 셸 스크립트는 ETXTBSY 를 일으키지 않는다.
+sleep_bin=$(command -v sleep)
+install -m 0755 "$sleep_bin" "$dest/jadecode"
+"$dest/jadecode" 60 &
+SLEEPER=$!
+wait_exec "$SLEEPER" "$dest/jadecode"
+# 예전 방식(cp 덮어쓰기)이 여기서 실패하는지 본다. 실패하지 않는 시스템이면 알리기만 한다.
+if command cp "$pkg/jadecode" "$dest/jadecode" 2>/dev/null; then
+  echo "note 이 시스템에서는 실행 중인 파일에 cp 덮어쓰기가 통한다(ETXTBSY 재현 안 됨)"
+  command cp "$sleep_bin" "$dest/jadecode" 2>/dev/null || true
+else
+  ok "전제: 실행 중인 바이너리에 cp 덮어쓰기는 실패한다(ETXTBSY)"
+fi
+out=$(JADECODE_PREFIX="$dest" sh "$pkg/install.sh") || fail "아카이브 install.sh 실패: $out"
+same_bins "$pkg" "$dest"
+for b in $BINS; do mode_755 "$dest/$b"; done
+no_leftovers "$dest" "아카이브 설치"
+kill -0 "$SLEEPER" 2>/dev/null || fail "돌던 프로세스가 죽었다"
+[ "$("$dest/jadecode")" = "jadecode-v2" ] || fail "새 jadecode 가 실행되지 않는다"
+echo "$out" | grep -q "installed $dest/jc-bench" || fail "설치 메시지가 없다: $out"
+kill "$SLEEPER" 2>/dev/null || true
+SLEEPER=""
+ok "아카이브 install.sh: 실행 중인 바이너리를 바꿔 넣고 돌던 프로세스는 유지"
+
+# ---------- 5. 아카이브에 바이너리가 빠짐 ----------
+broken="$T/pkg-broken/jadecode-vtest-x"
+fake_bins "$broken" v3
+rm "$broken/jc-bench"
+install -m 0755 "$ARCHIVE_SH" "$broken/install.sh"
+if JADECODE_PREFIX="$dest" sh "$broken/install.sh" >/dev/null 2>&1; then
+  fail "바이너리가 빠진 아카이브인데 성공했다"
+fi
+same_bins "$pkg" "$dest"
+no_leftovers "$dest" "빠진 아카이브"
+ok "아카이브 install.sh: 바이너리가 빠지면 아무것도 바꾸지 않는다"
+
+# ---------- 6. 한 줄 설치(file:// 릴리즈) ----------
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64 | Linux-amd64) platform=linux-x86_64 ;;
+  Darwin-arm64 | Darwin-aarch64) platform=macos-aarch64 ;;
+  *) platform="" ;;
+esac
+if [ -z "$platform" ] || ! command -v curl >/dev/null 2>&1; then
+  echo "skip 한 줄 설치: 배포 플랫폼이 아니거나 curl 이 없다"
+else
+  tag=vtest
+  rel="$T/release/$tag"
+  name="jadecode-${tag}-${platform}"
+  mkdir -p "$rel" "$T/stage"
+  fake_bins "$T/stage/$name" v4
+  tar -czf "$rel/$name.tar.gz" -C "$T/stage" "$name"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$rel" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+  else
+    (cd "$rel" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+  fi
+  run_root() { # run_root <prefix>
+    JADECODE_BASE_URL="file://$T/release" JADECODE_VERSION="$tag" JADECODE_PREFIX="$1" \
+      JADECODE_NO_WS=1 JADECODE_NO_APP=1 sh "$ROOT_SH"
+  }
+
+  pre="$T/root-prefix"
+  mkdir -p "$pre"
+  fake_bins "$pre" v1
+  install -m 0755 "$sleep_bin" "$pre/jadecode-mcp"
+  "$pre/jadecode-mcp" 60 &
+  SLEEPER=$!
+  wait_exec "$SLEEPER" "$pre/jadecode-mcp"
+  out=$(run_root "$pre" 2>&1) || fail "한 줄 설치 실패: $out"
+  same_bins "$T/stage/$name" "$pre"
+  for b in $BINS; do mode_755 "$pre/$b"; done
+  no_leftovers "$pre" "한 줄 설치"
+  kill -0 "$SLEEPER" 2>/dev/null || fail "돌던 프로세스가 죽었다"
+  kill "$SLEEPER" 2>/dev/null || true
+  SLEEPER=""
+  ok "한 줄 설치: 체크섬 확인 후 실행 중인 바이너리까지 바꿔 넣는다"
+
+  # 체크섬이 틀리면 아무것도 바꾸지 않는다.
+  echo "0000000000000000000000000000000000000000000000000000000000000000  $name.tar.gz" \
+    > "$rel/$name.tar.gz.sha256"
+  pre2="$T/root-prefix2"
+  mkdir -p "$pre2"
+  fake_bins "$pre2" v1
+  if out=$(run_root "$pre2" 2>&1); then fail "체크섬이 틀렸는데 성공했다: $out"; fi
+  echo "$out" | grep -q "체크섬 불일치" || fail "체크섬 오류 메시지가 없다: $out"
+  same_bins "$T/v1" "$pre2"
+  no_leftovers "$pre2" "체크섬 불일치"
+  ok "한 줄 설치: 체크섬이 틀리면 아무것도 바꾸지 않는다"
+
+  # 체크섬 파일이 없어도 설치하지 않는다.
+  rm "$rel/$name.tar.gz.sha256"
+  if run_root "$pre2" >/dev/null 2>&1; then fail "체크섬 파일 없이 설치했다"; fi
+  same_bins "$T/v1" "$pre2"
+  ok "한 줄 설치: 체크섬 파일이 없으면 설치하지 않는다"
+fi
+
+echo
+echo "통과: $pass"

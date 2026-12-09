@@ -16,17 +16,65 @@
 #   JADECODE_NO_APP   1이면 .app 설치를 건너뛴다 (macOS)
 #   JADECODE_NO_WS    1이면 워크스페이스 생성을 건너뛴다
 #   JADECODE_WS       워크스페이스 경로 (기본: ~/jc/work)
+#   JADECODE_BASE_URL 릴리즈 자산 위치 (기본: GitHub Releases. 미러나 file:// 시험용)
 set -eu
 
 REPO="jadewisemann/jadecode"
 PREFIX="${JADECODE_PREFIX:-$HOME/.local/bin}"
 WS="${JADECODE_WS:-$HOME/jc/work}"
 TMP=$(mktemp -d 2>/dev/null || mktemp -d -t jadecode)
-trap 'rm -rf "$TMP"' EXIT INT TERM
 
 say() { printf '%s\n' "$*"; }
 die() { printf '오류: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# >>> install_bins (install.sh 와 tools/archive-install.sh 에 같게 둔다. tools/install-test.sh 가 확인한다)
+# 바이너리를 대상 폴더 안에 임시 이름으로 모두 복사해 둔 뒤에야 이름을 바꿔 넣는다.
+# 실행 중인 바이너리에 cp 로 덮어쓰면 ETXTBSY 로 실패하거나 반쯤 쓴 파일이 남는다.
+# 같은 폴더 안의 mv(rename)는 원자적이고, 돌고 있는 프로세스는 옛 파일을 계속 쓴다.
+# 사용: install_bins <원본 폴더> <대상 폴더> <이름...>  (원본에 없는 이름은 건너뛴다)
+STAGE_DIR=""
+STAGE_NAMES=""
+stage_tmp() { printf '%s/.%s.jadecode-new.%s' "$1" "$2" "$$"; }
+stage_cleanup() {
+  [ -n "$STAGE_DIR" ] || return 0
+  for sb in $STAGE_NAMES; do rm -f "$(stage_tmp "$STAGE_DIR" "$sb")"; done
+  STAGE_DIR=""
+  STAGE_NAMES=""
+}
+install_bins() {
+  ib_src=$1
+  ib_dest=$2
+  shift 2
+  mkdir -p "$ib_dest" || return 1
+  STAGE_DIR=$ib_dest
+  STAGE_NAMES=""
+  # 1) 전부 임시 이름으로 둔다. 하나라도 실패하면 임시 파일만 지우고 기존 것은 그대로 둔다.
+  for ib in "$@"; do
+    [ -f "$ib_src/$ib" ] || continue
+    STAGE_NAMES="$STAGE_NAMES $ib"
+    ib_tmp=$(stage_tmp "$ib_dest" "$ib")
+    if ! cp "$ib_src/$ib" "$ib_tmp" || ! chmod 0755 "$ib_tmp"; then
+      printf '오류: %s 를 %s 에 둘 수 없다\n' "$ib" "$ib_dest" >&2
+      stage_cleanup
+      return 1
+    fi
+  done
+  # 2) 모두 준비된 뒤에 이름을 바꿔 넣는다.
+  for ib in $STAGE_NAMES; do
+    if ! mv -f "$(stage_tmp "$ib_dest" "$ib")" "$ib_dest/$ib"; then
+      printf '오류: %s 교체 실패\n' "$ib_dest/$ib" >&2
+      stage_cleanup
+      return 1
+    fi
+  done
+  STAGE_DIR=""
+  STAGE_NAMES=""
+}
+# <<< install_bins
+
+trap 'stage_cleanup; rm -rf "$TMP"' EXIT
+trap 'exit 130' INT TERM
 
 # ---------- 플랫폼 ----------
 os=$(uname -s)
@@ -67,7 +115,7 @@ say "설치 버전: $tag ($platform)"
 
 # ---------- 내려받기 ----------
 name="jadecode-${tag}-${platform}"
-base="https://github.com/$REPO/releases/download/$tag"
+base="${JADECODE_BASE_URL:-https://github.com/$REPO/releases/download}/$tag"
 say "내려받는 중… ${name}.tar.gz"
 curl -fsSL -o "$TMP/a.tgz" "$base/${name}.tar.gz" || die "내려받기 실패: $base/${name}.tar.gz"
 curl -fsSL -o "$TMP/a.sha" "$base/${name}.tar.gz.sha256" || die "체크섬 내려받기 실패"
@@ -93,12 +141,8 @@ src="$TMP/$name"
 [ -d "$src" ] || die "아카이브 구조가 예상과 다르다: $name"
 
 # ---------- 바이너리 ----------
-mkdir -p "$PREFIX"
-for b in jadecode jadecode-mcp jadecode-client jc-bench; do
-  [ -f "$src/$b" ] || continue
-  cp "$src/$b" "$PREFIX/$b"
-  chmod +x "$PREFIX/$b"
-done
+install_bins "$src" "$PREFIX" jadecode jadecode-mcp jadecode-client jc-bench \
+  || die "바이너리 설치 실패(기존 바이너리는 그대로 두었다): $PREFIX"
 say "바이너리 설치: $PREFIX"
 
 # PATH 안내
@@ -112,8 +156,12 @@ esac
 if [ "$os" = "macos" ] && [ "${JADECODE_NO_APP:-0}" != "1" ] && [ -d "$src/jadecode.app" ]; then
   dest="/Applications/jadecode.app"
   if [ -w /Applications ]; then
+    # 옆에 다 복사한 뒤 바꿔 넣는다(복사 도중 실패해도 기존 앱이 남는다).
+    app_tmp="/Applications/.jadecode.app.new.$$"
+    rm -rf "$app_tmp"
+    cp -R "$src/jadecode.app" "$app_tmp" || { rm -rf "$app_tmp"; die "앱 복사 실패: $dest"; }
     rm -rf "$dest"
-    cp -R "$src/jadecode.app" "$dest"
+    mv "$app_tmp" "$dest"
     say "앱 설치: $dest"
     # 서명이 없는 본인용 빌드라 격리 표시를 지운다. 지우지 않으면 첫 실행이 차단된다.
     if have xattr; then

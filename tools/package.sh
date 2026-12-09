@@ -53,32 +53,8 @@ else
   echo "macOS 가 아니다: .app 번들은 만들지 않는다(리눅스 빌드에서는 건너뜀)"
 fi
 
-cat > "dist/$DIR/install.sh" <<'EOS'
-#!/bin/sh
-# jadecode 설치: 바이너리를 $JADECODE_PREFIX(기본 ~/.local/bin)에 둔다.
-# macOS 아카이브에 jadecode.app 이 있으면 /Applications 에도 복사한다.
-set -eu
-HERE=$(cd "$(dirname "$0")" && pwd)
-DEST="${JADECODE_PREFIX:-$HOME/.local/bin}"
-mkdir -p "$DEST"
-for b in jadecode jadecode-mcp jadecode-client jc-bench; do
-  cp "$HERE/$b" "$DEST/$b"
-  chmod +x "$DEST/$b"
-  echo "installed $DEST/$b"
-done
-if [ -d "$HERE/jadecode.app" ]; then
-  if [ -w /Applications ]; then
-    cp -R "$HERE/jadecode.app" /Applications/
-    echo "installed /Applications/jadecode.app"
-  else
-    echo "건너뜀: /Applications 에 쓸 수 없다. $HERE/jadecode.app 을 직접 옮겨라."
-  fi
-fi
-echo
-echo "다음: jadecode-client (또는 open /Applications/jadecode.app). 서버가 없으면 앱이 로컬 백엔드를 띄운다"
-EOS
-
-chmod +x "dist/$DIR/install.sh"
+# 설치 스크립트는 release.yml 과 같은 tools/archive-install.sh 를 쓴다.
+install -m 0755 tools/archive-install.sh "dist/$DIR/install.sh"
 
 # 실행에 필요한 공유 라이브러리(리눅스만).
 if command -v ldd >/dev/null 2>&1; then
