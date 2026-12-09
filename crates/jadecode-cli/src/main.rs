@@ -708,14 +708,9 @@ fn main() -> Result<()> {
         }
         Some("rpc") => {
             let ws = open_ws()?;
-            let method = args.get(1).context("rpc <method> [json]")?;
-            let params: Value = args
-                .get(2)
-                .map(|s| serde_json::from_str(s))
-                .transpose()?
-                .unwrap_or(json!({}));
+            let (method, params) = rpc_args(&args)?;
             let sock = socket_path(&ws, &args);
-            let t = rt().block_on(rpc_raw(&sock, method, params))?;
+            let t = rt().block_on(rpc_raw(&sock, &method, params))?;
             println!("{t}");
             // 오류 응답이면 실패 종료 코드로 알린다(스크립트가 `&&`로 이어 쓸 수 있게).
             if frame_is_error(&t) {
@@ -824,6 +819,32 @@ fn card_add_args(args: &[String]) -> Result<NewCard> {
         parent: flag(args, "--parent"),
         body: None,
     })
+}
+
+/// `rpc <method> [json] [--socket <p>]`의 메서드와 인자. 인자 JSON이 없으면 `{}`.
+/// 플래그는 값까지 먼저 빼고 남은 것만 위치 인자로 본다(`--socket`을 JSON으로 읽지 않게).
+fn rpc_args(args: &[String]) -> Result<(String, Value)> {
+    const USAGE: &str = "rpc <method> [json] [--socket <path>]";
+    let mut pos: Vec<&str> = vec![];
+    let mut rest = args.iter().skip(1);
+    while let Some(a) = rest.next() {
+        if a == "--socket" {
+            rest.next().context(USAGE)?;
+            continue;
+        }
+        pos.push(a);
+    }
+    let method = pos.first().context(USAGE)?;
+    let params = match pos.get(1) {
+        Some(s) => {
+            serde_json::from_str(s).with_context(|| format!("인자 JSON을 읽을 수 없다: {s}"))?
+        }
+        None => json!({}),
+    };
+    if pos.len() > 2 {
+        bail!("{USAGE}: 남는 인자 {:?}", &pos[2..]);
+    }
+    Ok((method.to_string(), params))
 }
 
 /// `card.add` 인자(예전과 같은 칸).
@@ -1424,6 +1445,30 @@ mod tests {
         assert_eq!(c2.state.front.stage, "implement");
         assert_eq!(c2.state.front.status, "idle");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--socket`이 인자 JSON 자리에 와도 JSON으로 읽지 않는다(예전에는 `rpc m --socket x`가 깨졌다).
+    #[test]
+    fn rpc_args_skip_socket_flag() {
+        let ok = |a: &[&str]| rpc_args(&argv(a)).unwrap();
+        let empty = ("m".to_string(), json!({}));
+        assert_eq!(ok(&["rpc", "m", "--socket", "x"]), empty);
+        assert_eq!(ok(&["rpc", "m"]), empty);
+        assert_eq!(ok(&["rpc", "--socket", "x", "m"]), empty);
+        let full = ("m".to_string(), json!({"a": 1}));
+        assert_eq!(ok(&["rpc", "m", r#"{"a":1}"#, "--socket", "x"]), full);
+        assert_eq!(ok(&["rpc", "m", "--socket", "x", r#"{"a":1}"#]), full);
+        assert_eq!(ok(&["rpc", "--socket", "x", "m", r#"{"a":1}"#]), full);
+        // 메서드가 없거나, 소켓 값이 없거나, 인자가 남으면 거절한다.
+        for bad in [
+            &["rpc"][..],
+            &["rpc", "--socket", "x"],
+            &["rpc", "m", "--socket"],
+            &["rpc", "m", "{}", "extra"],
+            &["rpc", "m", "not json"],
+        ] {
+            assert!(rpc_args(&argv(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
