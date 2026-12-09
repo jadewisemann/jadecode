@@ -228,6 +228,7 @@ pub struct CardWorktreeRemoved {
 }
 
 /// `card.worktree_preserved` — 워크트리를 지우지 않고 남겼다.
+/// `detail`은 사람이 읽는 영어 한 줄이고, 클라이언트는 `facts`(새로 더함)로 글을 만든다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardWorktreePreserved {
     pub repo: String,
@@ -235,6 +236,32 @@ pub struct CardWorktreePreserved {
     pub reason: KeepReason,
     pub detail: String,
     pub trigger: CleanupTrigger,
+    #[serde(flatten)]
+    pub facts: KeepFacts,
+}
+
+/// 워크트리를 남긴 까닭의 자세한 칸. 빈 칸은 쓰지 않는다(예전 일지에는 없다).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeepFacts {
+    /// 바뀐 파일 앞 세 개(`dirty`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// 바뀐 파일 수(`dirty`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub count: u64,
+    /// 올리지 않은 커밋이 있는 브랜치(`unpushed`). 떨어진 HEAD면 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// 올리지 않은 커밋 수(`unpushed`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub commits: u64,
+    /// 링크 대신 진짜 파일·폴더가 있는 공유 경로(`dirty`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_not_link: Vec<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 super::event_body! {

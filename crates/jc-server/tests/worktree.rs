@@ -490,12 +490,21 @@ async fn done_preserves_dirty_and_unpushed_worktrees() {
         d["body"]["detail"].as_str().unwrap().contains("wip.txt"),
         "{d}"
     );
+    // 클라이언트가 글을 만드는 칸.
+    assert_eq!(d["body"]["files"], json!(["wip.txt"]), "{d}");
+    assert_eq!(d["body"]["count"], 1, "{d}");
     let a = h.wait(&ahead, "card.worktree_preserved").await;
     assert_eq!(a["body"]["reason"], "unpushed");
     assert!(
         a["body"]["detail"].as_str().unwrap().contains("1 commit"),
         "{a}"
     );
+    assert_eq!(a["body"]["commits"], 1, "{a}");
+    assert!(
+        a["body"]["branch"].as_str().is_some_and(|b| !b.is_empty()),
+        "{a}"
+    );
+    assert!(a["body"].get("files").is_none(), "{a}");
     assert!(wt_d.join("wip.txt").exists());
     assert!(wt_a.join("a.txt").exists());
     assert!(h.events(&dirty, "card.worktree_removed").await.is_empty());
@@ -766,6 +775,7 @@ async fn a_real_folder_at_a_shared_path_keeps_the_worktree() {
         row["detail"].as_str().unwrap().contains("node_modules"),
         "{r}"
     );
+    assert_eq!(row["shared_not_link"], json!(["node_modules"]), "{r}");
     assert!(wt.join("node_modules/pkg/patch.js").exists());
     // 설정에서 빠져도(공통 exclude에 남은 표시로) 지키고, 강제는 넘는다.
     std::fs::write(h.srv.root.join("policy/stages.toml"), "").unwrap();

@@ -1157,9 +1157,46 @@ fn server_worktree_lifecycle() {
                 reason,
                 detail: "1 changed file: a.txt".into(),
                 trigger: CleanupTrigger::Manual,
+                facts: KeepFacts::default(),
             },
             json!({"repo": "app", "path": "work/p1/c1/app", "reason": s,
                 "detail": "1 changed file: a.txt", "trigger": "manual"}),
         );
     }
+    // 새 칸은 있을 때만 뒤에 붙는다.
+    same(
+        &CardWorktreePreserved {
+            repo: "app".into(),
+            path: "work/p1/c1/app".into(),
+            reason: KeepReason::Unpushed,
+            detail: "2 commits on jc/c not pushed or merged".into(),
+            trigger: CleanupTrigger::Done,
+            facts: KeepFacts {
+                branch: Some("jc/c".into()),
+                commits: 2,
+                ..Default::default()
+            },
+        },
+        json!({"repo": "app", "path": "work/p1/c1/app", "reason": "unpushed",
+            "detail": "2 commits on jc/c not pushed or merged", "trigger": "done",
+            "branch": "jc/c", "commits": 2}),
+    );
+    same(
+        &CardWorktreePreserved {
+            repo: "app".into(),
+            path: "work/p1/c1/app".into(),
+            reason: KeepReason::Dirty,
+            detail: "1 uncommitted or untracked file: a.txt".into(),
+            trigger: CleanupTrigger::Manual,
+            facts: KeepFacts {
+                files: vec!["a.txt".into()],
+                count: 1,
+                shared_not_link: vec![],
+                ..Default::default()
+            },
+        },
+        json!({"repo": "app", "path": "work/p1/c1/app", "reason": "dirty",
+            "detail": "1 uncommitted or untracked file: a.txt", "trigger": "manual",
+            "files": ["a.txt"], "count": 1}),
+    );
 }

@@ -1190,15 +1190,10 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
         }
         // 워크트리 셋업·정리. 레포 이름을 앞에 붙인다.
         kind::CARD_WORKTREE_SETUP | kind::CARD_WORKTREE_PRESERVED | kind::CARD_WORKTREE_REMOVED
-            if worktree_event(e).is_some() =>
+            if worktree_thread_text(e).is_some() =>
         {
-            let (text, _, tone) = worktree_event(e).unwrap_or_default();
-            (
-                Bubble::System,
-                String::new(),
-                format!("{} {text}", txt("repo")).trim().to_string(),
-                tone,
-            )
+            let (text, tone) = worktree_thread_text(e).unwrap_or_default();
+            (Bubble::System, String::new(), text, tone)
         }
         k => {
             let (head, text) = crate::format::event_line(e);
@@ -2347,6 +2342,114 @@ pub fn keep_reason_label(r: KeepReason) -> &'static str {
     }
 }
 
+/// 대화 줄에 쓰는 짧은 남긴 이유(대화 알약은 폭이 좁다).
+pub fn keep_reason_short(r: KeepReason) -> &'static str {
+    match r {
+        KeepReason::Dirty => "커밋 안 한 변경",
+        KeepReason::Unpushed => "올리지 않은 커밋",
+        KeepReason::Running => "봇이 일하는 중",
+        KeepReason::Error => "git 확인 실패",
+    }
+}
+
+/// 남긴 까닭의 자세한 글. 새 칸(`facts`)으로 만들고, 없는 예전 일지는 서버 영어 글을 읽는다.
+/// `running`은 이유 이름이 이미 말하므로 빈 글이다.
+pub fn keep_detail(b: &CardWorktreePreserved) -> String {
+    let f = &b.facts;
+    match b.reason {
+        KeepReason::Running => String::new(),
+        KeepReason::Dirty if !f.shared_not_link.is_empty() => {
+            not_link_text(&f.shared_not_link.join(", "))
+        }
+        KeepReason::Dirty if f.count > 0 => dirty_text(f.count, &f.files.join(", ")),
+        KeepReason::Unpushed if f.commits > 0 => unpushed_text(f.commits, f.branch.as_deref()),
+        KeepReason::Error => git_error_text(&b.detail),
+        _ => keep_detail_legacy(&b.detail),
+    }
+}
+
+fn not_link_text(list: &str) -> String {
+    format!("공유 경로에 링크 대신 실제 파일이 있습니다: {list}")
+}
+
+fn dirty_text(n: u64, list: &str) -> String {
+    let list = list.trim_end_matches(", …");
+    let shown = list.split(", ").filter(|s| !s.is_empty()).count() as u64;
+    let more = if n > shown && shown > 0 {
+        format!(" 외 {}개", n - shown)
+    } else {
+        String::new()
+    };
+    if list.is_empty() {
+        format!("커밋하지 않은 파일 {n}개")
+    } else {
+        format!("커밋하지 않은 파일 {n}개: {list}{more}")
+    }
+}
+
+fn unpushed_text(n: u64, branch: Option<&str>) -> String {
+    match branch {
+        Some(b) if !b.is_empty() => format!("{b} 브랜치의 커밋 {n}개"),
+        _ => format!("브랜치 밖(detached HEAD)의 커밋 {n}개"),
+    }
+}
+
+/// git 오류: 마지막 줄만(도구 출력 그대로). `git <인자>: ` 머리는 뗀다.
+fn git_error_text(detail: &str) -> String {
+    let last = detail.lines().rev().map(str::trim).find(|l| !l.is_empty());
+    let Some(last) = last else {
+        return String::new();
+    };
+    let tail = match last.split_once(": ") {
+        Some((head, rest)) if head.starts_with("git ") || head == "rev-list" => rest,
+        _ => last,
+    };
+    format!("git 오류 · {}", ellipsize(tail, 120))
+}
+
+/// 예전 일지(새 칸 없음): 서버가 쓰던 영어 모양을 읽는다. 모르는 모양이면 그대로.
+fn keep_detail_legacy(d: &str) -> String {
+    let d = d.trim();
+    if let Some(list) = d.strip_prefix("shared path is a real file or folder here, not the link: ")
+    {
+        return not_link_text(list);
+    }
+    if let Some((n, list)) = d
+        .split_once(" uncommitted or untracked ")
+        .and_then(|(n, r)| Some((n.parse::<u64>().ok()?, r.split_once(": ")?.1)))
+    {
+        return dirty_text(n, list);
+    }
+    if let Some((n, rest)) = d.split_once(' ') {
+        if let (Ok(n), Some(on)) = (
+            n.parse::<u64>(),
+            rest.strip_prefix("commits on ")
+                .or_else(|| rest.strip_prefix("commit on "))
+                .and_then(|r| r.strip_suffix(" not pushed or merged")),
+        ) {
+            return unpushed_text(n, Some(on).filter(|b| *b != "detached HEAD"));
+        }
+    }
+    d.to_string()
+}
+
+/// 대화에 쓰는 워크트리 한 줄(레포 이름 + 글, 색). 남긴 워크트리는 대화 알약이 좁아
+/// 짧은 이유만 쓴다(자세한 것은 카드 패널).
+fn worktree_thread_text(e: &EventRow) -> Option<(String, &'static str)> {
+    let repo = e.body["repo"].as_str().unwrap_or("");
+    let (text, tone) = match e.body_as::<CardWorktreePreserved>() {
+        Some(b) if e.kind == kind::CARD_WORKTREE_PRESERVED => {
+            let mut t = format!("워크트리 남김 · {}", keep_reason_short(b.reason));
+            if b.reason == KeepReason::Running && b.trigger == CleanupTrigger::Done {
+                t.push_str(" · 봇이 끝나면 다시 정리");
+            }
+            (t, "warn")
+        }
+        _ => worktree_event(e).map(|(t, _, tone)| (t, tone))?,
+    };
+    Some((format!("{repo} {text}").trim().to_string(), tone))
+}
+
 /// 워크트리 이벤트 하나의 (한 줄, 자세히, 색). 워크트리 종류가 아니거나 본문이 어긋나면 `None`.
 pub fn worktree_event(e: &EventRow) -> Option<(String, String, &'static str)> {
     match e.kind.as_str() {
@@ -2404,7 +2507,7 @@ pub fn worktree_event(e: &EventRow) -> Option<(String, String, &'static str)> {
             if b.reason == KeepReason::Running && b.trigger == CleanupTrigger::Done {
                 text.push_str(" · 봇이 끝나면 다시 정리합니다");
             }
-            Some((text, b.detail, "warn"))
+            Some((text, keep_detail(&b), "warn"))
         }
         kind::CARD_WORKTREE_REMOVED => {
             let b = e.body_as::<CardWorktreeRemoved>()?;
@@ -3944,7 +4047,9 @@ mod tests {
             l[0].text,
             "워크트리를 남겼습니다 · 푸시·병합하지 않은 커밋이 있습니다"
         );
-        assert_eq!(l[0].detail, "2 commits on jc/c not pushed or merged");
+        // 예전 일지(새 칸 없음)는 영어 글을 읽어 옮긴다.
+        assert_eq!(l[0].detail, "jc/c 브랜치의 커밋 2개");
+        assert_eq!(l[1].detail, "커밋하지 않은 파일 1개: a.txt");
         assert_eq!(l[0].tone, "warn");
         assert_eq!(
             l[1].text,
@@ -3983,8 +4088,15 @@ mod tests {
         assert_eq!(it.bubble, Bubble::System);
         assert_eq!(
             it.text,
-            "app 워크트리를 남겼습니다 · 아직 일하는 봇이 있습니다 · 봇이 끝나면 다시 정리합니다"
+            "app 워크트리 남김 · 봇이 일하는 중 · 봇이 끝나면 다시 정리"
         );
+        // 카드 패널은 긴 이유를 쓰고, 봇이 돈다는 자세한 글은 이름과 겹쳐 뺀다.
+        let l = worktree_lines(&[e.clone()]);
+        assert_eq!(
+            l[0].text,
+            "워크트리를 남겼습니다 · 아직 일하는 봇이 있습니다 · 봇이 끝나면 다시 정리합니다"
+        );
+        assert_eq!(l[0].detail, "");
         assert_eq!(it.tone, "warn");
         // 손으로 부른 정리는 다시 하지 않는다.
         let manual = ev(
@@ -3996,7 +4108,128 @@ mod tests {
         );
         assert_eq!(
             thread_item(&manual).text,
-            "app 워크트리를 남겼습니다 · 아직 일하는 봇이 있습니다"
+            "app 워크트리 남김 · 봇이 일하는 중"
         );
+        for r in KeepReason::ALL {
+            assert!(!keep_reason_short(*r).is_empty());
+        }
+    }
+
+    fn kept(reason: &str, detail: &str, extra: serde_json::Value) -> CardWorktreePreserved {
+        let mut b = json!({"repo": "app", "path": "work/p/c/app", "reason": reason,
+            "detail": detail, "trigger": "manual"});
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            b[k] = v;
+        }
+        serde_json::from_value(b).unwrap()
+    }
+
+    #[test]
+    fn keep_details_are_korean() {
+        // 새 칸으로 만든다.
+        let d = kept(
+            "dirty",
+            "5 uncommitted or untracked files: a, b, c, …",
+            json!({"files": ["a", "b", "c"], "count": 5}),
+        );
+        assert_eq!(keep_detail(&d), "커밋하지 않은 파일 5개: a, b, c 외 2개");
+        let d = kept(
+            "dirty",
+            "1 uncommitted or untracked file: package-lock.json",
+            json!({"files": ["package-lock.json"], "count": 1}),
+        );
+        assert_eq!(keep_detail(&d), "커밋하지 않은 파일 1개: package-lock.json");
+        let d = kept(
+            "dirty",
+            "shared path is a real file or folder here, not the link: node_modules",
+            json!({"shared_not_link": ["node_modules"]}),
+        );
+        assert_eq!(
+            keep_detail(&d),
+            "공유 경로에 링크 대신 실제 파일이 있습니다: node_modules"
+        );
+        let d = kept(
+            "unpushed",
+            "2 commits on jc/card-e3 not pushed or merged",
+            json!({"branch": "jc/card-e3", "commits": 2}),
+        );
+        assert_eq!(keep_detail(&d), "jc/card-e3 브랜치의 커밋 2개");
+        let d = kept(
+            "unpushed",
+            "1 commit on detached HEAD not pushed or merged",
+            json!({"commits": 1}),
+        );
+        assert_eq!(keep_detail(&d), "브랜치 밖(detached HEAD)의 커밋 1개");
+        let d = kept(
+            "running",
+            "an instance is still running on this card; stop it first",
+            json!({}),
+        );
+        assert_eq!(keep_detail(&d), "");
+        // git 오류는 마지막 줄만, 도구 글 그대로.
+        let d = kept(
+            "error",
+            "git status --porcelain=v1 -z --untracked-files=all: fatal: not a git repository",
+            json!({}),
+        );
+        assert_eq!(keep_detail(&d), "git 오류 · fatal: not a git repository");
+        let d = kept(
+            "error",
+            "git worktree remove /x: warning\nfatal: locked",
+            json!({}),
+        );
+        assert_eq!(keep_detail(&d), "git 오류 · fatal: locked");
+        let d = kept("error", "rev-list: invalid digit", json!({}));
+        assert_eq!(keep_detail(&d), "git 오류 · invalid digit");
+        let d = kept(
+            "error",
+            "unlink a: Permission denied (os error 13)",
+            json!({}),
+        );
+        assert_eq!(
+            keep_detail(&d),
+            "git 오류 · unlink a: Permission denied (os error 13)"
+        );
+        assert_eq!(keep_detail(&kept("error", "", json!({}))), "");
+    }
+
+    #[test]
+    fn keep_details_read_old_journals() {
+        let old = |reason: &str, d: &str| keep_detail(&kept(reason, d, json!({})));
+        assert_eq!(
+            old(
+                "dirty",
+                "1 uncommitted or untracked file: package-lock.json"
+            ),
+            "커밋하지 않은 파일 1개: package-lock.json"
+        );
+        assert_eq!(
+            old("dirty", "4 uncommitted or untracked files: a, b, c, …"),
+            "커밋하지 않은 파일 4개: a, b, c 외 1개"
+        );
+        assert_eq!(
+            old(
+                "dirty",
+                "shared path is a real file or folder here, not the link: x, y"
+            ),
+            "공유 경로에 링크 대신 실제 파일이 있습니다: x, y"
+        );
+        assert_eq!(
+            old("unpushed", "1 commit on jc/x not pushed or merged"),
+            "jc/x 브랜치의 커밋 1개"
+        );
+        assert_eq!(
+            old(
+                "unpushed",
+                "3 commits on detached HEAD not pushed or merged"
+            ),
+            "브랜치 밖(detached HEAD)의 커밋 3개"
+        );
+        // 모르는 모양은 그대로.
+        assert_eq!(
+            old("dirty", "1 changed file: a.txt"),
+            "1 changed file: a.txt"
+        );
+        assert_eq!(old("unpushed", "two commits"), "two commits");
     }
 }

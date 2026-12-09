@@ -97,7 +97,7 @@ impl Workspace {
                                         _ => ACCENT,
                                     },
                                 )))
-                                .child(div().truncate().child(text.clone()))
+                                .child(div().min_w(px(0.)).truncate().child(text.clone()))
                                 .children(
                                     chat.event(*seq)
                                         .map(|e| div().flex_none().child(format::ago(now, e.ts))),

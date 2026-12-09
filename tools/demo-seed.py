@@ -287,7 +287,7 @@ def kept_card(rel):
     rpc("events.append", {"topic": card_topic(rel), "kind": "card.worktree_preserved",
                           "body": {"repo": "demo-app", "path": f"{rel}/demo-app", "reason": "dirty",
                                    "detail": "1 uncommitted or untracked file: package-lock.json",
-                                   "trigger": "done"}})
+                                   "trigger": "done", "files": ["package-lock.json"], "count": 1}})
 
 
 def main():

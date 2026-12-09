@@ -36,7 +36,7 @@ use crate::rpc::Error;
 use crate::server::Shared;
 use crate::worktree;
 use jc_core::proto::body::{
-    CardWorktreePreserved, CardWorktreeRemoved, CardWorktreeSetup, SetupStep, SharedLink,
+    CardWorktreePreserved, CardWorktreeRemoved, CardWorktreeSetup, KeepFacts, SetupStep, SharedLink,
 };
 use jc_core::proto::kind as k;
 use jc_core::proto::params::WorktreeCleanupRow;
@@ -505,9 +505,9 @@ async fn run_step(
 
 // ---------- 정리 ----------
 
-/// 정리 판단. 지울 수 있으면 `Ok(())`, 아니면 (이유, 설명).
-pub fn check_clean(wt: &Path, shared: &[String]) -> Result<(), (KeepReason, String)> {
-    let err = |e: String| (KeepReason::Error, e);
+/// 정리 판단. 지울 수 있으면 `Ok(())`, 아니면 (이유, 설명, 자세한 칸).
+pub fn check_clean(wt: &Path, shared: &[String]) -> Result<(), (KeepReason, String, KeepFacts)> {
+    let err = |e: String| (KeepReason::Error, e, KeepFacts::default());
     let real = shared_not_links(wt, shared);
     if !real.is_empty() {
         return Err((
@@ -516,6 +516,10 @@ pub fn check_clean(wt: &Path, shared: &[String]) -> Result<(), (KeepReason, Stri
                 "shared path is a real file or folder here, not the link: {}",
                 real.join(", ")
             ),
+            KeepFacts {
+                shared_not_link: real,
+                ..Default::default()
+            },
         ));
     }
     let out = git_out(
@@ -534,6 +538,11 @@ pub fn check_clean(wt: &Path, shared: &[String]) -> Result<(), (KeepReason, Stri
         return Err((
             KeepReason::Dirty,
             format!("{n} uncommitted or untracked {what}: {}", list.join(", ")),
+            KeepFacts {
+                files: changed.iter().take(3).cloned().collect(),
+                count: n as u64,
+                ..Default::default()
+            },
         ));
     }
     let branch = git_out(wt, &["symbolic-ref", "--short", "-q", "HEAD"])
@@ -554,13 +563,18 @@ pub fn check_clean(wt: &Path, shared: &[String]) -> Result<(), (KeepReason, Stri
     if n > 0 {
         let what = if n == 1 { "commit" } else { "commits" };
         let on = if branch.is_empty() {
-            "detached HEAD".to_string()
+            "detached HEAD"
         } else {
-            branch
+            &branch
         };
         return Err((
             KeepReason::Unpushed,
             format!("{n} {what} on {on} not pushed or merged"),
+            KeepFacts {
+                branch: (!branch.is_empty()).then(|| branch.clone()),
+                commits: n,
+                ..Default::default()
+            },
         ));
     }
     Ok(())
@@ -808,6 +822,7 @@ pub async fn cleanup_card(
                     reason,
                     detail: row.detail.clone(),
                     trigger,
+                    facts: row.facts.clone(),
                 },
             ));
         }
@@ -831,6 +846,7 @@ fn decide(
         removed,
         reason,
         detail,
+        facts: KeepFacts::default(),
     };
     if !worktree::is_git_repo(wt) {
         return row(false, None, "no worktree".into());
@@ -843,9 +859,12 @@ fn decide(
         );
     }
     // 강제는 더러움·푸시 안 됨만 넘는다. git으로 확인하지 못했으면 지우지 않는다.
-    if let Err((reason, detail)) = check_clean(wt, shared) {
+    if let Err((reason, detail, facts)) = check_clean(wt, shared) {
         if !force || reason == KeepReason::Error {
-            return row(false, Some(reason), detail);
+            return WorktreeCleanupRow {
+                facts,
+                ..row(false, Some(reason), detail)
+            };
         }
     }
     match remove(wt, shared, force) {

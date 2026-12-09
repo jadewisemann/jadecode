@@ -651,6 +651,9 @@ pub struct WorktreeCleanupRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<super::status::KeepReason>,
     pub detail: String,
+    /// 남긴 까닭의 자세한 칸(새로 더함, 빈 칸은 쓰지 않는다).
+    #[serde(flatten)]
+    pub facts: super::body::KeepFacts,
 }
 
 /// `card.worktree_cleanup` → `{path, results}`
