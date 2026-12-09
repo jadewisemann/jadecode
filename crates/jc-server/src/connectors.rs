@@ -102,23 +102,79 @@ impl Connector {
         self.enabled.unwrap_or(true)
     }
 
-    /// 화면·RPC로 내보낼 때 비밀(env 값)을 가린다.
+    /// 화면·RPC로 내보낼 때 비밀을 가린다: env 값 전부, 비밀처럼 보이는 인자·도구 인자.
     pub fn redacted(&self) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Some(env) = v.get_mut("env").and_then(|e| e.as_object_mut()) {
             for (_, val) in env.iter_mut() {
-                let s = val.as_str().unwrap_or("");
-                *val = json!(if s.len() > 8 {
-                    format!("{}…", &s[..4])
-                } else if s.is_empty() {
-                    String::new()
-                } else {
-                    "…".to_string()
-                });
+                *val = json!(mask(val.as_str().unwrap_or("")));
+            }
+        }
+        if let Some(args) = v.get_mut("args").and_then(|a| a.as_array_mut()) {
+            let mut prev_secret = false;
+            for a in args.iter_mut() {
+                let s = a.as_str().unwrap_or("").to_string();
+                if prev_secret && !s.starts_with('-') {
+                    *a = json!(mask(&s));
+                    prev_secret = false;
+                    continue;
+                }
+                prev_secret = false;
+                if s.starts_with('-') {
+                    match s.split_once('=') {
+                        Some((k, val)) if is_secret_key(k) => {
+                            *a = json!(format!("{k}={}", mask(val)))
+                        }
+                        Some(_) => {}
+                        None => prev_secret = is_secret_key(&s),
+                    }
+                }
+            }
+        }
+        for spec in ["fetch", "reply"] {
+            if let Some(args) = v
+                .get_mut(spec)
+                .and_then(|s| s.get_mut("args"))
+                .and_then(|a| a.as_object_mut())
+            {
+                for (k, val) in args.iter_mut() {
+                    if is_secret_key(k) {
+                        if let Some(s) = val.as_str() {
+                            *val = json!(mask(s));
+                        }
+                    }
+                }
             }
         }
         v
     }
+}
+
+/// 비밀 값을 가린다. 글자 단위로 자른다(여러 바이트 글자에서 터지지 않게).
+fn mask(s: &str) -> String {
+    if s.chars().count() > 8 {
+        let p: String = s.chars().take(4).collect();
+        format!("{p}…")
+    } else if s.is_empty() {
+        String::new()
+    } else {
+        "…".to_string()
+    }
+}
+
+/// 이름이 비밀을 담는 칸처럼 보이는가(`--api-key`, `token`, `SLACK_SECRET` 등).
+fn is_secret_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    [
+        "key",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "authorization",
+    ]
+    .iter()
+    .any(|w| k.contains(w))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -148,11 +204,26 @@ pub fn save(root: &Path, list: &[Connector]) -> Result<()> {
     let text = toml::to_string(&ConnectorsFile {
         connector: list.to_vec(),
     })?;
-    let tmp = p.with_extension("toml.tmp");
-    std::fs::write(
-        &tmp,
-        format!("# jadecode 커넥터 (비밀 포함, 저장소에 올리지 말 것)\n{text}"),
-    )?;
+    // 처음부터 0600으로 만든다(잠깐이라도 남이 읽을 수 있는 틈을 두지 않는다).
+    let tmp = p.with_extension(format!(
+        "toml.{}.tmp",
+        jc_core::ulid::new_id().to_lowercase()
+    ));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut f = o.open(&tmp)?;
+        f.write_all(
+            format!("# jadecode 커넥터 (비밀 포함, 저장소에 올리지 말 것)\n{text}").as_bytes(),
+        )?;
+        f.sync_all()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -459,13 +530,10 @@ impl McpSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "MCP 서버를 띄우지 못했다: {} {}",
-                c.command,
-                c.args.join(" ")
-            )
-        })?;
+        // 인자에 토큰이 있을 수 있어 오류에는 명령만 남긴다(상태 화면에 보인다).
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("MCP 서버를 띄우지 못했다: {}", c.command))?;
         let stdin = child.stdin.take().context("stdin")?;
         let stdout = child.stdout.take().context("stdout")?;
         let mut s = Self {
@@ -634,6 +702,52 @@ mod tests {
         assert_eq!(result_json(&r), json!({"messages":[]}));
         let r = json!({"structuredContent":{"a":1},"content":[]});
         assert_eq!(result_json(&r), json!({"a":1}));
+    }
+
+    #[test]
+    fn redaction_handles_multibyte_and_secret_args() {
+        let mut c = slack();
+        // 여러 바이트 글자: 바이트 4가 글자 경계가 아니어도 터지지 않는다
+        c.env.insert("X".into(), "토큰을여기에넣어".repeat(2));
+        c.args = vec![
+            "-y".into(),
+            "server".into(),
+            "--api-key".into(),
+            "sk-live-abcdefghij".into(),
+            "--token=xoxb-123456789".into(),
+            "--channel".into(),
+            "C1".into(),
+        ];
+        c.fetch
+            .args
+            .insert("access_token".into(), json!("secret-value-123"));
+        let red = c.redacted();
+        assert_eq!(red["env"]["X"], "토큰을여…");
+        let args: Vec<&str> = red["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-y",
+                "server",
+                "--api-key",
+                "sk-l…",
+                "--token=xoxb…",
+                "--channel",
+                "C1"
+            ]
+        );
+        assert_eq!(red["fetch"]["args"]["access_token"], "secr…");
+        assert_eq!(
+            red["fetch"]["args"]["channel_id"],
+            c.fetch.args["channel_id"]
+        );
+        let s = red.to_string();
+        assert!(!s.contains("sk-live-abcdefghij") && !s.contains("secret-value-123"));
     }
 
     #[test]

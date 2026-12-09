@@ -19,6 +19,38 @@ fn dud_bin() -> String {
 }
 
 async fn setup() -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
+    setup_with(|_| dud_bin()).await
+}
+
+/// 가짜 claude: init(MCP 상태는 `mcp_status`)을 내고, 받은 stdin 줄을 `<name>.log`에 적고
+/// 턴마다 result를 낸다. `--resume`으로 뜨면 `<name>.log.resume`에 적고 MCP는 연결됨이다.
+/// 자기 pid는 `<log>.pids`에 남긴다. 실제 에이전트 없이 관리자 계약을 본다.
+fn fake_claude(dir: &std::path::Path, name: &str, mcp_status: &str) -> String {
+    let log = dir.join(format!("{name}.log"));
+    let script = dir.join(format!("{name}.sh"));
+    let body = format!(
+        r#"#!/bin/sh
+LOG="{log}"
+STATUS="{mcp_status}"
+case " $* " in *" --resume "*) LOG="$LOG.resume"; STATUS=connected;; esac
+echo $$ >> "$LOG.pids"
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"fake","mcp_servers":[{{"name":"jadecode","status":"'$STATUS'"}}],"tools":[]}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok","num_turns":1,"session_id":"s","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+done
+"#,
+        log = log.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.display().to_string()
+}
+
+async fn setup_with(
+    bin: impl FnOnce(&std::path::Path) -> String,
+) -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
     // macOS 유닉스 소켓 경로 한도(104) 때문에 짧은 경로를 쓴다.
     let dir = jc_core::short_temp_root("jci");
     let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
@@ -34,6 +66,7 @@ async fn setup() -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
     let card_dir = card.file_name().unwrap().to_string_lossy().to_string();
     let socket = dir.join(".jadecode/s.sock");
     let root = dir.clone();
+    let claude = bin(&dir);
     let sock = socket.clone();
     let cfg = ServerConfig {
         watch: true,
@@ -41,7 +74,7 @@ async fn setup() -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
         mcp_socket: socket.clone(),
         // 실제 claude를 띄우지 않도록 "아무것도 안 하는" 바이너리를 준다.
         // `/bin/false`는 macOS에 없으므로 이식 가능한 쪽을 쓴다.
-        claude_bin: Some(dud_bin()),
+        claude_bin: Some(claude),
         ..Default::default()
     };
     let t = tokio::spawn(async move {
@@ -291,4 +324,490 @@ async fn many_workspaces_do_not_collide() {
         serde_json::json!({}),
     )])
     .unwrap();
+}
+
+/// 파일에 `needle`이 나타날 때까지 기다린다.
+async fn wait_for_file(p: &std::path::Path, needle: &str, secs: u64) -> String {
+    let t0 = std::time::Instant::now();
+    loop {
+        let s = std::fs::read_to_string(p).unwrap_or_default();
+        if s.contains(needle) {
+            return s;
+        }
+        if t0.elapsed() > Duration::from_secs(secs) {
+            panic!("{} has no {needle:?}: {s}", p.display());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn orchestrator_is_woken_after_journal_passes_500_events() {
+    let (dir, socket, t, _card) = setup_with(|d| fake_claude(d, "orch", "connected")).await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"orchestrator","project":"p1","bot":"orchestrator","id":"o1"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let log = dir.join("orch.log");
+    // 브리프가 들어갔고 깨우기 커서가 잡힐 때까지 기다린다.
+    wait_for_file(&log, "[jadecode]", 10).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // 깨우지 않는 이벤트로 일지를 500건 넘게 채운다.
+    let n = 620u64;
+    for i in 0..n {
+        ws.send(Message::text(
+            json!({"jsonrpc":"2.0","id":1000+i,"method":"events.append",
+                   "params":{"topic":"project/p1/noise","kind":"instance.output","body":{"i":i}}})
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+    let mut got = 0;
+    while got < n {
+        let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
+            .await
+            .expect("timeout")
+            .expect("closed")
+            .unwrap();
+        if let Message::Text(t) = msg {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v.get("id")
+                .and_then(|x| x.as_u64())
+                .is_some_and(|x| x >= 1000)
+            {
+                got += 1;
+            }
+        }
+    }
+    let r = call(
+        &mut ws,
+        2,
+        "events.append",
+        json!({"topic":"project/p1/work/x","kind":"msg.ask",
+               "body":{"question":"wake-me-please","actor":{"role":"worker","instance":"w9"}}}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    wait_for_file(&log, "wake-me-please", 10).await;
+    t.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_start_rejects_path_traversal_names() {
+    let (dir, socket, t, card) = setup().await;
+    let mut ws = connect(&socket).await;
+    // 봇 폴더 밖(작업 폴더에 심은 bot.toml)을 가리키는 봇 이름
+    let evil = dir.join("work/p1/evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(
+        evil.join("bot.toml"),
+        "name = \"evil\"\nagent = \"claude\"\ninstructions = \"i.md\"\npolicy = \"default\"\nbin = \"/bin/true\"\n",
+    )
+    .unwrap();
+    std::fs::write(evil.join("i.md"), "x").unwrap();
+    for (i, bot) in ["../work/p1/evil", "/etc", "a/b", ".."].iter().enumerate() {
+        let r = call(
+            &mut ws,
+            10 + i as u64,
+            "instance.start",
+            json!({"role":"worker","project":"p1","bot":bot,"card":card}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], -32602, "{bot}: {r}");
+    }
+    // 인스턴스 id로 워크스페이스 밖에 쓰지 못한다
+    let r = call(
+        &mut ws,
+        20,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"../../outside"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(!dir.join("outside").exists());
+    let l = call(&mut ws, 21, "instances.list", json!({})).await;
+    assert_eq!(l["result"]["instances"].as_array().unwrap().len(), 0, "{l}");
+    t.abort();
+}
+
+/// 요청을 한꺼번에 보내고(서버에서 동시에 돈다) 응답을 id 순으로 모은다.
+async fn call_many(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    base: u64,
+    method: &str,
+    params: Vec<Value>,
+) -> Vec<Value> {
+    let n = params.len();
+    for (i, p) in params.into_iter().enumerate() {
+        ws.send(Message::text(
+            json!({"jsonrpc":"2.0","id":base + i as u64,"method":method,"params":p}).to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+    let mut out = vec![Value::Null; n];
+    let mut got = 0;
+    while got < n {
+        let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
+            .await
+            .expect("timeout")
+            .expect("closed")
+            .unwrap();
+        if let Message::Text(t) = msg {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
+                if id >= base && id < base + n as u64 {
+                    out[(id - base) as usize] = v;
+                    got += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_intake_add_and_triage_do_not_duplicate() {
+    let (_d, socket, t, _card) = setup().await;
+    let mut ws = connect(&socket).await;
+    // 같은 external_id를 동시에 넣어도 항목은 하나다
+    let adds = call_many(
+        &mut ws,
+        100,
+        "intake.add",
+        (0..8)
+            .map(|_| json!({"project":"p1","title":"같은 메시지","external_id":"slack:1.1"}))
+            .collect(),
+    )
+    .await;
+    let fresh = adds
+        .iter()
+        .filter(|r| r["result"]["duplicate"].as_bool() != Some(true))
+        .count();
+    assert_eq!(fresh, 1, "{adds:?}");
+    let l = call(&mut ws, 1, "intake.list", json!({"project":"p1"})).await;
+    let items = l["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{l}");
+    let id = items[0]["id"].as_str().unwrap().to_string();
+
+    // 동시에 분류해도 카드는 하나만 생긴다
+    let before = call(&mut ws, 2, "cards.list", json!({"project":"p1"})).await["result"]["cards"]
+        .as_array()
+        .unwrap()
+        .len();
+    let tri = call_many(
+        &mut ws,
+        200,
+        "intake.triage",
+        (0..4)
+            .map(|_| json!({"id": id, "decision":"card","brief":"고친다"}))
+            .collect(),
+    )
+    .await;
+    let ok = tri.iter().filter(|r| r.get("result").is_some()).count();
+    assert_eq!(ok, 1, "{tri:?}");
+    let after = call(&mut ws, 3, "cards.list", json!({"project":"p1"})).await["result"]["cards"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(after, before + 1);
+
+    // 보관한 항목에는 회신하지 못한다
+    let r = call(
+        &mut ws,
+        4,
+        "intake.add",
+        json!({"project":"p1","title":"메모"}),
+    )
+    .await;
+    let mid = r["result"]["id"].as_str().unwrap().to_string();
+    let r = call(
+        &mut ws,
+        5,
+        "intake.triage",
+        json!({"id": mid, "decision":"archive"}),
+    )
+    .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let r = call(&mut ws, 6, "intake.reply", json!({"id": mid, "text":"x"})).await;
+    assert_eq!(r["error"]["data"]["reason"], "state", "{r}");
+    t.abort();
+}
+
+/// 이벤트 꼬리에서 `kind`인 마지막 이벤트를 기다린다.
+async fn wait_event(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    topic: &str,
+    kind: &str,
+    secs: u64,
+) -> Value {
+    let t0 = std::time::Instant::now();
+    let mut id = 5000;
+    loop {
+        id += 1;
+        let tail = call(ws, id, "events.tail", json!({"topics":[topic],"limit":200})).await;
+        if let Some(e) = tail["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == kind)
+        {
+            return e.clone();
+        }
+        if t0.elapsed() > Duration::from_secs(secs) {
+            panic!("no {kind} on {topic}: {tail}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn card_status(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    card: &str,
+) -> String {
+    let r = call(ws, 7000, "card.get", json!({"card": card})).await;
+    r["result"]["status"].as_str().unwrap_or("").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_is_resolved_and_stop_cancels_pending() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "wk", "connected")).await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w1"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let path = r["result"]["instance"]["card"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let topic = format!("project/p1/card/{}", path.trim_start_matches("work/p1/"));
+    wait_for_file(&dir.join("wk.log"), "[jadecode]", 10).await;
+
+    // 사람이 답하면 그 답이 돌아간다.
+    let s2 = socket.clone();
+    let asker = tokio::spawn(async move {
+        let mut ws2 = connect(&s2).await;
+        call(
+            &mut ws2,
+            1,
+            "permission.request",
+            json!({"instance":"w1","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t1"}),
+        )
+        .await
+    });
+    let ev = wait_event(&mut ws, &topic, "permission.requested", 10).await;
+    let seq = ev["seq"].as_u64().unwrap();
+    let r = call(
+        &mut ws,
+        2,
+        "permission.resolve",
+        json!({"request_seq": seq, "allow": true, "message": "ok"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), asker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "allow", "{d}");
+    // 요청 seq가 없으면(0) 받지 않는다.
+    let r = call(&mut ws, 3, "permission.resolve", json!({"allow": true})).await;
+    assert_eq!(r["error"]["code"], 4000, "{r}");
+
+    // 답을 기다리는 중에 인스턴스를 멈추면 대기는 거절로 끝나고 카드는 건드리지 않는다.
+    let s3 = socket.clone();
+    let asker = tokio::spawn(async move {
+        let mut ws3 = connect(&s3).await;
+        call(
+            &mut ws3,
+            1,
+            "permission.request",
+            json!({"instance":"w1","tool_name":"Bash","input":{"command":"rm -rf x"},"tool_use_id":"t2"}),
+        )
+        .await
+    });
+    // 두 번째 요청이 일지에 남은 뒤(첫 답의 "working"은 그보다 먼저 쓰였다) 카드가 사람 대기가 된다.
+    let t0 = std::time::Instant::now();
+    loop {
+        let ev = wait_event(&mut ws, &topic, "permission.requested", 10).await;
+        if ev["body"]["tool_use_id"] == "t2" {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "no second request");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    loop {
+        if card_status(&mut ws, &path).await == "waiting_human" {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "card never waited");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r = call(&mut ws, 4, "instance.stop", json!({"instance":"w1"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), asker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "deny", "{d}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(card_status(&mut ws, &path).await, "waiting_human");
+    t.abort();
+}
+
+fn pid_alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_missing_restart_kills_old_process_and_rebriefs() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "mm", "failed")).await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w2"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    // 이어 붙인 프로세스가 지시(브리프)를 받는다.
+    wait_for_file(&dir.join("mm.log.resume"), "[jadecode]", 15).await;
+    let first = std::fs::read_to_string(dir.join("mm.log.pids")).unwrap();
+    let first = first.lines().next().unwrap().trim().to_string();
+    let second = std::fs::read_to_string(dir.join("mm.log.resume.pids")).unwrap();
+    let second = second.lines().next().unwrap().trim().to_string();
+    // 옛 프로세스는 끝났고 새 프로세스만 산다(한 폴더에 둘이 일하지 않는다).
+    assert!(!pid_alive(&first), "old pid {first} still alive");
+    assert!(pid_alive(&second), "new pid {second} not alive");
+    let l = call(&mut ws, 2, "instances.list", json!({})).await;
+    assert_eq!(
+        l["result"]["instances"][0]["pid"].to_string(),
+        second,
+        "{l}"
+    );
+    let r = call(&mut ws, 3, "instance.stop", json!({"instance":"w2"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(!pid_alive(&second));
+    t.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_that_gives_up_is_removed_and_id_reusable() {
+    // 한 번 뜨면 스스로를 지우고 끝나는 실행 파일: 재시작이 실패해 인스턴스 루프가 끝난다.
+    let (dir, socket, t, card) = setup_with(|d| {
+        let p = d.join("gone.sh");
+        std::fs::write(&p, "#!/bin/sh\nrm -f \"$0\"\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.display().to_string()
+    })
+    .await;
+    let mut ws = connect(&socket).await;
+    let start = json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w3"});
+    let r = call(&mut ws, 1, "instance.start", start.clone()).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let t0 = std::time::Instant::now();
+    loop {
+        let l = call(&mut ws, 2, "instances.list", json!({})).await;
+        if l["result"]["instances"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(15), "never removed: {l}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // 같은 id로 다시 띄울 수 있다.
+    std::fs::write(dir.join("gone.sh"), "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.join("gone.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = call(&mut ws, 3, "instance.start", start).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let r = call(&mut ws, 4, "instance.stop", json!({"instance":"w3"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    t.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_instance_does_not_freeze_the_manager() {
+    // 잠깐 살다 죽기를 되풀이하는 실행 파일: 인스턴스 태스크가 재시작 대기에 머문다.
+    let (_dir, socket, t, card) = setup_with(|d| {
+        let p = d.join("flaky.sh");
+        std::fs::write(&p, "#!/bin/sh\nsleep 0.2\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.display().to_string()
+    })
+    .await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w4"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    // 재시작을 기다리는 인스턴스에 턴을 보낸다(답은 늦게 온다).
+    let s2 = socket.clone();
+    let sender = tokio::spawn(async move {
+        let mut ws2 = connect(&s2).await;
+        call(
+            &mut ws2,
+            1,
+            "instance.send",
+            json!({"instance":"w4","text":"hello"}),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // 그동안에도 목록·권한 요청은 바로 답한다.
+    for i in 0..3 {
+        let t0 = std::time::Instant::now();
+        let l = call(&mut ws, 10 + i, "instances.list", json!({})).await;
+        assert!(l.get("result").is_some(), "{l}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "instances.list took {:?}",
+            t0.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = call(&mut ws, 20, "instance.stop", json!({"instance":"w4"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    sender.abort();
+    t.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_spawn_frees_the_id_before_replying() {
+    let (_dir, socket, t, card) = setup_with(|d| d.join("missing-bin").display().to_string()).await;
+    let mut ws = connect(&socket).await;
+    let start = json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w5"});
+    for i in 0..2 {
+        let r = call(&mut ws, 1 + i, "instance.start", start.clone()).await;
+        let msg = r["error"]["message"].as_str().unwrap_or("").to_string();
+        assert!(!msg.contains("instance exists"), "{r}");
+        assert!(r.get("error").is_some(), "{r}");
+        let l = call(&mut ws, 10 + i, "instances.list", json!({})).await;
+        assert_eq!(l["result"]["instances"].as_array().unwrap().len(), 0, "{l}");
+    }
+    t.abort();
 }
