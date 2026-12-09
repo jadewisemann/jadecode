@@ -474,32 +474,13 @@ pub fn checked_rows(e: &EventRow) -> Vec<ExitCondition> {
 }
 
 /// 사람 승인을 기다리는 카드의 마지막 확인(`card.exit_checked`). 오래된 것부터.
-/// 마지막 확인에서 사람 승인이 빠졌고, 그 뒤 승인·단계 이동·완료가 없고, 카드가 아직 그 단계에 있다.
-/// 최근 일지(`recent`)만 본다. 한 번도 확인하지 않은 카드는 오지 않는다(카드 패널에는 보인다).
+/// 스냅숏이 모아 둔 확인(`gate_checks`: 그 뒤 승인·단계 이동·완료가 없었다) 가운데
+/// 카드가 아직 그 단계에 있는 것. 연결한 뒤 받은 꼬리보다 오래된 확인은 모른다
+/// (한 번도 확인하지 않은 카드처럼 카드 패널에만 보인다).
 pub fn gate_waits(s: &BoardSnapshot) -> Vec<EventRow> {
-    let mut last: std::collections::HashMap<&str, Option<&EventRow>> = Default::default();
-    for e in &s.recent {
-        match e.kind.as_str() {
-            kind::CARD_EXIT_CHECKED => {
-                let waits = e.body_as::<CardExitChecked>().is_some_and(|b| !b.ok)
-                    && needs_approval(&checked_rows(e));
-                last.insert(&e.topic, waits.then_some(e));
-            }
-            kind::CARD_APPROVED | kind::CARD_STAGE_CHANGED | kind::CARD_RECONCILED => {
-                last.insert(&e.topic, None);
-            }
-            kind::CARD_STATUS_CHANGED
-                if e.body_as::<CardStatusChanged>()
-                    .is_some_and(|b| b.to == CardStatus::Done.as_str()) =>
-            {
-                last.insert(&e.topic, None);
-            }
-            _ => {}
-        }
-    }
-    let mut out: Vec<EventRow> = last
-        .into_values()
-        .flatten()
+    let mut out: Vec<EventRow> = s
+        .gate_checks
+        .iter()
         .filter(|e| {
             let stage = e.body["stage"].as_str().unwrap_or("");
             card_of_topic(&e.topic)
@@ -3080,13 +3061,15 @@ mod tests {
         s.cards.push(card("work/p/c1", "idle", "verify"));
         s.cards.push(card("work/p/c2", "idle", "verify"));
         s.cards.push(card("work/p/c3", "done", "verify"));
-        s.recent = vec![
+        for e in [
             checked(10, "project/p/card/c1", "verify", false),
             // 사람 승인은 채웠고 리뷰만 남았다: 사람이 할 일이 아니다.
             checked(11, "project/p/card/c2", "verify", true),
             // 끝난 카드는 기다리지 않는다.
             checked(12, "project/p/card/c3", "verify", false),
-        ];
+        ] {
+            s.apply(&e);
+        }
         let w = gate_waits(&s);
         assert_eq!(w.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![10]);
         assert_eq!(gate_wait_line(&w[0]), "검증 → PR");
@@ -3096,7 +3079,7 @@ mod tests {
             Some(&Attention::NeedsYou)
         );
         // 승인하면 빠진다.
-        s.recent.push(ev(
+        s.apply(&ev(
             13,
             "project/p/card/c1",
             "card.approved",
@@ -3105,8 +3088,18 @@ mod tests {
         assert!(gate_waits(&s).is_empty());
         assert_eq!(attention_map(&s).get("work/p/c1"), Some(&Attention::Idle));
         // 다시 확인해서 또 빠졌으면 다시 보인다.
-        s.recent
-            .push(checked(14, "project/p/card/c1", "verify", false));
+        s.apply(&checked(14, "project/p/card/c1", "verify", false));
+        assert_eq!(gate_waits(&s).len(), 1);
+        // 출력이 쏟아져 최근 일지에서 밀려나도 받은함에 남는다.
+        for k in 0..crate::board::RECENT_CAP as u64 + 10 {
+            s.apply(&ev(
+                100 + k,
+                "project/p/card/c2",
+                "instance.output",
+                json!({"instance":"i1","text":"."}),
+            ));
+        }
+        assert!(s.recent.iter().all(|e| e.seq != 14));
         assert_eq!(gate_waits(&s).len(), 1);
         // 단계를 옮겼으면(뒤로라도) 그 확인은 지난 것이다.
         s.cards[0].stage = "implement".into();

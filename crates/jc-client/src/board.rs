@@ -4,7 +4,9 @@
 //! 스냅숏을 받고, `events.subscribe`의 `from_seq`로 그 뒤를 이어 받는다(S5 계약).
 
 use anyhow::{Context, Result};
-use jc_core::proto::body::{CardStageChanged, InstanceStarted, PermissionRequested};
+use jc_core::proto::body::{
+    CardExitChecked, CardStageChanged, CardStatusChanged, InstanceStarted, PermissionRequested,
+};
 use jc_core::proto::method::m;
 use jc_core::proto::params::{
     CardAddParams, CardAdvanceParams, CardApproveParams, CardExitStatusResult, CardRefParams,
@@ -147,6 +149,10 @@ pub struct BoardSnapshot {
     /// 최근 이벤트 전부(카드 스레드·오케스트레이터 대화가 이력 뒤에 이어 붙인다).
     #[serde(default)]
     pub recent: Vec<EventRow>,
+    /// 사람 승인을 기다리는 단계 확인(`card.exit_checked`). 카드 주제마다 마지막 것 하나.
+    /// `recent`는 출력이 많으면 금세 밀려나므로 따로 둔다(받은함이 기다리는 일을 잃지 않게).
+    #[serde(default)]
+    pub gate_checks: Vec<EventRow>,
 }
 
 /// `recent`에 남기는 최대 이벤트 수.
@@ -157,6 +163,32 @@ pub const MESSAGES_CAP: usize = 500;
 /// 최근 목록에 넣나(본문 변경 알림은 많고 화면이 쓰지 않는다).
 fn keeps_recent(ev: &EventRow) -> bool {
     ev.kind != kind::CARD_FILE_CHANGED
+}
+
+/// 사람 승인을 기다리는 확인 목록을 이 이벤트로 고친다(`from_tail`·`apply`가 같이 쓴다).
+/// 새 확인은 그 카드의 앞 확인을 바꾸고, 승인·단계 이동·맞춤·완료는 지운다.
+fn note_gate(checks: &mut Vec<EventRow>, ev: &EventRow) {
+    let waits = match ev.kind.as_str() {
+        kind::CARD_EXIT_CHECKED => ev.body_as::<CardExitChecked>().is_some_and(|b| {
+            !b.ok
+                && b.results.iter().any(|r| {
+                    ExitCondition::deserialize(r).is_ok_and(|c| c.kind == "human" && !c.met())
+                })
+        }),
+        kind::CARD_APPROVED | kind::CARD_STAGE_CHANGED | kind::CARD_RECONCILED => false,
+        kind::CARD_STATUS_CHANGED
+            if ev
+                .body_as::<CardStatusChanged>()
+                .is_some_and(|b| b.to == CardStatus::Done.as_str()) =>
+        {
+            false
+        }
+        _ => return,
+    };
+    checks.retain(|e| e.topic != ev.topic);
+    if waits {
+        checks.push(ev.clone());
+    }
 }
 
 /// 목록 끝 `cap`개만 남긴다.
@@ -232,8 +264,10 @@ impl BoardSnapshot {
                 c.last = None;
             }
         }
+        let mut gate_checks = vec![];
         for r in &rows {
             note_last(&mut cards, r);
+            note_gate(&mut gate_checks, r);
         }
         let older: Vec<EventRow> = older_pending.into_iter().filter(needs_human).collect();
         let pending = merge_pending(pending_from_rows(&rows), older);
@@ -253,6 +287,7 @@ impl BoardSnapshot {
             messages,
             pending_permissions: pending,
             recent,
+            gate_checks,
         }
     }
 
@@ -308,6 +343,9 @@ impl BoardSnapshot {
         if !dup && kind::is_conversation(&ev.kind, &ev.body) {
             self.messages.push(ev.clone());
             keep_last(&mut self.messages, MESSAGES_CAP);
+        }
+        if !dup {
+            note_gate(&mut self.gate_checks, ev);
         }
         note_last(&mut self.cards, ev);
         if ev.kind == kind::INSTANCE_OUTPUT || ev.kind == kind::INSTANCE_TOOL_USE {
@@ -1804,6 +1842,55 @@ mod tests {
         auto_last.last = Some(rows[3].clone());
         let s2 = BoardSnapshot::from_tail(vec![], vec![auto_last], vec![], 6, vec![], vec![]);
         assert_eq!(s2.cards[0].last, None);
+    }
+
+    /// 사람 승인 대기 확인은 카드마다 마지막 것만 남고, 승인·단계 이동이 지운다.
+    /// 꼬리(`from_tail`)로 받든 실시간(`apply`)으로 받든 같다.
+    #[test]
+    fn gate_checks_track_the_last_waiting_check() {
+        let check = |seq, topic: &str, human_ok: bool| {
+            ev(
+                seq,
+                topic,
+                "card.exit_checked",
+                json!({"stage":"verify","to":"pr","ok":false,"results":[
+                    {"kind":"report","report":"done","ok":true,"detail":"done report #1"},
+                    {"kind":"human","human":true,"ok":human_ok,"detail":"waiting"}]}),
+            )
+        };
+        let (a, b) = ("project/p/card/a", "project/p/card/b");
+        let rows = vec![
+            check(1, a, false),
+            check(2, b, false),
+            // 같은 카드의 새 확인이 앞 것을 바꾼다.
+            check(3, a, false),
+            ev(
+                4,
+                b,
+                "card.approved",
+                json!({"stage":"verify","source":"human"}),
+            ),
+            // 사람 승인은 채웠다: 기다리지 않는다.
+            check(5, "project/p/card/c", true),
+            ev(6, a, "msg.report", json!({"summary":"x"})),
+        ];
+        let snap = BoardSnapshot::from_tail(vec![], vec![], vec![], 6, rows.clone(), vec![]);
+        let mut live = BoardSnapshot::default();
+        for r in &rows {
+            live.apply(r);
+        }
+        let seqs = |v: &[EventRow]| v.iter().map(|r| r.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&snap.gate_checks), vec![3]);
+        assert_eq!(snap.gate_checks, live.gate_checks);
+        // 단계를 옮기면 지운다. 다시 온 옛 이벤트는 되살리지 않는다.
+        live.apply(&ev(
+            7,
+            a,
+            "card.stage_changed",
+            json!({"from":"verify","to":"pr"}),
+        ));
+        live.apply(&check(3, a, false));
+        assert!(live.gate_checks.is_empty());
     }
 
     #[test]
