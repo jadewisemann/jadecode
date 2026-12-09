@@ -530,6 +530,13 @@ pub(crate) async fn terminate_group(child: &mut Child, guard: &mut PgGuard) {
     guard.armed = false;
 }
 
+/// 띄운 직후 초기화가 실패했을 때: 그룹을 바로 죽이고 리더를 거둔다(좀비·고아를 남기지 않는다).
+pub(crate) async fn kill_group_now(child: &mut Child, guard: &mut PgGuard) {
+    guard.kill(libc::SIGKILL);
+    let _ = child.wait().await;
+    guard.armed = false;
+}
+
 /// 세션 폴더(`.jadecode/instances/<id>/`)를 만든다.
 pub fn instance_dir(root: &Path, instance_id: &str) -> PathBuf {
     root.join(".jadecode/instances").join(instance_id)
@@ -700,6 +707,23 @@ mod tests {
         assert!(alive(bg));
         terminate_group(&mut child, &mut guard).await;
         assert!(wait_dead(bg).await, "자손 {bg}이 남았다");
+    }
+
+    #[tokio::test]
+    async fn kill_group_now_reaps_leader_and_descendants() {
+        let (mut child, bg) = spawn_group("sleep 30 & echo $!; exec sleep 30").await;
+        let pid = child.id().unwrap();
+        let mut guard = PgGuard::new(pid);
+        let t = std::time::Instant::now();
+        kill_group_now(&mut child, &mut guard).await;
+        // SIGTERM 유예 없이 바로 끝난다.
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "리더가 거둬지지 않았다"
+        );
+        assert!(wait_dead(bg).await, "자손 {bg}이 남았다");
+        assert!(!guard.armed);
     }
 
     #[tokio::test]

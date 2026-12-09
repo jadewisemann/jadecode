@@ -10,7 +10,7 @@
 //! - 이벤트: `agent_start`, `turn_start`, `message_start/update/end`, `tool_execution_start/end`,
 //!   `turn_end`, `agent_end`
 
-use crate::proc::{spawn_stderr_drain, terminate_group, DriverState, PgGuard};
+use crate::proc::{kill_group_now, spawn_stderr_drain, terminate_group, DriverState, PgGuard};
 use crate::spec::PermissionPolicy;
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use anyhow::{Context, Result};
@@ -92,7 +92,7 @@ pub fn pi_rules(policy: &PermissionPolicy) -> PiRules {
     r
 }
 
-/// 도구 호출 게이트(확장에 그대로 들어간다). 정책으로 바로 정하지 못하면 jadecode `permission.request`에 묻는다.
+/// 도구 호출 게이트와 CLI 호출(확장에 그대로 들어간다). 정책으로 바로 정하지 못하면 jadecode `permission.request`에 묻는다.
 const GATE_JS: &str = r#"
 // 이 문자열을 포함하면 무조건 막는다(예전 최소선).
 const HARD_DENY = ["git push", "rm -rf /", "sudo "];
@@ -100,18 +100,61 @@ const CLAUDE_NAME: Record<string, string> = {
   read: "Read", write: "Write", edit: "Edit", bash: "Bash", grep: "Grep", find: "Glob", ls: "Glob",
 };
 
-function rpcAsync(method: string, params: unknown): Promise<string> {
+// jadecode CLI 응답 한도(초). CLI에도 넘기고, node는 조금 더 기다린 뒤 죽인다.
+const RPC_TIMEOUT_S = 30;
+// 권한 답은 사람을 기다린다: 서버 상한(25분)보다 조금 길게.
+const PERM_TIMEOUT_S = 1560;
+const RPC_GRACE_MS = 5000;
+
+function rpcOptions(limitS: number) {
+  return {
+    encoding: "utf8" as const,
+    env: { ...process.env, JADECODE_WORKSPACE: WORKSPACE, JADECODE_RPC_TIMEOUT: String(limitS) },
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: limitS * 1000 + RPC_GRACE_MS,
+    killSignal: "SIGKILL" as const,
+  };
+}
+
+// CLI 결과를 문자열로. 시간 초과·0이 아닌 종료는 "error: "로 시작한다(권한 요청이면 거절).
+function rpcResult(limitS: number, timedOut: boolean, failed: string, stdout: string, stderr: string): string {
+  const out = (stdout || "").trim();
+  const err = (stderr || "").trim();
+  if (timedOut) return "error: jadecode rpc 시간 초과(" + limitS + "초)";
+  if (failed) return "error: jadecode rpc 실패(" + failed + "): " + (err || out || "출력 없음");
+  return out || "error: " + (err || "no output from " + JADECODE_BIN);
+}
+
+function rpcAsync(method: string, params: unknown, limitS: number = RPC_TIMEOUT_S): Promise<string> {
   return new Promise((resolve) => {
     execFile(
       JADECODE_BIN,
       ["rpc", method, JSON.stringify(params), "--socket", SOCKET],
-      { encoding: "utf8", env: { ...process.env, JADECODE_WORKSPACE: WORKSPACE }, maxBuffer: 16 * 1024 * 1024 },
-      (_err: unknown, stdout: string, stderr: string) => {
-        const out = (stdout || "").trim();
-        resolve(out || "error: " + ((stderr || "").trim() || "no output from " + JADECODE_BIN));
+      rpcOptions(limitS),
+      (e: any, stdout: string, stderr: string) => {
+        // 한도로 죽이면 killed=true, code=null이다.
+        const timedOut = !!e && e.killed === true && e.code == null;
+        const failed = !e ? "" : typeof e.code === "number" ? "종료 코드 " + e.code : String(e.signal || e.code || e.message);
+        resolve(rpcResult(limitS, timedOut, failed, stdout, stderr));
       },
     );
   });
+}
+
+// jadecode CLI로 서버에 넣는다(WebSocket 핸드셰이크를 직접 하지 않는다 — 검증된 경로).
+// 실행 파일은 절대 경로로 고정하고, 작업 폴더를 JADECODE_WORKSPACE로 넘긴다.
+function rpc(method: string, params: unknown): string {
+  const r = spawnSync(JADECODE_BIN, ["rpc", method, JSON.stringify(params), "--socket", SOCKET], rpcOptions(RPC_TIMEOUT_S));
+  const e: any = r.error;
+  const timedOut = !!e && e.code === "ETIMEDOUT";
+  const failed = e
+    ? String(e.code || e.message)
+    : r.status === null
+      ? "시그널 " + r.signal
+      : r.status !== 0
+        ? "종료 코드 " + r.status
+        : "";
+  return rpcResult(RPC_TIMEOUT_S, timedOut, failed, r.stdout as string, r.stderr as string);
 }
 
 function underRoots(abs: string): boolean {
@@ -189,7 +232,9 @@ function localDecision(name: string, input: any): "allow" | "deny" | "ask" {
 async function askPermission(tool: string, input: unknown, id: string): Promise<{ allow: boolean; reason: string }> {
   const out = await rpcAsync("permission.request", {
     tool_name: tool, input, tool_use_id: id, instance: INSTANCE, card: CARD,
-  });
+  }, PERM_TIMEOUT_S);
+  // 시간 초과·실패 종료는 응답이 JSON이어도 거절로 본다.
+  if (out.startsWith("error: ")) return { allow: false, reason: out.slice(7) };
   try {
     const v = JSON.parse(out);
     const r = v.result || {};
@@ -264,21 +309,6 @@ const ALLOW_TOOLS: string[] = {tools_js};
 const BASH_ALLOW: string[] = {bash_allow_js};
 const BASH_DENY: string[] = {bash_deny_js};
 {GATE_JS}
-// jadecode CLI로 서버에 넣는다(WebSocket 핸드셰이크를 직접 하지 않는다 — 검증된 경로).
-// 실행 파일은 절대 경로로 고정하고, 작업 폴더를 JADECODE_WORKSPACE로 넘긴다.
-function rpc(method: string, params: unknown): string {{
-  const r = spawnSync(JADECODE_BIN, ["rpc", method, JSON.stringify(params), "--socket", SOCKET], {{
-    encoding: "utf8",
-    env: {{ ...process.env, JADECODE_WORKSPACE: WORKSPACE }},
-  }});
-  const out = (r.stdout || "").trim();
-  if (!out) {{
-    const err = (r.stderr || "").trim();
-    return "error: " + (err || "no output from " + JADECODE_BIN);
-  }}
-  return out;
-}}
-
 const actor = {{ role: "worker", instance: INSTANCE, card: CARD }};
 
 export default function (pi: ExtensionAPI) {{
@@ -394,9 +424,12 @@ impl PiDriver {
         }
         let mut child = cmd.spawn().with_context(|| format!("spawn {bin}"))?;
         let pid = child.id().unwrap_or(0);
-        let guard = PgGuard::new(pid);
-        let stdin = child.stdin.take().context("no stdin")?;
-        let stdout = child.stdout.take().context("no stdout")?;
+        // 아래가 실패하면 그룹을 죽이고 거둔다(실패마다 프로세스가 남지 않게).
+        let mut guard = PgGuard::new(pid);
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            kill_group_now(&mut child, &mut guard).await;
+            anyhow::bail!("pi: {bin}의 stdin/stdout을 열 수 없다");
+        };
         let stderr = child.stderr.take();
 
         let (tx, rx) = mpsc::channel::<DriverEvent>(1024);
@@ -889,12 +922,20 @@ mod tests {
         let d = std::env::temp_dir().join(format!("jc-pi-{}", jc_core::ulid::new_id()));
         std::fs::create_dir_all(&d).unwrap();
         // 가짜 jadecode CLI: Write만 허용하고 나머지는 거절한다.
+        // 멈춤·실패 종료·넘겨받은 한도를 보는 경우도 흉내 낸다.
         let bin = d.join("fake-jadecode");
         std::fs::write(
             &bin,
             r#"#!/bin/sh
+case "$2" in
+  card.get) echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"no card"}}'; exit 1 ;;
+  events.append) exec sleep 30 ;;
+esac
 case "$3" in
   *'"tool_name":"Write"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"behavior":"allow","updatedInput":{}}}' ;;
+  *'"command":"slow"'*) exec sleep 30 ;;
+  *'"command":"broken"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"behavior":"allow","updatedInput":{}}}'; exit 1 ;;
+  *'"command":"envcheck"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"behavior":"deny","message":"t='"$JADECODE_RPC_TIMEOUT"'"}}' ;;
   *) echo '{"jsonrpc":"2.0","id":1,"result":{"behavior":"deny","message":"nope"}}' ;;
 esac
 "#,
@@ -923,14 +964,25 @@ esac
         )
         .unwrap();
         let c = card.display().to_string();
-        let src = std::fs::read_to_string(&ext).unwrap().replace(
-            "import { Type } from \"typebox\";",
-            "const Type: any = new Proxy({}, { get: () => () => ({}) });",
-        );
+        let mut src = std::fs::read_to_string(&ext).unwrap();
+        // 한도를 줄여 멈춤을 빨리 본다(일반 1초, 권한 2초).
+        for (from, to) in [
+            ("const RPC_TIMEOUT_S = 30;", "const RPC_TIMEOUT_S = 1;"),
+            ("const PERM_TIMEOUT_S = 1560;", "const PERM_TIMEOUT_S = 2;"),
+            ("const RPC_GRACE_MS = 5000;", "const RPC_GRACE_MS = 300;"),
+            (
+                "import { Type } from \"typebox\";",
+                "const Type: any = new Proxy({}, { get: () => () => ({}) });",
+            ),
+        ] {
+            assert!(src.contains(from), "{from}");
+            src = src.replace(from, to);
+        }
         let harness = r#"
 const C = process.env.JC_CARD as string;
 let handler: any = null;
-(globalThis as any).__ext({ registerTool() {}, on(_e: string, f: any) { handler = f; } });
+const tools: Record<string, any> = {};
+(globalThis as any).__ext({ registerTool(t: any) { tools[t.name] = t; }, on(_e: string, f: any) { handler = f; } });
 const local = [
   ["bash", { command: "git status" }],
   ["bash", { command: "git  push origin main" }],
@@ -953,10 +1005,22 @@ const local = [
   ["edit", { path: "@" + C + "/sub/c.txt" }],
 ].map(([n, i]) => localDecision(n as string, i));
 const gated = [];
-for (const [n, i] of [["bash", { command: "git -C . push" }], ["write", { path: "/etc/x" }], ["bash", { command: "git status" }]]) {
+for (const [n, i] of [
+  ["bash", { command: "git -C . push" }],
+  ["write", { path: "/etc/x" }],
+  ["bash", { command: "git status" }],
+  ["bash", { command: "slow" }],
+  ["bash", { command: "broken" }],
+  ["bash", { command: "envcheck" }],
+]) {
   gated.push(await handler({ toolName: n, input: i, toolCallId: "t" }) ?? null);
 }
-console.log(JSON.stringify({ local, gated }));
+const text = (r: any) => r.content[0].text;
+const t0 = Date.now();
+const asked = text(await tools.jadecode_ask.execute("t", { question: "q" }));
+const askMs = Date.now() - t0;
+const card = text(await tools.jadecode_read_card.execute());
+console.log(JSON.stringify({ local, gated, asked, askMs, card }));
 "#;
         let src = src.replace(
             "export default function",
@@ -987,5 +1051,28 @@ console.log(JSON.stringify({ local, gated }));
         assert!(v["gated"][0]["reason"].as_str().unwrap().contains("nope"));
         assert_eq!(v["gated"][1], Value::Null, "사람/정책이 허용하면 통과");
         assert_eq!(v["gated"][2], Value::Null);
+        // 멈춘 CLI: 한도가 지나면 죽이고 거절한다.
+        assert_eq!(v["gated"][3]["block"], true);
+        let r = v["gated"][3]["reason"].as_str().unwrap();
+        assert!(r.contains("시간 초과(2초)"), "{r}");
+        // 실패 종료는 출력이 허용이어도 거절이다.
+        assert_eq!(v["gated"][4]["block"], true);
+        let r = v["gated"][4]["reason"].as_str().unwrap();
+        assert!(r.contains("종료 코드 1"), "{r}");
+        // 권한 요청은 사람을 기다리는 긴 한도를 CLI에 넘긴다.
+        assert!(
+            v["gated"][5]["reason"].as_str().unwrap().contains("t=2"),
+            "{}",
+            v["gated"][5]
+        );
+        // 도구 쪽 동기 호출도 한도가 있고, 실패 종료를 오류로 돌려준다.
+        let asked = v["asked"].as_str().unwrap();
+        assert!(asked.contains("시간 초과(1초)"), "{asked}");
+        assert!(v["askMs"].as_u64().unwrap() < 10_000);
+        let card = v["card"].as_str().unwrap();
+        assert!(
+            card.starts_with("error: ") && card.contains("종료 코드 1") && card.contains("no card"),
+            "{card}"
+        );
     }
 }
