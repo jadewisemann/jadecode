@@ -13,7 +13,9 @@ use jc_core::proto::{
     kind, CardStatus, CleanupTrigger, Decision, InstanceState, KeepReason, PrState, Role,
     DEFAULT_PATH,
 };
+use jc_core::proto::{Reason, RpcError};
 use jc_core::text::ellipsize;
+use jc_rpc::ClientError;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -663,6 +665,97 @@ pub fn pr_refusal_text(reason: Option<&str>, message: &str) -> String {
         Some("push_failed") => format!("브랜치를 올리지 못했습니다 · {detail}"),
         Some("gh_failed") => format!("gh가 실패했습니다 · {detail}"),
         _ => format!("PR을 열지 못했습니다 · {detail}"),
+    }
+}
+
+/// RPC 실패 알림 한 줄(`{무엇} · {까닭}`). 숫자 코드와 영어 이유 이름은 보이지 않는다.
+/// 거절 이유·연결 오류는 한국어로 옮기고, 모르는 거절·서버 오류는 서버 메시지만 붙인다.
+/// 원문(메서드 이름·serde 글 등)은 부르는 쪽이 로그에 남긴다.
+pub fn rpc_error_text(what: &str, e: &anyhow::Error) -> String {
+    let why = match e.chain().find_map(|c| c.downcast_ref::<ClientError>()) {
+        Some(c) => client_error_text(c),
+        None => format!("{e:#}"),
+    };
+    if why.is_empty() {
+        what.to_string()
+    } else {
+        format!("{what} · {why}")
+    }
+}
+
+/// 클라이언트 오류 하나의 까닭.
+fn client_error_text(c: &ClientError) -> String {
+    const AGAIN: &str = "다음 동작 때 다시 붙습니다";
+    match c {
+        ClientError::Connect { source, .. } => match source.kind() {
+            std::io::ErrorKind::NotFound => format!("서버 소켓이 없습니다 · {AGAIN}"),
+            std::io::ErrorKind::ConnectionRefused => format!("서버가 응답하지 않습니다 · {AGAIN}"),
+            _ => format!("서버에 붙지 못했습니다 · {AGAIN}"),
+        },
+        ClientError::Closed => format!("서버 연결이 끊겼습니다 · {AGAIN}"),
+        ClientError::Timeout { after, .. } => {
+            format!("서버가 {}초 안에 답하지 않았습니다", after.as_secs())
+        }
+        ClientError::Protocol(_) => "서버 답을 읽지 못했습니다 (도움말 → 로그 폴더 열기)".into(),
+        ClientError::Rpc(r) => refusal_reason_text(r),
+    }
+}
+
+/// 서버 거절(`data.reason`)을 한국어로. `data`의 단계·로그 칸이 있으면 붙인다.
+/// 이유가 없거나 모르는 이유면 서버 메시지만.
+pub fn refusal_reason_text(r: &RpcError) -> String {
+    let field = |k: &str| {
+        r.data
+            .as_ref()
+            .and_then(|d| d.get(k))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    };
+    let stage = field("stage").map(crate::format::stage_label);
+    let msg = ellipsize(&r.message, 160);
+    let Some(reason) = r.reason() else {
+        return msg;
+    };
+    match reason {
+        Reason::Stale => match stage {
+            Some(s) => {
+                format!("다른 곳에서 단계가 이미 바뀌었습니다(지금 {s}) · 다시 시도해 주세요")
+            }
+            None => "다른 곳에서 단계가 이미 바뀌었습니다 · 다시 시도해 주세요".into(),
+        },
+        Reason::NotOnPath => match stage {
+            Some(s) => format!("{s} 단계는 이 카드의 경로에 없습니다"),
+            None => "이 카드의 경로에 없는 단계입니다".into(),
+        },
+        Reason::PathEnd => "마지막 단계입니다".into(),
+        Reason::Reserved => "서버만 쓰는 이벤트 종류입니다".into(),
+        Reason::HumanOnly => "사람만 할 수 있는 일입니다".into(),
+        Reason::Limit => "한도를 넘었습니다".into(),
+        Reason::Instance => "봇이 이미 끝났거나 없습니다".into(),
+        Reason::Permission => "이미 답했거나 사라진 권한 요청입니다".into(),
+        Reason::ExitConfig => format!("설정 파일 오류 · {msg}"),
+        Reason::ExitUnmet => "단계 종료 조건을 채우지 못했습니다".into(),
+        Reason::Exists => "이미 있습니다".into(),
+        Reason::State => "지금 상태에서는 할 수 없습니다".into(),
+        Reason::NotFound => "찾지 못했습니다".into(),
+        Reason::Ambiguous => "여럿이 맞습니다 · 더 정확히 골라 주세요".into(),
+        Reason::NoConnector => "보낼 커넥터가 없습니다".into(),
+        Reason::GhMissing => {
+            "gh를 찾지 못했습니다 · gh를 설치하고 `gh auth login`을 해 주세요".into()
+        }
+        Reason::SetupFailed => match field("log") {
+            Some(log) => format!("워크트리 준비가 실패해 워커를 띄우지 않았습니다 · 로그 {log}"),
+            None => "워크트리 준비가 실패해 워커를 띄우지 않았습니다 · 로그를 보세요".into(),
+        },
+        // 커넥터·gh·git 실패는 서버가 한국어 머리에 바깥 도구의 글을 붙여 준다.
+        Reason::TestFailed
+        | Reason::FetchFailed
+        | Reason::ReplyFailed
+        | Reason::GhFailed
+        | Reason::PushFailed
+        | Reason::NoRepo
+        | Reason::NoCommits
+        | Reason::Other(_) => msg,
     }
 }
 
@@ -4425,5 +4518,149 @@ mod tests {
             "1 changed file: a.txt"
         );
         assert_eq!(old("unpushed", "two commits"), "two commits");
+    }
+
+    #[test]
+    fn rpc_errors_read_in_korean() {
+        use jc_core::proto::{Reason, RpcError};
+        use jc_rpc::ClientError;
+        let refused = |msg: &str, reason: Reason, data: serde_json::Value| {
+            let e = match data.as_object() {
+                Some(m) => RpcError::refused_with(msg, reason, m.clone()),
+                None => RpcError::refused(msg, reason),
+            };
+            anyhow::Error::from(ClientError::Rpc(e))
+        };
+        let t = |e: anyhow::Error| rpc_error_text("단계 이동 실패", &e);
+        // 코드·이유 이름·영어 메시지는 나오지 않는다.
+        let s = t(refused(
+            "card is at verify (expected implement)",
+            Reason::Stale,
+            json!({"stage": "verify", "expected": "implement"}),
+        ));
+        assert_eq!(
+            s,
+            "단계 이동 실패 · 다른 곳에서 단계가 이미 바뀌었습니다(지금 검증) · 다시 시도해 주세요"
+        );
+        assert!(!s.contains("4000") && !s.contains("stale"));
+        assert_eq!(
+            t(refused(
+                "card is at x (expected y)",
+                Reason::Stale,
+                json!(null)
+            )),
+            "단계 이동 실패 · 다른 곳에서 단계가 이미 바뀌었습니다 · 다시 시도해 주세요"
+        );
+        assert_eq!(
+            t(refused(
+                "stage qa is not on this card's path",
+                Reason::NotOnPath,
+                json!({"stage": "qa"})
+            )),
+            "단계 이동 실패 · qa 단계는 이 카드의 경로에 없습니다"
+        );
+        let plain = |reason: Reason| rpc_error_text("x", &refused("english", reason, json!(null)));
+        for (reason, want) in [
+            (Reason::NotOnPath, "x · 이 카드의 경로에 없는 단계입니다"),
+            (Reason::PathEnd, "x · 마지막 단계입니다"),
+            (Reason::Reserved, "x · 서버만 쓰는 이벤트 종류입니다"),
+            (Reason::HumanOnly, "x · 사람만 할 수 있는 일입니다"),
+            (Reason::Limit, "x · 한도를 넘었습니다"),
+            (Reason::Instance, "x · 봇이 이미 끝났거나 없습니다"),
+            (
+                Reason::Permission,
+                "x · 이미 답했거나 사라진 권한 요청입니다",
+            ),
+            (Reason::ExitConfig, "x · 설정 파일 오류 · english"),
+            (Reason::ExitUnmet, "x · 단계 종료 조건을 채우지 못했습니다"),
+            (Reason::Exists, "x · 이미 있습니다"),
+            (Reason::State, "x · 지금 상태에서는 할 수 없습니다"),
+            (Reason::NotFound, "x · 찾지 못했습니다"),
+            (
+                Reason::Ambiguous,
+                "x · 여럿이 맞습니다 · 더 정확히 골라 주세요",
+            ),
+            (Reason::NoConnector, "x · 보낼 커넥터가 없습니다"),
+            (
+                Reason::GhMissing,
+                "x · gh를 찾지 못했습니다 · gh를 설치하고 `gh auth login`을 해 주세요",
+            ),
+            (
+                Reason::SetupFailed,
+                "x · 워크트리 준비가 실패해 워커를 띄우지 않았습니다 · 로그를 보세요",
+            ),
+            (Reason::TestFailed, "x · english"),
+            (Reason::FetchFailed, "x · english"),
+            (Reason::ReplyFailed, "x · english"),
+            (Reason::GhFailed, "x · english"),
+            (Reason::PushFailed, "x · english"),
+            (Reason::NoRepo, "x · english"),
+            (Reason::NoCommits, "x · english"),
+            (Reason::Other("new_thing".into()), "x · english"),
+        ] {
+            assert_eq!(plain(reason.clone()), want, "{reason}");
+        }
+        // 알려진 이유는 모두 위에서 다룬다(늘면 여기도 늘린다).
+        assert_eq!(Reason::KNOWN.len(), 24);
+        assert_eq!(
+            rpc_error_text(
+                "워커 부르기 실패",
+                &refused(
+                    "worktree setup failed and setup_required is set: app `pnpm install`: exit 1 (log l)",
+                    Reason::SetupFailed,
+                    json!({"repo": "app", "log": ".jadecode/logs/worktree/p/c/app.log"}),
+                )
+            ),
+            "워커 부르기 실패 · 워크트리 준비가 실패해 워커를 띄우지 않았습니다 · 로그 .jadecode/logs/worktree/p/c/app.log"
+        );
+        // 이유 없는 서버 오류는 메시지만.
+        let internal = anyhow::Error::from(ClientError::Rpc(RpcError::internal("boom")));
+        assert_eq!(
+            rpc_error_text("보내기 실패", &internal),
+            "보내기 실패 · boom"
+        );
+        // 연결 오류.
+        let io = |k| {
+            anyhow::Error::from(ClientError::Connect {
+                endpoint: "/x.sock".into(),
+                source: std::io::Error::from(k),
+            })
+        };
+        assert_eq!(
+            rpc_error_text("보내기 실패", &io(std::io::ErrorKind::NotFound)),
+            "보내기 실패 · 서버 소켓이 없습니다 · 다음 동작 때 다시 붙습니다"
+        );
+        assert_eq!(
+            rpc_error_text("보내기 실패", &io(std::io::ErrorKind::ConnectionRefused)),
+            "보내기 실패 · 서버가 응답하지 않습니다 · 다음 동작 때 다시 붙습니다"
+        );
+        assert_eq!(
+            rpc_error_text("보내기 실패", &io(std::io::ErrorKind::PermissionDenied)),
+            "보내기 실패 · 서버에 붙지 못했습니다 · 다음 동작 때 다시 붙습니다"
+        );
+        let closed = anyhow::Error::from(ClientError::Closed).context("보내기");
+        assert_eq!(
+            rpc_error_text("보내기 실패", &closed),
+            "보내기 실패 · 서버 연결이 끊겼습니다 · 다음 동작 때 다시 붙습니다"
+        );
+        let slow = anyhow::Error::from(ClientError::Timeout {
+            method: "card.advance".into(),
+            after: std::time::Duration::from_secs(30),
+        });
+        let s = rpc_error_text("단계 이동 실패", &slow);
+        assert_eq!(s, "단계 이동 실패 · 서버가 30초 안에 답하지 않았습니다");
+        assert!(!s.contains("JADECODE_RPC_TIMEOUT"));
+        let bad = anyhow::Error::from(ClientError::Protocol(
+            "card.detail: result: invalid type: null".into(),
+        ));
+        assert_eq!(
+            rpc_error_text("카드 읽기 실패", &bad),
+            "카드 읽기 실패 · 서버 답을 읽지 못했습니다 (도움말 → 로그 폴더 열기)"
+        );
+        // 클라이언트 오류가 아니면 글 그대로.
+        assert_eq!(
+            rpc_error_text("x", &anyhow::anyhow!("로컬 오류")),
+            "x · 로컬 오류"
+        );
     }
 }

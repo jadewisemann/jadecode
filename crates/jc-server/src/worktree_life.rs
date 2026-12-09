@@ -726,6 +726,8 @@ pub async fn prepare_card(sh: &Shared, rel: &str) -> Result<(), Error> {
         .await
         .map_err(|e| Error::internal(e.to_string()))?;
     let mut failed = vec![];
+    // 거절 `data`에 실을 첫 실패(레포, 로그).
+    let mut first_failed: Option<(String, String)> = None;
     for (repo, res) in opened {
         let o = match res {
             Ok(o) => o,
@@ -789,15 +791,18 @@ pub async fn prepare_card(sh: &Shared, rel: &str) -> Result<(), Error> {
                 .map(|s| format!("`{}`: {}", s.cmd, s.detail))
                 .unwrap_or_default();
             failed.push(format!("{repo} {why} (log {log})"));
+            first_failed.get_or_insert_with(|| (repo.clone(), log.clone()));
         }
     }
     if cfg.setup_required && !failed.is_empty() {
-        return Err(Error::refused(
+        let (repo, log) = first_failed.unwrap_or_default();
+        return Err(Error::refused_with(
             format!(
                 "worktree setup failed and setup_required is set: {}",
                 failed.join("; ")
             ),
             Reason::SetupFailed,
+            crate::server::refusal_data(&[("repo", &repo), ("log", &log)]),
         ));
     }
     Ok(())

@@ -791,8 +791,11 @@ fn spawn_action_thread(
                     board = match rt.block_on(conn.open_rpc()) {
                         Ok(b) => Some(b),
                         Err(e) => {
-                            let _ = out
-                                .send(Outcome::Error(format!("백엔드에 연결하지 못했습니다: {e}")));
+                            eprintln!("백엔드 연결 실패: {e:#}");
+                            let _ = out.send(Outcome::Error(vm::rpc_error_text(
+                                "백엔드에 연결하지 못했습니다",
+                                &e,
+                            )));
                             for o in dropped.into_iter().chain(settled) {
                                 let _ = out.send(o);
                             }
@@ -871,7 +874,9 @@ fn run_action(
         if crate::board::connection_lost(&e) {
             lost.set(true);
         }
-        Outcome::Error(format!("{what}: {e:#}"))
+        // 원문(코드·이유·메서드 이름)은 로그로, 알림은 한국어로.
+        eprintln!("{what}: {e:#}");
+        Outcome::Error(vm::rpc_error_text(what, &e))
     };
     match a {
         Action::Advance { card, from } => match rt.block_on(b.advance(&card, &from)) {

@@ -287,6 +287,14 @@ setup = [["sh", "-c", "echo broken; exit 3"], ["sh", "-c", "touch never.txt"]]
     let card2 = h.card("hard fail").await;
     let r = h.start(&card2).await;
     assert_eq!(reason(&r), "setup_failed", "{r}");
+    assert_eq!(r["error"]["data"]["repo"], "app", "{r}");
+    assert!(
+        r["error"]["data"]["log"]
+            .as_str()
+            .unwrap()
+            .ends_with("app.log"),
+        "{r}"
+    );
     let msg = r["error"]["message"].as_str().unwrap();
     assert!(msg.contains("exit 3") && msg.contains(".log"), "{msg}");
     let wt2 = h.srv.root.join(&card2).join("app");

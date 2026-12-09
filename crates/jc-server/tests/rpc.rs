@@ -1067,6 +1067,11 @@ async fn refusal_reasons_are_unchanged() {
     assert_eq!(r["error"]["data"]["results"][0]["kind"], "human", "{r}");
     assert_eq!(r["error"]["data"]["results"][0]["ok"], false, "{r}");
     got.push(("exit_unmet", r));
+    // 단계 거절은 화면 글에 쓸 단계 이름을 싣는다.
+    assert_eq!(got[0].1["error"]["data"]["stage"], "refine", "{}", got[0].1);
+    assert_eq!(got[0].1["error"]["data"]["expected"], "implement");
+    assert_eq!(got[1].1["error"]["data"]["stage"], "nope");
+    assert_eq!(got[2].1["error"]["data"]["stage"], "implement");
     for (want, r) in &got {
         assert_eq!(r["error"]["code"], 4000, "{want}: {r}");
         assert_eq!(r["error"]["data"]["reason"], *want, "{r}");

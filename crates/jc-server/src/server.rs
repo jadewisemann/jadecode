@@ -430,8 +430,12 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
 pub enum Advanced {
     /// 옮겼다(같은 단계면 seq 없음).
     Moved { stage: String, seqs: Vec<u64> },
-    /// 거절(경로 끝·경로 밖·예상 단계와 다름).
-    Refused { message: String, reason: Reason },
+    /// 거절(경로 끝·경로 밖·예상 단계와 다름). `data`는 화면 글에 쓸 칸(`stage`·`expected`).
+    Refused {
+        message: String,
+        reason: Reason,
+        data: serde_json::Map<String, Value>,
+    },
 }
 
 /// `edit_front`에 넘길 종류 이름.
@@ -460,6 +464,13 @@ fn set_status(st: &mut Store, card: &str, status: &str, source: &str) -> Result<
     })
 }
 
+/// 거절 `data`에 더할 글 칸들.
+pub(crate) fn refusal_data(kv: &[(&str, &str)]) -> serde_json::Map<String, Value> {
+    kv.iter()
+        .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+        .collect()
+}
+
 /// 단계 옮기기. 다음 단계(또는 `to`)를 지금 파일 기준으로 정한다(동시 advance가 서로를 덮지 않게).
 fn advance(
     st: &mut Store,
@@ -475,6 +486,7 @@ fn advance(
                 out = Some(Advanced::Refused {
                     message: format!("card is at {} (expected {e})", cur.stage),
                     reason: Reason::Stale,
+                    data: refusal_data(&[("stage", &cur.stage), ("expected", e)]),
                 });
                 return Ok(None);
             }
@@ -487,6 +499,7 @@ fn advance(
                     out = Some(Advanced::Refused {
                         message: format!("stage {to} is not on this card's path"),
                         reason: Reason::NotOnPath,
+                        data: refusal_data(&[("stage", to)]),
                     });
                     return Ok(None);
                 }
@@ -497,6 +510,7 @@ fn advance(
                     out = Some(Advanced::Refused {
                         message: format!("card at end of path ({})", cur.stage),
                         reason: Reason::PathEnd,
+                        data: refusal_data(&[("stage", &cur.stage)]),
                     });
                     return Ok(None);
                 }
@@ -1616,7 +1630,11 @@ pub(crate) async fn card_advance(cx: Cx, p: CardAdvanceParams) -> Result<CardSta
             stage,
             seqs,
         }),
-        Advanced::Refused { message, reason } => Err(Error::refused(message, reason)),
+        Advanced::Refused {
+            message,
+            reason,
+            data,
+        } => Err(Error::refused_with(message, reason, data)),
     }
 }
 
