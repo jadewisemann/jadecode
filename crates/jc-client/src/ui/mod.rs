@@ -34,6 +34,7 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 use input::{InputEvent, TextInput};
+use jc_core::proto::kind;
 use parts::Btn;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1707,7 +1708,15 @@ impl Workspace {
             let newest = snap
                 .recent
                 .iter()
-                .filter(|e| e.kind.starts_with("intake.") || e.kind == "card.status_changed")
+                .filter(|e| {
+                    matches!(
+                        e.kind.as_str(),
+                        kind::INTAKE_RECEIVED
+                            | kind::INTAKE_TRIAGED
+                            | kind::INTAKE_CLOSED
+                            | kind::CARD_STATUS_CHANGED
+                    )
+                })
                 .map(|e| e.seq)
                 .max()
                 .unwrap_or(0);
@@ -1716,7 +1725,7 @@ impl Workspace {
                     let fresh = snap
                         .recent
                         .iter()
-                        .filter(|e| e.seq > self.last_intake_seq && e.kind == "intake.received")
+                        .filter(|e| e.seq > self.last_intake_seq && e.kind == kind::INTAKE_RECEIVED)
                         .count();
                     if fresh > 0 {
                         notify_desktop(
@@ -1832,7 +1841,7 @@ impl Workspace {
         let mut top = self.last_done_seq;
         for e in snap.recent.iter().filter(|e| {
             e.seq > self.last_done_seq
-                && e.kind == "card.status_changed"
+                && e.kind == kind::CARD_STATUS_CHANGED
                 && e.body["to"].as_str() == Some("done")
         }) {
             top = top.max(e.seq);

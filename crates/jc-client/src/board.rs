@@ -5,6 +5,8 @@
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use jc_core::proto::body::{self as proto_body, Decoded, EventBody};
+use jc_core::proto::kind;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -49,6 +51,22 @@ pub struct EventRow {
     pub topic: String,
     pub kind: String,
     pub body: Value,
+}
+
+impl EventRow {
+    /// 이 줄이 `B`의 종류면 그 모양으로 읽는다. 종류가 다르거나 모양이 어긋나면 `None`
+    /// (`jc_core::Event::body_as`와 같다).
+    pub fn body_as<B: EventBody>(&self) -> Option<B> {
+        if self.kind != B::KIND {
+            return None;
+        }
+        serde_json::from_value(self.body.clone()).ok()
+    }
+
+    /// 종류에 맞춰 본문을 읽는다.
+    pub fn decode(&self) -> Decoded {
+        proto_body::decode(&self.kind, &self.body)
+    }
 }
 
 /// 화면이 그리는 한 장면.
@@ -143,16 +161,14 @@ impl BoardSnapshot {
         // 스냅숏 꼬리와 구독 재전송이 겹친 이벤트는 목록에 다시 넣지 않는다.
         let dup = self.recent.last().is_some_and(|r| ev.seq <= r.seq);
         self.head_seq = self.head_seq.max(ev.seq);
-        if !dup && ev.kind != "card.file_changed" {
+        if !dup && ev.kind != kind::CARD_FILE_CHANGED {
             self.recent.push(ev.clone());
             if self.recent.len() > RECENT_CAP {
                 let cut = self.recent.len() - RECENT_CAP;
                 self.recent.drain(0..cut);
             }
         }
-        if jc_core::index::CHAT_KINDS.contains(&ev.kind.as_str())
-            && !(ev.kind == "msg.report" && ev.body["auto"].as_bool() == Some(true))
-        {
+        if kind::chat_preview(&ev.kind, &ev.body) {
             let path = card_path_from_topic(&ev.topic);
             if let Some(c) = self.cards.iter_mut().find(|c| c.path == path) {
                 if c.last.as_ref().map(|l| l.seq < ev.seq).unwrap_or(true) {
@@ -160,7 +176,7 @@ impl BoardSnapshot {
                 }
             }
         }
-        if ev.kind == "instance.output" || ev.kind == "instance.tool_use" {
+        if ev.kind == kind::INSTANCE_OUTPUT || ev.kind == kind::INSTANCE_TOOL_USE {
             if let Some(id) = ev.body["instance"].as_str() {
                 if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
                     i.state = "busy".into();
@@ -168,7 +184,7 @@ impl BoardSnapshot {
             }
         }
         match ev.kind.as_str() {
-            "card.created" => {
+            kind::CARD_CREATED => {
                 let id = ev.body["id"].as_str().unwrap_or("").to_string();
                 if id.is_empty() {
                     return;
@@ -195,40 +211,40 @@ impl BoardSnapshot {
                     last: None,
                 });
             }
-            "card.stage_changed" => {
+            kind::CARD_STAGE_CHANGED => {
                 if let Some(c) = self.card_mut(&ev.topic) {
                     c.stage = ev.body["to"].as_str().unwrap_or(&c.stage).to_string();
                     c.status = "idle".into();
                 }
             }
-            "card.status_changed" => {
+            kind::CARD_STATUS_CHANGED => {
                 if let Some(c) = self.card_mut(&ev.topic) {
                     c.status = ev.body["to"].as_str().unwrap_or(&c.status).to_string();
                 }
             }
             // 권한 관문이 앞머리 상태를 바꾼다(본문에 `to`가 없다).
-            "card.blocked_on_permission" => {
+            kind::CARD_BLOCKED_ON_PERMISSION => {
                 if let Some(c) = self.card_mut(&ev.topic) {
                     c.status = "waiting_human".into();
                 }
             }
-            "card.permission_resolved" => {
+            kind::CARD_PERMISSION_RESOLVED => {
                 if let Some(c) = self.card_mut(&ev.topic) {
                     let allow = ev.body["allow"].as_bool() == Some(true);
                     c.status = if allow { "working" } else { "blocked" }.into();
                 }
             }
-            "card.file_changed" | "card.reconciled" => {
+            kind::CARD_FILE_CHANGED | kind::CARD_RECONCILED => {
                 // 본문 변경은 보드에 영향 없다(상세 화면이 다시 읽는다).
             }
-            "card.state_change_rejected" => {
+            kind::CARD_STATE_CHANGE_REJECTED => {
                 if let Some(c) = self.card_mut(&ev.topic) {
                     if let Some(k) = ev.body["kept"]["status"].as_str() {
                         c.status = k.to_string();
                     }
                 }
             }
-            "instance.started" => {
+            kind::INSTANCE_STARTED => {
                 let id = ev.body["instance"].as_str().unwrap_or("").to_string();
                 if id.is_empty() || self.instances.iter().any(|i| i.id == id) {
                     return;
@@ -244,19 +260,19 @@ impl BoardSnapshot {
                     turns: 0,
                 });
             }
-            "instance.exited" => {
+            kind::INSTANCE_EXITED => {
                 if let Some(id) = ev.body["instance"].as_str() {
                     self.instances.retain(|i| i.id != id);
                 }
             }
-            "instance.init" => {
+            kind::INSTANCE_INIT => {
                 if let Some(id) = ev.body["instance"].as_str() {
                     if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
                         i.state = "idle".into();
                     }
                 }
             }
-            "instance.turn_end" => {
+            kind::INSTANCE_TURN_END => {
                 if let Some(id) = ev.body["instance"].as_str() {
                     if let Some(i) = self.instances.iter_mut().find(|i| i.id == id) {
                         i.state = "idle".into();
@@ -264,17 +280,17 @@ impl BoardSnapshot {
                     }
                 }
             }
-            "permission.requested" => {
+            kind::PERMISSION_REQUESTED => {
                 if !self.pending_permissions.iter().any(|p| p.seq == ev.seq) {
                     self.pending_permissions.push(ev.clone());
                 }
             }
-            "permission.resolved" => {
+            kind::PERMISSION_RESOLVED => {
                 if let Some(s) = ev.body["request_seq"].as_u64() {
                     self.pending_permissions.retain(|p| p.seq != s);
                 }
             }
-            "project.created" => {
+            kind::PROJECT_CREATED => {
                 let slug = ev.body["slug"].as_str().unwrap_or("").to_string();
                 if !slug.is_empty() && !self.projects.iter().any(|p| p.slug == slug) {
                     self.projects.push(Project {
@@ -284,8 +300,8 @@ impl BoardSnapshot {
                     });
                 }
             }
-            k if k.starts_with("msg.") || k == "instance.output" => {
-                if dup || (k == "msg.report" && ev.body["auto"].as_bool() == Some(true)) {
+            k if k.starts_with("msg.") || k == kind::INSTANCE_OUTPUT => {
+                if dup || kind::is_auto_report(k, &ev.body) {
                     return;
                 }
                 self.messages.push(ev.clone());
@@ -627,10 +643,10 @@ impl Board {
             .into_iter()
             .filter(|r| {
                 r.kind.starts_with("msg.")
-                    || r.kind.starts_with("instance.output")
-                    || r.kind == "instance.wake_digest"
+                    || r.kind.starts_with(kind::INSTANCE_OUTPUT)
+                    || r.kind == kind::INSTANCE_WAKE_DIGEST
             })
-            .filter(|r| !(r.kind == "msg.report" && r.body["auto"].as_bool() == Some(true)))
+            .filter(|r| !kind::is_auto_report(&r.kind, &r.body))
             .collect();
 
         self.snapshot = BoardSnapshot {
@@ -651,7 +667,7 @@ impl Board {
         if let Ok(v) = self.call("permissions.pending", json!({})).await {
             return event_rows(&v)
                 .into_iter()
-                .filter(|r| r.kind == "permission.requested")
+                .filter(|r| r.kind == kind::PERMISSION_REQUESTED)
                 .collect();
         }
         let waiting: Vec<String> = cards
@@ -1154,11 +1170,11 @@ fn event_rows(v: &Value) -> Vec<EventRow> {
 pub fn pending_from_rows(rows: &[EventRow]) -> Vec<EventRow> {
     let resolved: std::collections::HashSet<u64> = rows
         .iter()
-        .filter(|r| r.kind == "permission.resolved")
+        .filter(|r| r.kind == kind::PERMISSION_RESOLVED)
         .filter_map(|r| r.body["request_seq"].as_u64())
         .collect();
     rows.iter()
-        .filter(|r| r.kind == "permission.requested" && !resolved.contains(&r.seq))
+        .filter(|r| r.kind == kind::PERMISSION_REQUESTED && !resolved.contains(&r.seq))
         .cloned()
         .collect()
 }

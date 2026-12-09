@@ -3,6 +3,7 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
+use jc_core::proto::kind;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -180,14 +181,14 @@ pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
     all.dedup_by_key(|e| e.seq);
     for e in &all {
         match e.kind.as_str() {
-            "msg.ask" | "msg.escalation" | "msg.error" | "msg.propose" => {
+            kind::MSG_ASK | kind::MSG_ESCALATION | kind::MSG_ERROR | kind::MSG_PROPOSE => {
                 out.push((*e).clone());
             }
-            "msg.human" | "msg.reply" | "msg.instruction" => {
+            kind::MSG_HUMAN | kind::MSG_REPLY | kind::MSG_INSTRUCTION => {
                 out.retain(|q| q.topic != e.topic);
             }
             // 카드가 끝났으면 질문도 닫힌 것으로 본다.
-            "card.status_changed" if e.body["to"].as_str() == Some("done") => {
+            kind::CARD_STATUS_CHANGED if e.body["to"].as_str() == Some("done") => {
                 out.retain(|q| q.topic != e.topic);
             }
             _ => {}
@@ -282,30 +283,9 @@ pub fn card_of_topic(topic: &str) -> Option<String> {
     }
 }
 
-/// 스레드에 보이는 이벤트 종류인가.
+/// 스레드에 보이는 이벤트 종류인가(등록부의 `thread` 표시).
 pub fn is_thread_event(kind: &str) -> bool {
-    kind.starts_with("msg.")
-        || matches!(
-            kind,
-            "instance.output"
-                | "instance.tool_use"
-                | "instance.turn_end"
-                | "instance.turn_error"
-                | "instance.started"
-                | "instance.exited"
-                | "instance.failed"
-                | "instance.restarted"
-                | "card.created"
-                | "card.stage_changed"
-                | "card.status_changed"
-                | "permission.requested"
-                | "permission.resolved"
-                | "instance.file_written"
-                | "card.from_intake"
-                | "card.added"
-                | "intake.received"
-                | "intake.triaged"
-        )
+    kind::is_thread(kind)
 }
 
 /// 여러 주제를 정확히 맞춰 모은 스레드(오케스트레이터 대화: 프로젝트 주제 + 들어온 일 주제).
@@ -315,7 +295,7 @@ pub fn thread_topics(
     topics: &[String],
 ) -> Vec<EventRow> {
     let hit = |e: &EventRow| topics.iter().any(|t| t == &e.topic) && is_thread_event(&e.kind);
-    let auto = |e: &EventRow| e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true);
+    let auto = |e: &EventRow| kind::is_auto_report(&e.kind, &e.body);
     let last = history.iter().map(|e| e.seq).max().unwrap_or(0);
     let mut out: Vec<EventRow> = history
         .iter()
@@ -443,14 +423,14 @@ pub fn thread(
     let mut out: Vec<EventRow> = history
         .iter()
         .filter(|e| matches(e) && is_thread_event(&e.kind))
-        .filter(|e| !(e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true)))
+        .filter(|e| !kind::is_auto_report(&e.kind, &e.body))
         .cloned()
         .collect();
     for e in recent {
         if e.seq > last
             && matches(e)
             && is_thread_event(&e.kind)
-            && !(e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true))
+            && !kind::is_auto_report(&e.kind, &e.body)
         {
             out.push(e.clone());
         }
@@ -529,23 +509,25 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
         .unwrap_or("")
         .to_string();
     let (bubble, head, text, tone) = match e.kind.as_str() {
-        "msg.human" if is_human_msg(e) => (Bubble::Human, "나".to_string(), txt("text"), "info"),
+        kind::MSG_HUMAN if is_human_msg(e) => {
+            (Bubble::Human, "나".to_string(), txt("text"), "info")
+        }
         // 예전 일지: 오케스트레이터가 보낸 말도 `msg.human`(`from`으로 가른다). 지금은 `msg.instruction`.
-        "msg.human" => (Bubble::Notice, "지시".to_string(), txt("text"), "info"),
-        "instance.output" => (Bubble::Agent, who.clone(), txt("text"), "muted"),
-        "instance.tool_use" => (
+        kind::MSG_HUMAN => (Bubble::Notice, "지시".to_string(), txt("text"), "info"),
+        kind::INSTANCE_OUTPUT => (Bubble::Agent, who.clone(), txt("text"), "muted"),
+        kind::INSTANCE_TOOL_USE => (
             Bubble::Tool,
             String::new(),
             tool_summary(b["tool"].as_str().unwrap_or(""), &b["input"]),
             "muted",
         ),
-        "instance.file_written" => (
+        kind::INSTANCE_FILE_WRITTEN => (
             Bubble::Tool,
             String::new(),
             format!("파일 씀 · {}", b["path"].as_str().unwrap_or("")),
             "muted",
         ),
-        "instance.turn_end" => {
+        kind::INSTANCE_TURN_END => {
             let u = &b["usage"];
             let tokens = u["input"].as_u64().unwrap_or(0) + u["output"].as_u64().unwrap_or(0);
             let cost = u["cost_usd"].as_f64().unwrap_or(0.0);
@@ -563,13 +545,13 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             };
             (Bubble::System, String::new(), t, tone)
         }
-        "instance.turn_error" => (
+        kind::INSTANCE_TURN_ERROR => (
             Bubble::System,
             String::new(),
             format!("턴 오류: {}", txt("error")),
             "err",
         ),
-        "instance.started" => (
+        kind::INSTANCE_STARTED => (
             Bubble::System,
             String::new(),
             format!(
@@ -579,13 +561,13 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             ),
             "info",
         ),
-        "card.added" => (
+        kind::CARD_ADDED => (
             Bubble::System,
             String::new(),
             format!("카드를 만들었습니다 · {}", txt("title")),
             "info",
         ),
-        "intake.received" => {
+        kind::INTAKE_RECEIVED => {
             let src = if txt("connector").is_empty() {
                 txt("source")
             } else {
@@ -607,7 +589,7 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
                 "info",
             )
         }
-        "intake.triaged" => (
+        kind::INTAKE_TRIAGED => (
             Bubble::System,
             String::new(),
             match b["decision"].as_str() {
@@ -617,26 +599,37 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             },
             "muted",
         ),
-        "instance.exited" => (
+        kind::INSTANCE_EXITED => (
             Bubble::System,
             String::new(),
             "인스턴스 끝남".into(),
             "muted",
         ),
-        "instance.failed" => (
+        kind::INSTANCE_FAILED => (
             Bubble::System,
             String::new(),
             format!("인스턴스 실패: {}", txt("error")),
             "err",
         ),
-        "instance.restarted" => (Bubble::System, String::new(), "다시 띄움".into(), "warn"),
-        "card.created" => (
+        kind::INSTANCE_RESTARTED => (Bubble::System, String::new(), "다시 띄움".into(), "warn"),
+        // 반쯤 쓴 파일에서도 나온다. 고친 사람이 무엇이 틀렸는지 본다.
+        kind::CARD_FILE_INVALID => (
+            Bubble::System,
+            String::new(),
+            format!(
+                "{}: {}",
+                kind::label(kind::CARD_FILE_INVALID).unwrap_or(kind::CARD_FILE_INVALID),
+                txt("error")
+            ),
+            "warn",
+        ),
+        kind::CARD_CREATED => (
             Bubble::System,
             String::new(),
             format!("카드 생성 · {}", txt("title")),
             "muted",
         ),
-        "card.from_intake" => (
+        kind::CARD_FROM_INTAKE => (
             Bubble::System,
             String::new(),
             format!(
@@ -655,7 +648,7 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             ),
             "info",
         ),
-        "card.stage_changed" => (
+        kind::CARD_STAGE_CHANGED => (
             Bubble::System,
             String::new(),
             format!(
@@ -665,7 +658,7 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             ),
             "info",
         ),
-        "card.status_changed" => (
+        kind::CARD_STATUS_CHANGED => (
             Bubble::System,
             String::new(),
             format!(
@@ -674,13 +667,13 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             ),
             "muted",
         ),
-        "permission.requested" => (
+        kind::PERMISSION_REQUESTED => (
             Bubble::Notice,
             "권한 요청".to_string(),
             crate::format::permission_line(e),
             "warn",
         ),
-        "permission.resolved" => (
+        kind::PERMISSION_RESOLVED => (
             Bubble::System,
             String::new(),
             format!(
@@ -697,9 +690,9 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
         k => {
             let (head, text) = crate::format::event_line(e);
             let tone = match k {
-                "msg.ask" | "msg.propose" | "msg.escalation" => "warn",
-                "msg.error" => "err",
-                "msg.report_done" => "ok",
+                kind::MSG_ASK | kind::MSG_PROPOSE | kind::MSG_ESCALATION => "warn",
+                kind::MSG_ERROR => "err",
+                kind::MSG_REPORT_DONE => "ok",
                 _ => "info",
             };
             (Bubble::Notice, head, text, tone)
@@ -931,7 +924,7 @@ pub fn chat_markdown(rows: &[ChatRow]) -> std::collections::HashMap<u64, Vec<MdB
                 }
                 ChatEntry::Notice {
                     seq, kind, text, ..
-                } if kind != "permission.requested" => {
+                } if kind != kind::PERMISSION_REQUESTED => {
                     m.insert(*seq, display_blocks(text));
                 }
                 _ => {}
@@ -1198,12 +1191,12 @@ pub fn bot_look(bot: &str) -> BotLook {
 
 /// 사람이 직접 보낸 말인가. `from`이 없던 예전 기록은 사람 말로 본다.
 pub fn is_human_msg(e: &EventRow) -> bool {
-    e.kind == "msg.human" && e.body["from"].as_str().is_none_or(|f| f == "human")
+    e.kind == kind::MSG_HUMAN && e.body["from"].as_str().is_none_or(|f| f == "human")
 }
 
 /// 이벤트를 낸 인스턴스 id(사람·시스템이면 None).
 pub fn speaker_of(e: &EventRow) -> Option<String> {
-    if e.kind == "msg.human" {
+    if e.kind == kind::MSG_HUMAN {
         return None;
     }
     e.body["actor"]["instance"]
@@ -1243,7 +1236,7 @@ pub fn bot_of(e: &EventRow, map: &std::collections::HashMap<String, String>) -> 
         return "orchestrator".into();
     }
     // 예전 일지: `instance.send`에 `from`을 넘긴 봇의 말이 `msg.human`으로 남았다.
-    if e.kind == "msg.human" && !is_human_msg(e) {
+    if e.kind == kind::MSG_HUMAN && !is_human_msg(e) {
         return e.body["from"].as_str().unwrap_or("").to_string();
     }
     let Some(i) = speaker_of(e) else {
@@ -1301,14 +1294,14 @@ pub fn action_of(e: &EventRow) -> Option<ChatAction> {
     let b = &e.body;
     let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     match e.kind.as_str() {
-        "card.added" => Some(ChatAction {
+        kind::CARD_ADDED => Some(ChatAction {
             seq: e.seq,
             verb: "카드를 만들었습니다".into(),
             title: s(&b["title"]),
             card: b["card"].as_str().map(String::from),
             icon: "card",
         }),
-        "instance.tool_use" => {
+        kind::INSTANCE_TOOL_USE => {
             let tool = b["tool"].as_str().unwrap_or("");
             let name = tool
                 .strip_prefix("mcp__jadecode__")
@@ -1422,7 +1415,7 @@ pub fn chat_rows(
             continue;
         }
         // 예전 일지의 봇이 보낸 `msg.human`: 보낸 봇을 밝힌 시스템 줄로.
-        if e.kind == "msg.human" {
+        if e.kind == kind::MSG_HUMAN {
             out.push(ChatRow::System {
                 seq: e.seq,
                 text: format!(
@@ -1437,8 +1430,8 @@ pub fn chat_rows(
         }
         let who = speaker_of(e);
         let speaking = matches!(it.bubble, Bubble::Agent | Bubble::Tool | Bubble::Notice)
-            || e.kind == "instance.turn_end"
-            || e.kind == "instance.turn_error";
+            || e.kind == kind::INSTANCE_TURN_END
+            || e.kind == kind::INSTANCE_TURN_ERROR;
         let Some(inst) = who.filter(|_| speaking) else {
             out.push(ChatRow::System {
                 seq: e.seq,
@@ -1456,7 +1449,7 @@ pub fn chat_rows(
                 first_seq: e.seq,
                 lines: vec![it.text],
             },
-            (_, "instance.turn_end") | (_, "instance.turn_error") => ChatEntry::TurnEnd {
+            (_, kind::INSTANCE_TURN_END) | (_, kind::INSTANCE_TURN_ERROR) => ChatEntry::TurnEnd {
                 text: it.text,
                 tone: it.tone,
             },
@@ -1549,7 +1542,7 @@ pub fn chat_preview(e: &EventRow) -> (String, String) {
     }
     let who = bot_look(&bot_of(e, &Default::default())).name;
     let text = match e.kind.as_str() {
-        "instance.output" => it.text,
+        kind::INSTANCE_OUTPUT => it.text,
         _ if it.head.is_empty() => it.text,
         _ => format!(
             "{} · {}",
@@ -2034,6 +2027,24 @@ mod tests {
         let o = thread(&[], &recent, "project/a", true);
         assert_eq!(o.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![6]);
         assert_eq!(thread_item(&t[2]).bubble, Bubble::Human);
+    }
+
+    /// task.md를 읽지 못하면 스레드에 그 까닭이 보인다.
+    #[test]
+    fn file_invalid_shows_its_error() {
+        let e = ev(
+            5,
+            "project/a/card/1",
+            "card.file_invalid",
+            json!({"hash":"h1","error":"앞머리 YAML 오류","source":"watch"}),
+        );
+        assert!(is_thread_event(&e.kind));
+        let it = thread_item(&e);
+        assert_eq!(it.bubble, Bubble::System);
+        assert_eq!(it.text, "task.md 오류: 앞머리 YAML 오류");
+        // 예전 목록과 같은 것은 그대로 보인다.
+        assert!(is_thread_event("msg.ack") && is_thread_event("msg.anything"));
+        assert!(!is_thread_event("card.file_changed"));
     }
 
     #[test]

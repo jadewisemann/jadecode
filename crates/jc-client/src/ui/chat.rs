@@ -314,7 +314,7 @@ impl Workspace {
                 tone,
             } => {
                 let (seq, tone) = (*seq, *tone);
-                let is_perm = kind == "permission.requested";
+                let is_perm = kind == kind::PERMISSION_REQUESTED;
                 let live =
                     (is_perm && pending.contains(&seq)) || (!is_perm && open_q.contains(&seq));
                 let accent = tone_color(tone);
@@ -347,7 +347,7 @@ impl Workspace {
                                     .child(head.clone()),
                             )
                             .children(when.map(|w| div().text_color(rgb(FAINT)).child(w)))
-                            .when(!live && (is_perm || kind == "msg.ask"), |d| {
+                            .when(!live && (is_perm || kind == kind::MSG_ASK), |d| {
                                 d.child(div().text_color(rgb(FAINT)).child("· 처리됨"))
                             }),
                     );
@@ -390,7 +390,7 @@ impl Workspace {
                                 }),
                             )),
                     );
-                } else if live && kind == "msg.ask" {
+                } else if live && kind == kind::MSG_ASK {
                     if let Some(e) = chat.event(seq) {
                         let opts = vm::ask_options(e);
                         if !opts.is_empty() {
