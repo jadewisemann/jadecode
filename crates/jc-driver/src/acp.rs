@@ -12,6 +12,7 @@ use crate::proc::{spawn_stderr_drain, DriverState};
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
 use crate::sys::{self, kill_group_now, terminate_group, PgGuard};
 use anyhow::{bail, Context, Result};
+use jc_core::proto::error::codes;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -179,7 +180,7 @@ impl AcpDriver {
                                     .await
                                     .unwrap_or_else(|e| {
                                         json!({"jsonrpc":"2.0","id":Value::Null,
-                                               "error":{"code":-32603,"message":e.to_string()}})
+                                               "error":{"code":codes::INTERNAL,"message":e.to_string()}})
                                     });
                             let _ = rq.send(resp.to_string()).await;
                         });
@@ -231,7 +232,7 @@ impl AcpDriver {
                     _ => {
                         if !rid.is_null() {
                             let resp = json!({"jsonrpc":"2.0","id":rid,
-                                "error":{"code":-32601,"message":format!("unsupported {method}")}});
+                                "error":{"code":codes::METHOD_NOT_FOUND,"message":format!("unsupported {method}")}});
                             let _ = req_tx2.send(resp.to_string()).await;
                         }
                     }
@@ -610,7 +611,7 @@ fn fs_reply(host: &AcpHost, method: &str, params: &Value, rid: Value) -> Value {
     };
     match r {
         Ok(v) => json!({"jsonrpc":"2.0","id":rid,"result":v}),
-        Err(e) => json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32603,"message":e}}),
+        Err(e) => json!({"jsonrpc":"2.0","id":rid,"error":{"code":codes::INTERNAL,"message":e}}),
     }
 }
 
@@ -1003,7 +1004,7 @@ exec sleep 30"#,
         );
         assert_eq!(out["id"], 7);
         assert!(
-            out.get("result").is_none() && out["error"]["code"] == -32603,
+            out.get("result").is_none() && out["error"]["code"] == codes::INTERNAL,
             "{out}"
         );
         let out = fs_reply(
