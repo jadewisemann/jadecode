@@ -4,17 +4,12 @@
 //! 걸릴 수 있는데, 그동안 다른 요청(취소 등)을 계속 받아야 하기 때문이다.
 
 use anyhow::Result;
+use jc_core::cli_args::flag as arg;
+use jc_core::proto::error::codes;
 use jc_mcp::{Handle, Role, Tools, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
-
-fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-}
 
 fn usage() -> &'static str {
     "jadecode-mcp --socket <path> [--role worker|orchestrator] [--instance <id>] [--card <work/p/c>] [--project <p>]"
@@ -53,7 +48,7 @@ fn main() -> Result<()> {
             Err(e) => {
                 send(
                     &out,
-                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}}),
+                    json!({"jsonrpc":"2.0","id":null,"error":{"code":codes::PARSE,"message":e.to_string()}}),
                 );
                 continue;
             }
@@ -104,7 +99,7 @@ fn main() -> Result<()> {
                 if id.is_some() {
                     send(
                         &out,
-                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("no method {other}")}}),
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":codes::METHOD_NOT_FOUND,"message":format!("no method {other}")}}),
                     );
                 }
             }

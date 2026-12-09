@@ -2,30 +2,17 @@
 
 use crate::rpc_client;
 use anyhow::Result;
+use jc_core::proto::body::{
+    Actor, EventBody, MsgAck, MsgAsk, MsgDirect, MsgError, MsgEscalation, MsgInstruction,
+    MsgPropose, MsgReply, MsgReport, MsgReportDone,
+};
+use jc_core::proto::{Method, ReportStatus};
+use jc_core::topic::instance_topic;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Worker,
-    Orchestrator,
-}
-
-impl Role {
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "orchestrator" => Role::Orchestrator,
-            _ => Role::Worker,
-        }
-    }
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Role::Worker => "worker",
-            Role::Orchestrator => "orchestrator",
-        }
-    }
-}
+pub use jc_core::proto::Role;
 
 /// 한 인스턴스의 문맥: 누구인지, 어느 카드인지, 어디로 말하는지.
 #[derive(Debug, Clone)]
@@ -64,7 +51,7 @@ impl Tools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "status": {"type": "string", "enum": ["done", "progress", "blocked"],
+                        "status": {"type": "string", "enum": ReportStatus::ALL.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                                    "description": "done=단계 완료, progress=진행 중, blocked=막힘"},
                         "summary": {"type": "string", "description": "한두 문장 요약"},
                         "evidence": {"type": "array", "items": {"type": "string"},
@@ -261,8 +248,25 @@ impl Tools {
     }
 
     /// 서버 호출 한 번. 연결은 호출마다 새로 연다.
-    fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        rpc_client::call(&self.handle.socket, method, params)
+    fn rpc(&self, method: Method, params: Value) -> Result<Value> {
+        rpc_client::call(&self.handle.socket, method.name(), params)
+    }
+
+    /// 정해진 모양의 본문을 한 주제에 남긴다(`events.append`). 종류는 본문 형이 정한다.
+    fn append<B: EventBody>(&self, topic: &str, body: &B) -> Result<Value> {
+        self.rpc(
+            Method::EventsAppend,
+            json!({"topic": topic, "kind": B::KIND, "body": serde_json::to_value(body)?}),
+        )
+    }
+
+    /// 말한 쪽(나).
+    fn actor(&self) -> Actor {
+        Actor::new(
+            self.handle.role,
+            self.handle.instance_id.clone(),
+            self.handle.card.clone(),
+        )
     }
 
     /// 호출 하나를 처리하고 MCP `content` 응답을 만든다.
@@ -278,100 +282,86 @@ impl Tools {
         }
     }
 
+    /// 내가 말을 남기는 주제. 서버(`journal_topic`)와 같다: 카드 주제, 카드가 없으면 프로젝트 주제.
     fn topic(&self) -> String {
-        match (&self.handle.card, self.handle.role) {
-            (Some(c), _) => jc_core::topic::card_topic(c),
-            (None, Role::Orchestrator) => format!("project/{}", self.handle.project),
-            (None, Role::Worker) => "global".to_string(),
-        }
+        instance_topic(self.handle.card.as_deref(), &self.handle.project)
     }
 
     fn call_inner(&self, name: &str, args: &Value) -> Result<Value> {
-        let actor = json!({
-            "role": self.handle.role.as_str(),
-            "instance": self.handle.instance_id,
-            "card": self.handle.card,
-        });
+        let actor = self.actor();
+        let text = |k: &str| args[k].as_str().unwrap_or("").to_string();
         match name {
             "report" => {
                 let status = args["status"].as_str().unwrap_or("progress");
-                if !["done", "progress", "blocked"].contains(&status) {
+                let Some(status) = ReportStatus::parse(status) else {
                     anyhow::bail!("status must be done|progress|blocked");
-                }
-                let body = json!({
-                    "status": status,
-                    "summary": args["summary"].as_str().unwrap_or(""),
-                    "evidence": args.get("evidence").cloned().unwrap_or(json!([])),
-                    "actor": actor,
-                });
-                let kind = if status == "done" {
-                    "msg.report_done"
-                } else {
-                    "msg.report"
+                };
+                let body = MsgReport {
+                    status: Some(status),
+                    summary: text("summary"),
+                    evidence: Some(args.get("evidence").cloned().unwrap_or(json!([]))),
+                    auto: None,
+                    actor,
                 };
                 // 보고가 곧 상태 신호다. 카드 상태 칸도 함께 움직인다.
                 if let Some(card) = &self.handle.card {
-                    let st = match status {
-                        "done" => "waiting_human",
-                        "blocked" => "blocked",
-                        _ => "working",
-                    };
-                    let _ = self.rpc("card.set_status", json!({"card": card, "status": st}));
+                    let st = status.card_status();
+                    let _ = self.rpc(
+                        Method::CardSetStatus,
+                        json!({"card": card, "status": st.as_str()}),
+                    );
                 }
-                self.rpc(
-                    "events.append",
-                    json!({"topic": self.topic(), "kind": kind, "body": body}),
-                )
+                let topic = self.topic();
+                match status {
+                    ReportStatus::Done => self.append(&topic, &MsgReportDone(body)),
+                    _ => self.append(&topic, &body),
+                }
             }
             "ask" => {
-                let q = args["question"].as_str().unwrap_or("");
+                let q = text("question");
                 if q.is_empty() {
                     anyhow::bail!("question required");
                 }
-                let body = json!({
-                    "question": q,
-                    "options": args.get("options").cloned().unwrap_or(json!([])),
-                    "actor": actor,
-                });
-                self.rpc(
-                    "events.append",
-                    json!({"topic": self.topic(), "kind": "msg.ask", "body": body}),
-                )
+                let body = MsgAsk {
+                    question: q,
+                    options: Some(args.get("options").cloned().unwrap_or(json!([]))),
+                    via: None,
+                    instance: None,
+                    actor,
+                };
+                self.append(&self.topic(), &body)
             }
             "propose" => {
-                let s = args["summary"].as_str().unwrap_or("");
+                let s = text("summary");
                 if s.is_empty() {
                     anyhow::bail!("summary required");
                 }
-                let body = json!({
-                    "summary": s,
-                    "detail": args["detail"].as_str().unwrap_or(""),
-                    "kind": "human_procedure",
-                    "actor": actor,
-                });
-                self.rpc(
-                    "events.append",
-                    json!({"topic": self.topic(), "kind": "msg.propose", "body": body}),
-                )
+                let body = MsgPropose {
+                    summary: s,
+                    detail: text("detail"),
+                    propose_kind: "human_procedure".into(),
+                    actor,
+                };
+                self.append(&self.topic(), &body)
             }
             "error" => {
-                let m = args["message"].as_str().unwrap_or("");
-                self.rpc(
-                    "events.append",
-                    json!({"topic": self.topic(), "kind": "msg.error", "body": {"message": m, "actor": actor}}),
-                )
+                let body = MsgError {
+                    message: text("message"),
+                    actor,
+                };
+                self.append(&self.topic(), &body)
             }
             "read_card" => {
                 let Some(card) = &self.handle.card else {
                     anyhow::bail!("no card bound");
                 };
-                let v = self.rpc("card.get", json!({"card": card}))?;
+                let v = self.rpc(Method::CardGet, json!({"card": card}))?;
                 Ok(json!({"markdown": v["markdown"], "path": v["path"]}))
             }
             "permission" => {
                 // 권한 RPC: 서버가 정책으로 답한다. 서버가 없거나 실패하면 도구 오류로 끝난다(S2 H2).
                 self.rpc(
-                    "permission.request",
+                    Method::PermissionRequest,
                     json!({
                         "tool_name": args["tool_name"],
                         "input": args["input"],
@@ -382,54 +372,50 @@ impl Tools {
                 )
             }
             "ack" => {
-                let upto = args["upto"].as_u64().unwrap_or(0);
-                let body = json!({"upto": upto, "actor": actor});
-                self.rpc(
-                    "events.append",
-                    json!({"topic": self.topic(), "kind": "msg.ack", "body": body}),
-                )
+                let body = MsgAck {
+                    upto: args["upto"].as_u64().unwrap_or(0),
+                    actor,
+                };
+                self.append(&self.topic(), &body)
             }
             "send" | "reply" => {
-                let inst = args["instance"].as_str().unwrap_or("");
-                let text = args["text"].as_str().unwrap_or("");
-                let kind = if name == "reply" {
-                    "msg.reply"
-                } else {
-                    "msg.instruction"
+                let inst = text("instance");
+                let msg = text("text");
+                let body = MsgDirect {
+                    to: inst.clone(),
+                    text: msg.clone(),
+                    reply_to: args.get("reply_to").cloned().unwrap_or(Value::Null),
+                    actor,
                 };
-                let body = json!({
-                    "to": inst,
-                    "text": text,
-                    "reply_to": args.get("reply_to").cloned().unwrap_or(Value::Null),
-                    "actor": actor,
-                });
                 // 먼저 전달한다. 실패(없는·끝난 인스턴스)는 도구 오류로 돌려 성공처럼 보이지 않게 한다.
                 // `from`을 넘겨 서버가 사람 말(`human`)로 남기지 않게 한다.
                 let sent = self.rpc(
-                    "instance.send",
-                    json!({"instance": inst, "text": text, "from": self.handle.role.as_str()}),
+                    Method::InstanceSend,
+                    json!({"instance": inst, "text": msg, "from": self.handle.role.as_str()}),
                 )?;
                 // 받는 쪽 주제(카드 대화)에 한 번만 남긴다. 서버가 주제를 모르면 내 주제에.
                 let topic = sent["topic"]
                     .as_str()
                     .map(String::from)
                     .unwrap_or_else(|| self.topic());
-                self.rpc(
-                    "events.append",
-                    json!({"topic": topic, "kind": kind, "body": body}),
-                )
+                if name == "reply" {
+                    self.append(&topic, &MsgReply(body))
+                } else {
+                    self.append(&topic, &MsgInstruction(body))
+                }
             }
             "escalate" => {
-                let body = json!({
-                    "summary": args["summary"],
-                    "detail": args.get("detail").cloned().unwrap_or(json!("")),
-                    "escalated_from": args.get("escalated_from").cloned().unwrap_or(Value::Null),
-                    "actor": actor,
-                });
-                self.rpc(
-                    "events.append",
-                    json!({"topic": self.topic(), "kind": "msg.escalation", "body": body}),
-                )
+                let s = text("summary");
+                if s.is_empty() {
+                    anyhow::bail!("summary required");
+                }
+                let body = MsgEscalation {
+                    summary: s,
+                    detail: text("detail"),
+                    escalated_from: args.get("escalated_from").cloned().unwrap_or(Value::Null),
+                    actor,
+                };
+                self.append(&self.topic(), &body)
             }
             "card_add" => {
                 let project = self.handle.project.clone();
@@ -447,14 +433,14 @@ impl Tools {
                         p[k] = v.clone();
                     }
                 }
-                self.rpc("card.add", p)
+                self.rpc(Method::CardAdd, p)
             }
-            "card_advance" => self.rpc("card.advance", json!({"card": args["card"]})),
+            "card_advance" => self.rpc(Method::CardAdvance, json!({"card": args["card"]})),
             "instance_start" => {
                 let card = args["card"].as_str().unwrap_or("");
                 let project = self.handle.project.clone();
                 let mut p = json!({
-                    "role": "worker",
+                    "role": Role::Worker.as_str(),
                     "project": project,
                     "card": card,
                     "bot": args.get("bot").and_then(|v| v.as_str()).unwrap_or("worker"),
@@ -462,21 +448,25 @@ impl Tools {
                 if let Some(m) = args.get("model") {
                     p["model"] = m.clone();
                 }
-                self.rpc("instance.start", p)
+                self.rpc(Method::InstanceStart, p)
             }
             "intake_list" => {
                 let mut p = json!({"project": self.handle.project});
                 if let Some(st) = args.get("state") {
                     p["state"] = st.clone();
                 }
-                self.rpc("intake.list", p)
+                self.rpc(Method::IntakeList, p)
             }
-            "intake_get" => self.rpc("intake.get", json!({"id": args["id"]})),
-            "intake_triage" => self.rpc("intake.triage", args.clone()),
+            "intake_get" => self.rpc(Method::IntakeGet, json!({"id": args["id"]})),
+            "intake_triage" => self.rpc(Method::IntakeTriage, args.clone()),
+            // 주제를 주지 않으면 내 프로젝트(카드 대화 포함)만 본다. 빈 목록은 모든 주제다.
             "read_event" => self.rpc(
-                "events.tail",
+                Method::EventsTail,
                 json!({
-                    "topics": args.get("topics").cloned().unwrap_or(json!([])),
+                    "topics": args
+                        .get("topics")
+                        .cloned()
+                        .unwrap_or_else(|| json!([instance_topic(None, &self.handle.project)])),
                     "limit": args.get("limit").cloned().unwrap_or(json!(30)),
                 }),
             ),
@@ -694,5 +684,140 @@ mod tests {
         assert_eq!(appends[0]["kind"], "msg.instruction");
         assert_eq!(appends[0]["topic"], "project/p1/card/0001-x");
         assert_eq!(appends[0]["body"]["to"], "w1");
+    }
+
+    fn worker_on(socket: PathBuf, card: Option<&str>) -> Tools {
+        Tools::new(Handle {
+            role: Role::Worker,
+            instance_id: "w1".into(),
+            card: card.map(String::from),
+            project: "p1".into(),
+            socket,
+        })
+    }
+
+    /// `events.append`로 보낸 인자들.
+    fn appends(log: &CallLog) -> Vec<Value> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "events.append")
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    /// 본문 형으로 바꾼 뒤에도 보고·질문 본문은 예전 `json!` 모양(칸·순서·값) 그대로다.
+    #[test]
+    fn report_and_ask_bodies_keep_the_old_shape() {
+        let (sock, log) = fake_server(false);
+        let t = worker_on(sock, Some("work/p1/c1"));
+        let r = t.call(
+            "report",
+            &json!({"status": "done", "summary": "s", "evidence": ["a.txt"]}),
+        );
+        assert_eq!(r["isError"], false, "{r}");
+        let r = t.call("ask", &json!({"question": "q?", "options": ["x", "y"]}));
+        assert_eq!(r["isError"], false, "{r}");
+        let r = t.call("report", &json!({"status": "progress", "summary": "p"}));
+        assert_eq!(r["isError"], false, "{r}");
+        let actor = json!({"role": "worker", "instance": "w1", "card": "work/p1/c1"});
+        let old = [
+            (
+                "msg.report_done",
+                json!({"status": "done", "summary": "s", "evidence": ["a.txt"], "actor": actor}),
+            ),
+            (
+                "msg.ask",
+                json!({"question": "q?", "options": ["x", "y"], "actor": actor}),
+            ),
+            (
+                "msg.report",
+                json!({"status": "progress", "summary": "p", "evidence": [], "actor": actor}),
+            ),
+        ];
+        let got = appends(&log);
+        assert_eq!(got.len(), old.len(), "{got:?}");
+        for (g, (kind, body)) in got.iter().zip(old) {
+            assert_eq!(g["topic"], "project/p1/card/c1");
+            assert_eq!(g["kind"], kind);
+            assert_eq!(g["body"], body);
+            assert_eq!(g["body"].to_string(), body.to_string());
+        }
+        // 카드 상태 칸도 함께 움직인다(done → waiting_human, progress → working).
+        let st: Vec<Value> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "card.set_status")
+            .map(|(_, p)| p["status"].clone())
+            .collect();
+        assert_eq!(st, [json!("waiting_human"), json!("working")]);
+    }
+
+    /// 카드 없는 워커의 보고도 프로젝트 주제에 남는다(`global`이면 오케스트레이터를 깨우지 못한다).
+    #[test]
+    fn cardless_worker_reports_to_the_project_topic() {
+        let (sock, log) = fake_server(false);
+        let t = worker_on(sock, None);
+        for (tool, args) in [
+            ("report", json!({"status": "done", "summary": "s"})),
+            ("ask", json!({"question": "q"})),
+            ("error", json!({"message": "m"})),
+        ] {
+            let r = t.call(tool, &args);
+            assert_eq!(r["isError"], false, "{tool}: {r}");
+        }
+        let got = appends(&log);
+        assert_eq!(got.len(), 3, "{got:?}");
+        for g in &got {
+            assert_eq!(g["topic"], "project/p1", "{g}");
+            assert_eq!(g["body"]["actor"]["card"], Value::Null);
+        }
+        // 카드가 없으니 카드 상태 칸은 건드리지 않는다.
+        assert!(!log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "card.set_status"));
+    }
+
+    /// 빈 요약으로는 사람에게 올리지 않는다(ask·propose와 같다).
+    #[test]
+    fn escalate_needs_a_summary() {
+        let (sock, log) = fake_server(false);
+        let t = orchestrator(sock);
+        for args in [json!({}), json!({"summary": ""}), json!({"summary": 3})] {
+            let r = t.call("escalate", &args);
+            assert_eq!(r["isError"], true, "{args}: {r}");
+            assert!(r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("summary required"));
+        }
+        assert!(log.lock().unwrap().is_empty(), "아무것도 남기지 않는다");
+        let r = t.call("escalate", &json!({"summary": "merge?"}));
+        assert_eq!(r["isError"], false, "{r}");
+        let got = appends(&log);
+        assert_eq!(got[0]["kind"], "msg.escalation");
+        assert_eq!(got[0]["body"]["summary"], "merge?");
+    }
+
+    /// 주제 없이 읽으면 내 프로젝트 주제를 묻는다(다른 프로젝트 이벤트까지 읽지 않게).
+    #[test]
+    fn read_event_defaults_to_the_project_topic() {
+        let (sock, log) = fake_server(false);
+        let t = orchestrator(sock);
+        let r = t.call("read_event", &json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        let r = t.call("read_event", &json!({"topics": ["global"], "limit": 5}));
+        assert_eq!(r["isError"], false, "{r}");
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(log[0].0, "events.tail");
+        assert_eq!(log[0].1["topics"], json!(["project/p1"]));
+        assert_eq!(log[0].1["limit"], 30);
+        // 준 주제는 그대로 넘긴다.
+        assert_eq!(log[1].1["topics"], json!(["global"]));
+        assert_eq!(log[1].1["limit"], 5);
     }
 }
