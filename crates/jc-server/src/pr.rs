@@ -272,7 +272,7 @@ fn tool_failed(message: String, reason: Reason, command: &str, o: &Out) -> Error
     Error::refused_with(message, reason, data)
 }
 
-/// gh 한 번. 띄우지 못하면 `gh_missing`, 시간 초과는 `gh_failed`.
+/// gh 한 번. 띄우지 못하면 `gh_missing`, 시간 초과는 `timeout`(예전 서버는 `gh_failed`).
 async fn gh(
     prs: &Prs,
     dir: &Path,

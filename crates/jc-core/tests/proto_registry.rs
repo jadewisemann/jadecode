@@ -135,7 +135,7 @@ fn old_is_thread(kind: &str) -> bool {
 /// 예전 jc-client format.rs `event_line` 이름표.
 fn old_label(kind: &str) -> Option<&'static str> {
     Some(match kind {
-        "msg.report_done" => "완료 보고",
+        "msg.report_done" => "보고(완료)",
         "msg.report" => "보고",
         "msg.ask" => "질문",
         "msg.propose" => "제안",
@@ -336,10 +336,11 @@ fn thread_is_old_rule_plus_file_invalid() {
 #[test]
 fn labels_are_old_labels_plus_file_invalid() {
     for k in KNOWN_V1 {
-        let want = if *k == "card.file_invalid" {
-            Some("task.md 오류")
-        } else {
-            old_label(k)
+        let want = match *k {
+            "card.file_invalid" => Some("task.md 오류"),
+            // 이름표만 바꿨다(예전 `보고(완료)`). 일지 바이트와는 상관없다.
+            "msg.report_done" => Some("완료 보고"),
+            _ => old_label(k),
         };
         assert_eq!(kind::label(k), want, "{k}");
     }
