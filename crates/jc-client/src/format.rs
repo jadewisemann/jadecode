@@ -76,6 +76,18 @@ pub fn agent_version(raw: &str) -> String {
         .to_string()
 }
 
+/// 봇 모델 이름. 소문자 별칭은 첫 글자를 대문자로, 전체 모델 ID는 그대로.
+pub fn model_label(m: &str) -> String {
+    let m = m.trim();
+    let mut cs = m.chars();
+    match cs.next() {
+        Some(c) if m.bytes().all(|b| b.is_ascii_lowercase()) => {
+            c.to_ascii_uppercase().to_string() + cs.as_str()
+        }
+        _ => m.to_string(),
+    }
+}
+
 /// 들어온 일의 출처 이름(`memo` → 메모). 사람이 붙인 커넥터 이름은 그대로 쓴다.
 pub fn source_label(s: &str) -> String {
     match s {
@@ -347,6 +359,20 @@ mod tests {
             ("", ""),
         ] {
             assert_eq!(agent_version(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn model_labels_capitalize_aliases_only() {
+        for (raw, want) in [
+            ("fast", "Fast"),
+            ("big", "Big"),
+            ("vendor-model-4-5", "vendor-model-4-5"),
+            ("gpt5", "gpt5"),
+            ("Already", "Already"),
+            ("", ""),
+        ] {
+            assert_eq!(model_label(raw), want, "{raw}");
         }
     }
 

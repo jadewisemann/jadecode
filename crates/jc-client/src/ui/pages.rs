@@ -1246,7 +1246,7 @@ impl Workspace {
                     .child("봇"),
             )
             .child(txt(FS_SUB, FAINT).child(
-                "봇마다 맡는 일과 쓰는 에이전트·모델입니다. .jadecode/bots.toml에서 바꿉니다.",
+                "봇마다 맡는 일과 쓰는 에이전트·모델입니다. 바꾸려면 프로젝트의 .jadecode/bots.toml을 고치세요.",
             ));
         for b in &self.bots {
             let look = vm::bot_look(&b.name);
@@ -1265,7 +1265,7 @@ impl Workspace {
                             if b.model.is_empty() {
                                 String::new()
                             } else {
-                                format!(" · {}", b.model)
+                                format!(" · {}", format::model_label(&b.model))
                             }
                         ))),
                 ),
