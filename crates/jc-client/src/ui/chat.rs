@@ -429,7 +429,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (glyph, color) = match a.icon {
-            "bot" => ("W", TEAL),
+            // 어떤 봇이든 같은 표(봇 이름은 동사에 있다).
+            "bot" => ("+", TEAL),
             "stage" => ("›", BLUE),
             "intake" => ("↘", AMBER),
             _ => ("▤", ACCENT),
