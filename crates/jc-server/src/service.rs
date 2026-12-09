@@ -386,7 +386,7 @@ impl RunOut {
         } else if !o.is_empty() {
             o.to_string()
         } else {
-            format!("exit {}", self.code)
+            format!("종료 코드 {}", self.code)
         }
     }
 }
@@ -1433,5 +1433,18 @@ mod tests {
     fn show_cmd_quotes_spaces() {
         let v = cmd(&["launchctl", "bootstrap", "gui/1", "/a b/c.plist"]);
         assert_eq!(show_cmd(&v), "launchctl bootstrap gui/1 '/a b/c.plist'");
+    }
+
+    /// 실패 설명은 표준 오류, 표준 출력, 종료 코드 순으로 고른다.
+    #[test]
+    fn failure_reason_prefers_output() {
+        assert_eq!(RunOut::failure(5, " boom \n").reason(), "boom");
+        let out = RunOut {
+            code: 1,
+            stdout: "only out".into(),
+            stderr: String::new(),
+        };
+        assert_eq!(out.reason(), "only out");
+        assert_eq!(RunOut::failure(113, "").reason(), "종료 코드 113");
     }
 }

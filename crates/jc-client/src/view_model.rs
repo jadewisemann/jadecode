@@ -695,6 +695,34 @@ pub fn connector_error_text(kind: Option<&str>, command: Option<&str>, raw: &str
     }
 }
 
+/// 업데이트 확인(`curl -f`)이 실패한 까닭. `code`는 curl 종료 코드(신호로 끝나면 `None`).
+pub fn update_check_error_text(code: Option<i32>, stderr: &str) -> String {
+    const NET: &str = "인터넷 연결을 확인하세요";
+    match code {
+        Some(6) => format!("GitHub 주소를 찾지 못했습니다 · {NET}"),
+        Some(7) => format!("GitHub에 연결하지 못했습니다 · {NET}"),
+        Some(22) => {
+            // `The requested URL returned error: 403`
+            let http = stderr
+                .rsplit(':')
+                .next()
+                .map(str::trim)
+                .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()));
+            match http {
+                Some("403") | Some("429") => {
+                    "GitHub가 요청을 막았습니다(요청 한도) · 잠시 뒤 다시 확인하세요".into()
+                }
+                Some(h) => format!("GitHub가 요청을 거절했습니다(HTTP {h})"),
+                None => "GitHub가 요청을 거절했습니다".into(),
+            }
+        }
+        Some(28) => "GitHub가 10초 안에 답하지 않았습니다".into(),
+        Some(35) | Some(60) => "보안 연결(TLS)을 맺지 못했습니다".into(),
+        None => "curl이 중간에 끝났습니다".into(),
+        Some(c) => with_tail(&format!("curl 종료 코드 {c}"), &last_line(stderr)),
+    }
+}
+
 fn with_tail(head: &str, tail: &str) -> String {
     if tail.is_empty() {
         head.to_string()
@@ -5103,5 +5131,35 @@ mod tests {
             rpc_error_text("연결 시험 실패", &anyhow::Error::from(ClientError::Rpc(e))),
             "연결 시험 실패 · npx 명령을 찾지 못했습니다 · Node.js를 설치하세요"
         );
+    }
+
+    #[test]
+    fn update_check_failures_read_in_korean() {
+        let t = update_check_error_text;
+        assert_eq!(
+            t(Some(6), "curl: (6) Could not resolve host: api.github.com"),
+            "GitHub 주소를 찾지 못했습니다 · 인터넷 연결을 확인하세요"
+        );
+        assert_eq!(
+            t(Some(7), "x"),
+            "GitHub에 연결하지 못했습니다 · 인터넷 연결을 확인하세요"
+        );
+        assert_eq!(
+            t(Some(22), "curl: (22) The requested URL returned error: 403"),
+            "GitHub가 요청을 막았습니다(요청 한도) · 잠시 뒤 다시 확인하세요"
+        );
+        assert_eq!(
+            t(Some(22), "curl: (22) The requested URL returned error: 404"),
+            "GitHub가 요청을 거절했습니다(HTTP 404)"
+        );
+        assert_eq!(t(Some(22), ""), "GitHub가 요청을 거절했습니다");
+        assert_eq!(t(Some(28), "x"), "GitHub가 10초 안에 답하지 않았습니다");
+        assert_eq!(t(Some(60), "x"), "보안 연결(TLS)을 맺지 못했습니다");
+        assert_eq!(t(None, ""), "curl이 중간에 끝났습니다");
+        assert_eq!(
+            t(Some(3), "curl: (3) URL rejected\n"),
+            "curl 종료 코드 3 · curl: (3) URL rejected"
+        );
+        assert_eq!(t(Some(3), ""), "curl 종료 코드 3");
     }
 }

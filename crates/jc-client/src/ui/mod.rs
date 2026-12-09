@@ -1253,11 +1253,18 @@ fn latest_release_tag() -> anyhow::Result<String> {
             "User-Agent: jadecode-app",
             "https://api.github.com/repos/jadewisemann/jadecode/releases?per_page=5",
         ])
-        .output()?;
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow::anyhow!("curl을 찾지 못했습니다"),
+            _ => anyhow::anyhow!("curl을 실행하지 못했습니다"),
+        })?;
     if !out.status.success() {
-        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        let err = String::from_utf8_lossy(&out.stderr);
+        eprintln!("업데이트 확인 실패: {}", err.trim());
+        anyhow::bail!("{}", vm::update_check_error_text(out.status.code(), &err));
     }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| anyhow::anyhow!("릴리즈 목록을 읽지 못했습니다"))?;
     v.as_array()
         .into_iter()
         .flatten()
