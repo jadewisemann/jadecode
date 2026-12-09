@@ -118,6 +118,7 @@ pub enum SettingsTab {
     General,
     Connectors,
     Agents,
+    Remote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +255,24 @@ enum Action {
     InstallService,
     /// 서비스를 내린다.
     UninstallService,
+    /// 원격 접속 상태를 읽는다(설정 → 원격 접속).
+    LoadRemote,
+    /// 원격 접속을 켜거나 끈다(게이트웨이 서비스 설치·제거).
+    RemoteEnable(bool),
+    /// 휴대폰 연결 코드와 QR을 만든다.
+    RemotePair,
+    /// 연결한 기기를 지운다(id).
+    RemoteRevoke(String),
+    /// 받을 주소와 휴대폰 주소를 바꾼다.
+    RemoteAddr {
+        addr: String,
+        url: String,
+    },
+    /// 원격으로 워크스페이스를 만들 수 있는 폴더를 더하거나 뺀다.
+    RemoteRoot {
+        dir: String,
+        add: bool,
+    },
 }
 
 /// 설정 화면이 바로 입력 칸을 그리는 커넥터 프리셋.
@@ -299,6 +318,12 @@ enum Outcome {
     Service(Result<Box<crate::local::ServiceView>, String>),
     /// 설치·제거가 끝났다(알릴 말, 오류인가).
     ServiceDone(String, bool),
+    /// 원격 접속 상태. 읽지 못했으면 그 이유.
+    Remote(Result<Box<crate::remote::RemoteView>, String>),
+    /// 원격 접속 동작이 끝났다(알릴 말, 오류인가).
+    RemoteDone(String, bool),
+    /// 막 만든 연결 코드.
+    RemotePaired(Box<crate::remote::PairView>),
 }
 
 /// 화면이 한 프레임에 여러 번, 그리고 프레임마다 쓰는 파생 값.
@@ -432,6 +457,15 @@ pub struct Workspace {
     service: Option<Result<crate::local::ServiceView, String>>,
     /// 서비스 설치·제거를 보내고 답을 기다린다.
     service_busy: bool,
+    /// 설정 → 원격 접속의 상태. 읽지 못했으면 그 이유.
+    remote: Option<Result<crate::remote::RemoteView, String>>,
+    /// 막 만든 연결 코드(화면을 떠나면 지운다).
+    remote_pair: Option<crate::remote::PairView>,
+    /// 원격 접속 켜기·끄기를 보내고 답을 기다린다.
+    remote_busy: bool,
+    remote_addr: Entity<TextInput>,
+    remote_url: Entity<TextInput>,
+    remote_root: Entity<TextInput>,
     /// 마지막으로 본 연결 상태(다시 붙으면 서비스 상태를 다시 읽는다).
     was_connected: bool,
     tx: mpsc::Sender<Action>,
@@ -505,6 +539,10 @@ fn history_request(key: &str) -> Action {
 pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     // 떠 있는 서버가 있으면 붙고, 없으면 이 프로세스 안에서 로컬 백엔드를 띄운다.
     let backend = crate::local::ensure_backend(workspace.as_deref())?;
+    // 이 컴퓨터의 워크스페이스 목록에 넣는다(원격 접속이 보여 준다).
+    if let Some(ws) = &backend.workspace {
+        jc_server::gateway::store::register_quiet(ws);
+    }
     let backend_kind = backend.kind;
     // 어디서(작업 폴더·주소) 무엇에 붙었나.
     let backend_label = format!(
@@ -791,6 +829,11 @@ fn spawn_action_thread(
                     Action::LoadService | Action::InstallService | Action::UninstallService
                 ) {
                     spawn_service_action(backend.clone(), a, out.clone());
+                    continue;
+                }
+                // 원격 접속은 사용자 설정 폴더만 다룬다(서버 연결 없이).
+                if is_remote_action(&a) {
+                    spawn_remote_action(a, out.clone());
                     continue;
                 }
                 // 연결이 끊겼으면 다시 연다.
@@ -1113,7 +1156,102 @@ fn run_action(
         Action::LoadService | Action::InstallService | Action::UninstallService => {
             Outcome::Error("서비스 동작은 따로 돈다".into())
         }
+        Action::LoadRemote
+        | Action::RemoteEnable(_)
+        | Action::RemotePair
+        | Action::RemoteRevoke(_)
+        | Action::RemoteAddr { .. }
+        | Action::RemoteRoot { .. } => Outcome::Error("원격 접속 동작은 따로 돈다".into()),
     }
+}
+
+fn is_remote_action(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::LoadRemote
+            | Action::RemoteEnable(_)
+            | Action::RemotePair
+            | Action::RemoteRevoke(_)
+            | Action::RemoteAddr { .. }
+            | Action::RemoteRoot { .. }
+    )
+}
+
+/// 원격 접속 동작을 따로 스레드에서 돌린다. 끝나면 상태를 다시 읽어 보낸다.
+fn spawn_remote_action(a: Action, out: mpsc::Sender<Outcome>) {
+    let _ = std::thread::Builder::new()
+        .name("jadecode-client-remote".into())
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                use crate::remote as rm;
+                let paths = match rm::paths() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let msg = local_fail("원격 접속 설정 폴더를 찾지 못했습니다", &e);
+                        let _ = out.send(Outcome::Remote(Err(msg)));
+                        return;
+                    }
+                };
+                let mut runner = jc_server::service::runner_from_env();
+                let done: Option<(String, bool)> = match a {
+                    Action::RemoteEnable(on) => {
+                        Some(match rm::set_enabled(&paths, on, runner.as_mut()) {
+                            Ok(m) => (m, false),
+                            Err(e) => (local_fail("원격 접속을 바꾸지 못했습니다", &e), true),
+                        })
+                    }
+                    Action::RemotePair => match rm::pair(&paths) {
+                        Ok(pv) => {
+                            let _ = out.send(Outcome::RemotePaired(Box::new(pv)));
+                            None
+                        }
+                        Err(e) => Some((local_fail("연결 코드를 만들지 못했습니다", &e), true)),
+                    },
+                    Action::RemoteRevoke(id) => Some(match rm::revoke(&paths, &id) {
+                        Ok(true) => ("기기 연결을 끊었습니다".into(), false),
+                        Ok(false) => ("이미 없는 기기입니다".into(), false),
+                        Err(e) => (local_fail("기기를 지우지 못했습니다", &e), true),
+                    }),
+                    Action::RemoteAddr { addr, url } => {
+                        Some(match rm::save_addr(&paths, &addr, &url) {
+                            Ok(()) => (
+                                "주소를 바꿨습니다. 게이트웨이를 껐다 켜면 새 주소로 받습니다"
+                                    .into(),
+                                false,
+                            ),
+                            Err(e) => (local_fail("주소를 바꾸지 못했습니다", &e), true),
+                        })
+                    }
+                    Action::RemoteRoot { dir, add } => {
+                        Some(match rm::edit_root(&paths, &dir, add) {
+                            Ok(()) => (
+                                if add {
+                                    "폴더를 더했습니다".into()
+                                } else {
+                                    "폴더를 뺐습니다".into()
+                                },
+                                false,
+                            ),
+                            Err(e) => (local_fail("폴더를 바꾸지 못했습니다", &e), true),
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((msg, err)) = done {
+                    let _ = out.send(Outcome::RemoteDone(msg, err));
+                }
+                let view = rm::load(&paths, runner.as_mut())
+                    .map(Box::new)
+                    .map_err(|e| local_fail("원격 접속 상태를 읽지 못했습니다", &e));
+                let _ = out.send(Outcome::Remote(view));
+            }));
+            if r.is_err() {
+                let _ = out.send(Outcome::RemoteDone(
+                    "내부 오류로 원격 접속 동작을 끝내지 못했습니다".into(),
+                    true,
+                ));
+            }
+        });
 }
 
 /// 서비스 상태 읽기·설치·제거를 따로 스레드에서 돌린다. 끝나면 상태를 다시 읽어 보낸다.
@@ -1523,6 +1661,10 @@ impl Workspace {
         let conn_token = cx.new(|cx| TextInput::new(cx, "봇 토큰 (xoxb-…)").secret());
         let conn_team = cx.new(|cx| TextInput::new(cx, "워크스페이스 ID (T…)"));
         let conn_channel = cx.new(|cx| TextInput::new(cx, "채널 ID (C…)"));
+        let remote_addr = cx.new(|cx| TextInput::new(cx, "받을 주소 · 127.0.0.1:7391"));
+        let remote_url =
+            cx.new(|cx| TextInput::new(cx, "휴대폰 주소 (선택) · https://<기기>.<tailnet>.ts.net"));
+        let remote_root = cx.new(|cx| TextInput::new(cx, "폴더 더하기 · 예: ~/work"));
         let review_input = cx.new(|cx| {
             TextInput::new(cx, "이 줄에 대한 코멘트")
                 .multiline(4)
@@ -1796,6 +1938,12 @@ impl Workspace {
             backend_kind,
             service: None,
             service_busy: false,
+            remote: None,
+            remote_pair: None,
+            remote_busy: false,
+            remote_addr,
+            remote_url,
+            remote_root,
             was_connected: true,
             tx,
             results,
@@ -1887,6 +2035,7 @@ impl Workspace {
                 self.send(Action::LoadConnectors);
                 self.send(Action::LoadAgents);
                 self.send(Action::LoadService);
+                self.send(Action::LoadRemote);
                 window.focus(&self.focus);
             }
         }
@@ -2010,6 +2159,24 @@ impl Workspace {
                     self.service_busy = false;
                     self.toast(msg, err);
                 }
+                Outcome::Remote(v) => {
+                    // 처음 읽을 때 입력 칸을 지금 값으로 채운다.
+                    if let (None, Ok(v)) = (&self.remote, &v) {
+                        let (addr, url) = (v.addr.clone(), v.url.clone());
+                        self.remote_addr.update(cx, |i, cx| i.set_text(addr, cx));
+                        self.remote_url.update(cx, |i, cx| i.set_text(url, cx));
+                    }
+                    if v.as_ref().is_ok_and(|v| !v.enabled) {
+                        self.remote_pair = None;
+                    }
+                    self.remote = Some(v.map(|b| *b));
+                    self.remote_busy = false;
+                }
+                Outcome::RemoteDone(msg, err) => {
+                    self.remote_busy = false;
+                    self.toast(msg, err);
+                }
+                Outcome::RemotePaired(pv) => self.remote_pair = Some(*pv),
             }
         }
         // 다시 붙으면(서비스로 넘긴 뒤 등) 무엇에 붙었는지 다시 읽는다.
@@ -3163,7 +3330,7 @@ impl Workspace {
             wait(2500).await;
             // 이름은 그대로 둔다(문서·잘라 내기 표가 이름으로 찾는다). 새 화면은 번호를 이어 붙이고,
             // 창을 줄이는 15번은 늘 마지막에 찍는다.
-            const STEPS: [&str; 21] = [
+            const STEPS: [&str; 22] = [
                 "01-orchestrator",
                 "02-quick-ask",
                 "03-inbox",
@@ -3184,6 +3351,7 @@ impl Workspace {
                 "19-card-pr",
                 "20-pr-confirm",
                 "21-card-worktree",
+                "22-settings-remote",
                 "15-narrow",
             ];
             // 수집함에 데모 항목을 넣는다.
@@ -3353,6 +3521,14 @@ impl Workspace {
                                     this.open_card(p.clone(), cx);
                                     this.send(Action::LoadDiff(p));
                                 }
+                            }
+                            20 => {
+                                // 원격 접속: 데모 값으로 그린다(설정 파일은 건드리지 않는다).
+                                this.nav = Nav::Settings;
+                                this.settings_tab = SettingsTab::Remote;
+                                let (v, pv) = crate::remote::demo();
+                                this.remote = Some(Ok(v));
+                                this.remote_pair = Some(pv);
                             }
                             _ => {
                                 this.pr_confirm = None;

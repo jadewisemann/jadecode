@@ -9,6 +9,7 @@ pub mod diff;
 pub mod format;
 pub mod local;
 pub mod logging;
+pub mod remote;
 pub mod syntax;
 #[cfg(feature = "ui")]
 pub mod ui;
