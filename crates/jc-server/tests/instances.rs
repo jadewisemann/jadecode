@@ -435,3 +435,107 @@ async fn instance_start_rejects_path_traversal_names() {
     assert_eq!(l["result"]["instances"].as_array().unwrap().len(), 0, "{l}");
     t.abort();
 }
+
+/// 요청을 한꺼번에 보내고(서버에서 동시에 돈다) 응답을 id 순으로 모은다.
+async fn call_many(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    base: u64,
+    method: &str,
+    params: Vec<Value>,
+) -> Vec<Value> {
+    let n = params.len();
+    for (i, p) in params.into_iter().enumerate() {
+        ws.send(Message::text(
+            json!({"jsonrpc":"2.0","id":base + i as u64,"method":method,"params":p}).to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+    let mut out = vec![Value::Null; n];
+    let mut got = 0;
+    while got < n {
+        let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
+            .await
+            .expect("timeout")
+            .expect("closed")
+            .unwrap();
+        if let Message::Text(t) = msg {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
+                if id >= base && id < base + n as u64 {
+                    out[(id - base) as usize] = v;
+                    got += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_intake_add_and_triage_do_not_duplicate() {
+    let (_d, socket, t, _card) = setup().await;
+    let mut ws = connect(&socket).await;
+    // 같은 external_id를 동시에 넣어도 항목은 하나다
+    let adds = call_many(
+        &mut ws,
+        100,
+        "intake.add",
+        (0..8)
+            .map(|_| json!({"project":"p1","title":"같은 메시지","external_id":"slack:1.1"}))
+            .collect(),
+    )
+    .await;
+    let fresh = adds
+        .iter()
+        .filter(|r| r["result"]["duplicate"].as_bool() != Some(true))
+        .count();
+    assert_eq!(fresh, 1, "{adds:?}");
+    let l = call(&mut ws, 1, "intake.list", json!({"project":"p1"})).await;
+    let items = l["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{l}");
+    let id = items[0]["id"].as_str().unwrap().to_string();
+
+    // 동시에 분류해도 카드는 하나만 생긴다
+    let before = call(&mut ws, 2, "cards.list", json!({"project":"p1"})).await["result"]["cards"]
+        .as_array()
+        .unwrap()
+        .len();
+    let tri = call_many(
+        &mut ws,
+        200,
+        "intake.triage",
+        (0..4)
+            .map(|_| json!({"id": id, "decision":"card","brief":"고친다"}))
+            .collect(),
+    )
+    .await;
+    let ok = tri.iter().filter(|r| r.get("result").is_some()).count();
+    assert_eq!(ok, 1, "{tri:?}");
+    let after = call(&mut ws, 3, "cards.list", json!({"project":"p1"})).await["result"]["cards"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(after, before + 1);
+
+    // 보관한 항목에는 회신하지 못한다
+    let r = call(
+        &mut ws,
+        4,
+        "intake.add",
+        json!({"project":"p1","title":"메모"}),
+    )
+    .await;
+    let mid = r["result"]["id"].as_str().unwrap().to_string();
+    let r = call(
+        &mut ws,
+        5,
+        "intake.triage",
+        json!({"id": mid, "decision":"archive"}),
+    )
+    .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let r = call(&mut ws, 6, "intake.reply", json!({"id": mid, "text":"x"})).await;
+    assert_eq!(r["error"]["data"]["reason"], "state", "{r}");
+    t.abort();
+}

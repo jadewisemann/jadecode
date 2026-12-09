@@ -20,7 +20,38 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// 수집함의 "확인 → 쓰기"를 워크스페이스마다 줄 세운다(RPC·동기화 루프가 함께 돈다).
+fn intake_lock(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    type Locks = Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
+    static LOCKS: OnceLock<Locks> = OnceLock::new();
+    LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(root.to_path_buf())
+        .or_default()
+        .clone()
+}
+
+/// 답장을 보내는 중인 항목(같은 항목을 두 번 보내지 않게).
+fn replying() -> &'static Mutex<HashSet<(PathBuf, String)>> {
+    static R: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// 답장 중 표시를 끝나면 지운다.
+struct ReplyingGuard(PathBuf, String);
+
+impl Drop for ReplyingGuard {
+    fn drop(&mut self) {
+        replying()
+            .lock()
+            .unwrap()
+            .remove(&(std::mem::take(&mut self.0), std::mem::take(&mut self.1)));
+    }
+}
 
 /// 수집 주제.
 pub fn intake_topic(project: &str) -> String {
@@ -248,6 +279,8 @@ pub async fn add_many(
     if !sh.root.join("work").join(project).is_dir() {
         return Err(Error::invalid_params(format!("no project {project}")));
     }
+    let lock = intake_lock(&sh.root);
+    let _g = lock.lock().await;
     // external_id → 이미 있는 항목 id
     let mut seen: HashMap<String, String> = HashMap::new();
     if params.iter().any(|p| !s(p, "external_id").is_empty()) {
@@ -299,6 +332,9 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         .as_str()
         .ok_or_else(|| Error::invalid_params("params.id required"))?
         .to_string();
+    // 카드 만들기까지 잠근다(동시에 두 번 분류해 카드가 둘 생기지 않게).
+    let lock = intake_lock(&sh.root);
+    let _g = lock.lock().await;
     let item = find_bg(&sh, &id).await?;
     if item.state != "new" {
         return Err(Error::refused(
@@ -363,6 +399,8 @@ pub async fn close(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         .as_str()
         .ok_or_else(|| Error::invalid_params("params.id required"))?
         .to_string();
+    let lock = intake_lock(&sh.root);
+    let _g = lock.lock().await;
     let item = find_bg(&sh, &id).await?;
     let seqs = sh
         .append(vec![NewEvent::new(
@@ -384,7 +422,30 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     if text.is_empty() {
         return Err(Error::invalid_params("params.text required"));
     }
-    let item = find_bg(&sh, &id).await?;
+    let lock = intake_lock(&sh.root);
+    // 상태 확인과 "보내는 중" 표시는 잠금 안에서 한다. 바깥 호출 동안은 잠그지 않는다.
+    let (item, _sending) = {
+        let _g = lock.lock().await;
+        let item = find_bg(&sh, &id).await?;
+        if item.state != "reply_pending" && item.state != "carded" {
+            return Err(Error::refused(
+                format!("intake {id} is {}; 회신할 수 없다", item.state),
+                "state",
+            ));
+        }
+        if !replying()
+            .lock()
+            .unwrap()
+            .insert((sh.root.clone(), id.clone()))
+        {
+            return Err(Error::refused(
+                format!("intake {id}: 이미 회신을 보내는 중이다"),
+                "state",
+            ));
+        }
+        let guard = ReplyingGuard(sh.root.clone(), id.clone());
+        (item, guard)
+    };
     if item.connector.is_empty() {
         return Err(Error::refused(
             "직접 넣은 항목이라 보낼 곳이 없다",
@@ -401,6 +462,7 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     crate::connectors::reply(c, &item.raw_id, &text)
         .await
         .map_err(|e| Error::refused(format!("{e:#}"), "reply_failed"))?;
+    let _g = lock.lock().await;
     let seqs = sh
         .append(vec![NewEvent::new(
             intake_topic(&item.project),
