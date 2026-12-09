@@ -137,7 +137,7 @@ params_struct! {
 
     /// `events.append {topic, kind?, body?}`
     pub struct EventsAppendParams {
-        topic: Option<String> => opt "string",
+        topic: String => req "string",
         kind: Option<String> => opt "string",
         body: Option<Value> => opt "any",
     }
@@ -323,9 +323,6 @@ params_struct! {
 }
 
 impl EventsAppendParams {
-    pub fn topic(&self) -> &str {
-        self.topic.as_deref().unwrap_or("")
-    }
     pub fn kind(&self) -> &str {
         self.kind.as_deref().unwrap_or(super::kind::DEFAULT_APPEND)
     }
@@ -622,6 +619,19 @@ mod tests {
         assert!(!p.allow);
         let spec = PermissionResolveParams::FIELDS;
         assert!(spec.iter().any(|f| f.name == "allow" && f.required));
+    }
+
+    #[test]
+    fn append_needs_topic() {
+        // 예전엔 빈 주제로 쓰기까지 가서 -32603이 났다.
+        let e = from_params::<EventsAppendParams>(&json!({"kind": "card.note"})).unwrap_err();
+        assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
+        assert_eq!(e.message, "params.topic required");
+        let p: EventsAppendParams = from_params(&json!({"topic": "card/x"})).unwrap();
+        assert_eq!(p.topic, "card/x");
+        assert!(EventsAppendParams::FIELDS
+            .iter()
+            .any(|f| f.name == "topic" && f.required));
     }
 
     #[test]
