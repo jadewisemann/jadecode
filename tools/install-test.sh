@@ -9,7 +9,8 @@
 #   4. 실행 중인 바이너리(ETXTBSY)도 바꿔 넣고, 돌던 프로세스는 계속 돈다
 #      (sleep 이 멀티콜 바이너리여도 띄울 수 있다)
 #   5. 아카이브에 바이너리가 빠졌으면 아무것도 바꾸지 않는다
-#   6. 한 줄 설치: 체크섬이 맞으면 설치, 틀리면 아무것도 바꾸지 않는다
+#   6. 앱 번들 교체가 어느 단계에서 실패해도 옛 앱이 남고 임시 폴더가 남지 않는다
+#   7. 한 줄 설치: 체크섬이 맞으면 설치, 틀리면 아무것도 바꾸지 않는다
 #
 # 사용: tools/install-test.sh
 set -euo pipefail
@@ -120,6 +121,66 @@ same_bins "$T/v1" "$T/unit"
 no_leftovers "$T/unit" "cp 실패"
 ok "install_bins: cp 실패 시 기존 바이너리 유지, 임시 파일 정리"
 
+# ---------- 6. 앱 번들 교체(install_app) ----------
+# macOS 경로는 여기서 못 돌리므로 /Applications 대신 임시 폴더로 함수만 본다.
+fake_app() { # fake_app <.app 폴더> <버전>
+  mkdir -p "$1/Contents/MacOS"
+  echo "$2" > "$1/Contents/version"
+}
+app_ver() { cat "$1/Contents/version" 2>/dev/null || echo none; }
+no_app_leftovers() { # no_app_leftovers <폴더> <설명>
+  local left
+  left=$(find "$1" -maxdepth 1 -name '.jadecode.app.*' | head -1)
+  [ -z "$left" ] || fail "$2: 앱 임시 폴더가 남았다: $left"
+}
+apps="$T/Applications"
+mkdir -p "$apps"
+fake_app "$T/app-v1/jadecode.app" v1
+fake_app "$T/app-v2/jadecode.app" v2
+
+install_app "$T/app-v1/jadecode.app" "$apps/jadecode.app" || fail "install_app 새 설치 실패"
+[ "$(app_ver "$apps/jadecode.app")" = v1 ] || fail "새 설치 후 앱이 v1 이 아니다"
+no_app_leftovers "$apps" "앱 새 설치"
+install_app "$T/app-v2/jadecode.app" "$apps/jadecode.app" || fail "install_app 교체 실패"
+[ "$(app_ver "$apps/jadecode.app")" = v2 ] || fail "교체 후 앱이 v2 가 아니다"
+[ ! -e "$apps/jadecode.app/jadecode.app" ] || fail "새 앱이 옛 앱 안으로 들어갔다"
+no_app_leftovers "$apps" "앱 교체"
+ok "install_app: 새 설치와 교체, 임시 폴더 없음"
+
+# 복사가 실패하면: 반환 1, 옛 앱 그대로, 임시 폴더 없음.
+cp() { case "$*" in *jadecode.app*) command cp "$@"; return 1 ;; *) command cp "$@" ;; esac; }
+if install_app "$T/app-v1/jadecode.app" "$apps/jadecode.app" 2>/dev/null; then fail "앱 복사 실패인데 성공했다"; fi
+unset -f cp
+[ "$(app_ver "$apps/jadecode.app")" = v2 ] || fail "앱 복사 실패 후 옛 앱이 바뀌었다"
+no_app_leftovers "$apps" "앱 복사 실패"
+
+# 옛 앱을 치우지 못하면(예: 지울 수 없는 파일): 반환 1, 옛 앱 그대로, 임시 폴더 없음.
+mv() { case "$2" in *.old.*) return 1 ;; *) command mv "$@" ;; esac; }
+if install_app "$T/app-v1/jadecode.app" "$apps/jadecode.app" 2>/dev/null; then fail "옛 앱 치우기 실패인데 성공했다"; fi
+unset -f mv
+[ "$(app_ver "$apps/jadecode.app")" = v2 ] || fail "치우기 실패 후 옛 앱이 바뀌었다"
+no_app_leftovers "$apps" "옛 앱 치우기 실패"
+
+# 새 앱을 넣지 못하면: 반환 1, 치운 옛 앱을 되돌림, 임시 폴더 없음.
+mv() { case "$1" in *.new.*) return 1 ;; *) command mv "$@" ;; esac; }
+if install_app "$T/app-v1/jadecode.app" "$apps/jadecode.app" 2>/dev/null; then fail "새 앱 넣기 실패인데 성공했다"; fi
+unset -f mv
+[ "$(app_ver "$apps/jadecode.app")" = v2 ] || fail "넣기 실패 후 옛 앱이 되돌아오지 않았다"
+no_app_leftovers "$apps" "새 앱 넣기 실패"
+ok "install_app: 복사·치우기·넣기 중 무엇이 실패해도 옛 앱 유지, 임시 폴더 정리"
+
+# 교체 도중 끊겨도(EXIT 트랩의 app_cleanup) 옛 앱이 되돌아온다.
+(
+  mv() {
+    case "$1" in *.new.*) exit 130 ;; *) command mv "$@" ;; esac
+  }
+  trap 'app_cleanup' EXIT
+  install_app "$T/app-v1/jadecode.app" "$apps/jadecode.app"
+) 2>/dev/null || true
+[ "$(app_ver "$apps/jadecode.app")" = v2 ] || fail "끊긴 뒤 옛 앱이 되돌아오지 않았다"
+no_app_leftovers "$apps" "끊긴 교체"
+ok "install_app: 교체 도중 끊기면 EXIT 트랩이 옛 앱을 되돌리고 임시 폴더를 지운다"
+
 # ---------- 4. 아카이브 install.sh: 실행 중인 바이너리 ----------
 # 진짜 실행 파일(sleep)을 jadecode 자리에 두고 띄운다. 셸 스크립트는 ETXTBSY 를 일으키지 않는다.
 # INSTALL_TEST_SLEEP 로 다른 sleep 을 줄 수 있다(멀티콜 바이너리 시험용).
@@ -193,7 +254,7 @@ same_bins "$pkg" "$dest"
 no_leftovers "$dest" "빠진 아카이브"
 ok "아카이브 install.sh: 바이너리가 빠지면 아무것도 바꾸지 않는다"
 
-# ---------- 6. 한 줄 설치(file:// 릴리즈) ----------
+# ---------- 7. 한 줄 설치(file:// 릴리즈) ----------
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64 | Linux-amd64) platform=linux-x86_64 ;;
   Darwin-arm64 | Darwin-aarch64) platform=macos-aarch64 ;;

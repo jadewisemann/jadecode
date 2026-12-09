@@ -50,9 +50,54 @@ install_bins() {
   STAGE_DIR=""
   STAGE_NAMES=""
 }
+
+# 앱 번들(폴더)은 rename 한 번으로 바꿀 수 없다. 새 것을 옆에 다 복사하고, 옛 것을 옆으로 치우고,
+# 새 것을 넣은 뒤에야 옛 것을 지운다. 중간에 실패하면 임시 폴더를 지우고 옛 앱을 되돌린다.
+# 사용: install_app <원본 .app> <대상 .app>
+APP_DEST=""
+APP_TMP=""
+APP_OLD=""
+app_cleanup() {
+  if [ -n "$APP_TMP" ]; then rm -rf "$APP_TMP"; fi
+  if [ -n "$APP_OLD" ] && [ -e "$APP_OLD" ]; then
+    # 새 것을 넣지 못했으면 옛 앱을 제자리로, 넣었으면 옛 앱을 지운다.
+    if [ -e "$APP_DEST" ]; then rm -rf "$APP_OLD"; else mv "$APP_OLD" "$APP_DEST"; fi
+  fi
+  APP_DEST=""
+  APP_TMP=""
+  APP_OLD=""
+  return 0
+}
+install_app() {
+  APP_DEST=$2
+  APP_TMP="$(dirname "$2")/.$(basename "$2").new.$$"
+  APP_OLD="$(dirname "$2")/.$(basename "$2").old.$$"
+  rm -rf "$APP_TMP" "$APP_OLD"
+  if ! cp -R "$1" "$APP_TMP"; then
+    printf '오류: %s 복사 실패\n' "$2" >&2
+    app_cleanup
+    return 1
+  fi
+  if [ -e "$2" ] && ! mv "$2" "$APP_OLD"; then
+    printf '오류: 기존 %s 를 치울 수 없다\n' "$2" >&2
+    app_cleanup
+    return 1
+  fi
+  if ! mv "$APP_TMP" "$2"; then
+    printf '오류: %s 교체 실패\n' "$2" >&2
+    app_cleanup
+    return 1
+  fi
+  APP_TMP=""
+  if [ -e "$APP_OLD" ] && ! rm -rf "$APP_OLD"; then
+    printf '경고: 옛 앱을 다 지우지 못했다: %s\n' "$APP_OLD" >&2
+  fi
+  APP_DEST=""
+  APP_OLD=""
+}
 # <<< install_bins
 
-trap 'stage_cleanup' EXIT
+trap 'stage_cleanup; app_cleanup' EXIT
 trap 'exit 130' INT TERM
 
 # 아카이브에는 네 바이너리가 다 있어야 한다. 하나라도 없으면 아무것도 바꾸지 않는다.
@@ -63,20 +108,11 @@ done
 install_bins "$HERE" "$DEST" $BINS || exit 1
 for b in $BINS; do echo "installed $DEST/$b"; done
 
-# 앱도 옆에 다 복사한 뒤 바꿔 넣는다(복사 도중 실패해도 기존 앱이 남는다).
+# 앱도 옆에 다 복사한 뒤 바꿔 넣는다(어느 단계가 실패해도 기존 앱이 남는다).
 if [ -d "$HERE/jadecode.app" ]; then
   if [ -w /Applications ]; then
-    app_tmp="/Applications/.jadecode.app.new.$$"
-    rm -rf "$app_tmp"
-    if cp -R "$HERE/jadecode.app" "$app_tmp"; then
-      rm -rf /Applications/jadecode.app
-      mv "$app_tmp" /Applications/jadecode.app
-      echo "installed /Applications/jadecode.app"
-    else
-      rm -rf "$app_tmp"
-      echo "오류: /Applications/jadecode.app 복사 실패" >&2
-      exit 1
-    fi
+    install_app "$HERE/jadecode.app" /Applications/jadecode.app || exit 1
+    echo "installed /Applications/jadecode.app"
   else
     echo "건너뜀: /Applications 에 쓸 수 없다. $HERE/jadecode.app 을 직접 옮겨라."
   fi
