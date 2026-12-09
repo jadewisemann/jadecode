@@ -205,9 +205,9 @@ impl World {
         })
     }
 
-    /// 이 워크스페이스의 서버 주소. 다른 클라이언트와 같은 규칙(`Endpoint::discover`)으로 찾는다.
+    /// 이 워크스페이스의 서버 주소(`world_endpoint`).
     pub fn endpoint(&self) -> Endpoint {
-        Endpoint::discover(&self.root)
+        world_endpoint(&self.root)
     }
 
     pub fn start_server(&mut self) -> Result<()> {
@@ -231,7 +231,9 @@ impl World {
             .env("JADECODE_WORKSPACE", &self.root)
             .env("JADECODE_CLAUDE", self.root.join(".e2e/claude"))
             .env("JADECODE_MCP", &self.bins.mcp)
-            .env("JADECODE_BIN", &self.bins.jadecode);
+            .env("JADECODE_BIN", &self.bins.jadecode)
+            // 띄운 서버와 그 자식이 밖의 서버를 가리키지 않게 한다.
+            .env_remove(jc_rpc::SOCKET_ENV);
         // 시험을 Claude 세션 안에서 돌려도 서버가 그 세션 변수를 물려받지 않게 한다.
         let child = jc_driver::sys::scrub_session_env(&mut cmd)
             .stdin(Stdio::null())
@@ -782,6 +784,16 @@ pub fn run_file(path: &Path) -> Result<Value> {
     result.map(|_| report)
 }
 
+/// 하니스가 띄운 서버의 주소. `JADECODE_SOCKET`은 보지 않는다.
+/// 서버는 그 변수를 읽지 않으므로, 따르면 개발자의 실제 서버에 붙는다.
+/// `server.json`, 그다음 `default_socket`(긴 경로는 해시한 짧은 경로) 차례다.
+fn world_endpoint(root: &Path) -> Endpoint {
+    Endpoint::from_server_json(&root.join(jc_rpc::SERVER_JSON))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Endpoint::unix(jc_core::workspace::default_socket(root)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,6 +808,33 @@ mod tests {
             &json!({"l": [{"x": 1}]}),
             &json!({"l": [{"x": 0}, {"x": 1, "y": 2}]})
         ));
+    }
+
+    #[test]
+    fn endpoint_ignores_socket_env() {
+        // 셸에 `JADECODE_SOCKET`이 있어도 하니스는 자기 서버에만 붙는다.
+        let dir = jc_core::testkit::TempRoot::new("e2e-endpoint");
+        let root = dir.path();
+        let prev = std::env::var_os(jc_rpc::SOCKET_ENV);
+        std::env::set_var(jc_rpc::SOCKET_ENV, "/nonexistent/other.sock");
+        let bare = world_endpoint(root);
+        std::fs::create_dir_all(root.join(".jadecode")).unwrap();
+        let sock = root.join(".jadecode/listed.sock");
+        std::fs::write(
+            root.join(jc_rpc::SERVER_JSON),
+            json!({"socket": sock}).to_string(),
+        )
+        .unwrap();
+        let listed = world_endpoint(root);
+        match prev {
+            Some(v) => std::env::set_var(jc_rpc::SOCKET_ENV, v),
+            None => std::env::remove_var(jc_rpc::SOCKET_ENV),
+        }
+        assert_eq!(
+            bare,
+            Endpoint::unix(jc_core::workspace::default_socket(root))
+        );
+        assert_eq!(listed, Endpoint::unix(sock));
     }
 
     #[test]
