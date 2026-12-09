@@ -459,10 +459,14 @@ impl Tools {
             }
             "intake_get" => self.rpc(Method::IntakeGet, json!({"id": args["id"]})),
             "intake_triage" => self.rpc(Method::IntakeTriage, args.clone()),
+            // 주제를 주지 않으면 내 프로젝트(카드 대화 포함)만 본다. 빈 목록은 모든 주제다.
             "read_event" => self.rpc(
                 Method::EventsTail,
                 json!({
-                    "topics": args.get("topics").cloned().unwrap_or(json!([])),
+                    "topics": args
+                        .get("topics")
+                        .cloned()
+                        .unwrap_or_else(|| json!([instance_topic(None, &self.handle.project)])),
                     "limit": args.get("limit").cloned().unwrap_or(json!(30)),
                 }),
             ),
@@ -796,5 +800,24 @@ mod tests {
         let got = appends(&log);
         assert_eq!(got[0]["kind"], "msg.escalation");
         assert_eq!(got[0]["body"]["summary"], "merge?");
+    }
+
+    /// 주제 없이 읽으면 내 프로젝트 주제를 묻는다(다른 프로젝트 이벤트까지 읽지 않게).
+    #[test]
+    fn read_event_defaults_to_the_project_topic() {
+        let (sock, log) = fake_server(false);
+        let t = orchestrator(sock);
+        let r = t.call("read_event", &json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        let r = t.call("read_event", &json!({"topics": ["global"], "limit": 5}));
+        assert_eq!(r["isError"], false, "{r}");
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(log[0].0, "events.tail");
+        assert_eq!(log[0].1["topics"], json!(["project/p1"]));
+        assert_eq!(log[0].1["limit"], 30);
+        // 준 주제는 그대로 넘긴다.
+        assert_eq!(log[1].1["topics"], json!(["global"]));
+        assert_eq!(log[1].1["limit"], 5);
     }
 }
