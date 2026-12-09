@@ -160,7 +160,47 @@ fn seed_writes_producer_shaped_bodies() {
         ],
         "{st}"
     );
+    // 열린 PR 카드: 서버가 가짜 gh로 연 #42와, 체크 셋이 통과한 상태.
+    let pr: Vec<_> = tail["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e["kind"] == kind::CARD_PR_OPENED || e["kind"] == kind::CARD_PR_STATUS)
+        .collect();
+    let kinds: Vec<_> = pr.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            kind::CARD_PR_OPENED,
+            kind::CARD_PR_STATUS,
+            kind::CARD_PR_STATUS
+        ],
+        "{pr:?}"
+    );
+    assert_eq!(pr[0]["body"]["number"], 42, "{pr:?}");
+    assert_eq!(
+        pr[0]["body"]["draft"], false,
+        "사람이 연 PR은 초안이 아니다"
+    );
+    assert_eq!(
+        pr[2]["body"]["checks"],
+        json!({"passing": 3, "failing": 0, "pending": 0})
+    );
+    // 브랜치가 로컬 bare 원격에 올라갔다.
+    let remote = base().join("demo-app.git");
+    let log = Command::new("git")
+        .arg("-C")
+        .arg(&remote)
+        .args(["log", "--all", "--format=%s"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&log.stdout).contains("의존성 보안 업데이트"),
+        "{log:?}"
+    );
     drop(w);
     let _ = std::fs::remove_dir_all(base().join("demo-app"));
+    let _ = std::fs::remove_dir_all(remote);
     cleanup();
 }

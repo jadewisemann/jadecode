@@ -6,6 +6,7 @@
 - 데모 git 레포를 만들고 그 레포에 연결한 프로젝트를 만든다.
 - 단계·상태가 섞인 카드 여러 장, 한 카드에는 대화·도구 호출·권한 요청·질문 이력과 워크트리 변경사항을 넣는다.
 - 검증 단계 종료 조건(policy/stages.toml)을 붙이고, 그 조건 일부를 채운 카드가 사람 승인을 기다리게 한다.
+- 서버의 gh가 가짜(`<ws>/.e2e/gh`, tools/fake-gh.sh)면 한 카드의 PR을 실제로 열고(로컬 bare 원격) 체크 통과를 기록한다.
 """
 import json
 import os
@@ -141,6 +142,40 @@ def gate_card(src):
     rpc("card.advance", {"card": rel}, refused="exit_unmet")
 
 
+def pr_card(src, rel, title):
+    """열린 PR이 있는 카드: 서버가 브랜치를 올리고 gh로 PR을 연 뒤 체크 통과를 기록한다.
+
+    서버의 gh가 워크스페이스의 가짜(`.e2e/gh`)일 때만 한다. 진짜 gh는 부르지 않는다.
+    가짜 gh는 옆 폴더 `gh-state/`의 파일로 움직인다(번호·`gh pr view` 답).
+    """
+    if not rel or not os.path.exists(os.path.join(ws, ".e2e", "gh")):
+        return
+    state = os.path.join(ws, ".e2e", "gh-state")
+    os.makedirs(state, exist_ok=True)
+    remote = src + ".git"
+    if not os.path.exists(remote):
+        subprocess.run(["git", "clone", "-q", "--bare", src, remote], check=True, env=env,
+                       capture_output=True)
+        git(src, "remote", "add", "origin", remote)
+        git(src, "fetch", "-q", "origin")
+    slug = rel.split("/")[2]
+    wt = os.path.join(ws, rel, "demo-app")
+    git(src, "worktree", "add", "-q", "-b", "jc/" + slug, wt)
+    with open(os.path.join(wt, "package.json"), "w") as f:
+        f.write('{\n  "name": "demo-app",\n  "dependencies": { "undici": "6.21.1" }\n}\n')
+    git(wt, "add", ".")
+    git(wt, "commit", "-qm", "의존성 보안 업데이트")
+    with open(os.path.join(state, "number"), "w") as f:
+        f.write("42\n")
+    rpc("card.pr_open", {"card": rel, "title": title})
+    ok = {"status": "COMPLETED", "conclusion": "SUCCESS"}
+    with open(os.path.join(state, "view.json"), "w") as f:
+        json.dump({"number": 42, "url": "https://example.invalid/demo/app/pull/42", "state": "OPEN",
+                   "isDraft": False, "mergeable": "MERGEABLE", "reviewDecision": "APPROVED",
+                   "statusCheckRollup": [ok, ok, ok]}, f)
+    rpc("card.pr_status", {"card": rel})
+
+
 def main():
     global ws, jc
     ws, jc = sys.argv[1], sys.argv[2]
@@ -176,7 +211,7 @@ def main():
         ("webapp", "Safari 로그인 버튼이 눌리지 않음", "working", 1),
         ("webapp", "결제 영수증 메일 문구 다듬기", "idle", 0),
         ("webapp", "API rate limit 429 응답 처리", "blocked", 2),
-        ("webapp", "의존성 보안 업데이트", "done", 4),
+        ("webapp", "의존성 보안 업데이트", "done", 3),
         ("webapp", "다크 모드 대비 개선", "idle", 0),
         ("docs-site", "설치 가이드 스크린샷 교체", "working", 1),
         ("docs-site", "검색 결과 정렬 버그", "failed", 2),
@@ -287,6 +322,7 @@ def main():
         for kind, body in evs:
             rpc("events.append", {"topic": card_topic(rel), "kind": kind, "body": body})
 
+    pr_card(src, rels.get(tdeps), tdeps)
     gate_card(src)
 
     print("seeded", first)

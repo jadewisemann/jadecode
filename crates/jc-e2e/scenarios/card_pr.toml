@@ -90,7 +90,7 @@ sh = "test \"$(grep -c '^pr create' .e2e/gh-state/log)\" = 1"
 # 체크가 통과하면 주기 읽기가 바뀐 요약만 남긴다.
 [[step]]
 write_file = { path = ".e2e/gh-state/view.json", content = """
-{"number":1,"url":"https://example.invalid/e2e/app/pull/1","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","reviewDecision":"APPROVED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
+{"number":1,"url":"https://example.invalid/demo/app/pull/1","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","reviewDecision":"APPROVED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
 """ }
 
 [[step]]
@@ -104,7 +104,7 @@ expect = { changed = false, pr = { number = 1, checks = { passing = 1 } } }
 # 병합되면 기록하고 더는 읽지 않는다. 단계는 옮기지 않는다.
 [[step]]
 write_file = { path = ".e2e/gh-state/view.json", content = """
-{"number":1,"url":"https://example.invalid/e2e/app/pull/1","state":"MERGED","isDraft":false,"mergeable":"UNKNOWN","reviewDecision":"APPROVED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
+{"number":1,"url":"https://example.invalid/demo/app/pull/1","state":"MERGED","isDraft":false,"mergeable":"UNKNOWN","reviewDecision":"APPROVED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
 """ }
 
 [[step]]

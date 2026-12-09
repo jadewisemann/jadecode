@@ -88,33 +88,10 @@ pub struct World {
     pub env: BTreeMap<String, String>,
 }
 
-/// 서버가 부르는 가짜 `gh`(`JADECODE_GH`). 상태는 `.e2e/gh-state/`의 파일이다.
-/// - `log`: 부른 인자를 한 줄씩 남긴다.
-/// - `view.json`: 있으면 `gh pr view`가 그대로 찍는다. 없으면 "no pull requests found"로 실패한다.
-/// - `gh pr create`는 1번 PR의 `view.json`(체크 하나 진행 중)을 만들고 주소를 찍는다.
-///
-/// 시나리오는 `write_file`로 `view.json`을 바꿔 체크 결과·병합을 흉내 낸다.
-pub const FAKE_GH: &str = r#"#!/bin/sh
-d="$(dirname "$0")/gh-state"
-mkdir -p "$d"
-echo "$*" >> "$d/log"
-case "$1 $2" in
-  "pr view")
-    if [ -f "$d/view.json" ]; then cat "$d/view.json"; exit 0; fi
-    echo "no pull requests found for branch \"$3\"" >&2
-    exit 1;;
-  "pr create")
-    draft=false
-    for a in "$@"; do [ "$a" = "--draft" ] && draft=true; done
-    cat > "$d/view.json" <<J
-{"number":1,"url":"https://example.invalid/e2e/app/pull/1","state":"OPEN","isDraft":$draft,"headRefName":"h","baseRefName":"main","mergeable":"MERGEABLE","reviewDecision":"","statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":""}]}
-J
-    echo "https://example.invalid/e2e/app/pull/1"
-    exit 0;;
-esac
-echo "fake gh: unsupported: $*" >&2
-exit 2
-"#;
+/// 서버가 부르는 가짜 `gh`(`JADECODE_GH`, `tools/fake-gh.sh`). 상태는 `.e2e/gh-state/`의 파일이다.
+/// `gh pr create`는 1번 PR(체크 하나 진행 중)을 만든다. 시나리오는 `write_file`로
+/// `view.json`을 바꿔 체크 결과·병합을 흉내 낸다. 파일 규칙은 스크립트 머리말에 있다.
+pub const FAKE_GH: &str = include_str!("../../../tools/fake-gh.sh");
 
 /// e2e 호출 한도. 메서드 표(`JADECODE_RPC_TIMEOUT`)를 따르되 끝없이 기다리지는 않는다.
 /// 멈춘 서버는 시나리오를 걸어 두지 않고 실패시킨다.

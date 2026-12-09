@@ -64,9 +64,12 @@ shoot "$TMP/empty" "$TMP/empty-shots"
 cp "$TMP/empty-shots/01-orchestrator.png" "$OUT/00-welcome.png" 2>/dev/null || true
 
 # 데모 워크스페이스(떠 있는 서버에 붙는다)
+# 서버의 gh는 가짜다(tools/fake-gh.sh). 데모 PR은 로컬 bare 원격으로만 올라간다.
 WS="$TMP/ws"
 "$BIN/jadecode" init "$WS" --name demo >/dev/null
-( cd "$WS" && JADECODE_NO_CONNECTORS=1 exec "$BIN/jadecode" server >"$TMP/server.log" 2>&1 ) &
+mkdir -p "$WS/.e2e" && install -m 755 "$ROOT/tools/fake-gh.sh" "$WS/.e2e/gh"
+( cd "$WS" && JADECODE_NO_CONNECTORS=1 JADECODE_GH="$WS/.e2e/gh" JADECODE_PR_POLL_SEC=0 \
+    exec "$BIN/jadecode" server >"$TMP/server.log" 2>&1 ) &
 PIDS+=($!)
 for _ in $(seq 1 50); do [ -S "$WS/.jadecode/jadecode.sock" ] && break; sleep 0.2; done
 python3 "$ROOT/tools/demo-seed.py" "$WS" "$BIN/jadecode"
