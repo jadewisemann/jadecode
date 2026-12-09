@@ -41,6 +41,7 @@ fn append_assigns_contiguous_seq_and_writes_journals() {
     drop(store);
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
 }
 
 #[test]
@@ -102,6 +103,7 @@ fn torn_last_line_is_truncated_and_kept_in_recovery() {
     assert!(rec.contains("\"seq\":99"), "{rec}");
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
 }
 
 #[test]
@@ -158,6 +160,7 @@ fn index_can_be_deleted_and_rebuilt_from_journals() {
     assert_eq!(s.last_seq(), before.last_seq);
     let after = full_check(&d).unwrap();
     assert!(after.ok, "{after:?}");
+    assert_eq!(after.unindexed_tail, 0, "{after:?}");
     assert_eq!(after.index_events, before.index_events);
 }
 
@@ -181,6 +184,7 @@ fn corrupt_index_is_rebuilt_silently() {
     assert_eq!(s.last_seq(), 4);
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
 }
 
 #[test]
@@ -275,6 +279,7 @@ fn server_front_write_keeps_agent_edits() {
     assert!(now.contains("status: working"), "{now}");
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
 }
 
 #[test]
@@ -302,6 +307,7 @@ fn fsync_off_still_commits_index() {
     }
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
 }
 
 #[test]
@@ -327,7 +333,9 @@ fn batch_group_still_durable_after_flush() {
     let (s2, stats, _) = Store::open(&d, Fsync::BatchGroup).unwrap();
     assert_eq!(s2.last_seq(), 55, "{stats:?}");
     assert_eq!(stats.tail_lines, 0);
-    assert!(full_check(&d).unwrap().ok);
+    let r = full_check(&d).unwrap();
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
 }
 
 #[test]
@@ -356,5 +364,6 @@ fn batch_group_keeps_seq_order() {
     drop(s);
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
     assert_eq!(r.seq_gaps, 0);
 }
