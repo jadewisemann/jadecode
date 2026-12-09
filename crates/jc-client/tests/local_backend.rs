@@ -4,7 +4,9 @@ use jc_client::{ensure_backend, BackendKind};
 
 #[test]
 fn starts_embedded_backend_when_no_server_then_reuses_it() {
-    let ws = jc_core::short_temp_root("jcl");
+    // 버려질 때 자기 폴더만 지운다.
+    let tmp = jc_core::testkit::TempRoot::new("jcl");
+    let ws = tmp.to_path_buf();
     jc_core::Workspace::init(&ws, "local").unwrap();
 
     let b = ensure_backend(Some(&ws)).expect("로컬 백엔드");
@@ -45,12 +47,14 @@ fn starts_embedded_backend_when_no_server_then_reuses_it() {
     let t = std::time::Duration::from_secs(5);
     assert_eq!(b.stop_instances(t).unwrap(), 0);
     assert_eq!(again.stop_instances(t).unwrap(), 0);
+    // 폴더를 지우기 전에 로컬 백엔드를 닫는다.
+    jc_client::local::stop_embedded(t);
 }
 
 #[test]
 fn rejects_non_workspace_path() {
-    let d = jc_core::short_temp_root("jcn");
-    assert!(ensure_backend(Some(&d)).is_err());
+    let d = jc_core::testkit::TempRoot::new("jcn");
+    assert!(ensure_backend(Some(d.path())).is_err());
 }
 
 /// TCP + 토큰으로 뜬 서버도 `server.json`으로 찾아 붙는다(예전엔 유닉스 소켓만 찾았다).
@@ -59,7 +63,9 @@ fn attaches_to_tcp_server_from_server_json() {
     if std::env::var_os(jc_rpc::SOCKET_ENV).is_some_and(|v| !v.is_empty()) {
         return;
     }
-    let ws = jc_core::short_temp_root("jct");
+    // 버려질 때 자기 폴더만 지운다.
+    let tmp = jc_core::testkit::TempRoot::new("jct");
+    let ws = tmp.to_path_buf();
     jc_core::Workspace::init(&ws, "tcp").unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let root = ws.clone();

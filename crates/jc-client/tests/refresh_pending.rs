@@ -7,7 +7,9 @@ use serde_json::json;
 
 #[test]
 fn old_pending_permission_survives_refresh() {
-    let ws = jc_core::short_temp_root("jcp");
+    // 버려질 때 자기 폴더만 지운다.
+    let tmp = jc_core::testkit::TempRoot::new("jcp");
+    let ws = tmp.to_path_buf();
     jc_core::Workspace::init(&ws, "local").unwrap();
     let b = ensure_backend(Some(&ws)).expect("로컬 백엔드");
     assert_eq!(b.kind, BackendKind::Embedded);
@@ -55,4 +57,6 @@ fn old_pending_permission_survives_refresh() {
         assert_eq!(seqs.len(), s.recent.len());
         assert!(s.recent.last().map(|r| r.seq <= s.head_seq).unwrap_or(true));
     });
+    // 폴더를 지우기 전에 로컬 백엔드를 닫는다.
+    jc_client::local::stop_embedded(std::time::Duration::from_secs(5));
 }
