@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -1041,27 +1041,25 @@ impl Manager {
     }
 }
 
-/// 깨우는 이벤트 종류.
-const WAKE_KINDS: &[&str] = &[
-    "msg.report_done",
-    "msg.ask",
-    "msg.propose",
-    "msg.error",
-    "msg.escalation",
-    "instance.exited",
-    "card.blocked_on_permission",
-    "card.stage_changed",
-    "card.file_missing",
-    "card.state_change_rejected",
-    // 사람이 단계를 승인했다: 오케스트레이터가 깨어나 카드를 옮길 수 있다.
-    // `card.exit_checked`는 넣지 않는다. 거절은 card.advance를 부른 쪽이 응답으로 바로 받고,
-    // 오케스트레이터가 부른 거절로 다시 깨우면 같은 이동을 되풀이하는 고리가 생긴다.
-    "card.approved",
-    "intake.received",
-];
-
-fn is_wake_kind(kind: &str) -> bool {
-    WAKE_KINDS.contains(&kind)
+/// 깨우기 후보 SQL. 깨우는 종류와 본문 규칙은 등록부(`jc_core::proto::kind`)가 정한다.
+/// 종류 목록은 인자로 묶는다(`?5`부터, `?4`는 `msg.report`).
+/// 자동 보고는 깨우지 않으니 SQL에서 뺀다. 턴마다 하나씩 생기므로 남겨 두면 쪽(`WAKE_PAGE`)을 채운다.
+/// `card.exit_checked`는 깨우지 않는다. 거절은 card.advance를 부른 쪽이 응답으로 바로 받고,
+/// 오케스트레이터가 부른 거절로 다시 깨우면 같은 이동을 되풀이하는 고리가 생긴다.
+fn wake_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        let ins = (0..k::wake_prefilter().len())
+            .map(|i| format!("?{}", i + 5))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "SELECT seq, topic, kind, line FROM events WHERE seq > ?1 AND seq <= ?2 \
+             AND kind IN ({ins}) \
+             AND NOT (kind = ?4 AND json_extract(line,'$.body.auto') IS 1) \
+             ORDER BY seq LIMIT ?3"
+        )
+    })
 }
 
 /// head가 오른 뒤 깨우기 전에 기다리는 시간. 한 턴이 연달아 쓰는 이벤트를 다이제스트 하나로 묶는다.
@@ -1091,27 +1089,23 @@ fn read_wake_rows(conn: &rusqlite::Connection, from: u64, limit: usize) -> Resul
             rows: vec![],
         });
     }
-    let kinds = WAKE_KINDS
-        .iter()
-        .map(|k| format!("'{k}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT seq, topic, kind, line FROM events WHERE seq > ?1 AND seq <= ?2 AND kind IN ({kinds}) ORDER BY seq LIMIT ?3"
+    let (from, to, limit_i) = (from as i64, head as i64, limit as i64);
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to, &limit_i, &k::MSG_REPORT];
+    args.extend(
+        k::wake_prefilter()
+            .iter()
+            .map(|k| k as &dyn rusqlite::ToSql),
     );
-    let mut st = conn.prepare_cached(&sql)?;
+    let mut st = conn.prepare_cached(wake_sql())?;
     let rows: Vec<(u64, String, String, String)> = st
-        .query_map(
-            rusqlite::params![from as i64, head as i64, limit as i64],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)? as u64,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            },
-        )?
+        .query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
         .filter_map(|x| x.ok())
         .collect();
     let upto = if rows.len() >= limit {
@@ -1122,7 +1116,7 @@ fn read_wake_rows(conn: &rusqlite::Connection, from: u64, limit: usize) -> Resul
     Ok(WakePage { head, upto, rows })
 }
 
-/// 오케스트레이터 하나에게 넣을 이벤트를 고른다(프로젝트 주제 마디 일치, 자기·자동 보고 제외).
+/// 오케스트레이터 하나에게 넣을 이벤트를 고른다(프로젝트 주제 마디 일치, 등록부 깨우기 규칙, 자기 이벤트 제외).
 fn pick_wake(
     project: &str,
     cursor: u64,
@@ -1137,18 +1131,15 @@ fn pick_wake(
         if !(topic == &prefix || topic.starts_with(&format!("{prefix}/"))) {
             continue;
         }
-        if !is_wake_kind(kind) {
-            continue;
-        }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        // 자기 자신이 낸 이벤트는 깨우지 않는다.
-        if v["body"]["actor"]["role"].as_str() == Some(Role::Orchestrator.as_str()) {
+        // 종류와 본문 규칙(막힌 보고만, 자동 보고는 빼고 등)은 등록부가 정한다(S3 규칙 1).
+        if !k::wakes(kind, &v["body"]) {
             continue;
         }
-        // 자동 기록(report auto)은 깨우지 않는다(S3 규칙 1).
-        if kind == "msg.report" && v["body"]["auto"].as_bool().unwrap_or(false) {
+        // 자기 자신이 낸 이벤트는 깨우지 않는다.
+        if v["body"]["actor"]["role"].as_str() == Some(Role::Orchestrator.as_str()) {
             continue;
         }
         picked.push((*seq, kind.clone(), v));
@@ -2248,6 +2239,46 @@ mod tests {
         let p2 = read_wake_rows(&conn, p1.upto, WAKE_PAGE).unwrap();
         assert_eq!(p2.rows.len(), 2);
         assert_eq!(p2.head, store.last_seq());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 깨우기는 등록부 규칙을 따른다: 막힌 보고는 깨우고, 자동·진행 보고와 만드는 곳 없는 종류는 깨우지 않는다.
+    /// 자동 보고는 색인에서부터 빠져 쪽을 채우지 않는다.
+    #[test]
+    fn wake_follows_registry_rules() {
+        let dir = jc_core::short_temp_root("jcw");
+        let (ws, _) = jc_core::workspace::Workspace::init(&dir, "t").unwrap();
+        let mut store = ws.store_with(jc_core::store::Fsync::Always).unwrap();
+        let report = |status: ReportStatus, auto: Option<bool>, role: Role| {
+            NewEvent::typed(
+                "project/p1/card/c1",
+                &MsgReport {
+                    status: Some(status),
+                    summary: "s".into(),
+                    evidence: None,
+                    auto,
+                    actor: Actor::new(role, "w1", Some("work/p1/c1".into())),
+                },
+            )
+        };
+        let seqs = store
+            .append(vec![
+                report(ReportStatus::Blocked, Some(true), Role::Worker),
+                report(ReportStatus::Progress, Some(true), Role::Worker),
+                report(ReportStatus::Progress, None, Role::Worker),
+                NewEvent::new("project/p1/card/c1", k::CARD_FILE_MISSING, json!({})),
+                report(ReportStatus::Blocked, None, Role::Orchestrator),
+                report(ReportStatus::Blocked, None, Role::Worker),
+            ])
+            .unwrap();
+        let conn = index::open_index_ro(&dir).unwrap();
+        let page = read_wake_rows(&conn, 0, WAKE_PAGE).unwrap();
+        let rows: Vec<u64> = page.rows.iter().map(|r| r.0).collect();
+        // 자동 보고 두 줄은 SQL에서 빠진다. 만드는 곳 없는 종류도 후보가 아니다.
+        assert_eq!(rows, [seqs[2], seqs[4], seqs[5]]);
+        let picked: Vec<u64> = pick_wake("p1", 0, &page.rows).iter().map(|p| p.0).collect();
+        // 진행 보고와 오케스트레이터 자신의 보고는 깨우지 않는다.
+        assert_eq!(picked, [seqs[5]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

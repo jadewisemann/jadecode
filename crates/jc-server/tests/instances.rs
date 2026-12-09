@@ -1302,6 +1302,137 @@ async fn restart_sweep_card_event_records_new_status() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 가짜 claude로 오케스트레이터 `id`를 띄우고 브리프를 받아 깨우기 커서가 잡힐 때까지 기다린다.
+async fn start_orchestrator(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    log: &std::path::Path,
+    id: &str,
+) {
+    let r = call(
+        ws,
+        1,
+        "instance.start",
+        json!({"role":"orchestrator","project":"p1","bot":"orchestrator","id":id}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    wait_for_file(log, "[jadecode]", 10).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+}
+
+/// 오케스트레이터에게 넣은 깨우기 다이제스트들.
+async fn wake_digests(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    instance: &str,
+) -> Vec<Value> {
+    let topic = format!("instance/{instance}");
+    let tail = call(
+        ws,
+        8100,
+        "events.tail",
+        json!({"topics":[topic],"limit":200}),
+    )
+    .await;
+    tail["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "instance.wake_digest")
+        .cloned()
+        .collect()
+}
+
+/// 다이제스트가 `n`개가 될 때까지 기다리고, 조금 더 기다려도 늘지 않는지 본다.
+async fn exactly_digests(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    instance: &str,
+    n: usize,
+) -> Vec<Value> {
+    let t0 = std::time::Instant::now();
+    while wake_digests(ws, instance).await.len() < n {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "digest never written"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let d = wake_digests(ws, instance).await;
+    assert_eq!(d.len(), n, "{d:?}");
+    d
+}
+
+/// 막힌 보고(`msg.report{status:blocked}`)는 오케스트레이터를 한 번 깨운다.
+/// 자동 보고와 진행 보고는 깨우지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn blocked_report_wakes_orchestrator_once() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "ob", "connected")).await;
+    let mut ws = connect(&socket).await;
+    let log = dir.join("ob.log");
+    start_orchestrator(&mut ws, &log, "o1").await;
+    let topic = format!("project/p1/card/{card}");
+    let actor = json!({"role":"worker","instance":"w9","card":format!("work/p1/{card}")});
+    let reports = [
+        json!({"status":"blocked","summary":"auto-blocked","auto":true,"actor":actor}),
+        json!({"status":"progress","summary":"just-progress","actor":actor}),
+        json!({"status":"blocked","summary":"really-blocked","actor":actor}),
+    ];
+    for (i, b) in reports.iter().enumerate() {
+        let r = call(
+            &mut ws,
+            10 + i as u64,
+            "events.append",
+            json!({"topic": topic, "kind":"msg.report", "body": b}),
+        )
+        .await;
+        assert!(r.get("result").is_some(), "{r}");
+    }
+    let text = wait_for_file(&log, "really-blocked", 10).await;
+    let d = exactly_digests(&mut ws, "o1", 1).await;
+    assert_eq!(d[0]["body"]["events"], 1, "{d:?}");
+    let text = std::fs::read_to_string(&log).unwrap_or(text);
+    assert!(!text.contains("auto-blocked"), "{text}");
+    assert!(!text.contains("just-progress"), "{text}");
+    t.abort();
+}
+
+/// 자동 보고가 쪽(500)보다 많이 쌓여도 그 뒤 질문 하나로 정확히 한 번 깨운다(다이제스트 이벤트 1건).
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_reports_do_not_crowd_out_a_wake() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "oa", "connected")).await;
+    let mut ws = connect(&socket).await;
+    let log = dir.join("oa.log");
+    start_orchestrator(&mut ws, &log, "o1").await;
+    let topic = format!("project/p1/card/{card}");
+    let actor = json!({"role":"worker","instance":"w9","card":format!("work/p1/{card}")});
+    // 600건(쪽 500보다 많이)을 50건씩 보낸다. 답을 읽지 않고 다 보내면 소켓 버퍼가 차 멈춘다.
+    for chunk in 0..12u64 {
+        let params = (0..50)
+            .map(|i| {
+                json!({"topic":topic,"kind":"msg.report",
+                       "body":{"status":"progress","summary":format!("auto-{chunk}-{i}"),
+                               "auto":true,"actor":actor}})
+            })
+            .collect();
+        let rs = call_many(&mut ws, 1000 + chunk * 50, "events.append", params).await;
+        assert!(rs.iter().all(|r| r.get("result").is_some()), "{rs:?}");
+    }
+    let r = call(
+        &mut ws,
+        2,
+        "events.append",
+        json!({"topic":topic,"kind":"msg.ask",
+               "body":{"question":"after-the-flood","actor":actor}}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    wait_for_file(&log, "after-the-flood", 10).await;
+    let d = exactly_digests(&mut ws, "o1", 1).await;
+    assert_eq!(d[0]["body"]["events"], 1, "{d:?}");
+    assert_eq!(d[0]["body"]["upto"], r["result"]["seqs"][0], "{d:?}");
+    t.abort();
+}
+
 /// 재시작 정리가 남긴 `permission.resolved` 중 이 요청에 대한 것.
 async fn restart_answer(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
