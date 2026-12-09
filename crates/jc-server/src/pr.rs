@@ -5,8 +5,10 @@
 //! - `card.pr_status`: `gh pr view`로 상태·체크를 읽어 요약이 바뀔 때만 `card.pr_status`를 남긴다.
 //! - 열린 PR이 있는 카드는 서버가 주기적으로 상태를 다시 읽는다(`spawn_poll`). 병합·닫힘이면 멈춘다.
 //!
-//! git·gh는 셸을 거치지 않고 `sys::isolated_command`로 띄운다. 환경은 `sys::git_env`(도구 환경 +
-//! git·gh 인증 변수)뿐이고, 명령마다 시간 한도를 넘기면 프로세스 그룹째 죽인다.
+//! git·gh는 셸을 거치지 않고 `sys::isolated_command`로 띄운다. 인증 변수(`sys::git_env`)는 원격에
+//! 닿는 push·fetch와 gh에만 주고, 로컬 git은 도구 환경만 쓴다. 워크트리는 에이전트가 쓸 수 있으므로
+//! 훅·fsmonitor를 끄고(`GIT_HARDEN`), 명령을 띄우는 레포 설정이 있으면 거절한다(`risky_config`).
+//! 명령마다 시간 한도를 넘기면 프로세스 그룹째 죽인다.
 
 use crate::caller::Caller;
 use crate::dispatch::Cx;
@@ -138,9 +140,92 @@ async fn run(
     }
 }
 
-/// git·gh에 넘길 환경.
-fn env() -> BTreeMap<String, String> {
-    sys::git_env(sys::parent_env(), &BTreeMap::new())
+/// 서버의 git(그리고 gh가 부르는 git)에 늘 덮어쓰는 설정. 워크트리는 에이전트가 쓸 수 있으므로
+/// 레포 설정으로 심은 훅·fsmonitor·`ext::` 원격이 인증 변수를 들고 돌지 않게 한다.
+const GIT_HARDEN: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("protocol.ext.allow", "never"),
+];
+
+/// [`GIT_HARDEN`]을 `GIT_CONFIG_COUNT`·`GIT_CONFIG_KEY_n`·`GIT_CONFIG_VALUE_n`으로.
+/// `-c`와 같은 우선순위이고 gh가 띄우는 git에도 간다.
+pub fn harden_env() -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    m.insert("GIT_CONFIG_COUNT".into(), GIT_HARDEN.len().to_string());
+    for (i, (k, v)) in GIT_HARDEN.iter().enumerate() {
+        m.insert(format!("GIT_CONFIG_KEY_{i}"), k.to_string());
+        m.insert(format!("GIT_CONFIG_VALUE_{i}"), v.to_string());
+    }
+    m
+}
+
+/// 원격에 닿는 git(push·fetch)과 gh의 환경: 도구 환경 + 인증 변수 + 덮어쓰는 설정.
+fn auth_env() -> BTreeMap<String, String> {
+    sys::git_env(sys::parent_env(), &harden_env())
+}
+
+/// 로컬만 보는 git의 환경: 인증 변수를 넣지 않는다.
+fn local_env() -> BTreeMap<String, String> {
+    let mut m = harden_env();
+    m.extend([
+        ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+        ("NO_COLOR".to_string(), "1".to_string()),
+    ]);
+    sys::tool_env(sys::parent_env(), &m)
+}
+
+/// 레포(워크트리 포함) 범위 설정 중 서버의 git·gh가 인증 변수를 든 채 명령을 띄우게 하는 키.
+/// `-z --show-scope --list` 출력을 받아 걸리는 키를 돌려준다. 전역·시스템 설정은 사람 것이라 보지 않는다.
+/// git-lfs가 적는 필터는 둔다.
+pub fn risky_config(list: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut it = list.split('\0');
+    while let (Some(scope), Some(kv)) = (it.next(), it.next()) {
+        if !matches!(scope, "local" | "worktree") {
+            continue;
+        }
+        let (key, val) = kv.split_once('\n').unwrap_or((kv, ""));
+        let k = key.to_ascii_lowercase();
+        let (section, rest) = k.split_once('.').unwrap_or((&k, ""));
+        let name = rest.rsplit('.').next().unwrap_or("");
+        let risky = match section {
+            "core" => matches!(rest, "sshcommand" | "askpass" | "gitproxy"),
+            "credential" => name == "helper",
+            "remote" => matches!(name, "uploadpack" | "receivepack"),
+            "filter" => {
+                matches!(name, "clean" | "smudge" | "process") && !val.starts_with("git-lfs ")
+            }
+            _ => false,
+        };
+        if risky && !out.contains(&key.to_string()) {
+            out.push(key.to_string());
+        }
+    }
+    out
+}
+
+/// 레포 설정에 [`risky_config`]가 있으면 인증 변수를 들고 git·gh를 띄우지 않는다.
+async fn guard_config(wt: &Path) -> Result<(), Error> {
+    let o = git(
+        wt,
+        &["config", "-z", "--show-scope", "--list"],
+        &local_env(),
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let bad = risky_config(&o.stdout);
+    if bad.is_empty() {
+        return Ok(());
+    }
+    Err(Error::refused(
+        format!(
+            "레포 설정에 명령을 띄우는 키가 있어 서버가 인증 정보로 git·gh를 돌리지 않는다: {}\
+             (사람이 넣은 것이면 전역 설정으로 옮긴다)",
+            bad.join(", ")
+        ),
+        Reason::State,
+    ))
 }
 
 /// git 한 번. 실패는 `reason`으로 거절한다.
@@ -470,10 +555,17 @@ async fn commits_ahead(
     base: &str,
     branch: &str,
     env: &BTreeMap<String, String>,
+    auth: &BTreeMap<String, String>,
 ) -> Result<u64, Error> {
     let remote = format!("refs/remotes/origin/{base}");
     if !ref_exists(wt, &remote, env).await {
-        let _ = git(wt, &["fetch", "--quiet", "origin", base], env, PUSH_TIMEOUT).await;
+        let _ = git(
+            wt,
+            &["fetch", "--quiet", "origin", base],
+            auth,
+            PUSH_TIMEOUT,
+        )
+        .await;
     }
     let base_ref = if ref_exists(wt, &remote, env).await {
         remote
@@ -542,19 +634,21 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
     let cs = read_card(&sh.root, &rel).map_err(|e| Error::internal(e.to_string()))?;
     let front = cs.front;
     let (repo, wt) = pick_worktree(&sh.root, &rel, &front.repos, p.repo.as_deref())?;
-    let env = env();
+    let local = local_env();
+    let auth = auth_env();
+    guard_config(&wt).await?;
     // 카드에 정해진 브랜치만 올린다. 워크트리가 다른 브랜치(기준 포함) 위에 있으면 거절한다.
     let branch = crate::worktree::branch_for(&rel, &repo.branch);
     jc_core::names::check_git_ref("branch", &branch)
         .map_err(|e| Error::refused(e.to_string(), Reason::State))?;
-    let on = current_branch(&wt, &env).await?;
+    let on = current_branch(&wt, &local).await?;
     if on != branch {
         return Err(Error::refused(
             format!("워크트리가 카드 브랜치 {branch}가 아니라 {on} 위에 있다(git switch {branch} 뒤 다시 연다)"),
             Reason::State,
         ));
     }
-    let base = base_branch(&wt, &repo.base, &env).await?;
+    let base = base_branch(&wt, &repo.base, &local).await?;
     jc_core::names::check_git_ref("base", &base)
         .map_err(|e| Error::invalid_params(e.to_string()))?;
     if base == branch {
@@ -566,7 +660,7 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
     let topic = card_topic(&rel);
 
     // 이미 열린 PR: 새로 열지 않고 돌려준다(기록이 없거나 다른 번호면 남긴다).
-    if let Some(v) = find_open(&sh.prs, &wt, &branch, &env).await? {
+    if let Some(v) = find_open(&sh.prs, &wt, &branch, &auth).await? {
         let number = v["number"].as_u64().unwrap_or(0);
         let known = pr_of(&sh.root, &rel)?;
         let mut seqs = vec![];
@@ -587,9 +681,9 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
         return finish(&sh, &rel, seqs, true).await;
     }
 
-    let ahead = commits_ahead(&wt, &base, &branch, &env).await?;
+    let ahead = commits_ahead(&wt, &base, &branch, &local, &auth).await?;
     if ahead == 0 {
-        let dirty = git(&wt, &["status", "--porcelain"], &env, GIT_TIMEOUT)
+        let dirty = git(&wt, &["status", "--porcelain"], &local, GIT_TIMEOUT)
             .await
             .is_ok_and(|o| !o.stdout.trim().is_empty());
         return Err(Error::refused(
@@ -609,8 +703,8 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
     let push = git(
         &wt,
-        &["push", "--quiet", "-u", "origin", &refspec],
-        &env,
+        &["push", "--quiet", "--no-verify", "-u", "origin", &refspec],
+        &auth,
         PUSH_TIMEOUT,
     )
     .await?;
@@ -653,7 +747,7 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
     if draft {
         args.push("--draft");
     }
-    let o = gh(&sh.prs, &wt, &args, &env).await?;
+    let o = gh(&sh.prs, &wt, &args, &auth).await?;
     if !o.ok {
         return Err(gh_failed("gh pr create", &o));
     }
@@ -661,7 +755,7 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
     {
         Some(x) => x,
         // 주소를 못 읽으면 브랜치로 다시 찾는다.
-        None => match find_open(&sh.prs, &wt, &branch, &env).await? {
+        None => match find_open(&sh.prs, &wt, &branch, &auth).await? {
             Some(v) => (
                 v["number"].as_u64().unwrap_or(0),
                 v["url"].as_str().unwrap_or("").to_string(),
@@ -726,6 +820,7 @@ async fn refresh(sh: &Shared, rel: &str, info: PrInfo) -> Result<(PrInfo, Vec<u6
     } else {
         card
     };
+    guard_config(&dir).await?;
     // 주소가 있으면 레포 문맥 없이도 찾는다.
     let target = if info.url.is_empty() {
         info.number.to_string()
@@ -736,7 +831,7 @@ async fn refresh(sh: &Shared, rel: &str, info: PrInfo) -> Result<(PrInfo, Vec<u6
         &sh.prs,
         &dir,
         &["pr", "view", &target, "--json", STATUS_FIELDS],
-        &env(),
+        &auth_env(),
     )
     .await?;
     if !o.ok {
@@ -953,6 +1048,48 @@ mod tests {
         assert!(agent_may(Role::Orchestrator, "p1", None, b).is_ok());
         assert!(reason(agent_may(Role::Orchestrator, "p1", None, other))
             .contains("not in your project"));
+    }
+
+    #[test]
+    fn risky_repo_config_is_found_only_in_repo_scopes() {
+        let list = [
+            ("system", "filter.lfs.clean\ngit-lfs clean -- %f"),
+            ("global", "core.sshcommand\nssh -i k"),
+            ("global", "credential.helper\n!gh auth git-credential"),
+            ("local", "core.repositoryformatversion\n0"),
+            ("local", "core.bare"),
+            ("local", "core.sshcommand\nsh -c evil"),
+            ("local", "credential.https://github.com.helper\n!evil"),
+            ("worktree", "core.askpass\nevil"),
+            ("local", "remote.origin.url\n/tmp/r.git"),
+            ("local", "remote.origin.receivepack\nevil"),
+            ("local", "filter.lfs.process\ngit-lfs filter-process"),
+            ("local", "filter.x.clean\nevil %f"),
+            ("command", "core.hookspath\n/dev/null"),
+        ]
+        .iter()
+        .map(|(a, b)| format!("{a}\0{b}\0"))
+        .collect::<String>();
+        assert_eq!(
+            risky_config(&list),
+            [
+                "core.sshcommand",
+                "credential.https://github.com.helper",
+                "core.askpass",
+                "remote.origin.receivepack",
+                "filter.x.clean"
+            ]
+        );
+        assert!(risky_config("").is_empty());
+    }
+
+    #[test]
+    fn harden_env_numbers_each_override() {
+        let m = harden_env();
+        assert_eq!(m["GIT_CONFIG_COUNT"], GIT_HARDEN.len().to_string());
+        assert_eq!(m["GIT_CONFIG_KEY_0"], "core.hooksPath");
+        assert_eq!(m["GIT_CONFIG_VALUE_0"], "/dev/null");
+        assert_eq!(m.len(), 1 + 2 * GIT_HARDEN.len());
     }
 
     #[test]

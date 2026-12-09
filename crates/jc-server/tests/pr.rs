@@ -542,3 +542,72 @@ async fn card_branch_equal_to_base_is_refused() {
         main_before
     );
 }
+
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// 워크트리는 에이전트가 쓸 수 있다. 레포에 심은 훅·fsmonitor는 서버의 git에서 돌지 않고,
+/// 명령을 띄우는 레포 설정(core.sshCommand 등)이 있으면 인증 정보를 든 git·gh를 띄우지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_hooks_and_command_config_do_not_run_with_auth() {
+    let mut h = setup().await;
+    let marker = h.srv.dir.join("ran");
+    let common = std::path::PathBuf::from(git(&h.wt, &["rev-parse", "--git-common-dir"]));
+    let common = if common.is_absolute() {
+        common
+    } else {
+        h.wt.join(common)
+    };
+    let touch = format!("#!/bin/sh\necho \"$0\" >> {}\nexit 0\n", marker.display());
+    std::fs::create_dir_all(common.join("hooks")).unwrap();
+    let fsmon = h.srv.dir.join("fsmon");
+    script(&fsmon, &touch);
+    git(
+        &h.wt,
+        &["config", "core.fsmonitor", fsmon.to_str().unwrap()],
+    );
+    // 앞선 커밋이 없고 변경만 있다: `git status`가 돈다.
+    std::fs::write(h.wt.join("wip.txt"), "x\n").unwrap();
+    let r = h.open(json!({})).await;
+    assert_eq!(reason(&r), "no_commits", "{r}");
+    assert!(!marker.exists(), "fsmonitor ran");
+    git(&h.wt, &["config", "--unset", "core.fsmonitor"]);
+
+    // 훅은 시험의 커밋 뒤에 심는다(시험의 git은 훅을 돈다).
+    h.commit("a.txt");
+    for hook in ["pre-push", "reference-transaction"] {
+        script(&common.join("hooks").join(hook), &touch);
+    }
+    let r = h.open(json!({})).await;
+    assert_eq!(r["result"]["pr"]["number"], 7, "{r}");
+    assert!(
+        !marker.exists(),
+        "hook ran: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+
+    // 명령을 띄우는 레포 설정: 상태 읽기도 거절한다(gh를 띄우지 않는다).
+    let evil = h.srv.dir.join("evil-ssh");
+    script(&evil, &touch);
+    git(
+        &h.wt,
+        &["config", "core.sshCommand", evil.to_str().unwrap()],
+    );
+    let n = h.gh_log().len();
+    let r = h.status().await;
+    assert_eq!(reason(&r), "state", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("core.sshcommand"),
+        "{r}"
+    );
+    let r = h.open(json!({})).await;
+    assert_eq!(reason(&r), "state", "{r}");
+    assert_eq!(h.gh_log().len(), n);
+    assert!(!marker.exists());
+}
