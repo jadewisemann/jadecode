@@ -1796,7 +1796,7 @@ pub(crate) async fn subscription(
             for (seq, line) in rows {
                 // 일지 줄은 다시 쓰지 않고 그대로 붙인다(바이트가 일지와 같다).
                 let params = format!(r#"{{"subscription":{sid},"event":{line}}}"#);
-                let msg = rpc::notify("events.event", &params);
+                let msg = rpc::notify(jc_core::proto::method::EVENTS_EVENT, &params);
                 out.send(msg).await.map_err(|_| anyhow::anyhow!("closed"))?;
                 sh.sent.fetch_add(1, Ordering::Relaxed);
                 last = seq;

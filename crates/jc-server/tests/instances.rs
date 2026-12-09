@@ -1042,6 +1042,30 @@ async fn blocked_report_wakes_orchestrator_once() {
     assert!(!text.contains("just-progress"), "{text}");
 }
 
+/// `auto: 1`은 자동 보고가 아니다(JSON 참만 자동). 막힌 보고면 깨운다.
+/// 예전 SQL 앞거르기는 `json_extract(..) IS 1`이라 1도 참처럼 걸러 냈다.
+#[tokio::test(flavor = "multi_thread")]
+async fn blocked_report_with_numeric_auto_wakes() {
+    let (h, card) = setup_with(|d| fake_claude(d, "on", "connected")).await;
+    let dir = h.dir.clone();
+    let mut ws = h.client().await;
+    let log = dir.join("on.log");
+    start_orchestrator(&mut ws, &log, "o1").await;
+    let topic = format!("project/p1/card/{card}");
+    let actor = json!({"role":"worker","instance":"w9","card":format!("work/p1/{card}")});
+    let r = ws
+        .call(
+            "events.append",
+            json!({"topic": topic, "kind":"msg.report",
+                   "body": {"status":"blocked","summary":"one-is-not-true","auto":1,"actor":actor}}),
+        )
+        .await;
+    assert!(r.get("result").is_some(), "{r}");
+    wait_for_file(&log, "one-is-not-true", 10).await;
+    let d = exactly_digests(&mut ws, "o1", 1).await;
+    assert_eq!(d[0]["body"]["events"], 1, "{d:?}");
+}
+
 /// 자동 보고가 쪽(500)보다 많이 쌓여도 그 뒤 질문 하나로 정확히 한 번 깨운다(다이제스트 이벤트 1건).
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_reports_do_not_crowd_out_a_wake() {

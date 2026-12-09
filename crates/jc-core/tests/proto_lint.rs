@@ -1,7 +1,8 @@
 //! 등록부 밖으로 이름이 다시 새지 않게 막는 검사.
 //!
 //! 1. `crates/*/src`에서 등록된 종류·메서드 이름을 큰따옴표 문자열로 다시 쓰면 실패한다.
-//!    `jc-core/src/proto`(등록부 자신)와 파일의 첫 `#[cfg(test)]` 뒤(시험 코드)는 보지 않는다.
+//!    `jc-core/src/proto`(등록부 자신)와 `#[cfg(test)]`이 붙은 항목(시험 코드)은 보지 않는다.
+//!    시험 모듈 뒤의 제품 코드는 본다.
 //!    문자열 안에 따옴표로 싼 이름(JSON·TS 틀)도 잡는다.
 //! 2. SQL 문자열 안의 작은따옴표 점 이름(`'permission.requested'`)은 등록된 종류여야 한다.
 //!    실행 중 SQL은 종류를 매개변수로 넘기므로, 남은 상수 SQL만 이렇게 확인한다.
@@ -146,16 +147,147 @@ fn literals(src: &str) -> Vec<Lit> {
     out
 }
 
-/// 파일에서 시험 코드 앞부분(첫 `#[cfg(test)]` 줄 앞).
-fn before_tests(src: &str) -> &str {
-    let mut at = 0;
-    for l in src.split_inclusive('\n') {
-        if l.trim_start().starts_with("#[cfg(test)]") {
-            return &src[..at];
+/// `i`에서 주석·문자열·문자 상수가 시작하면 그 끝(다음 위치)을 준다. 아니면 `None`.
+/// 수명(`'a`)은 따옴표만 넘긴다.
+fn skip_lexeme(b: &[char], i: usize) -> Option<usize> {
+    let c = b[i];
+    let prev_ident = i > 0 && (b[i - 1].is_alphanumeric() || b[i - 1] == '_');
+    if c == '/' && b.get(i + 1) == Some(&'/') {
+        let mut k = i;
+        while k < b.len() && b[k] != '\n' {
+            k += 1;
         }
-        at += l.len();
+        return Some(k);
     }
-    src
+    if c == '/' && b.get(i + 1) == Some(&'*') {
+        // 겹친 블록 주석.
+        let (mut k, mut depth) = (i, 0);
+        while k < b.len() {
+            if b[k] == '/' && b.get(k + 1) == Some(&'*') {
+                depth += 1;
+                k += 2;
+            } else if b[k] == '*' && b.get(k + 1) == Some(&'/') {
+                depth -= 1;
+                k += 2;
+                if depth == 0 {
+                    break;
+                }
+            } else {
+                k += 1;
+            }
+        }
+        return Some(k.min(b.len()));
+    }
+    if prev_ident {
+        return None;
+    }
+    // 날 문자열 r"..", r#".."#, br#".."#.
+    let r = match (c, b.get(i + 1)) {
+        ('r', _) => Some(i + 1),
+        ('b', Some('r')) => Some(i + 2),
+        _ => None,
+    };
+    if let Some(mut k) = r {
+        let mut hashes = 0;
+        while b.get(k) == Some(&'#') {
+            hashes += 1;
+            k += 1;
+        }
+        if b.get(k) == Some(&'"') {
+            k += 1;
+            while k < b.len() {
+                if b[k] == '"' && (0..hashes).all(|h| b.get(k + 1 + h) == Some(&'#')) {
+                    return Some(k + 1 + hashes);
+                }
+                k += 1;
+            }
+            return Some(b.len());
+        }
+    }
+    // 보통 문자열 "..", b"..".
+    let q = if c == 'b' { i + 1 } else { i };
+    if b.get(q) == Some(&'"') {
+        let mut k = q + 1;
+        while k < b.len() && b[k] != '"' {
+            k += if b[k] == '\\' { 2 } else { 1 };
+        }
+        return Some((k + 1).min(b.len()));
+    }
+    // 문자 상수('x', '\n', '\'', b'x'). 수명('a)이면 따옴표만 넘긴다.
+    if b.get(q) == Some(&'\'') {
+        if b.get(q + 1) == Some(&'\\') {
+            let mut m = q + 2;
+            while m < b.len() && b[m] != '\'' {
+                m += 1;
+            }
+            // '\'' 는 닫는 따옴표가 하나 더 있다.
+            if m == q + 2 {
+                m += 1;
+            }
+            return Some((m + 1).min(b.len()));
+        }
+        if b.get(q + 2) == Some(&'\'') {
+            return Some(q + 3);
+        }
+        return Some(q + 1);
+    }
+    None
+}
+
+/// `i`부터 항목 하나의 끝. 바깥 `;`이나 짝이 맞은 `{..}`에서 끝난다.
+/// 문자열·주석 안 괄호는 세지 않는다.
+fn item_end(b: &[char], mut i: usize) -> usize {
+    let mut depth = 0i32;
+    while i < b.len() {
+        if let Some(n) = skip_lexeme(b, i) {
+            i = n;
+            continue;
+        }
+        match b[i] {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            ';' if depth == 0 => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// `#[cfg(test)]`(또는 `#[cfg(all(test, ..))]`)이 붙은 항목만 공백으로 지운다
+/// (줄바꿈은 남겨 줄 번호를 지킨다). 시험 모듈 뒤에 오는 제품 코드는 그대로 본다.
+fn strip_tests(src: &str) -> String {
+    let mut b: Vec<char> = src.chars().collect();
+    let pats: Vec<Vec<char>> = ["#[cfg(test)]", "#[cfg(all(test,"]
+        .iter()
+        .map(|p| p.chars().collect())
+        .collect();
+    let mut i = 0;
+    while i < b.len() {
+        if let Some(n) = skip_lexeme(&b, i) {
+            i = n;
+            continue;
+        }
+        if pats.iter().any(|p| b[i..].starts_with(p)) {
+            // 속성의 `[..]`부터 센다. 괄호가 닫혀도 끝나지 않고 뒤 항목까지 간다.
+            let end = item_end(&b, i + 1);
+            for c in &mut b[i..end] {
+                if *c != '\n' {
+                    *c = ' ';
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    b.into_iter().collect()
 }
 
 /// SQL로 보이는 문자열인가.
@@ -189,13 +321,14 @@ fn registered() -> BTreeSet<&'static str> {
         .iter()
         .map(|k| k.name)
         .chain(method::names())
+        .chain([method::EVENTS_EVENT])
         .collect()
 }
 
 /// 한 파일에서 걸린 곳. (줄, 설명).
 fn check_source(src: &str, names: &BTreeSet<&str>, kinds: &BTreeSet<&str>) -> Vec<(usize, String)> {
     let mut bad = Vec::new();
-    for lit in literals(before_tests(src)) {
+    for lit in literals(&strip_tests(src)) {
         if names.contains(lit.text.as_str()) {
             bad.push((lit.line, format!("\"{}\" — 등록부 상수를 쓴다", lit.text)));
             continue;
@@ -287,10 +420,28 @@ fn a<'x>(c: char) -> &'x str {
 mod tests {
     const T: &str = "events.append";
     const S: &str = "SELECT x WHERE kind = 'permission.requested'";
+    const B: &str = "}}}";
+    const C: char = '}';
+    // 주석 속 } 도 넘긴다.
+    fn f(_: [u8; 2]) -> &'static str { r#"}"# }
+}
+#[cfg(test)]
+use std::fmt;
+#[cfg(all(test, unix))]
+fn g() -> &'static str { "card.get" }
+fn after() -> &'static str {
+    "card.get"
 }
 "##;
     let got = check_source(src, &names, &kinds);
     let lines: Vec<usize> = got.iter().map(|(l, _)| *l).collect();
-    assert_eq!(lines, vec![9, 10, 11, 12], "{got:?}");
-    assert!(got[3].1.contains("msg.asks"), "{got:?}");
+    assert_eq!(lines, vec![9, 10, 11, 29, 12], "{got:?}");
+    assert!(got[4].1.contains("msg.asks"), "{got:?}");
+    // 구독 알림 이름도 등록부 이름이다.
+    let note = check_source(
+        r#"fn n() -> &'static str { "events.event" }"#,
+        &names,
+        &kinds,
+    );
+    assert_eq!(note.len(), 1, "{note:?}");
 }

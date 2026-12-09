@@ -1042,6 +1042,7 @@ impl Manager {
 /// 깨우기 후보 SQL. 깨우는 종류와 본문 규칙은 등록부(`jc_core::proto::kind`)가 정한다.
 /// 종류 목록은 인자로 묶는다(`?5`부터, `?4`는 `msg.report`).
 /// 자동 보고는 깨우지 않으니 SQL에서 뺀다. 턴마다 하나씩 생기므로 남겨 두면 쪽(`WAKE_PAGE`)을 채운다.
+/// `json_type`으로 JSON 참만 본다(`json_extract`는 참과 1을 같게 1로 주므로 `auto: 1`도 빠졌다).
 /// `card.exit_checked`는 깨우지 않는다. 거절은 card.advance를 부른 쪽이 응답으로 바로 받고,
 /// 오케스트레이터가 부른 거절로 다시 깨우면 같은 이동을 되풀이하는 고리가 생긴다.
 fn wake_sql() -> &'static str {
@@ -1054,7 +1055,7 @@ fn wake_sql() -> &'static str {
         format!(
             "SELECT seq, topic, kind, line FROM events WHERE seq > ?1 AND seq <= ?2 \
              AND kind IN ({ins}) \
-             AND NOT (kind = ?4 AND json_extract(line,'$.body.auto') IS 1) \
+             AND NOT (kind = ?4 AND json_type(line,'$.body.auto') IS 'true') \
              ORDER BY seq LIMIT ?3"
         )
     })

@@ -77,7 +77,7 @@ async fn silent(mut ws: ServerWs) {
 }
 
 fn note(n: u64) -> Value {
-    json!({"jsonrpc":"2.0","method":"events.event","params":{"event":{"seq":n}}})
+    json!({"jsonrpc":"2.0","method":jc_core::proto::method::EVENTS_EVENT,"params":{"event":{"seq":n}}})
 }
 
 #[test]

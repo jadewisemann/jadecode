@@ -95,7 +95,7 @@ mod tests {
             "{{\"jsonrpc\":\"2.0\",\"method\":\"events.event\",\"params\":{{\"subscription\":{sid},\"event\":{line}}}}}"
         );
         let params = format!(r#"{{"subscription":{sid},"event":{line}}}"#);
-        assert_eq!(notify("events.event", &params), old);
+        assert_eq!(notify(jc_core::proto::method::EVENTS_EVENT, &params), old);
         let v: Value = serde_json::from_str(&old).unwrap();
         assert_eq!(v["params"]["event"]["body"]["z"], 1);
     }
