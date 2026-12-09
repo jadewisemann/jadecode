@@ -10,7 +10,6 @@
 //!
 //! 모든 호출은 JSON-RPC로 jadecode 서버에 넘긴다(`JADECODE_RPC` 소켓).
 
-pub mod rpc_client;
 pub mod tools;
 
 pub use tools::{Handle, Role, Tools};
