@@ -179,7 +179,7 @@ impl Tools {
             ));
             out.push(tool(
                 "card_advance",
-                "카드를 경로의 다음 단계로 옮긴다. 단계 종료 조건 검사는 아직 서버가 하지 않는다.",
+                "카드를 경로의 다음 단계로 옮긴다. 서버가 지금 단계의 종료 조건(사람이 정한 policy/stages.toml: 명령 성공·보고·리뷰 봇 판정·사람 승인)을 먼저 확인하고, 못 채우면 옮기지 않고 exit_unmet으로 거절한다(무엇이 모자란지 함께 온다). 사람 승인은 사람만 할 수 있다. 모자란 것을 채우거나 escalate로 사람에게 올려라.",
                 json!({
                     "type": "object",
                     "properties": {"card": {"type": "string"}},

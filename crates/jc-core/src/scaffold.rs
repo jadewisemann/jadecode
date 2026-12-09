@@ -72,6 +72,33 @@ human_procedures = [
 ]
 "#;
 
+/// 단계 종료 조건 예시. 기본으로는 아무 관문도 켜지 않는다(모두 주석).
+pub const STAGES_TOML: &str = r#"# 단계 종료 조건(사람이 정하는 값). 봇이 고칠 수 있는 work/ 아래가 아니라 여기에 둔다.
+# card.advance(오케스트레이터의 card_advance, 보드의 이동, `jadecode card next`)가 카드를
+# 다음 단계로 옮기기 전에 지금 단계의 조건을 모두 확인한다. 하나라도 못 채우면 옮기지 않는다.
+#
+# 조건 종류:
+#   { command = "cargo test", timeout_sec = 600 }  카드 작업 폴더(첫 레포 워크트리, 없으면 카드 폴더)에서
+#                                                   sh -c로 돌려 종료 코드 0이면 통과(시간 상한 기본 600초)
+#   { report = "done" }                             이 단계에 들어온 뒤 워커가 report(done)을 남겼으면 통과
+#   { review = "reviewer" }                         이 단계에 들어온 뒤 그 봇으로 띄운 인스턴스가 report(done)
+#   { human = true }                                이 단계에 들어온 뒤 사람이 승인했으면 통과
+#                                                   (앱의 승인 단추나 `jadecode card approve <card>`, 사람만 할 수 있다)
+#
+# [stage.<단계>]는 모든 프로젝트에, [project.<프로젝트>.stage.<단계>]는 그 프로젝트에만 쓴다(전역 항목 대신).
+# 조건이 있는 단계는 건너뛸 수 없다(한 칸씩 옮긴다). 뒤로 옮기는 것은 막지 않는다.
+#
+# 예:
+# [stage.verify]
+# exit = [ { command = "cargo test", timeout_sec = 600 } ]
+#
+# [stage.pr]
+# exit = [ { human = true } ]
+#
+# [project.api.stage.implement]
+# exit = [ { report = "done" }, { review = "reviewer" } ]
+"#;
+
 pub const PERMISSIONS_ORCHESTRATOR: &str = r#"{
   "permissions": {
     "allow": [
@@ -116,6 +143,7 @@ pub fn install(root: &Path) -> Result<Vec<String>> {
     let perms = root.join("policy/permissions");
     std::fs::create_dir_all(&perms)?;
     write_if_absent(&root.join("policy/policy.toml"), POLICY_TOML)?;
+    write_if_absent(&root.join("policy/stages.toml"), STAGES_TOML)?;
     write_if_absent(&perms.join("orchestrator.json"), PERMISSIONS_ORCHESTRATOR)?;
     created.push("policy/".into());
     Ok(created)
@@ -181,6 +209,12 @@ mod tests {
             assert_eq!(t.get("name").and_then(|v| v.as_str()), Some(n));
         }
         assert!(d.join("policy/policy.toml").exists());
+        // 단계 조건 예시는 모두 주석이다(기본으로는 관문이 없다)
+        let stages: toml::Table = std::fs::read_to_string(d.join("policy/stages.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(stages.is_empty(), "{stages:?}");
         assert!(d.join("policy/permissions/orchestrator.json").exists());
         // 두 번 불러도 덮어쓰지 않는다
         std::fs::write(d.join("bots/worker/instructions.md"), "custom").unwrap();

@@ -1,0 +1,480 @@
+//! 단계 종료 조건(C1)과 사람만 하는 일(C2) 통합 테스트: 실제 유닉스 소켓 위의 JSON-RPC.
+
+use futures_util::{SinkExt, StreamExt};
+use jc_core::topic::card_topic;
+use jc_core::workspace::Workspace;
+use jc_core::NewCard;
+use jc_server::{serve, server::Bind, ServerConfig};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+
+type Conn = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
+
+struct H {
+    dir: PathBuf,
+    socket: PathBuf,
+    card: String,
+    server: tokio::task::JoinHandle<()>,
+    ws: Conn,
+    next: u64,
+}
+
+/// 워크스페이스 하나, 프로젝트 p1, 카드 하나(`path`), 그리고 `stages.toml`.
+async fn setup(path: &[&str], stages: Option<&str>) -> H {
+    let dir = jc_core::short_temp_root("jcs");
+    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
+    ws.add_project("p1", None).unwrap();
+    ws.add_card(NewCard {
+        project: "p1".into(),
+        title: "gate".into(),
+        path: path.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    })
+    .unwrap();
+    let card = ws.cards().unwrap()[0].rel.clone();
+    if let Some(s) = stages {
+        std::fs::write(dir.join("policy/stages.toml"), s).unwrap();
+    }
+    let socket = dir.join(".jadecode/s.sock");
+    let cfg = ServerConfig {
+        watch: false,
+        mcp_socket: socket.clone(),
+        ..Default::default()
+    };
+    let (root, sock) = (dir.clone(), socket.clone());
+    let server = tokio::spawn(async move {
+        let _ = serve(root, Bind::Unix(sock), cfg, |_| {}).await;
+    });
+    let ws = connect(&socket).await;
+    H {
+        dir,
+        socket,
+        card,
+        server,
+        ws,
+        next: 1,
+    }
+}
+
+async fn connect(socket: &Path) -> Conn {
+    for _ in 0..250 {
+        if let Ok(s) = tokio::net::UnixStream::connect(socket).await {
+            if let Ok((ws, _)) = tokio_tungstenite::client_async("ws://localhost/", s).await {
+                return ws;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("cannot connect to {}", socket.display());
+}
+
+impl H {
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.ws
+            .send(Message::text(
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(20), self.ws.next())
+                .await
+                .expect("timeout")
+                .expect("closed")
+                .unwrap();
+            if let Message::Text(t) = msg {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["id"].as_u64() == Some(id) {
+                    return v;
+                }
+            }
+        }
+    }
+
+    async fn advance(&mut self) -> Value {
+        let c = self.card.clone();
+        self.call("card.advance", json!({"card": c})).await
+    }
+
+    async fn events(&mut self, topic: &str, kind: &str) -> Vec<Value> {
+        let r = self
+            .call("events.tail", json!({"topics": [topic], "limit": 1000}))
+            .await;
+        r["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == kind)
+            .cloned()
+            .collect()
+    }
+
+    async fn card_events(&mut self, kind: &str) -> Vec<Value> {
+        let t = card_topic(&self.card);
+        self.events(&t, kind).await
+    }
+
+    async fn append_card(&mut self, kind: &str, body: Value) -> Value {
+        let t = card_topic(&self.card);
+        self.call(
+            "events.append",
+            json!({"topic": t, "kind": kind, "body": body}),
+        )
+        .await
+    }
+}
+
+impl Drop for H {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn reason(v: &Value) -> &str {
+    v["error"]["data"]["reason"].as_str().unwrap_or("")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_condition_blocks_until_it_passes() {
+    let mut h = setup(
+        &["implement", "verify"],
+        Some("[stage.implement]\nexit = [ { command = \"test -f done.txt && echo found\" } ]\n"),
+    )
+    .await;
+    // 돌리기 전 상태: 명령은 "not run"
+    let c = h.card.clone();
+    let st = h.call("card.exit_status", json!({"card": c})).await;
+    assert_eq!(st["result"]["stage"], "implement", "{st}");
+    assert_eq!(st["result"]["conditions"][0]["kind"], "command");
+    assert_eq!(st["result"]["conditions"][0]["ok"], Value::Null);
+    assert_eq!(st["result"]["conditions"][0]["detail"], "not run");
+
+    let r = h.advance().await;
+    assert_eq!(reason(&r), "exit_unmet", "{r}");
+    assert!(r["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("command `test -f done.txt"));
+    assert_eq!(r["error"]["data"]["results"][0]["exit_code"], 1);
+    let checked = h.card_events("card.exit_checked").await;
+    assert_eq!(checked.len(), 1);
+    assert_eq!(checked[0]["body"]["ok"], false);
+    assert_eq!(checked[0]["body"]["stage"], "implement");
+    // 거절된 뒤에도 단계는 그대로
+    let g = h.call("card.get", json!({"card": c})).await;
+    assert_eq!(g["result"]["stage"], "implement");
+    // exit_status는 마지막 결과를 보여 준다(명령을 다시 돌리지 않는다)
+    let st = h.call("card.exit_status", json!({"card": c})).await;
+    assert_eq!(st["result"]["conditions"][0]["ok"], false, "{st}");
+    assert_eq!(st["result"]["ok"], false);
+
+    // 명령은 카드 폴더에서 돈다
+    std::fs::write(h.dir.join(&h.card).join("done.txt"), "x").unwrap();
+    let r = h.advance().await;
+    assert_eq!(r["result"]["stage"], "verify", "{r}");
+    let checked = h.card_events("card.exit_checked").await;
+    assert_eq!(checked.len(), 2);
+    assert_eq!(checked[1]["body"]["ok"], true);
+    assert!(checked[1]["body"]["results"][0]["output"]
+        .as_str()
+        .unwrap()
+        .contains("found"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn report_condition_counts_only_reports_since_stage_entry() {
+    let mut h = setup(
+        &["refine", "implement", "verify"],
+        Some("[stage.implement]\nexit = [ { report = \"done\" } ]\n"),
+    )
+    .await;
+    // refine에서 보고 → implement로(refine에는 조건이 없으니 exit_checked가 없다)
+    h.append_card("msg.report_done", json!({"status":"done"}))
+        .await;
+    let r = h.advance().await;
+    assert_eq!(r["result"]["stage"], "implement", "{r}");
+    assert!(h.card_events("card.exit_checked").await.is_empty());
+    // 앞 단계의 보고는 세지 않는다
+    let r = h.advance().await;
+    assert_eq!(reason(&r), "exit_unmet", "{r}");
+    // progress 보고도 done이 아니다
+    h.append_card("msg.report", json!({"status":"progress"}))
+        .await;
+    let r = h.advance().await;
+    assert_eq!(reason(&r), "exit_unmet", "{r}");
+    h.append_card("msg.report_done", json!({"status":"done"}))
+        .await;
+    let r = h.advance().await;
+    assert_eq!(r["result"]["stage"], "verify", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_condition_needs_report_from_that_bot() {
+    let mut h = setup(
+        &["implement", "verify"],
+        Some("[project.p1.stage.implement]\nexit = [ { review = \"reviewer\" } ]\n"),
+    )
+    .await;
+    let c = h.card.clone();
+    h.append_card(
+        "instance.started",
+        json!({"instance":"w-1","bot":"worker","role":"worker","card":c}),
+    )
+    .await;
+    h.append_card(
+        "instance.started",
+        json!({"instance":"r-1","bot":"reviewer","role":"worker","card":c}),
+    )
+    .await;
+    // 워커의 done은 리뷰가 아니다
+    h.append_card(
+        "msg.report_done",
+        json!({"status":"done","actor":{"role":"worker","instance":"w-1","card":c}}),
+    )
+    .await;
+    let r = h.advance().await;
+    assert_eq!(reason(&r), "exit_unmet", "{r}");
+    assert!(r["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("review by reviewer"));
+    h.append_card(
+        "msg.report_done",
+        json!({"status":"done","actor":{"role":"worker","instance":"r-1","card":c}}),
+    )
+    .await;
+    let r = h.advance().await;
+    assert_eq!(r["result"]["stage"], "verify", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn human_condition_needs_card_approve() {
+    let mut h = setup(
+        &["verify", "pr"],
+        Some("[stage.verify]\nexit = [ { human = true } ]\n"),
+    )
+    .await;
+    let r = h.advance().await;
+    assert_eq!(reason(&r), "exit_unmet", "{r}");
+    assert!(r["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("human approval"));
+    // 승인 이벤트는 events.append·card.append_event로 흉내 낼 수 없다
+    let f = h
+        .append_card("card.approved", json!({"stage":"verify"}))
+        .await;
+    assert_eq!(reason(&f), "reserved", "{f}");
+    let c = h.card.clone();
+    let f = h
+        .call(
+            "card.append_event",
+            json!({"card": c, "kind": "card.approved", "body": {"stage":"verify"}}),
+        )
+        .await;
+    assert_eq!(reason(&f), "reserved", "{f}");
+    let f = h
+        .call(
+            "events.append",
+            json!({"topic":"global","kind":"security.refused","body":{}}),
+        )
+        .await;
+    assert_eq!(reason(&f), "reserved", "{f}");
+    // 이 연결은 서버와 같은 프로세스(앱에 묻힌 서버와 같다) → 사람
+    let a = h
+        .call("card.approve", json!({"card": c, "note": "좋다"}))
+        .await;
+    assert_eq!(a["result"]["stage"], "verify", "{a}");
+    let approved = h.card_events("card.approved").await;
+    assert_eq!(approved[0]["body"]["stage"], "verify");
+    assert_eq!(approved[0]["body"]["note"], "좋다");
+    let st = h.call("card.exit_status", json!({"card": c})).await;
+    assert_eq!(st["result"]["ok"], true, "{st}");
+    let r = h.advance().await;
+    assert_eq!(r["result"]["stage"], "pr", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_of_an_earlier_visit_does_not_count() {
+    let mut h = setup(
+        &["implement", "verify"],
+        Some("[stage.implement]\nexit = [ { human = true } ]\n"),
+    )
+    .await;
+    let c = h.card.clone();
+    h.call("card.approve", json!({"card": c})).await;
+    assert_eq!(h.advance().await["result"]["stage"], "verify");
+    // 뒤로 옮기는 것은 막지 않는다. 다시 들어오면 예전 승인은 지나간 것이다.
+    let b = h
+        .call("card.advance", json!({"card": c, "to": "implement"}))
+        .await;
+    assert_eq!(b["result"]["stage"], "implement", "{b}");
+    let r = h.advance().await;
+    assert_eq!(reason(&r), "exit_unmet", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cannot_jump_over_a_gated_stage() {
+    let mut h = setup(
+        &["implement", "verify", "pr"],
+        Some("[stage.verify]\nexit = [ { human = true } ]\n"),
+    )
+    .await;
+    let c = h.card.clone();
+    let r = h.call("card.advance", json!({"card": c, "to": "pr"})).await;
+    assert_eq!(reason(&r), "exit_unmet", "{r}");
+    assert!(r["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("one stage at a time"));
+    // 한 칸씩은 된다(implement에는 조건이 없다)
+    let r = h.advance().await;
+    assert_eq!(r["result"]["stage"], "verify", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_override_and_bad_config() {
+    let mut h = setup(
+        &["implement", "verify"],
+        Some(
+            "[stage.implement]\nexit = [ { human = true } ]\n\
+             [project.p1.stage.implement]\nexit = []\n",
+        ),
+    )
+    .await;
+    let r = h.advance().await;
+    assert_eq!(r["result"]["stage"], "verify", "{r}");
+    // 조건이 없던 단계면 exit_checked를 남기지 않는다(예전과 같다)
+    assert!(h.card_events("card.exit_checked").await.is_empty());
+    // 고장 난 설정은 관문을 여는 대신 이동을 막는다
+    std::fs::write(h.dir.join("policy/stages.toml"), "[stage.verify\n").unwrap();
+    let c = h.card.clone();
+    let r = h
+        .call("card.advance", json!({"card": c, "to": "implement"}))
+        .await;
+    assert_eq!(
+        r["result"]["stage"], "implement",
+        "뒤로는 설정과 상관없다: {r}"
+    );
+    let r = h.advance().await;
+    assert_eq!(reason(&r), "exit_config", "{r}");
+    let st = h.call("card.exit_status", json!({"card": c})).await;
+    assert!(st["result"]["error"].is_string(), "{st}");
+}
+
+// ---------- 사람만 하는 일(C2): 서버의 자식 프로세스는 에이전트다 ----------
+
+/// 자식으로 다시 띄운 이 시험 바이너리가 연결해서 부르는 쪽. 환경변수가 없으면 아무것도 안 한다.
+#[test]
+fn child_client_helper() {
+    let (Ok(sock), Ok(method), Ok(params)) = (
+        std::env::var("JC_CHILD_SOCKET"),
+        std::env::var("JC_CHILD_METHOD"),
+        std::env::var("JC_CHILD_PARAMS"),
+    ) else {
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let v = rt.block_on(async move {
+        let mut ws = connect(Path::new(&sock)).await;
+        let p: Value = serde_json::from_str(&params).unwrap();
+        ws.send(Message::text(
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":p}).to_string(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            if let Some(Ok(Message::Text(t))) = ws.next().await {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["id"] == 1 {
+                    return v;
+                }
+            }
+        }
+    });
+    println!("CHILD:{v}");
+}
+
+/// 이 시험 프로세스(= 서버 프로세스)의 자식으로 RPC 하나를 부른다.
+fn call_as_child(socket: &Path, method: &str, params: Value) -> Value {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_client_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("JC_CHILD_SOCKET", socket)
+        .env("JC_CHILD_METHOD", method)
+        .env("JC_CHILD_PARAMS", params.to_string())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find_map(|l| l.split_once("CHILD:").map(|x| x.1))
+        .unwrap_or_else(|| panic!("no child output: {text}"));
+    serde_json::from_str(line).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_child_cannot_call_human_only_methods() {
+    let mut h = setup(
+        &["verify", "pr"],
+        Some("[stage.verify]\nexit = [ { human = true } ]\n"),
+    )
+    .await;
+    let sock = h.socket.clone();
+    let c = h.card.clone();
+    for (method, params) in [
+        ("card.approve", json!({"card": c})),
+        (
+            "permission.resolve",
+            json!({"request_seq": 1, "allow": true}),
+        ),
+        ("intake.reply", json!({"id": "x", "text": "x"})),
+        ("connectors.save", json!({"name": "x"})),
+        ("connectors.remove", json!({"name": "x"})),
+    ] {
+        let s = sock.clone();
+        let v = tokio::task::spawn_blocking(move || call_as_child(&s, method, params))
+            .await
+            .unwrap();
+        assert_eq!(reason(&v), "human_only", "{method}: {v}");
+    }
+    // 사람만 하는 일이 아니면 자식도 부를 수 있다
+    let s = sock.clone();
+    let c2 = c.clone();
+    let v = tokio::task::spawn_blocking(move || {
+        call_as_child(&s, "card.exit_status", json!({"card": c2}))
+    })
+    .await
+    .unwrap();
+    assert_eq!(v["result"]["stage"], "verify", "{v}");
+    // 거절은 global 주제에 남는다
+    let refused = h.events("global", "security.refused").await;
+    let methods: Vec<&str> = refused
+        .iter()
+        .map(|e| e["body"]["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "card.approve",
+            "permission.resolve",
+            "intake.reply",
+            "connectors.save",
+            "connectors.remove"
+        ]
+    );
+    assert!(refused[0]["body"]["pid"].as_u64().unwrap() > 0);
+    assert!(h.card_events("card.approved").await.is_empty());
+    // 같은 프로세스의 연결(사람)은 된다
+    let a = h.call("card.approve", json!({"card": c})).await;
+    assert_eq!(a["result"]["stage"], "verify", "{a}");
+}
