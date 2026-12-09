@@ -321,7 +321,7 @@ mod tests {
             body: json!({"summary":"끝났다","actor":{"instance":"w-1"}}),
         };
         let (head, text) = event_line(&e);
-        assert_eq!(head, "보고(완료) · w-1");
+        assert_eq!(head, "완료 보고 · w-1");
         assert_eq!(text, "끝났다");
     }
 

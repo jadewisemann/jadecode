@@ -135,7 +135,7 @@ fn old_is_thread(kind: &str) -> bool {
 /// 예전 jc-client format.rs `event_line` 이름표.
 fn old_label(kind: &str) -> Option<&'static str> {
     Some(match kind {
-        "msg.report_done" => "보고(완료)",
+        "msg.report_done" => "완료 보고",
         "msg.report" => "보고",
         "msg.ask" => "질문",
         "msg.propose" => "제안",

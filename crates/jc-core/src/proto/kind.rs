@@ -197,7 +197,7 @@ kinds! {
     MSG_PROPOSE = "msg.propose" => agent().wake().chat().conv().thread().group(Group::Question).label("제안");
     MSG_REPLY = "msg.reply" => agent().chat().conv().thread().group(Group::HumanReply).label("답");
     MSG_REPORT = "msg.report" => agent().wake_when(report_wakes).chat().conv().thread().label("보고");
-    MSG_REPORT_DONE = "msg.report_done" => agent().wake().chat().conv().thread().label("보고(완료)");
+    MSG_REPORT_DONE = "msg.report_done" => agent().wake().chat().conv().thread().label("완료 보고");
     // ---- permission.* ----
     PERMISSION_REQUESTED = "permission.requested" => server().chat().thread();
     PERMISSION_RESOLVED = "permission.resolved" => server().thread();
