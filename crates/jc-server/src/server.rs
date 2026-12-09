@@ -1664,6 +1664,12 @@ fn check_name(what: &str, s: &str) -> Result<(), Error> {
     check_repo(s)
 }
 
+/// 프로젝트 이름 검사(slug 규칙: 영문·숫자로 시작하고 영문·숫자·`_`·`-`, 128자 이내).
+/// 주제·환경 변수·프롬프트로 흘러가므로 경로 한 칸 규칙보다 좁다. `project.add`가 만드는 slug는 늘 맞는다.
+pub(crate) fn check_project(s: &str) -> Result<(), Error> {
+    jc_core::names::check_project(s).map_err(|e| Error::invalid_params(e.to_string()))
+}
+
 /// 레포 이름 검사(카드 폴더 아래 한 칸).
 fn check_repo(s: &str) -> Result<(), Error> {
     crate::worktree::validate_name("name", s).map_err(|e| Error::invalid_params(e.to_string()))
@@ -1731,6 +1737,9 @@ fn card_rows(sh: &Shared) -> Result<Vec<CardRow>, Error> {
 
 fn cards_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let project = params.get("project").and_then(|v| v.as_str());
+    if let Some(p) = project {
+        check_project(p)?;
+    }
     let stage = params.get("stage").and_then(|v| v.as_str());
     let conn = index::open_index_ro(&sh.root).ok();
     let rows: Vec<Value> = card_rows(sh)?
@@ -2341,7 +2350,7 @@ fn policy_get(sh: &Shared) -> Result<Value, Error> {
 /// `card.add {project, title, path?, repos?, depends_on?, parent?, body?}`
 pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     let project = require_str(params, "project")?;
-    check_name("project", &project)?;
+    check_project(&project)?;
     let title = require_str(params, "title")?;
     let path: Vec<String> = params["path"]
         .as_array()
@@ -2493,6 +2502,8 @@ async fn project_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             "project name needs ascii letters or digits",
         ));
     }
+    // 너무 긴 이름은 폴더·주제로 쓰지 않는다(다른 메서드가 같은 규칙으로 프로젝트를 받는다).
+    check_project(&slug)?;
     let rel = format!("work/{slug}");
     let abs = root.join(&rel);
     if abs.exists() {
@@ -2569,7 +2580,7 @@ async fn ext_call(
             let name = require_str(params, "name")?;
             let project = require_str(params, "project")?;
             let preset = require_str(params, "preset")?;
-            check_name("project", &project)?;
+            check_project(&project)?;
             if !sh.root.join("work").join(&project).is_dir() {
                 return Err(Error::invalid_params(format!("no project {project}")));
             }

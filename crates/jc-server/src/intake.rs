@@ -14,7 +14,7 @@
 
 use crate::caller::{Caller, Peer};
 use crate::rpc::Error;
-use crate::server::Shared;
+use crate::server::{check_project, Shared};
 use jc_core::index;
 use jc_core::proto::body::{CardFromIntake, IntakeClosed, IntakeReceived, IntakeTriaged};
 use jc_core::proto::kind as k;
@@ -240,6 +240,9 @@ async fn find_bg(sh: &Shared, id: &str) -> Result<IntakeItem, Error> {
 /// `intake.list {project?, state?}`
 pub fn list(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let project = params.get("project").and_then(|v| v.as_str());
+    if let Some(p) = project {
+        check_project(p)?;
+    }
     let state = params.get("state").and_then(|v| v.as_str());
     let items: Vec<IntakeItem> = read_items(&sh.root, project)?
         .into_iter()
@@ -287,6 +290,7 @@ pub async fn add_many(
             "params.project and params.title required",
         ));
     }
+    check_project(project)?;
     if !sh.root.join("work").join(project).is_dir() {
         return Err(Error::invalid_params(format!("no project {project}")));
     }
@@ -555,6 +559,8 @@ pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error
         .as_str()
         .ok_or_else(|| Error::invalid_params("params.project required"))?
         .to_string();
+    // gh를 돌리기 전에 본다.
+    check_project(&project)?;
     let repo = params["repo"]
         .as_str()
         .filter(|r| r.contains('/'))

@@ -1574,3 +1574,55 @@ async fn agent_intake_add_cannot_set_reply_target() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 프로젝트 이름은 slug 규칙을 따른다. 손으로 만든 `work/my.proj` 폴더가 있어도 받지 않는다
+/// (프로젝트 이름은 주제·환경 변수·프롬프트로 흘러간다).
+#[tokio::test(flavor = "multi_thread")]
+async fn project_names_follow_the_slug_rule() {
+    let (h, _cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    std::fs::create_dir_all(h.ws.root.join("work/my.proj")).unwrap();
+    let calls = [
+        ("card.add", json!({"project": "my.proj", "title": "x"})),
+        ("cards.list", json!({"project": "my.proj"})),
+        ("intake.add", json!({"project": "my.proj", "title": "x"})),
+        ("intake.list", json!({"project": "my.proj"})),
+        (
+            "intake.sync_github",
+            json!({"project": "my.proj", "repo": "o/r"}),
+        ),
+        (
+            "connectors.save",
+            json!({"name": "x", "project": "my.proj", "preset": "custom", "fields": {}}),
+        ),
+    ];
+    for (i, (method, params)) in calls.iter().enumerate() {
+        let r = call(&mut ws, 1 + i as u64, method, params.clone()).await;
+        assert_eq!(r["error"]["code"], -32602, "{method}: {r}");
+    }
+    // 같은 메서드도 slug 이름은 받는다
+    let r = call(&mut ws, 20, "cards.list", json!({"project": "p1"})).await;
+    assert!(r["result"]["cards"].is_array(), "{r}");
+    // project.add: slug가 128자를 넘으면 거절하고 폴더도 남기지 않는다
+    let long = "a".repeat(129);
+    let r = call(&mut ws, 21, "project.add", json!({"name": long})).await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(!h.ws.root.join("work").join(&long).exists());
+    let ok = "b".repeat(128);
+    let r = call(&mut ws, 22, "project.add", json!({"name": ok})).await;
+    assert_eq!(r["result"]["slug"], ok.as_str(), "{r}");
+    // 65자 slug도 받는다(프로젝트 이름 규칙은 128자까지)
+    let mid = "c".repeat(65);
+    let r = call(&mut ws, 23, "project.add", json!({"name": mid})).await;
+    assert_eq!(r["result"]["slug"], mid.as_str(), "{r}");
+    let r = call(
+        &mut ws,
+        24,
+        "card.add",
+        json!({"project": mid, "title": "긴 프로젝트"}),
+    )
+    .await;
+    assert!(r["result"]["path"].is_string(), "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
