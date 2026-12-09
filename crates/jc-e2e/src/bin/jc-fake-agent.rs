@@ -219,30 +219,46 @@ impl Agent {
 
     fn tool_use(&mut self, name: &str, input: &Value) -> String {
         let id = self.next_tool_id();
-        emit(json!({"type":"assistant","session_id":self.session_id,"message":{
+        emit(
+            json!({"type":"assistant","session_id":self.session_id,"message":{
             "role":"assistant","model":self.model,
-            "content":[{"type":"tool_use","id":id,"name":name,"input":input}]}}));
+            "content":[{"type":"tool_use","id":id,"name":name,"input":input}]}}),
+        );
         id
     }
 
     fn tool_result(&self, id: &str, content: &str, is_error: bool) {
-        emit(json!({"type":"user","session_id":self.session_id,"message":{
+        emit(
+            json!({"type":"user","session_id":self.session_id,"message":{
             "role":"user",
-            "content":[{"type":"tool_result","tool_use_id":id,"content":content,"is_error":is_error}]}}));
+            "content":[{"type":"tool_result","tool_use_id":id,"content":content,"is_error":is_error}]}}),
+        );
     }
 
     fn say(&self, text: &str) {
-        emit(json!({"type":"assistant","session_id":self.session_id,"message":{
-            "role":"assistant","model":self.model,"content":[{"type":"text","text":text}]}}));
+        emit(
+            json!({"type":"assistant","session_id":self.session_id,"message":{
+            "role":"assistant","model":self.model,"content":[{"type":"text","text":text}]}}),
+        );
     }
 
     /// settings.json의 deny → allow 순으로 보고, 둘 다 아니면 권한 도구에 묻는다.
     /// (허용 여부, 거절 이유)
-    fn permit(&mut self, tool: &str, input: &Value, subject: &str, id: &str) -> Result<(bool, String)> {
+    fn permit(
+        &mut self,
+        tool: &str,
+        input: &Value,
+        subject: &str,
+        id: &str,
+    ) -> Result<(bool, String)> {
         let list = |k: &str| -> Vec<String> {
             self.settings["permissions"][k]
                 .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         if list("deny").iter().any(|r| rule_matches(r, tool, subject)) {
@@ -309,7 +325,11 @@ impl Agent {
             if !ok {
                 self.tool_result(&id, &format!("permission denied: {why}"), true);
             } else {
-                let out = Command::new("sh").arg("-c").arg(cmd).current_dir(&self.cwd).output()?;
+                let out = Command::new("sh")
+                    .arg("-c")
+                    .arg(cmd)
+                    .current_dir(&self.cwd)
+                    .output()?;
                 let text = format!(
                     "{}{}",
                     String::from_utf8_lossy(&out.stdout),
@@ -381,7 +401,10 @@ impl Agent {
             }
             let on = r["on"].as_str().unwrap_or("");
             let hit = on.is_empty() || msg.contains(on);
-            let not = r["unless"].as_str().map(|u| msg.contains(u)).unwrap_or(false);
+            let not = r["unless"]
+                .as_str()
+                .map(|u| msg.contains(u))
+                .unwrap_or(false);
             (hit && !not).then(|| (i, r.clone()))
         })
     }
@@ -394,19 +417,31 @@ impl Agent {
             .map(|s| s.to_string())
             .chain(
                 [
-                    "report", "ask", "card_add", "card_advance", "instance_start", "send", "reply",
+                    "report",
+                    "ask",
+                    "card_add",
+                    "card_advance",
+                    "instance_start",
+                    "send",
+                    "reply",
                     "permission",
                 ]
                 .iter()
                 .map(|t| format!("mcp__jadecode__{t}")),
             )
             .collect();
-        emit(json!({"type":"system","subtype":"init","session_id":self.session_id,"model":self.model,
+        emit(
+            json!({"type":"system","subtype":"init","session_id":self.session_id,"model":self.model,
             "cwd":self.cwd.display().to_string(),
-            "mcp_servers":[{"name":"jadecode","status":"connected"}],"tools":tools}));
+            "mcp_servers":[{"name":"jadecode","status":"connected"}],"tools":tools}),
+        );
         let mut outcome = (false, String::from("ok"));
         if let Some((i, rule)) = self.pick_rule(msg) {
-            *self.state.fired.entry(format!("{}#{i}", self.bot)).or_insert(0) += 1;
+            *self
+                .state
+                .fired
+                .entry(format!("{}#{i}", self.bot))
+                .or_insert(0) += 1;
             // `capture = { 이름 = "앞말" }`: 메시지에서 앞말 바로 뒤의 낱말(공백·괄호 전까지)을 변수로 둔다.
             if let Some(c) = rule["capture"].as_object() {
                 for (name, prefix) in c {
@@ -438,10 +473,12 @@ impl Agent {
             self.say("(대본에 맞는 규칙이 없다)");
         }
         let (is_error, text) = outcome;
-        emit(json!({"type":"result","subtype": if is_error {"error_during_execution"} else {"success"},
+        emit(
+            json!({"type":"result","subtype": if is_error {"error_during_execution"} else {"success"},
             "is_error":is_error,"result":text,"num_turns":1,"session_id":self.session_id,
             "usage":{"input_tokens":120,"output_tokens":30},"total_cost_usd":0.0005,
-            "permission_denials":[]}));
+            "permission_denials":[]}),
+        );
     }
 }
 
@@ -476,7 +513,11 @@ fn main() -> Result<()> {
     let mcp_v: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_config)?)?;
     let mcp_args: Vec<String> = mcp_v["mcpServers"]["jadecode"]["args"]
         .as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let role = arg(&mcp_args, "--role").unwrap_or_else(|| "worker".into());
     let bot = model
@@ -498,7 +539,11 @@ fn main() -> Result<()> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let mut builtins = BTreeMap::new();
-    for (k, flag) in [("card", "--card"), ("project", "--project"), ("instance", "--instance")] {
+    for (k, flag) in [
+        ("card", "--card"),
+        ("project", "--project"),
+        ("instance", "--instance"),
+    ] {
         builtins.insert(k.to_string(), arg(&mcp_args, flag).unwrap_or_default());
     }
     builtins.insert("cwd".into(), cwd.display().to_string());
@@ -563,7 +608,11 @@ mod tests {
 
     #[test]
     fn settings_rules() {
-        assert!(rule_matches("Bash(git push:*)", "Bash", "git push origin x"));
+        assert!(rule_matches(
+            "Bash(git push:*)",
+            "Bash",
+            "git push origin x"
+        ));
         assert!(!rule_matches("Bash(git push:*)", "Bash", "git status"));
         assert!(rule_matches("Bash(ls)", "Bash", "ls"));
         assert!(rule_matches("Bash", "Bash", "anything"));

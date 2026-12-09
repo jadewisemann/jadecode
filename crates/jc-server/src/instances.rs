@@ -737,6 +737,15 @@ impl Manager {
             started_ms: jc_core::event::now_ms(),
             last_report: None,
         }));
+        // 오케스트레이터는 띄운 시점의 head부터 깨운다. 첫 tick까지 미루면 그 사이(최대 한 tick)에
+        // 들어온 일을 영영 받지 못한다(e2e orchestrator_loop·intake_triage가 잡았다).
+        if spec.role == Role::Orchestrator {
+            // MAX(seq) 한 번이라 관리자 루프를 거의 막지 않는다.
+            let head = read_wake_rows(&self.root, u64::MAX, 0)
+                .map(|p| p.head)
+                .unwrap_or(0);
+            self.wake_cursor.insert(spec.id.clone(), head);
+        }
         let (tx, rx) = mpsc::channel::<InstMsg>(128);
         self.pending_perms.register(&spec.id);
         self.live.insert(
@@ -1488,17 +1497,18 @@ async fn run_instance(
         }
     }
     set_info(&info, |i| i.state = "exited".into());
-    if !stopping {
-        emit(
-            &store_cmd,
-            vec![NewEvent::new(
-                topic.clone(),
-                "instance.exited",
-                json!({"instance":spec.id,"turns":turns,"restarts":restarts}),
-            )],
-        )
-        .await;
-    }
+    // 사람이 멈춘 경우에도 남긴다. 남기지 않으면 일지·화면·오케스트레이터가 멈춘 줄 모른다
+    // (e2e instance_stop이 잡았다).
+    let reason = if stopping { "stopped" } else { "ended" };
+    emit(
+        &store_cmd,
+        vec![NewEvent::new(
+            topic.clone(),
+            "instance.exited",
+            json!({"instance":spec.id,"turns":turns,"restarts":restarts,"reason":reason}),
+        )],
+    )
+    .await;
     let _ = root;
 }
 
@@ -1927,6 +1937,7 @@ async fn decide_permission_task(
     let timeout = Duration::from_secs(timeout_min.max(1) * 60);
     let answered = tokio::time::timeout(timeout, rx).await;
     pending.take(seq);
+    let timed_out = answered.is_err();
     let (allow, message) = match answered {
         Ok(Ok((a, m))) => (a, m),
         Ok(Err(_)) => (false, INSTANCE_STOPPED.to_string()),
@@ -1939,7 +1950,8 @@ async fn decide_permission_task(
             topic,
             "permission.resolved",
             json!({"instance":instance,"tool":tool,"decision": if allow {"allow"} else {"deny"},
-                   "source": if stopped {"instance"} else {"human"},"request_seq":seq,"message":message}),
+                   "source": if stopped {"instance"} else if timed_out {"timeout"} else {"human"},
+                   "request_seq":seq,"message":message}),
         ),
     )
     .await;
@@ -1962,6 +1974,91 @@ async fn decide_permission_task(
         message,
         seq: Some(seq),
     }
+}
+
+/// 서버가 죽었다 다시 뜨면 살아 있는 인스턴스가 하나도 없다. 일지에 남은 '시작했지만 끝나지 않은'
+/// 인스턴스와 '요청됐지만 답이 없는' 권한 요청을 닫는다. 닫지 않으면 인박스에 유령 요청이 남고,
+/// 승인하려 하면 `no pending permission`으로 실패한다(e2e restart_pending_permission이 잡았다).
+/// 카드가 그 요청 때문에 사람 대기 상태였으면 막힘으로 바꾼다.
+pub(crate) async fn sweep_orphans(
+    root: &Path,
+    store_cmd: &mpsc::Sender<crate::server::Cmd>,
+) -> Result<usize> {
+    let r = root.to_path_buf();
+    let (perms, insts) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, Vec<Value>)> {
+            let conn = index::open_index_ro(&r)?;
+            let rows = |sql: &str| -> Result<Vec<Value>> {
+                let mut st = conn.prepare(sql)?;
+                let v = st
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .filter_map(|x| x.ok())
+                    .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+                    .collect();
+                Ok(v)
+            };
+            let perms = rows(
+                "SELECT line FROM events WHERE kind='permission.requested' AND seq NOT IN \
+             (SELECT CAST(json_extract(line,'$.body.request_seq') AS INTEGER) FROM events \
+              WHERE kind='permission.resolved') ORDER BY seq",
+            )?;
+            let insts = rows(
+                "SELECT line FROM events WHERE kind='instance.started' AND \
+             json_extract(line,'$.body.instance') NOT IN \
+             (SELECT json_extract(line,'$.body.instance') FROM events WHERE kind='instance.exited' \
+              AND json_extract(line,'$.body.instance') IS NOT NULL) ORDER BY seq",
+            )?;
+            Ok((perms, insts))
+        })
+        .await??;
+    let mut events = vec![];
+    let mut cards = vec![];
+    for p in &perms {
+        let b = &p["body"];
+        events.push(NewEvent::new(
+            p["topic"].as_str().unwrap_or("global").to_string(),
+            "permission.resolved",
+            json!({"instance": b["instance"], "tool": b["tool"], "decision": "deny",
+                   "source": "restart", "request_seq": p["seq"],
+                   "message": "서버가 다시 시작되어 요청한 인스턴스가 없다"}),
+        ));
+    }
+    for i in &insts {
+        let b = &i["body"];
+        events.push(NewEvent::new(
+            i["topic"].as_str().unwrap_or("global").to_string(),
+            "instance.exited",
+            json!({"instance": b["instance"], "reason": "server_restart"}),
+        ));
+        if let Some(c) = b["card"].as_str() {
+            cards.push(c.to_string());
+        }
+    }
+    let n = events.len();
+    if n > 0 {
+        append_events(store_cmd, events).await?;
+    }
+    for card in cards {
+        if card_status(root, &card).as_deref() == Some("waiting_human")
+            && perms
+                .iter()
+                .any(|p| p["topic"].as_str() == Some(jc_core::topic::card_topic(&card).as_str()))
+        {
+            let (tx, rx) = oneshot::channel();
+            let _ = store_cmd
+                .send(crate::server::Cmd::SetFrontRaw {
+                    card,
+                    status: Some("blocked".into()),
+                    stage: None,
+                    kind: "card.permission_resolved".into(),
+                    body: json!({"allow": false, "source": "restart"}),
+                    reply: tx,
+                })
+                .await;
+            let _ = rx.await;
+        }
+    }
+    Ok(n)
 }
 
 #[cfg(test)]

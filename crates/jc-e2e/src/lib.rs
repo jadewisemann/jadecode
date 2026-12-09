@@ -139,7 +139,10 @@ impl World {
         let e2e = root.join(".e2e");
         std::fs::create_dir_all(&e2e)?;
         let script = e2e.join("script.json");
-        std::fs::write(&script, serde_json::to_string_pretty(&json!({"bots": bots}))?)?;
+        std::fs::write(
+            &script,
+            serde_json::to_string_pretty(&json!({"bots": bots}))?,
+        )?;
         // 서버는 자식 환경을 화이트리스트로 거른다. 필요한 값은 감싸개에 박아 둔다.
         let mut wrapper = String::from("#!/bin/sh\n");
         if let Ok(p) = std::env::var("LLVM_PROFILE_FILE") {
@@ -286,11 +289,9 @@ impl World {
                 Value::String(out)
             }
             Value::Array(a) => Value::Array(a.iter().map(|x| self.expand(x)).collect()),
-            Value::Object(o) => Value::Object(
-                o.iter()
-                    .map(|(k, x)| (k.clone(), self.expand(x)))
-                    .collect(),
-            ),
+            Value::Object(o) => {
+                Value::Object(o.iter().map(|(k, x)| (k.clone(), self.expand(x))).collect())
+            }
             other => other.clone(),
         }
     }
@@ -446,15 +447,27 @@ impl World {
                     have.insert(e["seq"].as_u64().unwrap_or(0));
                 }
             }
-            let min = evs.iter().filter_map(|e| e["seq"].as_u64()).min().unwrap_or(0);
+            let min = evs
+                .iter()
+                .filter_map(|e| e["seq"].as_u64())
+                .min()
+                .unwrap_or(0);
             if min <= 1 {
                 break;
             }
             before = Some(min);
         }
-        let lost: Vec<u64> = acked.iter().filter(|s| !have.contains(s)).copied().collect();
+        let lost: Vec<u64> = acked
+            .iter()
+            .filter(|s| !have.contains(s))
+            .copied()
+            .collect();
         if !lost.is_empty() {
-            bail!("응답받은 seq {}개가 사라졌다: {:?}", lost.len(), &lost[..lost.len().min(20)]);
+            bail!(
+                "응답받은 seq {}개가 사라졌다: {:?}",
+                lost.len(),
+                &lost[..lost.len().min(20)]
+            );
         }
         Ok(format!(
             "rounds={rounds} acked={} journal={}",
@@ -509,12 +522,18 @@ impl World {
         } else if s.get("wait").is_some() {
             let e = self.wait_event(&s["wait"])?;
             self.save(&s, &e);
-            ("wait".into(), s["wait"]["kind"].as_str().unwrap_or("").to_string())
+            (
+                "wait".into(),
+                s["wait"]["kind"].as_str().unwrap_or("").to_string(),
+            )
         } else if s.get("absent").is_some() {
             // 이 이벤트가 (지금까지) 없어야 한다.
             let a = &s["absent"];
             let kind = a["kind"].as_str().unwrap_or("");
-            let topics: Vec<String> = a["topic"].as_str().map(|t| vec![t.into()]).unwrap_or_default();
+            let topics: Vec<String> = a["topic"]
+                .as_str()
+                .map(|t| vec![t.into()])
+                .unwrap_or_default();
             let body = a.get("body").cloned().unwrap_or(json!({}));
             if let Some(ms) = a["settle_ms"].as_u64() {
                 std::thread::sleep(Duration::from_millis(ms));
@@ -530,10 +549,17 @@ impl World {
         } else if s.get("permission").is_some() {
             let e = self.answer_permission(&s["permission"])?;
             self.save(&s, &e);
-            ("permission".into(), e["body"]["tool"].as_str().unwrap_or("").to_string())
+            (
+                "permission".into(),
+                e["body"]["tool"].as_str().unwrap_or("").to_string(),
+            )
         } else if let Some(f) = s.get("file") {
             let p = Path::new(f["path"].as_str().context("file.path")?).to_path_buf();
-            let p = if p.is_absolute() { p } else { self.root.join(p) };
+            let p = if p.is_absolute() {
+                p
+            } else {
+                self.root.join(p)
+            };
             let deadline =
                 Instant::now() + Duration::from_millis(f["timeout_ms"].as_u64().unwrap_or(5_000));
             let want_absent = f["exists"].as_bool() == Some(false);
@@ -543,7 +569,10 @@ impl World {
                 } else {
                     let body = std::fs::read_to_string(&p).unwrap_or_default();
                     p.exists()
-                        && f["contains"].as_str().map(|c| body.contains(c)).unwrap_or(true)
+                        && f["contains"]
+                            .as_str()
+                            .map(|c| body.contains(c))
+                            .unwrap_or(true)
                 };
                 if ok {
                     break;
@@ -555,7 +584,9 @@ impl World {
             }
             ("file".into(), p.display().to_string())
         } else if let Some(w) = s.get("write_file") {
-            let p = self.root.join(w["path"].as_str().context("write_file.path")?);
+            let p = self
+                .root
+                .join(w["path"].as_str().context("write_file.path")?);
             if let Some(d) = p.parent() {
                 std::fs::create_dir_all(d)?;
             }
@@ -701,6 +732,9 @@ mod tests {
         assert!(!json_subset(&json!({"a": 2}), &json!({"a": 1})));
         assert!(json_subset(&json!({"a": "*"}), &json!({"a": "x"})));
         assert!(!json_subset(&json!({"a": "*"}), &json!({})));
-        assert!(json_subset(&json!({"l": [{"x": 1}]}), &json!({"l": [{"x": 0}, {"x": 1, "y": 2}]})));
+        assert!(json_subset(
+            &json!({"l": [{"x": 1}]}),
+            &json!({"l": [{"x": 0}, {"x": 1, "y": 2}]})
+        ));
     }
 }

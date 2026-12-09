@@ -616,6 +616,12 @@ where
     if config.watch {
         start_watcher(root.clone(), cmd_tx.clone(), config.debounce)?;
     }
+    // 지난 실행에서 남은 인스턴스와 권한 요청을 닫는다(이 프로세스에는 살아 있는 인스턴스가 없다).
+    match crate::instances::sweep_orphans(&root, &cmd_tx).await {
+        Ok(0) => {}
+        Ok(n) => eprintln!("swept {n} orphan instance/permission records"),
+        Err(e) => eprintln!("orphan sweep failed: {e:#}"),
+    }
 
     let bound = bind.listen().await?;
     on_ready(&bound);
