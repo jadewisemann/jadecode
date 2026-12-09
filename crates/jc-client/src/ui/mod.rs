@@ -3295,6 +3295,7 @@ impl Workspace {
                             }
                             19 => {
                                 // 끝났지만 워크트리를 남긴 카드(PR은 열었고 커밋하지 않은 잠금 파일 변경이 남았다).
+                                // 앞 장면과 같은 카드라 변경사항 탭으로 남긴 까닭(그 변경)을 함께 보인다.
                                 let kept = snap
                                     .cards
                                     .iter()
@@ -3302,8 +3303,9 @@ impl Workspace {
                                     .map(|c| c.path.clone());
                                 this.go(Nav::Board, window, cx);
                                 if let Some(p) = kept {
-                                    this.card_tab = CardTab::Thread;
-                                    this.open_card(p, cx);
+                                    this.card_tab = CardTab::Changes;
+                                    this.open_card(p.clone(), cx);
+                                    this.send(Action::LoadDiff(p));
                                 }
                             }
                             _ => {
