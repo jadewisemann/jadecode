@@ -672,6 +672,29 @@ pub fn pr_refusal_text(r: &RpcError) -> String {
     }
 }
 
+/// 커넥터 실패(거절 `data.kind`·상태의 `kind`)를 한국어로. 종류가 없는 예전 서버면 원문.
+pub fn connector_error_text(kind: Option<&str>, command: Option<&str>, raw: &str) -> String {
+    let cmd = command.filter(|c| !c.is_empty()).unwrap_or("MCP 서버");
+    let raw = raw.trim();
+    match kind.unwrap_or("") {
+        "not_found" if cmd == "npx" => "npx 명령을 찾지 못했습니다 · Node.js를 설치하세요".into(),
+        "not_found" => format!("{cmd} 명령을 찾지 못했습니다"),
+        "permission_denied" => format!("{cmd} 실행 권한이 없습니다"),
+        "spawn_failed" => format!("{cmd} 명령을 실행하지 못했습니다"),
+        "timeout" => "MCP 서버가 답하지 않았습니다(시간 초과)".into(),
+        "closed" => "MCP 서버가 답 없이 끝났습니다".into(),
+        "mcp_error" => with_tail(
+            "MCP 서버 오류",
+            raw.split_once("MCP 오류: ").map(|(_, t)| t).unwrap_or(raw),
+        ),
+        "tool_failed" => match raw.split_once(" 실패: ") {
+            Some((tool, why)) => with_tail(&format!("도구 {tool} 실패"), &last_line(why)),
+            None => with_tail("도구가 실패했습니다", &last_line(raw)),
+        },
+        _ => ellipsize(raw, 160),
+    }
+}
+
 fn with_tail(head: &str, tail: &str) -> String {
     if tail.is_empty() {
         head.to_string()
@@ -807,13 +830,11 @@ pub fn refusal_reason_text(r: &RpcError) -> String {
             Some(log) => format!("워크트리 준비가 실패해 워커를 띄우지 않았습니다 · 로그 {log}"),
             None => "워크트리 준비가 실패해 워커를 띄우지 않았습니다 · 로그를 보세요".into(),
         },
-        // 커넥터·gh·git 실패는 서버가 한국어 머리에 바깥 도구의 글을 붙여 준다.
-        Reason::TestFailed
-        | Reason::FetchFailed
-        | Reason::ReplyFailed
-        | Reason::NoRepo
-        | Reason::NoCommits
-        | Reason::Other(_) => msg,
+        Reason::TestFailed | Reason::FetchFailed | Reason::ReplyFailed => {
+            connector_error_text(field("kind"), field("command"), &r.message)
+        }
+        // 그 밖은 서버가 한국어 머리에 바깥 도구의 글을 붙여 준다.
+        Reason::NoRepo | Reason::NoCommits | Reason::Other(_) => msg,
     }
 }
 
@@ -5024,5 +5045,64 @@ mod tests {
             json!({"intake":"i1","source":"github","url":"","from":"octocat"}),
         ));
         assert_eq!(from.text, "출처 · GitHub · octocat");
+    }
+
+    #[test]
+    fn connector_failures_read_in_korean() {
+        let t = |k: &str, cmd: &str, raw: &str| connector_error_text(Some(k), Some(cmd), raw);
+        for (got, want) in [
+            (
+                t("not_found", "npx", "MCP 서버를 띄우지 못했다: npx"),
+                "npx 명령을 찾지 못했습니다 · Node.js를 설치하세요",
+            ),
+            (t("not_found", "uvx", "x"), "uvx 명령을 찾지 못했습니다"),
+            (
+                t("permission_denied", "./srv", "x"),
+                "./srv 실행 권한이 없습니다",
+            ),
+            (
+                t("spawn_failed", "srv", "x"),
+                "srv 명령을 실행하지 못했습니다",
+            ),
+            (
+                t("timeout", "npx", "MCP 응답 시간 초과(tools/list)"),
+                "MCP 서버가 답하지 않았습니다(시간 초과)",
+            ),
+            (t("closed", "npx", "x"), "MCP 서버가 답 없이 끝났습니다"),
+            (
+                t("mcp_error", "npx", "MCP initialize: MCP 오류: bad token"),
+                "MCP 서버 오류 · bad token",
+            ),
+            (
+                t("tool_failed", "npx", "list_items 실패: line 1\nnot authed"),
+                "도구 list_items 실패 · not authed",
+            ),
+            (
+                t("other", "npx", "가져오기 도구 x가 없다"),
+                "가져오기 도구 x가 없다",
+            ),
+        ] {
+            assert_eq!(got, want);
+        }
+        // 명령이 비면 'MCP 서버', 종류가 없는 예전 상태는 원문.
+        assert_eq!(
+            connector_error_text(Some("not_found"), None, "x"),
+            "MCP 서버 명령을 찾지 못했습니다"
+        );
+        assert_eq!(connector_error_text(None, None, " old text "), "old text");
+
+        // 거절에 종류가 실려 오면 같은 글.
+        let e = RpcError::refused_with(
+            "MCP 서버를 띄우지 못했다: npx: No such file",
+            Reason::TestFailed,
+            json!({"kind": "not_found", "command": "npx"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        assert_eq!(
+            rpc_error_text("연결 시험 실패", &anyhow::Error::from(ClientError::Rpc(e))),
+            "연결 시험 실패 · npx 명령을 찾지 못했습니다 · Node.js를 설치하세요"
+        );
     }
 }

@@ -1066,7 +1066,7 @@ fn run_action(
                     Outcome::Info(format!("{name} 연결됨 · 새 항목 {n}개"))
                 }
                 Ok((_, errs)) => {
-                    Outcome::Error(format!("저장했지만 동기화 실패: {}", errs.join("; ")))
+                    Outcome::Error(format!("저장했지만 동기화 실패 · {}", errs.join("; ")))
                 }
                 Err(e) => fail("저장했지만 동기화 실패", e),
             },
@@ -1078,7 +1078,7 @@ fn run_action(
         },
         Action::SyncConnectors(name) => match rt.block_on(b.connector_sync(name.as_deref())) {
             Ok((n, errs)) if errs.is_empty() => Outcome::Info(format!("동기화 · 새 항목 {n}개")),
-            Ok((_, errs)) => Outcome::Error(format!("동기화 실패: {}", errs.join("; "))),
+            Ok((_, errs)) => Outcome::Error(format!("동기화 실패 · {}", errs.join("; "))),
             Err(e) => fail("동기화 실패", e),
         },
         Action::TestConnector(name) => match rt.block_on(b.connector_test(&name)) {

@@ -1209,9 +1209,14 @@ impl Board {
                         format!("새 항목 {}개", c["status"]["added"].as_u64().unwrap_or(0)),
                     ))
                 } else {
+                    let st = &c["status"];
                     Some((
                         false,
-                        c["status"]["error"].as_str().unwrap_or("실패").to_string(),
+                        crate::view_model::connector_error_text(
+                            st["kind"].as_str(),
+                            st["command"].as_str(),
+                            st["error"].as_str().unwrap_or("실패"),
+                        ),
                     ))
                 },
             })
@@ -1265,7 +1270,12 @@ impl Board {
         for r in list_of(&v, "results") {
             added += r["added"].as_u64().unwrap_or(0);
             if let Some(e) = r["error"].as_str() {
-                errs.push(format!("{}: {e}", r["name"].as_str().unwrap_or("?")));
+                let why = crate::view_model::connector_error_text(
+                    r["kind"].as_str(),
+                    r["command"].as_str(),
+                    e,
+                );
+                errs.push(format!("{} · {why}", r["name"].as_str().unwrap_or("?")));
             }
         }
         Ok((added, errs))

@@ -33,6 +33,7 @@
 //! 프리셋(`preset = "slack"`)을 쓰면 위 내용을 몇 칸(토큰·팀·채널·프로젝트)으로 만들 수 있다.
 
 use anyhow::{anyhow, bail, Context, Result};
+use jc_core::proto::Reason;
 use jc_driver::sys;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -357,7 +358,11 @@ fn status_map() -> &'static std::sync::Mutex<BTreeMap<String, Value>> {
 pub fn record(name: &str, r: &std::result::Result<usize, crate::rpc::Error>) {
     let v = match r {
         Ok(n) => json!({"ok": true, "added": n, "at": jc_core::event::now_ms()}),
-        Err(e) => json!({"ok": false, "error": e.message, "at": jc_core::event::now_ms()}),
+        Err(e) => {
+            let d = e.data.as_ref();
+            json!({"ok": false, "error": e.message, "at": jc_core::event::now_ms(),
+                "kind": d.and_then(|d| d.get("kind")), "command": d.and_then(|d| d.get("command"))})
+        }
     };
     if let Ok(mut m) = status_map().lock() {
         m.insert(name.to_string(), v);
@@ -528,6 +533,51 @@ pub struct McpSession {
     next: u64,
 }
 
+/// MCP 서버와 주고받다 난 실패. `kind`는 앱이 글을 고르는 이름이다.
+#[derive(Debug)]
+pub struct McpFailure {
+    pub kind: &'static str,
+    msg: String,
+}
+
+impl std::fmt::Display for McpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for McpFailure {}
+
+fn mcp_fail(kind: &'static str, msg: String) -> anyhow::Error {
+    McpFailure { kind, msg }.into()
+}
+
+/// 커넥터 오류의 종류(거절 `data.kind`, 상태의 `kind`). `not_found`(명령 없음)·`permission_denied`·
+/// `spawn_failed`·`timeout`·`closed`(답 없이 끝남)·`mcp_error`(서버가 오류로 답함)·
+/// `tool_failed`(도구가 실패)·`other`.
+pub fn error_kind(e: &anyhow::Error) -> &'static str {
+    if let Some(f) = e.chain().find_map(|c| c.downcast_ref::<McpFailure>()) {
+        return f.kind;
+    }
+    match e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()) {
+        Some(io) => match io.kind() {
+            std::io::ErrorKind::NotFound => "not_found",
+            std::io::ErrorKind::PermissionDenied => "permission_denied",
+            std::io::ErrorKind::BrokenPipe => "closed",
+            _ => "spawn_failed",
+        },
+        None => "other",
+    }
+}
+
+/// 커넥터 실패 거절. 메시지는 원인까지, `data`에 종류와 명령(인자는 토큰이 있을 수 있어 뺀다).
+pub fn refusal(e: &anyhow::Error, reason: Reason, c: &Connector) -> crate::rpc::Error {
+    let mut data = serde_json::Map::new();
+    data.insert("kind".into(), json!(error_kind(e)));
+    data.insert("command".into(), json!(c.command));
+    crate::rpc::Error::refused_with(format!("{e:#}"), reason, data)
+}
+
 impl McpSession {
     pub async fn start(c: &Connector) -> Result<Self> {
         Self::start_with(c, &connector_env(sys::parent_env(), c)).await
@@ -593,7 +643,7 @@ impl McpSession {
                     .lines
                     .next_line()
                     .await?
-                    .ok_or_else(|| anyhow!("MCP 서버가 응답 없이 끝났다"))?;
+                    .ok_or_else(|| mcp_fail("closed", "MCP 서버가 응답 없이 끝났다".into()))?;
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -601,7 +651,10 @@ impl McpSession {
                     continue;
                 }
                 if let Some(e) = v.get("error") {
-                    bail!("MCP 오류: {}", e["message"].as_str().unwrap_or("?"));
+                    return Err(mcp_fail(
+                        "mcp_error",
+                        format!("MCP 오류: {}", e["message"].as_str().unwrap_or("?")),
+                    ));
                 }
                 return Ok(v.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -609,7 +662,7 @@ impl McpSession {
         // npx가 처음 패키지를 받는 시간을 감안해 넉넉히 둔다.
         tokio::time::timeout(Duration::from_secs(90), wait)
             .await
-            .map_err(|_| anyhow!("MCP 응답 시간 초과({method})"))?
+            .map_err(|_| mcp_fail("timeout", format!("MCP 응답 시간 초과({method})")))?
     }
 
     pub async fn call_tool(&mut self, name: &str, args: Value) -> Result<Value> {
@@ -617,7 +670,10 @@ impl McpSession {
             .request("tools/call", json!({"name": name, "arguments": args}))
             .await?;
         if r["isError"].as_bool() == Some(true) {
-            bail!("{name} 실패: {}", as_text(r["content"][0].get("text")));
+            return Err(mcp_fail(
+                "tool_failed",
+                format!("{name} 실패: {}", as_text(r["content"][0].get("text"))),
+            ));
         }
         Ok(r)
     }
@@ -949,5 +1005,31 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!sys::pid_alive(bg), "grandchild {bg} survived close");
+    }
+
+    /// 실패에는 앱이 글을 고를 종류가 붙는다(명령 없음·답 없이 끝남).
+    #[tokio::test]
+    async fn failures_carry_a_kind() {
+        let missing = Connector {
+            name: "m".into(),
+            command: "jc-no-such-mcp-server".into(),
+            ..Default::default()
+        };
+        let e = test(&missing).await.unwrap_err();
+        assert_eq!(error_kind(&e), "not_found", "{e:#}");
+        let r = refusal(&e, Reason::TestFailed, &missing);
+        let d = r.data.unwrap();
+        assert_eq!(d["kind"], "not_found");
+        assert_eq!(d["command"], "jc-no-such-mcp-server");
+
+        let quiet = Connector {
+            name: "q".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), "read l; exit 0".into()],
+            ..Default::default()
+        };
+        let e = test(&quiet).await.unwrap_err();
+        assert_eq!(error_kind(&e), "closed", "{e:#}");
+        assert_eq!(error_kind(&anyhow!("x")), "other");
     }
 }

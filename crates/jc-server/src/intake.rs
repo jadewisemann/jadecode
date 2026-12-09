@@ -523,7 +523,7 @@ pub(crate) async fn reply(cx: Cx, p: IntakeReplyParams) -> Result<IntakeReplyRes
         })?;
     crate::connectors::reply(c, &item.raw_id, &text)
         .await
-        .map_err(|e| Error::refused(format!("{e:#}"), Reason::ReplyFailed))?;
+        .map_err(|e| crate::connectors::refusal(&e, Reason::ReplyFailed, c))?;
     let _g = lock.lock().await;
     let seqs = sh
         .append(vec![NewEvent::typed(
@@ -550,7 +550,7 @@ pub async fn sync_connector(
 ) -> Result<usize, Error> {
     let fetched = crate::connectors::fetch(c)
         .await
-        .map_err(|e| Error::refused(format!("{e:#}"), Reason::FetchFailed))?;
+        .map_err(|e| crate::connectors::refusal(&e, Reason::FetchFailed, c))?;
     let items: Vec<IntakeAddParams> = fetched
         .into_iter()
         .map(|f| IntakeAddParams {

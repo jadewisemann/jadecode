@@ -142,7 +142,7 @@
 
 ### 커넥터 (MCP)
 
-출처마다 MCP 서버(stdio)를 하나씩 띄워 가져오기 도구를 부르고, 결과를 필드 경로로 수집 항목에 대응시킨다(`jc-server/src/connectors.rs`). 설정은 `.jadecode/connectors.toml`(권한 0600)에만 있고, RPC 응답에서는 비밀 값이 가려진다. 서버는 10초마다 확인해 연결마다 `interval_sec`(최소 15초) 간격으로 동기화한다(`JADECODE_NO_CONNECTORS=1`이면 끈다). 답장은 사람이 앱에서 승인해 보낼 때만 `reply` 도구로 나간다. 커넥터 MCP 서버는 도구 환경과 그 커넥터의 `[connector.env]`만 받고 자기 프로세스 그룹에서 돈다(서버의 API 키는 없다, [자식 환경](#자식-환경)).
+출처마다 MCP 서버(stdio)를 하나씩 띄워 가져오기 도구를 부르고, 결과를 필드 경로로 수집 항목에 대응시킨다(`jc-server/src/connectors.rs`). 설정은 `.jadecode/connectors.toml`(권한 0600)에만 있고, RPC 응답에서는 비밀 값이 가려진다. 서버는 10초마다 확인해 연결마다 `interval_sec`(최소 15초) 간격으로 동기화한다(`JADECODE_NO_CONNECTORS=1`이면 끈다). 답장은 사람이 앱에서 승인해 보낼 때만 `reply` 도구로 나간다. 커넥터 MCP 서버는 도구 환경과 그 커넥터의 `[connector.env]`만 받고 자기 프로세스 그룹에서 돈다(서버의 API 키는 없다, [자식 환경](#자식-환경)). 시험·가져오기·답장이 실패하면 `test_failed`·`fetch_failed`·`reply_failed` 거절의 `data`(동기화 결과와 상태에도)에 실패 종류 `kind`(`not_found`·`permission_denied`·`spawn_failed`·`timeout`·`closed`·`mcp_error`·`tool_failed`·`other`)와 실행 명령 `command`를 싣는다. 앱은 이 두 칸으로 한국어 글을 만들고(`view_model::connector_error_text`, 예: `npx 명령을 찾지 못했습니다 · Node.js를 설치하세요`), 종류가 없는 예전 서버면 원문을 보인다.
 
 첫 프리셋은 Slack(`@modelcontextprotocol/server-slack`, Node.js 필요)이다. 다른 출처는 `custom`으로 직접 적는다.
 

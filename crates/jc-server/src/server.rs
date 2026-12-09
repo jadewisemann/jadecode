@@ -2594,10 +2594,10 @@ pub(crate) async fn connectors_test(cx: Cx, p: ConnectorNameParams) -> Result<Va
     let c = list
         .iter()
         .find(|c| c.name == p.name)
-        .ok_or_else(|| Error::invalid_params(format!("no connector {}", p.name)))?;
+        .ok_or_else(|| Error::invalid_params(format!("{} 커넥터가 없습니다", p.name)))?;
     let tools = connectors::test(c)
         .await
-        .map_err(|e| Error::refused(format!("{e:#}"), Reason::TestFailed))?;
+        .map_err(|e| connectors::refusal(&e, Reason::TestFailed, c))?;
     Ok(json!({"ok": true, "tools": tools}))
 }
 
@@ -2616,7 +2616,10 @@ pub(crate) async fn connectors_sync(cx: Cx, p: ConnectorsSyncParams) -> Result<V
         connectors::record(&c.name, &r);
         out.push(match r {
             Ok(n) => json!({"name": c.name, "added": n}),
-            Err(e) => json!({"name": c.name, "error": e.message}),
+            Err(e) => {
+                let kind = e.data.as_ref().and_then(|d| d.get("kind")).cloned();
+                json!({"name": c.name, "error": e.message, "kind": kind, "command": c.command})
+            }
         });
     }
     Ok(json!({"results": out}))
