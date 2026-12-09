@@ -13,7 +13,10 @@
 //! 한계(정직하게 적는다): 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다.
 //! 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 부모가 끝나 init에 입양되는 것,
 //! launchd·systemd에 일을 맡기는 것, TCP 토큰을 읽어 붙는 것)는 막지 못한다. 그런 적대적 프로세스는 범위 밖이다.
-//! 분류는 사람만 하는 메서드를 처음 부를 때 한 번 하고 연결 동안 기억한다.
+//! 분류는 사람·에이전트를 가려야 할 때 처음 한 번 하고 연결 동안 기억한다: 사람만 하는 메서드,
+//! 서버 등급 종류·자동 보고(`auto: true`)를 넣는 `events.append`·`card.append_event`,
+//! `from`이 없거나 `"human"`인 `instance.send`, `connector`·`raw_id`가 있는 `intake.add`.
+//! 에이전트·자유 등급 종류를 넣는 append는 분류하지 않는다.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;

@@ -813,7 +813,7 @@ async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
                     continue;
                 }
             };
-            // 상대 pid는 연결할 때 정해진다. 분류는 사람만 하는 메서드를 부를 때 한다(caller.rs).
+            // 상대 pid는 연결할 때 정해진다. 분류는 사람·에이전트를 가려야 할 때 처음 한 번 한다(caller.rs).
             let peer = Arc::new(Peer::unix(sock.peer_cred().ok().and_then(|c| c.pid())));
             if let Some(k) = shared.peer_override {
                 peer.force(k);

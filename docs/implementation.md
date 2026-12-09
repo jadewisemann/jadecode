@@ -184,7 +184,7 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 
 - 유닉스 소켓 연결은 상대 pid를 읽는다. 서버 자신(앱이 서버를 품은 경우)이거나 서버 프로세스의 자손이 아니면 사람, 자손이면 에이전트다. 에이전트가 띄운 셸·`jadecode` CLI·`jadecode-mcp`는 모두 서버의 자손이다. 부모는 리눅스에서 `/proc/<pid>/stat`, 그 밖에서 `ps -o ppid=`로 거슬러 올라가고 64단까지 본다(넘으면 에이전트로 본다). pid를 모르면 사람으로 보고 한 번 기록한다.
 - TCP 연결은 토큰을 냈으므로 사람으로 본다.
-- 분류는 사람만 하는 메서드를 처음 부를 때 한 번 하고 연결 동안 기억한다. 에이전트면 이유 `human_only`로 거절하고 `global` 주제에 `security.refused {method, pid}`를 남긴다.
+- 분류는 사람·에이전트를 가려야 할 때(사람만 하는 메서드, 서버 등급 종류·자동 보고 append, `from`이 사람인 `instance.send`, 답장 대상이 있는 `intake.add`) 처음 한 번 하고 연결 동안 기억한다. 에이전트·자유 등급 append는 분류하지 않는다. 사람만 하는 메서드를 에이전트가 부르면 이유 `human_only`로 거절하고 `global` 주제에 `security.refused {method, pid}`를 남긴다.
 - 일지 종류마다 쓰는 쪽이 정해져 있다(`jc_core::proto::kind::writer`). `events.append`·`card.append_event`는 이 등급을 본다.
   - 서버 전용(`card.approved`·`card.exit_checked`·`security.refused`): 누가 넣든 `reserved`로 거절한다. 사람 승인을 흉내 내지 못하게 하려는 것이다.
   - 서버(`instance.*`, `card.stage_changed`·`card.status_changed` 등 `card.*` 상태, `permission.*`, `msg.human`, `intake.*`, `project.created`): 사람 연결은 넣을 수 있고(손으로 고치는 길), 에이전트 연결은 `reserved`로 거절한다. 그렇지 않으면 워커가 `instance.started {bot:"reviewer"}`를 꾸며 `review` 조건을 채울 수 있었다. 자동 보고(`msg.report`의 `auto:true`)도 서버가 쓰는 것이라 에이전트 연결이면 거절한다.
