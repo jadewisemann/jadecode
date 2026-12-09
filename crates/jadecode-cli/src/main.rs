@@ -235,13 +235,13 @@ fn main() -> Result<()> {
                         )?;
                         serde_json::to_value(r)?
                     } else {
-                        let r = call::<m::CardExitStatus>(
+                        // 서버 답을 그대로 찍는다(모르는 칸도 버리지 않는다).
+                        call_raw::<m::CardExitStatus>(
                             &cl,
                             &CardRefParams {
                                 card: c.rel.clone(),
                             },
-                        )?;
-                        serde_json::to_value(r)?
+                        )?
                     };
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())
@@ -932,6 +932,12 @@ fn client(root: &Path, args: &[String]) -> BlockingClient {
 /// 형이 정해진 호출 하나. 서버 거절은 `코드: 메시지 (이유)` 한 줄이다.
 fn call<P: Rpc>(c: &BlockingClient, params: &P::Params) -> Result<P::Result> {
     c.call_typed::<P>(params).map_err(|e| anyhow!("{e}"))
+}
+
+/// 같은 호출이지만 결과를 형에 맞추지 않고 JSON 그대로 돌려준다(출력용).
+fn call_raw<P: Rpc>(c: &BlockingClient, params: &P::Params) -> Result<Value> {
+    c.call(P::METHOD.name(), serde_json::to_value(params)?)
+        .map_err(|e| anyhow!("{e}"))
 }
 
 /// 첫 seq(없으면 0). 예전 출력과 같다.
