@@ -366,6 +366,11 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 | `events.append` / `events.subscribe` / `events.head` / `events.tail` | 일지 쓰기·구독·머리·최근 |
 | `instances.list` / `instance.start` / `instance.send` / `instance.stop` | 봇 인스턴스 |
 | `permission.request` / `permission.resolve` | 권한 RPC(Claude Code가 부름) / 사람 답 |
+| `permissions.pending` | 아직 답하지 않은 권한 요청 목록(인박스·`jadecode permission list`) |
+| `card.approve` `{card,note?}` / `card.exit_status` `{card}` | 지금 단계의 사람 승인 / 단계 종료 조건 점검표(`policy/stages.toml`) |
 | `bots.list` / `policy.get` | 봇 정의 / 사람이 정한 값 |
 
 `card` 인자는 카드 폴더 이름, 상대 경로(`work/p/c`), ULID(앞부분) 중 아무거나 된다.
+
+`permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`는 사람만 부를 수 있다.
+서버는 소켓으로 붙은 프로세스가 자기 자손(에이전트)이면 `human_only`로 거절하고 `security.refused`를 남긴다.
