@@ -8,9 +8,11 @@
 //!
 //! 쓰기는 쓰기 태스크 하나가 소유하고, 요청은 채널로 보낸다.
 
-use crate::proc::{kill_group_now, spawn_stderr_drain, terminate_group, DriverState, PgGuard};
+use crate::proc::{spawn_stderr_drain, DriverState};
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
+use crate::sys::{self, kill_group_now, terminate_group, PgGuard};
 use anyhow::{bail, Context, Result};
+use jc_core::proto::error::codes;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -81,23 +83,14 @@ impl AcpDriver {
         mcp_servers: Value,
         stderr_path: PathBuf,
     ) -> Result<Self> {
-        let mut cmd = tokio::process::Command::new(bin);
-        cmd.args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        let mut cmd = tokio::process::Command::from(sys::isolated_command(
+            bin,
+            args,
+            Some(cwd),
+            env,
+            Stdio::piped(),
+        ));
+        cmd.kill_on_drop(false);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn {bin} {args:?}"))?;
@@ -187,7 +180,7 @@ impl AcpDriver {
                                     .await
                                     .unwrap_or_else(|e| {
                                         json!({"jsonrpc":"2.0","id":Value::Null,
-                                               "error":{"code":-32603,"message":e.to_string()}})
+                                               "error":{"code":codes::INTERNAL,"message":e.to_string()}})
                                     });
                             let _ = rq.send(resp.to_string()).await;
                         });
@@ -239,7 +232,7 @@ impl AcpDriver {
                     _ => {
                         if !rid.is_null() {
                             let resp = json!({"jsonrpc":"2.0","id":rid,
-                                "error":{"code":-32601,"message":format!("unsupported {method}")}});
+                                "error":{"code":codes::METHOD_NOT_FOUND,"message":format!("unsupported {method}")}});
                             let _ = req_tx2.send(resp.to_string()).await;
                         }
                     }
@@ -618,7 +611,7 @@ fn fs_reply(host: &AcpHost, method: &str, params: &Value, rid: Value) -> Value {
     };
     match r {
         Ok(v) => json!({"jsonrpc":"2.0","id":rid,"result":v}),
-        Err(e) => json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32603,"message":e}}),
+        Err(e) => json!({"jsonrpc":"2.0","id":rid,"error":{"code":codes::INTERNAL,"message":e}}),
     }
 }
 
@@ -736,11 +729,13 @@ fn write_allowed(root: &Path, add: &[PathBuf], p: &str, content: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jc_core::testkit::TempRoot;
 
-    fn tmp_root() -> PathBuf {
-        let root = std::env::temp_dir().join(format!("jc-acp-{}", jc_core::ulid::new_id()));
-        std::fs::create_dir_all(&root).unwrap();
-        root
+    /// 시험 폴더. 첫 값이 버려질 때 지운다.
+    fn tmp_root() -> (TempRoot, PathBuf) {
+        let t = TempRoot::new("jc-acp");
+        let root = t.to_path_buf();
+        (t, root)
     }
 
     fn host(root: &Path) -> AcpHost {
@@ -812,19 +807,6 @@ read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
         (err, ids)
     }
 
-    /// 살아 있는가(좀비는 죽은 것으로 본다).
-    fn alive(pid: i32) -> bool {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(s) => !s
-                .rsplit(')')
-                .next()
-                .unwrap_or("")
-                .trim_start()
-                .starts_with('Z'),
-            Err(_) => unsafe { libc::kill(pid, 0) == 0 },
-        }
-    }
-
     async fn assert_cleaned(ids: &[i32]) {
         // 리더는 우리 자식이다: 죽었을 뿐 아니라 거둬져야 한다.
         assert!(
@@ -835,7 +817,7 @@ read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
         for &pid in &ids[1..] {
             let mut gone = false;
             for _ in 0..100 {
-                if !alive(pid) {
+                if !sys::pid_alive(pid) {
                     gone = true;
                     break;
                 }
@@ -847,7 +829,7 @@ read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
 
     #[tokio::test]
     async fn failed_session_new_kills_hanging_agent() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let (err, ids) = spawn_must_fail(
             &root,
             &format!(
@@ -866,7 +848,7 @@ exec sleep 30"#,
 
     #[tokio::test]
     async fn initialize_error_kills_agent() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let (err, ids) = spawn_must_fail(
             &root,
             r#"read l; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}'
@@ -879,7 +861,7 @@ exec sleep 30"#,
 
     #[tokio::test]
     async fn agent_exiting_during_handshake_is_reaped() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let (_err, ids) = spawn_must_fail(&root, "read l; exit 3").await;
         assert_cleaned(&ids).await;
     }
@@ -892,7 +874,7 @@ exec sleep 30"#,
 
     #[tokio::test]
     async fn init_reaches_event_stream_with_mcp_connected() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let mut d = fake_agent(&root, "read l").await;
         match next(&mut d).await {
             Some(DriverEvent::Init {
@@ -912,7 +894,7 @@ exec sleep 30"#,
 
     #[tokio::test]
     async fn crash_mid_turn_ends_turn_and_stream() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let mut d = fake_agent(&root, "read l; exit 3").await;
         assert!(matches!(next(&mut d).await, Some(DriverEvent::Init { .. })));
         d.prompt("hi").await.unwrap();
@@ -950,7 +932,7 @@ exec sleep 30"#,
 
     #[tokio::test]
     async fn cancel_returns_without_waiting_for_reply() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         // 가짜 에이전트는 cancel에 답하지 않는다.
         let mut d = fake_agent(&root, "read l; read l").await;
         assert!(matches!(next(&mut d).await, Some(DriverEvent::Init { .. })));
@@ -963,7 +945,7 @@ exec sleep 30"#,
 
     #[tokio::test]
     async fn idle_exit_ends_stream() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let mut d = fake_agent(&root, "exit 0").await;
         assert!(matches!(next(&mut d).await, Some(DriverEvent::Init { .. })));
         assert!(next(&mut d).await.is_none());
@@ -971,8 +953,7 @@ exec sleep 30"#,
 
     #[test]
     fn scope_limits_writes() {
-        let root = std::env::temp_dir().join(format!("jc-acp-{}", jc_core::ulid::new_id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let (_t, root) = tmp_root();
         let inside = root.join("a.txt");
         assert!(write_allowed(&root, &[], inside.to_str().unwrap(), "x").is_ok());
         assert_eq!(std::fs::read_to_string(&inside).unwrap(), "x");
@@ -985,7 +966,7 @@ exec sleep 30"#,
 
     #[test]
     fn dangling_symlink_cannot_escape() {
-        let base = tmp_root();
+        let (_t, base) = tmp_root();
         let root = base.join("card");
         let out = base.join("outside");
         std::fs::create_dir_all(&root).unwrap();
@@ -1014,7 +995,7 @@ exec sleep 30"#,
 
     #[test]
     fn fs_failures_are_reported_as_errors() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let h = host(&root);
         let out = fs_reply(
             &h,
@@ -1024,7 +1005,7 @@ exec sleep 30"#,
         );
         assert_eq!(out["id"], 7);
         assert!(
-            out.get("result").is_none() && out["error"]["code"] == -32603,
+            out.get("result").is_none() && out["error"]["code"] == codes::INTERNAL,
             "{out}"
         );
         let out = fs_reply(
@@ -1056,7 +1037,7 @@ exec sleep 30"#,
 
     #[tokio::test]
     async fn fifo_read_does_not_block_the_stream() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let fifo = root.join("p");
         let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
@@ -1085,7 +1066,7 @@ read l"#,
 
     #[test]
     fn writes_into_new_nested_folders() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let p = root.join("src/new/mod.rs");
         write_allowed(&root, &[], p.to_str().unwrap(), "pub fn a() {}").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "pub fn a() {}");
@@ -1093,7 +1074,7 @@ read l"#,
 
     #[test]
     fn read_applies_line_and_limit_and_rejects_fifo() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let p = root.join("a.txt");
         std::fs::write(&p, "1\n2\n3\n4\n").unwrap();
         let ps = p.to_str().unwrap();
@@ -1174,7 +1155,7 @@ read l"#,
 
     #[tokio::test]
     async fn streamed_text_arrives_once_before_result() {
-        let root = tmp_root();
+        let (_t, root) = tmp_root();
         let mut d = fake_agent(
             &root,
             r#"read l
