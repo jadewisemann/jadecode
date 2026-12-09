@@ -195,6 +195,7 @@ pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
             }
             // 봇끼리의 답·지시는 받는 봇(`to`)이 물은 것만 닫는다.
             // 오케스트레이터가 다른 봇에게 지시해도 자기 질문은 열려 있다.
+            // 오케스트레이터의 질문은 사람에게 한 것이라 워커의 답으로는 닫히지 않는다.
             kind::MSG_REPLY | kind::MSG_INSTRUCTION => {
                 let to = e
                     .body_as::<MsgReply>()
@@ -202,7 +203,9 @@ pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
                     .or_else(|| e.body_as::<MsgInstruction>().map(|m| m.0.to));
                 if let Some(to) = to {
                     out.retain(|q| {
-                        q.topic != e.topic || speaker_of(q).as_deref() != Some(to.as_str())
+                        q.topic != e.topic
+                            || speaker_of(q).as_deref() != Some(to.as_str())
+                            || asked_by_orchestrator(s, q)
                     });
                 }
             }
@@ -217,6 +220,14 @@ pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
         }
     }
     out
+}
+
+/// 오케스트레이터가 한 질문인가: 본문 `actor.role` → 떠 있는 인스턴스의 역할.
+fn asked_by_orchestrator(s: &BoardSnapshot, q: &EventRow) -> bool {
+    if q.body["actor"]["role"].as_str().map(Role::parse) == Some(Role::Orchestrator) {
+        return true;
+    }
+    speaker_of(q).is_some_and(|i| s.instances.iter().any(|x| x.id == i && x.is_orchestrator()))
 }
 
 /// 받은편지함 한 줄.
@@ -2088,6 +2099,52 @@ mod tests {
         let q = open_questions(&s);
         assert_eq!(q.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1]);
         assert_eq!(inbox(&s).len(), 1);
+    }
+
+    /// 워커가 오케스트레이터에게 답해도(오케스트레이터 주제에 남는다) 사람에게 한 질문은 열려 있다.
+    #[test]
+    fn worker_reply_to_orchestrator_keeps_its_question() {
+        let topic = "project/p";
+        let mut s = BoardSnapshot::default();
+        s.messages.push(ev(
+            1,
+            topic,
+            "msg.ask",
+            json!({"question":"배포할까요?","actor":actor("orchestrator","o-1",None)}),
+        ));
+        s.messages.push(ev(
+            2,
+            topic,
+            "msg.reply",
+            direct("o-1", actor("worker", "w-1", Some("work/p/c1"))),
+        ));
+        let q = open_questions(&s);
+        assert_eq!(q.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(inbox(&s).len(), 1);
+        // 본문에 역할이 없는 예전 질문은 떠 있는 인스턴스의 역할로 안다.
+        let mut s = BoardSnapshot::default();
+        s.instances.push(crate::board::Instance {
+            id: "o-1".into(),
+            role: "orchestrator".into(),
+            ..Default::default()
+        });
+        s.messages.push(ev(
+            1,
+            topic,
+            "msg.ask",
+            json!({"question":"배포할까요?","instance":"o-1"}),
+        ));
+        s.messages.push(ev(
+            2,
+            topic,
+            "msg.instruction",
+            direct("o-1", actor("worker", "w-1", None)),
+        ));
+        assert_eq!(open_questions(&s).len(), 1);
+        // 사람이 답하면 닫힌다.
+        s.recent
+            .push(ev(3, topic, "msg.human", json!({"text":"네"})));
+        assert!(open_questions(&s).is_empty());
     }
 
     /// 사람이 직접 답하면 닫힌다. 봇이 보낸 예전 `msg.human`(`from`이 사람이 아님)은 닫지 않는다.
