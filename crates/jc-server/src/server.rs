@@ -1,17 +1,19 @@
 //! 서버 본체: 쓰기 스레드, WebSocket JSON-RPC 연결, 일지 구독, `task.md` 감시.
 
 use crate::caller::{Caller, Peer};
-use crate::rpc::{self, error_codes, Error, Method, Request};
+use crate::dispatch::Cx;
+use crate::rpc::{self, Error, Method, Request};
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::index::{self, CardRow};
 use jc_core::proto::body::{
     Actor, CardAdded, CardApproved, CardCreated, CardExitChecked, CardStageChanged,
-    CardStatusChanged, MsgAsk, MsgHuman, PermissionRequested, ProjectCreated, SecurityRefused,
+    CardStatusChanged, MsgAsk, MsgHuman, PermissionRequested, ProjectCreated,
 };
 use jc_core::proto::kind::{self as k, Writer};
 use jc_core::proto::params::{
-    from_params, CardAddParams, EventsAppendParams, PermissionResolveParams,
+    from_params, CardAddParams, EventsAppendParams, EventsAppendResult, EventsHeadResult,
+    EventsPage, EventsTailParams, NoParams, PermissionResolveParams,
 };
 use jc_core::proto::{CardStatus, Reason, Role, Source};
 use jc_core::store::{Fsync, Store};
@@ -22,6 +24,7 @@ use jc_core::{NewEvent, Workspace};
 use notify::{RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,11 +42,7 @@ const MAX_WS_MESSAGE: usize = 8 << 20;
 /// 사건 본문 한도(`events.append`, `card.append_event`).
 const MAX_EVENT_BODY: usize = 1 << 20;
 /// 연결당 구독 수 한도.
-const MAX_SUBS_PER_CONN: usize = 64;
-/// 연결당 동시에 처리하는 요청 수 한도.
-const MAX_INFLIGHT_PER_CONN: usize = 64;
-/// 막히는 작업(백엔드 확인 등)의 응답 시간 한도.
-const BLOCKING_LIMIT: Duration = Duration::from_secs(20);
+pub(crate) const MAX_SUBS_PER_CONN: usize = 64;
 
 /// 쓰기 스레드에 보내는 명령.
 pub enum Cmd {
@@ -1033,21 +1032,6 @@ where
     });
 }
 
-/// 막히는 일(파일 읽기·자식 프로세스)을 블로킹 풀에서 돌린다. 오래 걸리면 기다리지 않고 오류로 답한다.
-async fn blocking<F>(f: F) -> Result<Value, Error>
-where
-    F: FnOnce() -> Result<Value, Error> + Send + 'static,
-{
-    match tokio::time::timeout(BLOCKING_LIMIT, tokio::task::spawn_blocking(f)).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => Err(Error::internal(e.to_string())),
-        Err(_) => Err(Error::internal(format!(
-            "timed out after {}s",
-            BLOCKING_LIMIT.as_secs()
-        ))),
-    }
-}
-
 /// 사건 본문 크기 검사.
 fn check_body(body: &Value) -> Result<(), Error> {
     let n = serde_json::to_string(body).map(|s| s.len()).unwrap_or(0);
@@ -1097,10 +1081,10 @@ async fn check_writer(peer: &Peer, kind: &str, body: &Value) -> Result<(), Error
 }
 
 /// 살아 있는 구독 수를 센다(작업이 끝나거나 중단되면 줄어든다).
-struct LiveSub(Arc<Shared>);
+pub(crate) struct LiveSub(Arc<Shared>);
 
 impl LiveSub {
-    fn new(sh: Arc<Shared>) -> Self {
+    pub(crate) fn new(sh: Arc<Shared>) -> Self {
         sh.subs_live.fetch_add(1, Ordering::Relaxed);
         Self(sh)
     }
@@ -1131,9 +1115,7 @@ where
         }
     });
 
-    let mut subs: Vec<tokio::task::JoinHandle<()>> = vec![];
-    let mut next_sub = 1u64;
-    let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_PER_CONN));
+    let mut cn = crate::dispatch::Conn::new(sh, peer, out_tx.clone());
     let mut end: Result<()> = Ok(());
     while let Some(msg) = stream.next().await {
         // 닫기 프레임 없이 끊긴 연결도 아래 정리(구독 중단)를 거치게 한다.
@@ -1158,393 +1140,292 @@ where
                 continue;
             }
         };
-        let Some(method) = Method::parse(&req.method) else {
-            let _ = out_tx
-                .send(rpc::err(
-                    &req.id,
-                    Error::new(
-                        error_codes::METHOD_NOT_FOUND,
-                        format!("no method {}", req.method),
-                    ),
-                ))
-                .await;
-            continue;
-        };
-        // 사람만 하는 일은 에이전트 연결에서 거절하고 기록을 남긴다(C2).
-        if method.spec().human_only && peer.kind().await == Caller::Agent {
-            let _ = sh
-                .append(vec![NewEvent::typed(
-                    "global",
-                    &SecurityRefused {
-                        method: req.method.clone(),
-                        pid: peer.pid,
-                        reason: Reason::HumanOnly,
-                    },
-                )])
-                .await;
-            let _ = out_tx
-                .send(rpc::err(
-                    &req.id,
-                    Error::refused(
-                        format!(
-                            "{} is a human-only action and this connection comes from an agent \
-                             (pid {}, a process started by the jadecode server). \
-                             Ask a human to do it from the jadecode app or their own terminal.",
-                            req.method,
-                            peer.pid.unwrap_or(0)
-                        ),
-                        Reason::HumanOnly,
-                    ),
-                ))
-                .await;
-            continue;
-        }
-        let id = req.id.clone();
-        let params = req.params.clone();
-        let sh2 = sh.clone();
-        let out = out_tx.clone();
-        let Ok(permit) = inflight.clone().acquire_owned().await else {
+        if cn.dispatch(req).await.is_break() {
             break;
-        };
-
-        match method {
-            Method::EventsSubscribe => {
-                let topics: Vec<String> = params["topics"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let from_seq = params["from_seq"].as_u64().unwrap_or(0);
-                subs.retain(|h| !h.is_finished());
-                if subs.len() >= MAX_SUBS_PER_CONN {
-                    let _ = out
-                        .send(rpc::err(
-                            &id,
-                            Error::refused(
-                                format!("too many subscriptions (max {MAX_SUBS_PER_CONN})"),
-                                Reason::Limit,
-                            ),
-                        ))
-                        .await;
-                    continue;
-                }
-                let sid = next_sub;
-                next_sub += 1;
-                let head = *sh.head.borrow();
-                if from_seq > head {
-                    let _ = out
-                        .send(rpc::err(
-                            &id,
-                            Error::invalid_params(format!("from_seq {from_seq} > head {head}")),
-                        ))
-                        .await;
-                    continue;
-                }
-                let _ = out
-                    .send(rpc::ok(
-                        &id,
-                        json!({"subscription": sid, "head_seq": head, "from_seq": from_seq}),
-                    ))
-                    .await;
-                let live = LiveSub::new(sh2.clone());
-                subs.push(tokio::spawn(async move {
-                    let _live = live;
-                    if let Err(e) = subscription(sh2, sid, topics, from_seq, out).await {
-                        eprintln!("sub {sid} end: {e}");
-                    }
-                }));
-            }
-            Method::EventsAppend => {
-                let peer = peer.clone();
-                spawn_req(permit, async move {
-                    let resp = match events_append(sh2, &peer, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::EventsHead => {
-                let _ = out
-                    .send(rpc::ok(&id, json!({"seq": *sh.head.borrow()})))
-                    .await;
-            }
-            Method::EventsTail => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match events_tail(&sh2, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::ServerInfo => {
-                let _ = out
-                    .send(rpc::ok(
-                        &id,
-                        json!({
-                            "name": "jadecode",
-                            "version": jc_core::version::VERSION,
-                            "methods": rpc::names(),
-                            "workspace": sh.root.display().to_string(),
-                            "transport": "websocket+jsonrpc2",
-                        }),
-                    ))
-                    .await;
-            }
-            Method::ServerStats => {
-                spawn_req(permit, async move {
-                    let (tx, rx) = oneshot::channel();
-                    let _ = sh2.cmd.send(Cmd::Stats { reply: tx }).await;
-                    let mut v = rx.await.unwrap_or(json!({}));
-                    v["sent_notifications"] = json!(sh2.sent.load(Ordering::Relaxed));
-                    v["uptime_ms"] = json!(sh2.started.elapsed().as_millis() as u64);
-                    v["subscriptions"] = json!(sh2.subs_live.load(Ordering::Relaxed));
-                    let _ = out.send(rpc::ok(&id, v)).await;
-                });
-            }
-            Method::CardAdd => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match card_add(sh2, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::IntakeAdd
-            | Method::IntakeList
-            | Method::IntakeGet
-            | Method::IntakeTriage
-            | Method::IntakeClose
-            | Method::IntakeReply
-            | Method::IntakeSyncGithub
-            | Method::ConnectorsList
-            | Method::ConnectorsPresets
-            | Method::ConnectorsSave
-            | Method::ConnectorsRemove
-            | Method::ConnectorsSync
-            | Method::ConnectorsTest => {
-                let sh2 = sh.clone();
-                let name = method.name();
-                let peer = peer.clone();
-                spawn_req(permit, async move {
-                    let resp = match ext_call(sh2, &peer, name, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::ProjectAdd => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match project_add(sh2, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::InstancesList => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let mut v = json!({"instances": sh2.instances.list().await});
-                    v["head_seq"] = json!(*sh2.head.borrow());
-                    let _ = out.send(rpc::ok(&id, v)).await;
-                });
-            }
-            Method::InstanceStart => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match instance_start(sh2, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::InstanceSend => {
-                let sh2 = sh.clone();
-                let peer = peer.clone();
-                spawn_req(permit, async move {
-                    let resp = match instance_send(&sh2, &peer, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::InstanceStop => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let inst = match require_str(&params, "instance") {
-                        Ok(x) => x,
-                        Err(e) => {
-                            let _ = out.send(rpc::err(&id, e)).await;
-                            return;
-                        }
-                    };
-                    let resp = match sh2.instances.stop(&inst).await {
-                        Ok(()) => rpc::ok(&id, json!({"instance": inst, "stopped": true})),
-                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), Reason::Instance)),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::PermissionRequest => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match permission_request(sh2, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::PermissionResolve => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match permission_resolve(&sh2, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::PermissionsPending => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match permissions_pending(sh2).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::BotsList => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match blocking(move || bots_list(&sh2)).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::AgentsList => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match blocking(move || agents_list(&sh2)).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::PolicyGet => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match blocking(move || policy_get(&sh2)).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::ProjectsList => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match blocking(move || projects_list(&sh2)).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::CardsList => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match blocking(move || cards_list(&sh2, &params)).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::CardGet => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match blocking(move || card_get(&sh2, &params)).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::CardAppendEvent => {
-                let sh2 = sh.clone();
-                let peer = peer.clone();
-                spawn_req(permit, async move {
-                    let resp = match card_append(sh2.clone(), &peer, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::CardSetStatus => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match card_set_status(&sh2, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::CardAdvance => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match card_advance(&sh2, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::CardApprove => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match card_approve(&sh2, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
-            Method::CardExitStatus => {
-                let sh2 = sh.clone();
-                spawn_req(permit, async move {
-                    let resp = match blocking(move || card_exit_status(&sh2, &params)).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
-            }
         }
     }
-    for s in subs {
-        s.abort();
-    }
+    cn.close();
     sender.abort();
     end
+}
+
+/// 옮기는 중인 메서드의 예전 처리(`dispatch.rs`의 `legacy` 갈래).
+pub(crate) async fn legacy(
+    cn: &mut crate::dispatch::Conn,
+    method: Method,
+    id: Value,
+    params: Value,
+) -> ControlFlow<()> {
+    let sh = cn.cx.sh.clone();
+    let peer = cn.cx.peer.clone();
+    let sh2 = sh.clone();
+    let out = cn.out.clone();
+    let Ok(permit) = cn.inflight.clone().acquire_owned().await else {
+        return ControlFlow::Break(());
+    };
+    match method {
+        Method::ServerInfo => {
+            let _ = out
+                .send(rpc::ok(
+                    &id,
+                    json!({
+                        "name": "jadecode",
+                        "version": jc_core::version::VERSION,
+                        "methods": rpc::names(),
+                        "workspace": sh.root.display().to_string(),
+                        "transport": "websocket+jsonrpc2",
+                    }),
+                ))
+                .await;
+        }
+        Method::ServerStats => {
+            spawn_req(permit, async move {
+                let (tx, rx) = oneshot::channel();
+                let _ = sh2.cmd.send(Cmd::Stats { reply: tx }).await;
+                let mut v = rx.await.unwrap_or(json!({}));
+                v["sent_notifications"] = json!(sh2.sent.load(Ordering::Relaxed));
+                v["uptime_ms"] = json!(sh2.started.elapsed().as_millis() as u64);
+                v["subscriptions"] = json!(sh2.subs_live.load(Ordering::Relaxed));
+                let _ = out.send(rpc::ok(&id, v)).await;
+            });
+        }
+        Method::CardAdd => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match card_add(sh2, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::IntakeAdd
+        | Method::IntakeList
+        | Method::IntakeGet
+        | Method::IntakeTriage
+        | Method::IntakeClose
+        | Method::IntakeReply
+        | Method::IntakeSyncGithub
+        | Method::ConnectorsList
+        | Method::ConnectorsPresets
+        | Method::ConnectorsSave
+        | Method::ConnectorsRemove
+        | Method::ConnectorsSync
+        | Method::ConnectorsTest => {
+            let sh2 = sh.clone();
+            let name = method.name();
+            let peer = peer.clone();
+            spawn_req(permit, async move {
+                let resp = match ext_call(sh2, &peer, name, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::ProjectAdd => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match project_add(sh2, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::InstancesList => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let mut v = json!({"instances": sh2.instances.list().await});
+                v["head_seq"] = json!(*sh2.head.borrow());
+                let _ = out.send(rpc::ok(&id, v)).await;
+            });
+        }
+        Method::InstanceStart => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match instance_start(sh2, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::InstanceSend => {
+            let sh2 = sh.clone();
+            let peer = peer.clone();
+            spawn_req(permit, async move {
+                let resp = match instance_send(&sh2, &peer, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::InstanceStop => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let inst = match require_str(&params, "instance") {
+                    Ok(x) => x,
+                    Err(e) => {
+                        let _ = out.send(rpc::err(&id, e)).await;
+                        return;
+                    }
+                };
+                let resp = match sh2.instances.stop(&inst).await {
+                    Ok(()) => rpc::ok(&id, json!({"instance": inst, "stopped": true})),
+                    Err(e) => rpc::err(&id, Error::refused(e.to_string(), Reason::Instance)),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::PermissionRequest => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match permission_request(sh2, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::PermissionResolve => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match permission_resolve(&sh2, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::PermissionsPending => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match permissions_pending(sh2).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::BotsList => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match crate::dispatch::blocking(move || bots_list(&sh2)).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::AgentsList => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match crate::dispatch::blocking(move || agents_list(&sh2)).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::PolicyGet => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match crate::dispatch::blocking(move || policy_get(&sh2)).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::ProjectsList => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match crate::dispatch::blocking(move || projects_list(&sh2)).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::CardsList => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match crate::dispatch::blocking(move || cards_list(&sh2, &params)).await
+                {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::CardGet => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match crate::dispatch::blocking(move || card_get(&sh2, &params)).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::CardAppendEvent => {
+            let sh2 = sh.clone();
+            let peer = peer.clone();
+            spawn_req(permit, async move {
+                let resp = match card_append(sh2.clone(), &peer, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::CardSetStatus => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match card_set_status(&sh2, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::CardAdvance => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match card_advance(&sh2, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::CardApprove => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match card_approve(&sh2, &params).await {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        Method::CardExitStatus => {
+            let sh2 = sh.clone();
+            spawn_req(permit, async move {
+                let resp = match crate::dispatch::blocking(move || card_exit_status(&sh2, &params))
+                    .await
+                {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            });
+        }
+        _ => unreachable!("{} is served by dispatch.rs", method.name()),
+    }
+    ControlFlow::Continue(())
 }
 
 /// 카드 상태·단계 칸을 바꾸고 사건을 남긴다. 인스턴스 관리자·권한 처리에서 쓴다.
@@ -1585,30 +1466,34 @@ async fn append(sh: Arc<Shared>, events: Vec<NewEvent>) -> Result<Vec<u64>, Erro
 }
 
 /// `events.append {topic, kind?, body?}`. 주제가 없거나 비었으면 -32602다(쓰기까지 가서 -32603이 나지 않게).
-async fn events_append(sh: Arc<Shared>, peer: &Peer, params: &Value) -> Result<Value, Error> {
-    let p: EventsAppendParams = from_params(params)?;
+pub(crate) async fn events_append(
+    cx: Cx,
+    p: EventsAppendParams,
+) -> Result<EventsAppendResult, Error> {
     if p.topic.trim().is_empty() {
         return Err(Error::invalid_params("params.topic required"));
     }
     let (kind, body) = (p.kind().to_string(), p.body());
     check_body(&body)?;
-    check_writer(peer, &kind, &body).await?;
-    let seqs = append(sh, vec![NewEvent::new(p.topic, kind, body)]).await?;
-    Ok(json!({"seqs": seqs, "seq": seqs.last()}))
+    check_writer(&cx.peer, &kind, &body).await?;
+    let seqs = append(cx.sh, vec![NewEvent::new(p.topic, kind, body)]).await?;
+    let seq = seqs.last().copied();
+    Ok(EventsAppendResult { seqs, seq })
 }
 
-async fn events_tail(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let topics: Vec<String> = params["topics"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let limit = params["limit"].as_u64().unwrap_or(50).min(1000);
-    let before = params["before_seq"].as_u64();
-    let root = sh.root.clone();
+/// `events.head` — 승인된 마지막 seq.
+pub(crate) async fn events_head(cx: Cx, _: NoParams) -> Result<EventsHeadResult, Error> {
+    Ok(EventsHeadResult {
+        seq: *cx.sh.head.borrow(),
+    })
+}
+
+/// `events.tail {topics?, limit?, before_seq?}` — 최근 줄(오래된 것부터). `limit`은 기본 50, 많아야 1000.
+pub(crate) async fn events_tail(cx: Cx, p: EventsTailParams) -> Result<EventsPage, Error> {
+    let topics = p.topics();
+    let limit = p.limit();
+    let before = p.before_seq;
+    let root = cx.sh.root.clone();
     let (cond, args) = jc_core::topic::topic_sql(&topics, 2);
     let rows = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, u64)> {
         let conn = index::open_index_ro(&root)?;
@@ -1643,7 +1528,10 @@ async fn events_tail(sh: &Shared, params: &Value) -> Result<Value, Error> {
     .await
     .map_err(|e| Error::internal(e.to_string()))?
     .map_err(|e| Error::internal(e.to_string()))?;
-    Ok(json!({"events": rows.0, "head_seq": rows.1}))
+    Ok(EventsPage {
+        events: rows.0,
+        head_seq: rows.1,
+    })
 }
 
 fn require_str(params: &Value, key: &str) -> Result<String, Error> {
@@ -2068,7 +1956,7 @@ fn projects_list(sh: &Shared) -> Result<Value, Error> {
 }
 
 /// 구독: `from_seq` 뒤 이벤트를 색인에서 읽어 보낸다. 구독자별 버퍼가 없다.
-async fn subscription(
+pub(crate) async fn subscription(
     sh: Arc<Shared>,
     sid: u64,
     topics: Vec<String>,
@@ -2271,7 +2159,7 @@ async fn permission_resolve(sh: &Shared, params: &Value) -> Result<Value, Error>
 async fn permissions_pending(sh: Arc<Shared>) -> Result<Value, Error> {
     let root = sh.root.clone();
     let head = *sh.head.borrow();
-    blocking(move || {
+    crate::dispatch::blocking(move || {
         let conn = index::open_index_ro(&root).map_err(|e| Error::internal(e.to_string()))?;
         let rows: Vec<Value> = index::pending_permissions(&conn)
             .map_err(|e| Error::internal(e.to_string()))?

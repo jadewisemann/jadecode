@@ -89,7 +89,7 @@ macro_rules! __jc_method_table {
 #[macro_export]
 macro_rules! for_each_method {
     ($cb:ident) => {
-        $crate::__jc_method_table!([$crate::__jc_forward][$cb])
+        $crate::__jc_method_table! { [$crate::__jc_forward][$cb] }
     };
 }
 

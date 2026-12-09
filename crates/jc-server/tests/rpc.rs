@@ -1876,3 +1876,44 @@ async fn instance_start_twice_is_an_exists_refusal() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 정수 칸은 숫자 문자열도 받는다(MCP가 모델이 준 인자를 그대로 넘긴다). `"30"`은 30개다.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_tail_takes_a_numeric_string_limit() {
+    let (h, _cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    for i in 0..40u64 {
+        let r = call(
+            &mut ws,
+            1 + i,
+            "events.append",
+            json!({"topic": "project/p1/tail", "kind": "msg.note", "body": {"i": i}}),
+        )
+        .await;
+        assert!(r.get("result").is_some(), "{r}");
+    }
+    let r = call(
+        &mut ws,
+        100,
+        "events.tail",
+        json!({"topics": ["project/p1/tail"], "limit": "30"}),
+    )
+    .await;
+    let evs = r["result"]["events"].as_array().unwrap();
+    assert_eq!(evs.len(), 30, "{r}");
+    assert_eq!(evs[29]["body"]["i"], 39, "{r}");
+    let r = call(
+        &mut ws,
+        101,
+        "events.tail",
+        json!({"topics": ["project/p1/tail"], "limit": "lots"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(r["error"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("params.limit: "));
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}

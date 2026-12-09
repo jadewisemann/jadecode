@@ -7,6 +7,7 @@
 
 pub mod caller;
 pub mod connectors;
+pub(crate) mod dispatch;
 pub mod instances;
 pub mod intake;
 pub mod rpc;
