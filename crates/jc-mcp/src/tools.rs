@@ -405,8 +405,12 @@ impl Tools {
                 }
             }
             "escalate" => {
+                let s = text("summary");
+                if s.is_empty() {
+                    anyhow::bail!("summary required");
+                }
                 let body = MsgEscalation {
-                    summary: text("summary"),
+                    summary: s,
                     detail: text("detail"),
                     escalated_from: args.get("escalated_from").cloned().unwrap_or(Value::Null),
                     actor,
@@ -771,5 +775,26 @@ mod tests {
             .unwrap()
             .iter()
             .any(|(m, _)| m == "card.set_status"));
+    }
+
+    /// 빈 요약으로는 사람에게 올리지 않는다(ask·propose와 같다).
+    #[test]
+    fn escalate_needs_a_summary() {
+        let (sock, log) = fake_server(false);
+        let t = orchestrator(sock);
+        for args in [json!({}), json!({"summary": ""}), json!({"summary": 3})] {
+            let r = t.call("escalate", &args);
+            assert_eq!(r["isError"], true, "{args}: {r}");
+            assert!(r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("summary required"));
+        }
+        assert!(log.lock().unwrap().is_empty(), "아무것도 남기지 않는다");
+        let r = t.call("escalate", &json!({"summary": "merge?"}));
+        assert_eq!(r["isError"], false, "{r}");
+        let got = appends(&log);
+        assert_eq!(got[0]["kind"], "msg.escalation");
+        assert_eq!(got[0]["body"]["summary"], "merge?");
     }
 }
