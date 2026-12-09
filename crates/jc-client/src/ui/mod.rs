@@ -838,7 +838,7 @@ fn spawn_action_thread(
                             let _ = out.send(o);
                         }
                         Outcome::Error(
-                            "내부 오류로 동작을 끝내지 못했습니다 (도움말 → 로그 폴더 열기)".into(),
+                            "내부 오류로 동작을 끝내지 못했습니다(도움말 → 로그 폴더 열기)".into(),
                         )
                     }
                 };
@@ -1993,7 +1993,7 @@ impl Workspace {
                         match &latest {
                             Some(t) => self.toast(format!("새 판 {t}이 있습니다"), false),
                             None => self.toast(
-                                format!("최신 판입니다 ({})", jc_core::version::VERSION),
+                                format!("최신 판입니다({})", jc_core::version::VERSION),
                                 false,
                             ),
                         }
@@ -2244,7 +2244,7 @@ impl Workspace {
         self.send(Action::LoadConnectors);
         self.conn_token.update(cx, |i, cx| i.clear(cx));
         self.toast(
-            "연결을 저장하고 처음 동기화하는 중입니다 (npx가 처음 받는 데 시간이 걸릴 수 있습니다)",
+            "연결을 저장하고 처음 동기화하는 중입니다(npx가 처음 받는 데 시간이 걸릴 수 있습니다)",
             false,
         );
         cx.notify();

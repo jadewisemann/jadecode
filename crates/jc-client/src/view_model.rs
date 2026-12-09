@@ -877,7 +877,7 @@ fn client_error_text(c: &ClientError) -> String {
         ClientError::Timeout { after, .. } => {
             format!("서버가 {}초 안에 답하지 않았습니다", after.as_secs())
         }
-        ClientError::Protocol(_) => "서버 답을 읽지 못했습니다 (도움말 → 로그 폴더 열기)".into(),
+        ClientError::Protocol(_) => "서버 답을 읽지 못했습니다(도움말 → 로그 폴더 열기)".into(),
         ClientError::Rpc(r) => refusal_reason_text(r),
     }
 }
@@ -5266,7 +5266,7 @@ mod tests {
         ));
         assert_eq!(
             rpc_error_text("카드 읽기 실패", &bad),
-            "카드 읽기 실패 · 서버 답을 읽지 못했습니다 (도움말 → 로그 폴더 열기)"
+            "카드 읽기 실패 · 서버 답을 읽지 못했습니다(도움말 → 로그 폴더 열기)"
         );
         // 클라이언트 오류가 아니면 글 그대로.
         assert_eq!(

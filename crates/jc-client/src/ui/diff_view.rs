@@ -679,7 +679,7 @@ impl Workspace {
             } else if f.untracked {
                 "새 파일입니다. 크거나 많아서 내용은 생략했습니다 · 터미널에서 보세요".to_string()
             } else if let Some((a, b)) = f.mode_change() {
-                format!("권한만 바뀌었습니다 ({a} → {b})")
+                format!("권한만 바뀌었습니다({a} → {b})")
             } else if f.status == FileStatus::Renamed {
                 "내용은 그대로이고 이름만 바뀌었습니다".to_string()
             } else {
