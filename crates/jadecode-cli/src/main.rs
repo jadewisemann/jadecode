@@ -345,9 +345,10 @@ fn main() -> Result<()> {
             let sock = default_socket(&ws.root);
 
             // 2) 서버가 이미 도는가
-            let alive = probe_alive(&Endpoint::Unix(sock.clone()));
-            if alive {
-                println!("서버가 이미 실행 중: {}", sock.display());
+            // 다른 클라이언트가 붙는 곳(server.json 등)을 본다.
+            let found = Endpoint::discover(&ws.root);
+            if probe_alive(&found) {
+                println!("서버가 이미 실행 중: {found}");
             } else {
                 // 자기 자신을 다시 불러 서버를 백그라운드로 띄운다(앱이 죽어도 서버는 남는다).
                 let exe = std::env::current_exe()?;
@@ -883,11 +884,12 @@ fn pending_permissions(root: &Path) -> Result<Vec<Value>> {
     jc_core::index::pending_permissions(&conn)
 }
 
-/// 서버 주소: `--socket`이 있으면 그 소켓, 없으면 워크스페이스 기본 소켓.
+/// 서버 주소: `--socket`이 있으면 그 소켓. 없으면 다른 클라이언트와 같은 차례로 찾는다
+/// (`JADECODE_SOCKET`, `.jadecode/server.json`의 소켓 또는 TCP + 토큰, 기본 소켓).
 fn endpoint(root: &Path, args: &[String]) -> Endpoint {
     match flag(args, "--socket") {
         Some(p) => Endpoint::unix(p),
-        None => Endpoint::Unix(default_socket(root)),
+        None => Endpoint::discover(root),
     }
 }
 
@@ -1587,6 +1589,53 @@ mod tests {
         assert!(took >= Duration::from_millis(900), "{took:?}");
         assert!(took < Duration::from_secs(10), "{took:?}");
         assert_eq!(fake.seen()[0]["method"], "permission.request");
+    }
+
+    /// `--socket`이 없으면 `server.json`의 소켓(또는 TCP + 토큰)을 쓴다. 예전에는 기본 소켓만 봤다.
+    #[test]
+    fn discovery_reads_server_json() {
+        if std::env::var_os(jc_rpc::SOCKET_ENV).is_some() {
+            eprintln!("{} 이 있어 건너뛴다", jc_rpc::SOCKET_ENV);
+            return;
+        }
+        let fake = fake_server(|r| Some(ok_frame(r, json!({"name": "fake"}))));
+        let root = test_dir("disc");
+        let sj = root.path().join(jc_rpc::SERVER_JSON);
+        std::fs::create_dir_all(sj.parent().unwrap()).unwrap();
+        // 파일이 없으면 기본 소켓.
+        assert_eq!(
+            endpoint(root.path(), &[]),
+            Endpoint::Unix(default_socket(root.path()))
+        );
+        std::fs::write(&sj, json!({"socket": fake.sock}).to_string()).unwrap();
+        assert_eq!(
+            endpoint(root.path(), &[]),
+            Endpoint::Unix(fake.sock.clone())
+        );
+        let (f, code) =
+            rpc_command(root.path(), &argv(&["rpc", "server.info"]), Some("5")).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(jc_rpc::result_of(&f).unwrap()["name"], "fake");
+        assert_eq!(fake.seen()[0]["method"], "server.info");
+        // `--socket`이 먼저다.
+        assert_eq!(
+            endpoint(root.path(), &argv(&["--socket", "/x.sock"])),
+            Endpoint::unix("/x.sock")
+        );
+        // TCP 서버면 주소와 토큰.
+        std::fs::write(
+            &sj,
+            json!({"endpoint": {"transport": "tcp", "addr": "127.0.0.1:9", "token": "t"}})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            endpoint(root.path(), &[]),
+            Endpoint::Tcp {
+                addr: "127.0.0.1:9".into(),
+                token: "t".into()
+            }
+        );
     }
 
     /// 한 연결로 줄마다 보내고, 응답 id는 줄의 id로 돌려놓는다.
