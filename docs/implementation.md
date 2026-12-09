@@ -183,7 +183,7 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 `permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`는 사람만 부를 수 있다(기준 C2, `jc-server/src/caller.rs`). 오케스트레이터 정책이 `Bash(jadecode:*)`를 허용하므로, 정책만으로는 오케스트레이터가 `jadecode permission allow <seq>`로 워커나 자기 권한 요청을 승인할 수 있었다. 그래서 서버가 연결 상대를 본다.
 
 - 유닉스 소켓 연결은 상대 pid를 읽는다. 서버 자신(앱이 서버를 품은 경우)이거나 서버 프로세스의 자손이 아니면 사람, 자손이면 에이전트다. 에이전트가 띄운 셸·`jadecode` CLI·`jadecode-mcp`는 모두 서버의 자손이다. 부모는 리눅스에서 `/proc/<pid>/stat`, 그 밖에서 `ps -o ppid=`로 거슬러 올라가고 64단까지 본다(넘으면 에이전트로 본다). pid를 모르면 사람으로 보고 한 번 기록한다.
-- TCP 연결은 토큰을 냈으므로 사람으로 본다.
+- TCP 연결은 토큰을 냈으므로 사람으로 본다. 그래서 `jadecode` CLI는 `server.json`의 TCP 주소·토큰을 저절로 쓰지 않고 `--tcp`를 줄 때만 쓴다(없으면 기본 소켓). 저절로 쓰면 에이전트 셸의 `jadecode permission allow`가 TCP로 붙어 사람 승인이 된다.
 - 분류는 사람·에이전트를 가려야 할 때(사람만 하는 메서드, 서버 등급 종류·자동 보고 append, `from`이 사람인 `instance.send`, 답장 대상이 있는 `intake.add`) 처음 한 번 하고 연결 동안 기억한다. 에이전트·자유 등급 append는 분류하지 않는다. 사람만 하는 메서드를 에이전트가 부르면 이유 `human_only`로 거절하고 `global` 주제에 `security.refused {method, pid}`를 남긴다.
 - 일지 종류마다 쓰는 쪽이 정해져 있다(`jc_core::proto::kind::writer`). `events.append`·`card.append_event`는 이 등급을 본다.
   - 서버 전용(`card.approved`·`card.exit_checked`·`security.refused`): 누가 넣든 `reserved`로 거절한다. 사람 승인을 흉내 내지 못하게 하려는 것이다.

@@ -52,6 +52,8 @@ fn usage() -> &'static str {
   tail [--topics a,b] [--limit n]        최근 이벤트
   check                                  일지·색인 전수 검사
   rpc <method> [json]                    서버에 JSON-RPC 한 번
+                                         (--socket <p>: 이 소켓. --tcp: server.json의 TCP 주소·토큰,
+                                          사람만. 서버는 TCP 연결을 사람으로 본다)
   rpc-stream                             stdin의 JSON-RPC 줄을 한 연결로 보낸다
   bot list                               봇 목록
   bot add <name> --agent <a> [--model <m>]
@@ -754,15 +756,18 @@ fn card_add_args(args: &[String]) -> Result<NewCard> {
     })
 }
 
-/// `rpc <method> [json] [--socket <p>]`의 메서드와 인자. 인자 JSON이 없으면 `{}`.
+/// `rpc <method> [json] [--socket <p>] [--tcp]`의 메서드와 인자. 인자 JSON이 없으면 `{}`.
 /// 플래그는 값까지 먼저 빼고 남은 것만 위치 인자로 본다(`--socket`을 JSON으로 읽지 않게).
 fn rpc_args(args: &[String]) -> Result<(String, Value)> {
-    const USAGE: &str = "rpc <method> [json] [--socket <path>]";
+    const USAGE: &str = "rpc <method> [json] [--socket <path>] [--tcp]";
     let mut pos: Vec<&str> = vec![];
     let mut rest = args.iter().skip(1);
     while let Some(a) = rest.next() {
         if a == "--socket" {
             rest.next().context(USAGE)?;
+            continue;
+        }
+        if a == "--tcp" {
             continue;
         }
         pos.push(a);
@@ -883,7 +888,7 @@ fn pending_permissions(root: &Path) -> Result<Vec<Value>> {
     jc_core::index::pending_permissions(&conn)
 }
 
-/// `i`번째부터의 자유 글(승인 메모·메시지). 연결 플래그(`--socket <p>`)는 빼고 잇는다
+/// `i`번째부터의 자유 글(승인 메모·메시지). 연결 플래그(`--socket <p>`, `--tcp`)는 빼고 잇는다
 /// (예전에는 `permission allow 5 --socket x`의 메시지가 `--socket x`가 됐다).
 fn text_from(args: &[String], i: usize) -> String {
     let mut out: Vec<&str> = vec![];
@@ -893,17 +898,27 @@ fn text_from(args: &[String], i: usize) -> String {
             rest.next();
             continue;
         }
+        if a == "--tcp" {
+            continue;
+        }
         out.push(a);
     }
     out.join(" ")
 }
 
 /// 서버 주소: `--socket`이 있으면 그 소켓. 없으면 다른 클라이언트와 같은 차례로 찾는다
-/// (`JADECODE_SOCKET`, `.jadecode/server.json`의 소켓 또는 TCP + 토큰, 기본 소켓).
+/// (`JADECODE_SOCKET`, `.jadecode/server.json`의 소켓, 기본 소켓).
+///
+/// `server.json`의 TCP 주소 + 토큰은 `--tcp`를 줄 때만 쓴다. 서버는 TCP 연결을 모두 사람으로 보므로
+/// (`jc-server` caller.rs), 저절로 쓰면 서버가 띄운 에이전트의 `jadecode permission allow`·
+/// `card approve`가 사람 일로 통한다(기준 C2). 없으면 예전처럼 기본 소켓으로 간다.
 fn endpoint(root: &Path, args: &[String]) -> Endpoint {
-    match flag(args, "--socket") {
-        Some(p) => Endpoint::unix(p),
-        None => Endpoint::discover(root),
+    if let Some(p) = flag(args, "--socket") {
+        return Endpoint::unix(p);
+    }
+    match Endpoint::discover(root) {
+        Endpoint::Tcp { .. } if !has_flag(args, "--tcp") => Endpoint::Unix(default_socket(root)),
+        ep => ep,
     }
 }
 
@@ -1467,6 +1482,7 @@ mod tests {
         assert_eq!(ok(&["rpc", "m", r#"{"a":1}"#, "--socket", "x"]), full);
         assert_eq!(ok(&["rpc", "m", "--socket", "x", r#"{"a":1}"#]), full);
         assert_eq!(ok(&["rpc", "--socket", "x", "m", r#"{"a":1}"#]), full);
+        assert_eq!(ok(&["rpc", "m", "--tcp", r#"{"a":1}"#]), full);
         // 메서드가 없거나, 소켓 값이 없거나, 인자가 남으면 거절한다.
         for bad in [
             &["rpc"][..],
@@ -1497,6 +1513,7 @@ mod tests {
             "좋다"
         );
         assert_eq!(t(&["instance", "send", "i1", "hi", "--socket"]), "hi");
+        assert_eq!(t(&["permission", "allow", "5", "--tcp", "좋다"]), "좋다");
     }
 
     /// 시험 안의 가짜 서버(WebSocket over 유닉스 소켓). 받은 요청을 적고,
@@ -1660,19 +1677,71 @@ mod tests {
             endpoint(root.path(), &argv(&["--socket", "/x.sock"])),
             Endpoint::unix("/x.sock")
         );
-        // TCP 서버면 주소와 토큰.
+        // TCP 서버의 주소와 토큰은 `--tcp`를 줄 때만 쓴다.
         std::fs::write(
             &sj,
-            json!({"endpoint": {"transport": "tcp", "addr": "127.0.0.1:9", "token": "t"}})
+            json!({"socket": "", "endpoint": {"transport": "tcp", "addr": "127.0.0.1:9", "token": "t"}})
                 .to_string(),
         )
         .unwrap();
         assert_eq!(
-            endpoint(root.path(), &[]),
+            endpoint(root.path(), &argv(&["rpc", "server.info", "--tcp"])),
             Endpoint::Tcp {
                 addr: "127.0.0.1:9".into(),
                 token: "t".into()
             }
+        );
+    }
+
+    /// TCP 서버를 찾아도 `--tcp`가 없으면 기본 소켓으로 간다. 서버는 TCP 연결을 사람으로 보므로,
+    /// 저절로 쓰면 에이전트가 셸에서 부른 `jadecode permission allow`가 사람 승인이 된다(기준 C2).
+    #[test]
+    fn discovered_tcp_needs_opt_in() {
+        if std::env::var_os(jc_rpc::SOCKET_ENV).is_some() {
+            eprintln!("{} 이 있어 건너뛴다", jc_rpc::SOCKET_ENV);
+            return;
+        }
+        let root = test_dir("disc-tcp");
+        let sj = root.path().join(jc_rpc::SERVER_JSON);
+        std::fs::create_dir_all(sj.parent().unwrap()).unwrap();
+        // 진짜로 듣는 TCP 주소. 암묵으로 쓰면 여기에 붙는다.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::fs::write(
+            &sj,
+            json!({"socket": "", "endpoint": {"transport": "tcp", "addr": addr, "token": "t"}})
+                .to_string(),
+        )
+        .unwrap();
+        let (ws, _) = Workspace::init(root.path(), "t").unwrap();
+        // 사람만 하는 호출들이 모두 기본 소켓을 본다(그 소켓이 없으니 서버 없음).
+        for a in [
+            &["permission", "allow", "5"][..],
+            &["card", "approve", "c1"],
+            &["rpc", "permission.resolve", "{}"],
+        ] {
+            let args = argv(a);
+            assert_eq!(
+                endpoint(&ws.root, &args),
+                Endpoint::Unix(default_socket(&ws.root)),
+                "{a:?}"
+            );
+            assert_eq!(server_endpoint(&ws, &args), None, "{a:?}");
+        }
+        assert!(rpc_command(
+            &ws.root,
+            &argv(&["rpc", "permission.resolve", "{}"]),
+            Some("2")
+        )
+        .is_err());
+        // `--tcp`를 주면 그 주소로 간다.
+        let args = argv(&["permission", "allow", "5", "--tcp"]);
+        assert_eq!(
+            server_endpoint(&ws, &args),
+            Some(Endpoint::Tcp {
+                addr,
+                token: "t".into()
+            })
         );
     }
 
