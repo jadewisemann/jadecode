@@ -743,3 +743,55 @@ async fn instance_that_gives_up_is_removed_and_id_reusable() {
     assert!(r.get("result").is_some(), "{r}");
     t.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_instance_does_not_freeze_the_manager() {
+    // 잠깐 살다 죽기를 되풀이하는 실행 파일: 인스턴스 태스크가 재시작 대기에 머문다.
+    let (_dir, socket, t, card) = setup_with(|d| {
+        let p = d.join("flaky.sh");
+        std::fs::write(&p, "#!/bin/sh\nsleep 0.2\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.display().to_string()
+    })
+    .await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w4"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    // 재시작을 기다리는 인스턴스에 턴을 보낸다(답은 늦게 온다).
+    let s2 = socket.clone();
+    let sender = tokio::spawn(async move {
+        let mut ws2 = connect(&s2).await;
+        call(
+            &mut ws2,
+            1,
+            "instance.send",
+            json!({"instance":"w4","text":"hello"}),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // 그동안에도 목록·권한 요청은 바로 답한다.
+    for i in 0..3 {
+        let t0 = std::time::Instant::now();
+        let l = call(&mut ws, 10 + i, "instances.list", json!({})).await;
+        assert!(l.get("result").is_some(), "{l}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "instances.list took {:?}",
+            t0.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = call(&mut ws, 20, "instance.stop", json!({"instance":"w4"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    sender.abort();
+    t.abort();
+}

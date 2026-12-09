@@ -151,6 +151,14 @@ pub enum ManagerMsg {
     Stats {
         reply: oneshot::Sender<Value>,
     },
+    /// 깨우기 다이제스트를 넣어 봤다(넣었으면 커서를 `upto`로 옮긴다).
+    WakeSent {
+        instance: String,
+        upto: u64,
+        last: u64,
+        events: usize,
+        ok: bool,
+    },
     /// 인스턴스 루프가 스스로 끝났다(재시작 한도·실패). 목록에서 뺀다.
     Exited {
         instance: String,
@@ -195,6 +203,7 @@ impl InstanceManager {
             mcp_bin,
             socket,
             wake_cursor: HashMap::new(),
+            wake_inflight: Default::default(),
             self_tx: tx.downgrade(),
             started: jc_core::event::now_ms(),
         };
@@ -385,26 +394,32 @@ struct Manager {
     socket: PathBuf,
     /// 오케스트레이터별 마지막으로 다이제스트한 seq
     wake_cursor: HashMap<String, u64>,
+    /// 다이제스트를 넣는 중인 오케스트레이터(답이 올 때까지 다음 것을 넣지 않는다).
+    wake_inflight: std::collections::HashSet<String>,
     /// 인스턴스 태스크가 끝났음을 알릴 때 쓴다(약한 참조: 채널 수명을 늘리지 않는다).
     self_tx: mpsc::WeakSender<ManagerMsg>,
     started: u64,
 }
 
-impl Manager {
-    async fn emit(&self, events: Vec<NewEvent>) -> Result<Vec<u64>> {
-        if events.is_empty() {
-            return Ok(vec![]);
-        }
-        let (tx, rx) = oneshot::channel();
-        self.store_cmd
-            .send(crate::server::Cmd::Append { events, reply: tx })
-            .await
-            .map_err(|_| anyhow::anyhow!("writer gone"))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("writer gone"))?
-            .map_err(|e| anyhow::anyhow!(e))
+/// 일지에 넣고 seq를 받는다.
+async fn append_events(
+    store_cmd: &mpsc::Sender<crate::server::Cmd>,
+    events: Vec<NewEvent>,
+) -> Result<Vec<u64>> {
+    if events.is_empty() {
+        return Ok(vec![]);
     }
+    let (tx, rx) = oneshot::channel();
+    store_cmd
+        .send(crate::server::Cmd::Append { events, reply: tx })
+        .await
+        .map_err(|_| anyhow::anyhow!("writer gone"))?;
+    rx.await
+        .map_err(|_| anyhow::anyhow!("writer gone"))?
+        .map_err(|e| anyhow::anyhow!(e))
+}
 
+impl Manager {
     async fn run(mut self, mut rx: mpsc::Receiver<ManagerMsg>, wake_interval: Duration) {
         let mut tick = tokio::time::interval(wake_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -431,41 +446,42 @@ impl Manager {
 
     async fn handle(&mut self, msg: ManagerMsg) {
         match msg {
-            ManagerMsg::Start { spec, reply } => {
-                let r = self.start(*spec).await;
-                let _ = reply.send(r);
-            }
+            // 오래 걸릴 수 있는 일(프로세스 띄우기·턴 넣기·끝내기)은 태스크로 넘긴다.
+            // 관리자 루프가 막히면 권한·목록·깨우기가 모두 멈춘다.
+            ManagerMsg::Start { spec, reply } => self.start(*spec, reply),
             ManagerMsg::Send {
                 instance,
                 text,
                 reply,
-            } => {
-                let r = match self.live.get(&instance) {
-                    Some(l) => {
-                        let (tx, rx) = oneshot::channel();
-                        match l.tx.send(InstMsg::Prompt { text, reply: tx }).await {
-                            Ok(_) => rx
-                                .await
-                                .unwrap_or_else(|_| Err(anyhow::anyhow!("instance gone"))),
-                            Err(_) => Err(anyhow::anyhow!("instance gone")),
-                        }
-                    }
-                    None => Err(anyhow::anyhow!("no such instance: {instance}")),
-                };
-                let _ = reply.send(r);
-            }
+            } => match self.live.get(&instance) {
+                Some(l) => {
+                    let itx = l.tx.clone();
+                    tokio::spawn(async move {
+                        let _ = reply.send(prompt_instance(&itx, text).await);
+                    });
+                }
+                None => {
+                    let _ = reply.send(Err(anyhow::anyhow!("no such instance: {instance}")));
+                }
+            },
             ManagerMsg::Stop { instance, reply } => {
                 self.pending_perms.cancel_instance(&instance);
-                let r = match self.live.remove(&instance) {
+                self.wake_cursor.remove(&instance);
+                match self.live.remove(&instance) {
                     Some(l) => {
-                        let (tx, rx) = oneshot::channel();
-                        let _ = l.tx.send(InstMsg::Stop { reply: tx }).await;
-                        rx.await
-                            .unwrap_or_else(|_| Err(anyhow::anyhow!("instance gone")))
+                        tokio::spawn(async move {
+                            let (tx, rx) = oneshot::channel();
+                            let _ = l.tx.send(InstMsg::Stop { reply: tx }).await;
+                            let r = rx
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("instance gone")));
+                            let _ = reply.send(r);
+                        });
                     }
-                    None => Err(anyhow::anyhow!("no such instance: {instance}")),
-                };
-                let _ = reply.send(r);
+                    None => {
+                        let _ = reply.send(Err(anyhow::anyhow!("no such instance: {instance}")));
+                    }
+                }
             }
             ManagerMsg::List { reply } => {
                 let v = self.infos();
@@ -538,18 +554,48 @@ impl Manager {
                     self.pending_perms.cancel_instance(&instance);
                 }
             }
+            ManagerMsg::WakeSent {
+                instance,
+                upto,
+                last,
+                events,
+                ok,
+            } => {
+                self.wake_inflight.remove(&instance);
+                if ok && self.live.contains_key(&instance) {
+                    let c = self.wake_cursor.entry(instance.clone()).or_insert(0);
+                    *c = (*c).max(upto);
+                    let store_cmd = self.store_cmd.clone();
+                    tokio::spawn(async move {
+                        let _ = append_events(
+                            &store_cmd,
+                            vec![NewEvent::new(
+                                format!("instance/{instance}"),
+                                "instance.wake_digest",
+                                json!({"events": events, "upto": last}),
+                            )],
+                        )
+                        .await;
+                    });
+                }
+                // 못 넣었으면 커서를 그대로 두고 다음 tick에 다시 시도한다(이벤트는 남아 있다).
+            }
             ManagerMsg::Stats { reply } => {
-                let (tx, rx) = oneshot::channel();
-                let _ = self
-                    .store_cmd
-                    .send(crate::server::Cmd::Stats { reply: tx })
-                    .await;
-                let mut v = rx.await.unwrap_or_else(|_| json!({}));
-                v["instances"] = json!(self.infos());
-                v["pending_permissions"] = json!(self.pending_perms.len());
-                v["manager_uptime_ms"] =
-                    json!(jc_core::event::now_ms().saturating_sub(self.started));
-                let _ = reply.send(v);
+                let store_cmd = self.store_cmd.clone();
+                let instances = json!(self.infos());
+                let pending = json!(self.pending_perms.len());
+                let uptime = json!(jc_core::event::now_ms().saturating_sub(self.started));
+                tokio::spawn(async move {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = store_cmd
+                        .send(crate::server::Cmd::Stats { reply: tx })
+                        .await;
+                    let mut v = rx.await.unwrap_or_else(|_| json!({}));
+                    v["instances"] = instances;
+                    v["pending_permissions"] = pending;
+                    v["manager_uptime_ms"] = uptime;
+                    let _ = reply.send(v);
+                });
             }
         }
     }
@@ -564,16 +610,15 @@ impl Manager {
         v
     }
 
-    async fn start(&mut self, mut spec: InstanceSpec) -> Result<InstanceInfo> {
-        check_name("instance", &spec.id)?;
-        if self.live.contains_key(&spec.id) {
-            anyhow::bail!("instance exists: {}", spec.id);
-        }
-        if spec.role == Role::Worker && spec.card.is_none() {
-            anyhow::bail!("worker needs a card");
-        }
-        let dir = instance_dir(&self.root, &spec.id);
-        std::fs::create_dir_all(&dir)?;
+    /// 확인·준비는 여기서 하고, 프로세스 띄우기부터는 태스크가 맡는다(id는 먼저 잡아 둔다).
+    fn start(&mut self, mut spec: InstanceSpec, reply: oneshot::Sender<Result<InstanceInfo>>) {
+        let dir = match self.prepare_start(&spec) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
         let cfg = DriverConfig {
             cwd: spec.cwd.clone(),
             session_id: spec.session_id.clone(),
@@ -621,10 +666,9 @@ impl Manager {
         };
         // ACP·Pi는 클라이언트 콜백이 필요하다(권한·파일 쓰기).
         let hooks = self.hooks_for(&spec);
-        let driver = AgentDriver::spawn(cfg.clone(), hooks.clone()).await?;
         // 재시작 때 같은 설정·콜백을 다시 쓴다.
-        spec.driver_config = cfg;
-        spec.hooks = hooks;
+        spec.driver_config = cfg.clone();
+        spec.hooks = hooks.clone();
         let info = Arc::new(Mutex::new(InstanceInfo {
             id: spec.id.clone(),
             role: spec.role.as_str().into(),
@@ -634,7 +678,7 @@ impl Manager {
             agent: spec.agent.as_str().into(),
             model: spec.bot.model.clone(),
             session_id: spec.session_id.clone(),
-            pid: driver.pid(),
+            pid: 0,
             state: "starting".into(),
             turns: 0,
             started_ms: jc_core::event::now_ms(),
@@ -649,55 +693,31 @@ impl Manager {
                 info: info.clone(),
             },
         );
-        let seqs = self
-            .emit(vec![NewEvent::new(
-                spec.journal_topic(),
-                "instance.started",
-                json!({
-                    "instance": spec.id,
-                    "role": spec.role.as_str(),
-                    "bot": spec.bot.name,
-                    "bot_model": spec.bot.model,
-                    "session_id": spec.session_id,
-                    "pid": driver.pid(),
-                    "agent": spec.agent.as_str(),
-                    "protocol": spec.agent.protocol().as_str(),
-                    "cwd": spec.cwd_label(),
-                    "card": spec.card,
-                    "policy": spec.policy.default_mode,
-                }),
-            )])
-            .await?;
-        let started_seq = seqs.first().copied().unwrap_or(0);
-        // 인스턴스 태스크
         let root = self.root.clone();
         let store_cmd = self.store_cmd.clone();
-        let spec2 = spec.clone();
         let mgr = self.self_tx.clone();
-        let id = spec.id.clone();
         tokio::spawn(async move {
-            run_instance(
-                spec2,
-                driver,
-                rx,
-                info.clone(),
-                store_cmd,
-                root,
-                started_seq,
-            )
-            .await;
+            let id = spec.id.clone();
+            if let Some(driver) = launch(&spec, cfg, hooks, &info, &store_cmd, reply).await {
+                run_instance(spec, driver, rx, info.clone(), store_cmd, root).await;
+            }
             if let Some(tx) = mgr.upgrade() {
                 let _ = tx.send(ManagerMsg::Exited { instance: id, info }).await;
             }
         });
-        Ok(self
-            .live
-            .get(&spec.id)
-            .unwrap()
-            .info
-            .lock()
-            .unwrap()
-            .clone())
+    }
+
+    fn prepare_start(&self, spec: &InstanceSpec) -> Result<PathBuf> {
+        check_name("instance", &spec.id)?;
+        if self.live.contains_key(&spec.id) {
+            anyhow::bail!("instance exists: {}", spec.id);
+        }
+        if spec.role == Role::Worker && spec.card.is_none() {
+            anyhow::bail!("worker needs a card");
+        }
+        let dir = instance_dir(&self.root, &spec.id);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     /// ACP·Pi 백엔드에 넘길 콜백(권한·파일 쓰기).
@@ -815,6 +835,9 @@ impl Manager {
         };
 
         for inst in orchestrators {
+            if self.wake_inflight.contains(&inst.id) {
+                continue;
+            }
             // 처음 보는 오케스트레이터는 지금 head부터 본다(과거 이벤트를 몰아 받지 않는다).
             let Some(cursor) = self.wake_cursor.get(&inst.id).copied() else {
                 self.wake_cursor.insert(inst.id.clone(), page.head);
@@ -829,35 +852,29 @@ impl Manager {
             }
             let upto = page.upto.max(cursor);
             let digest = digest_text(&inst.project, &picked);
-            let sent = match self.live.get(&inst.id) {
-                Some(l) => {
-                    let (tx, rx) = oneshot::channel();
-                    match l
-                        .tx
-                        .send(InstMsg::Prompt {
-                            text: digest,
-                            reply: tx,
-                        })
-                        .await
-                    {
-                        Ok(_) => rx.await.map(|r| r.is_ok()).unwrap_or(false),
-                        Err(_) => false,
-                    }
-                }
-                None => false,
+            let Some(itx) = self.live.get(&inst.id).map(|l| l.tx.clone()) else {
+                continue;
             };
-            if sent {
-                let last = picked.last().map(|p| p.0).unwrap_or(upto);
-                self.wake_cursor.insert(inst.id.clone(), upto);
-                let _ = self
-                    .emit(vec![NewEvent::new(
-                        format!("instance/{}", inst.id),
-                        "instance.wake_digest",
-                        json!({"events": picked.len(), "upto": last}),
-                    )])
+            let Some(mgr) = self.self_tx.upgrade() else {
+                continue;
+            };
+            // 답을 기다리는 동안 관리자 루프를 막지 않는다. 결과는 WakeSent로 돌아온다.
+            self.wake_inflight.insert(inst.id.clone());
+            let last = picked.last().map(|p| p.0).unwrap_or(upto);
+            let events = picked.len();
+            let instance = inst.id.clone();
+            tokio::spawn(async move {
+                let ok = prompt_instance(&itx, digest).await.is_ok();
+                let _ = mgr
+                    .send(ManagerMsg::WakeSent {
+                        instance,
+                        upto,
+                        last,
+                        events,
+                        ok,
+                    })
                     .await;
-            }
-            // 못 넣었으면 커서를 그대로 두고 다음 tick에 다시 시도한다(이벤트는 남아 있다).
+            });
         }
     }
 
@@ -1033,6 +1050,65 @@ fn set_info(info: &Mutex<InstanceInfo>, f: impl FnOnce(&mut InstanceInfo)) {
     f(&mut info.lock().unwrap());
 }
 
+/// 프로세스를 띄우고 `instance.started`를 남긴 뒤 시작 요청에 답한다. 실패하면 답에 오류를 싣는다.
+async fn launch(
+    spec: &InstanceSpec,
+    cfg: DriverConfig,
+    hooks: SpawnHooks,
+    info: &Mutex<InstanceInfo>,
+    store_cmd: &mpsc::Sender<crate::server::Cmd>,
+    reply: oneshot::Sender<Result<InstanceInfo>>,
+) -> Option<AgentDriver> {
+    let driver = match AgentDriver::spawn(cfg, hooks).await {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = reply.send(Err(e));
+            return None;
+        }
+    };
+    let pid = driver.pid();
+    set_info(info, |i| i.pid = pid);
+    let r = append_events(
+        store_cmd,
+        vec![NewEvent::new(
+            spec.journal_topic(),
+            "instance.started",
+            json!({
+                "instance": spec.id,
+                "role": spec.role.as_str(),
+                "bot": spec.bot.name,
+                "bot_model": spec.bot.model,
+                "session_id": spec.session_id,
+                "pid": pid,
+                "agent": spec.agent.as_str(),
+                "protocol": spec.agent.protocol().as_str(),
+                "cwd": spec.cwd_label(),
+                "card": spec.card,
+                "policy": spec.policy.default_mode,
+            }),
+        )],
+    )
+    .await;
+    if let Err(e) = r {
+        let _ = driver.terminate().await;
+        kill_group(pid);
+        let _ = reply.send(Err(e));
+        return None;
+    }
+    let _ = reply.send(Ok(info.lock().unwrap().clone()));
+    Some(driver)
+}
+
+/// 인스턴스에 턴을 넣고 받아들였는지 기다린다.
+async fn prompt_instance(tx: &mpsc::Sender<InstMsg>, text: String) -> Result<()> {
+    let (rtx, rrx) = oneshot::channel();
+    tx.send(InstMsg::Prompt { text, reply: rtx })
+        .await
+        .map_err(|_| anyhow::anyhow!("instance gone"))?;
+    rrx.await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("instance gone")))
+}
+
 /// 재시작 한도(건강한 턴이 끝나면 다시 센다).
 const MAX_RESTARTS: u32 = 5;
 
@@ -1079,7 +1155,6 @@ async fn run_instance(
     info: Arc<Mutex<InstanceInfo>>,
     store_cmd: mpsc::Sender<crate::server::Cmd>,
     root: PathBuf,
-    started_seq: u64,
 ) {
     let mut turns: u64 = 0;
     let mut restarts = 0u32;
@@ -1088,7 +1163,6 @@ async fn run_instance(
     let mut saw_tool_in_turn = false;
     let mut last_text: Option<String> = None;
     let mut _idle_turns_without_report = 0u32;
-    let _ = started_seq;
 
     // 정본 일지에 넣는 이벤트라 큐가 차도 버리지 않고 기다린다.
     async fn emit(store_cmd: &mpsc::Sender<crate::server::Cmd>, events: Vec<NewEvent>) {
