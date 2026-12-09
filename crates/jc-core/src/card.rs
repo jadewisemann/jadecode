@@ -52,13 +52,7 @@ pub fn card_dir_name(title: &str, id: &str) -> String {
 /// 카드 폴더와 `task.md`만 만든다(이벤트는 호출자가 일지에 넣는다).
 /// 서버의 쓰기 스레드와 CLI가 같은 코드를 쓰게 하려고 분리했다.
 pub fn materialize(ws_root: &std::path::Path, c: &NewCard) -> Result<(String, String, Front)> {
-    if c.project.is_empty() {
-        bail!("project required");
-    }
-    let project_rel = format!("work/{}", c.project);
-    if !ws_root.join(&project_rel).is_dir() {
-        bail!("no such project: {}", c.project);
-    }
+    let project_rel = project_dir(ws_root, &c.project)?;
     let id = ulid::new_id();
     let dir = card_dir_name(&c.title, &id);
     let rel = format!("{project_rel}/{dir}");
@@ -81,22 +75,55 @@ pub fn materialize(ws_root: &std::path::Path, c: &NewCard) -> Result<(String, St
     };
     let body = c.body.clone().unwrap_or_else(|| DEFAULT_BODY.to_string());
     let doc = taskmd::render_new_card(&front, &body)?;
-    std::fs::create_dir_all(&abs).with_context(|| format!("create {}", abs.display()))?;
-    std::fs::write(abs.join("task.md"), doc)?;
+    write_new_card(&abs, &doc)?;
     Ok((rel, id, front))
+}
+
+/// 프로젝트 이름은 `work/` 바로 아래 폴더 하나여야 한다(`..`·`/`로 워크스페이스 밖에 쓰지 못하게).
+pub fn valid_project_name(p: &str) -> bool {
+    !p.is_empty() && p != "." && p != ".." && !p.starts_with('.') && !p.contains(['/', '\\', '\0'])
+}
+
+/// 프로젝트 이름을 검사하고 `work/<p>`를 돌려준다.
+fn project_dir(ws_root: &std::path::Path, project: &str) -> Result<String> {
+    if project.is_empty() {
+        bail!("project required");
+    }
+    if !valid_project_name(project) {
+        bail!("bad project name: {project:?}");
+    }
+    let project_rel = format!("work/{project}");
+    let abs = ws_root.join(&project_rel);
+    if !abs.is_dir() {
+        bail!("no such project: {project}");
+    }
+    // 심볼릭 링크로 밖을 가리켜도 막는다.
+    let work = ws_root.join("work").canonicalize()?;
+    if !abs.canonicalize()?.starts_with(&work) {
+        bail!("project outside workspace: {project}");
+    }
+    Ok(project_rel)
+}
+
+/// 카드 폴더와 `task.md`를 만들고 디렉터리 항목까지 내린다.
+fn write_new_card(abs: &std::path::Path, doc: &str) -> Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(abs).with_context(|| format!("create {}", abs.display()))?;
+    let mut f = std::fs::File::create(abs.join("task.md"))?;
+    f.write_all(doc.as_bytes())?;
+    f.sync_data()?;
+    std::fs::File::open(abs)?.sync_all()?;
+    if let Some(p) = abs.parent() {
+        std::fs::File::open(p)?.sync_all()?;
+    }
+    Ok(())
 }
 
 impl Workspace {
     /// 카드를 만든다. 폴더·`task.md`를 쓰고 `card.created` 이벤트를 남긴다.
     /// **서버가 돌고 있으면 쓰지 않는다** — 그때는 RPC(`card.add`)를 써야 seq가 어긋나지 않는다.
     pub fn add_card(&mut self, c: NewCard) -> Result<PathBuf> {
-        if c.project.is_empty() {
-            bail!("project required");
-        }
-        let project_rel = format!("work/{}", c.project);
-        if !self.root.join(&project_rel).is_dir() {
-            bail!("no such project: {}", c.project);
-        }
+        let project_rel = project_dir(&self.root, &c.project)?;
         let id = ulid::new_id();
         let dir = card_dir_name(&c.title, &id);
         let rel = format!("{project_rel}/{dir}");
@@ -119,8 +146,7 @@ impl Workspace {
         };
         let body = c.body.unwrap_or_else(|| DEFAULT_BODY.to_string());
         let doc = taskmd::render_new_card(&front, &body)?;
-        std::fs::create_dir_all(&abs).with_context(|| format!("create {}", abs.display()))?;
-        std::fs::write(abs.join("task.md"), doc)?;
+        write_new_card(&abs, &doc)?;
         let store = self.store()?;
         let mut store = store;
         store.append(vec![NewEvent::new(
@@ -148,5 +174,44 @@ mod tests {
         assert_eq!(card_dir_name("로그인 rate limit", id), "rate-limit-0000ab");
         assert_eq!(card_dir_name("", id), "card-0000ab");
         assert_eq!(card_dir_name("a  b__c", id), "a-b-c-0000ab");
+    }
+
+    #[test]
+    fn project_name_cannot_escape_workspace() {
+        let d = crate::short_temp_root("jcp");
+        let (mut ws, _) = Workspace::init(&d, "t").unwrap();
+        ws.add_project("p1", None).unwrap();
+        for bad in [
+            "../..",
+            "../../outside",
+            "..",
+            ".",
+            "/etc",
+            "p1/../..",
+            ".jadecode",
+        ] {
+            let nc = NewCard {
+                project: bad.into(),
+                title: "pwn".into(),
+                ..Default::default()
+            };
+            assert!(materialize(&d, &nc).is_err(), "{bad}");
+            assert!(ws.add_card(nc).is_err(), "{bad}");
+        }
+        // 워크스페이스 밖에 아무것도 생기지 않았다.
+        let parent = d.parent().unwrap();
+        let leaked = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with("pwn-"));
+        assert!(!leaked);
+        // 정상 이름은 된다.
+        let ok = NewCard {
+            project: "p1".into(),
+            title: "fine".into(),
+            ..Default::default()
+        };
+        assert!(materialize(&d, &ok).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

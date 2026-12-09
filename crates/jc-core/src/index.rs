@@ -240,9 +240,18 @@ pub fn seq_heads(conn: &Connection, from: u64, to: u64) -> Result<HashMap<u64, (
 pub fn open_or_rebuild(root: &Path) -> Result<(Connection, u64, bool)> {
     let attempt = || -> Result<(Connection, u64)> {
         let c = open_index(root)?;
-        let q: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        if q != "ok" {
-            bail!("quick_check: {q}");
+        // 지난번에 정상 종료했으면(clean=1) 전체 페이지를 읽는 quick_check는 건너뛴다.
+        // WAL은 그 자체로 충돌에 안전하고, quick_check 비용은 기록 양에 비례해 커진다.
+        let clean: i64 = c.query_row(
+            "SELECT COALESCE((SELECT v FROM meta WHERE k='clean'),0)",
+            [],
+            |r| r.get(0),
+        )?;
+        if clean != 1 {
+            let q: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            if q != "ok" {
+                bail!("quick_check: {q}");
+            }
         }
         let last: i64 = c.query_row(
             "SELECT COALESCE((SELECT v FROM meta WHERE k='last_seq'),0)",
