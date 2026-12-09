@@ -24,7 +24,8 @@ async fn setup() -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
 
 /// 가짜 claude: init(MCP 상태는 `mcp_status`)을 내고, 받은 stdin 줄을 `<name>.log`에 적고
 /// 턴마다 result를 낸다. `--resume`으로 뜨면 `<name>.log.resume`에 적고 MCP는 연결됨이다.
-/// 자기 pid는 `<log>.pids`에 남긴다. 실제 에이전트 없이 관리자 계약을 본다.
+/// 자기 pid는 `<log>.pids`에 남긴다. `__die__` 줄을 받으면 바로 끝난다(죽는 프로세스 흉내).
+/// 실제 에이전트 없이 관리자 계약을 본다.
 fn fake_claude(dir: &std::path::Path, name: &str, mcp_status: &str) -> String {
     let log = dir.join(format!("{name}.log"));
     let script = dir.join(format!("{name}.sh"));
@@ -37,6 +38,7 @@ echo $$ >> "$LOG.pids"
 echo '{{"type":"system","subtype":"init","session_id":"s","model":"fake","mcp_servers":[{{"name":"jadecode","status":"'$STATUS'"}}],"tools":[]}}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$LOG"
+  case "$line" in *__die__*) exit 0;; esac
   echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok","num_turns":1,"session_id":"s","usage":{{"input_tokens":1,"output_tokens":1}}}}'
 done
 "#,
@@ -664,6 +666,110 @@ async fn permission_is_resolved_and_stop_cancels_pending() {
     assert_eq!(d["result"]["behavior"], "deny", "{d}");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(card_status(&mut ws, &path).await, "waiting_human");
+    t.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_cancels_pending_permission_and_resumes_work() {
+    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "dk", "connected")).await;
+    let mut ws = connect(&socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w6"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let path = r["result"]["instance"]["card"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let topic = format!("project/p1/card/{}", path.trim_start_matches("work/p1/"));
+    wait_for_file(&dir.join("dk.log"), "[jadecode]", 10).await;
+
+    let s2 = socket.clone();
+    let asker = tokio::spawn(async move {
+        let mut ws2 = connect(&s2).await;
+        call(
+            &mut ws2,
+            1,
+            "permission.request",
+            json!({"instance":"w6","tool_name":"Bash","input":{"command":"rm -rf x"},"tool_use_id":"t1"}),
+        )
+        .await
+    });
+    let t0 = std::time::Instant::now();
+    while card_status(&mut ws, &path).await != "waiting_human" {
+        assert!(t0.elapsed() < Duration::from_secs(10), "card never waited");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // 프로세스가 죽고 같은 id로 다시 뜬다: 옛 대기는 시간 초과를 기다리지 않고 바로 끝난다.
+    let r = call(
+        &mut ws,
+        2,
+        "instance.send",
+        json!({"instance":"w6","text":"__die__"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), asker)
+        .await
+        .expect("waiter not cancelled on restart")
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "deny", "{d}");
+    assert_eq!(d["result"]["message"], "instance restarted", "{d}");
+    let ev = wait_event(&mut ws, &topic, "permission.resolved", 10).await;
+    assert_eq!(ev["body"]["source"], "instance", "{ev}");
+    // 카드는 막힘이 아니라 다시 작업 중이다.
+    let t0 = std::time::Instant::now();
+    loop {
+        let st = card_status(&mut ws, &path).await;
+        assert_ne!(st, "blocked");
+        if st == "working" {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "card stuck: {st}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_for_file(&dir.join("dk.log.resume"), "[jadecode]", 10).await;
+
+    // 인스턴스는 살아 있고 새 프로세스의 권한 요청은 그대로 받는다.
+    let s3 = socket.clone();
+    let asker = tokio::spawn(async move {
+        let mut ws3 = connect(&s3).await;
+        call(
+            &mut ws3,
+            1,
+            "permission.request",
+            json!({"instance":"w6","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t2"}),
+        )
+        .await
+    });
+    let t0 = std::time::Instant::now();
+    let seq = loop {
+        let ev = wait_event(&mut ws, &topic, "permission.requested", 10).await;
+        if ev["body"]["tool_use_id"] == "t2" {
+            break ev["seq"].as_u64().unwrap();
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "no second request");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let r = call(
+        &mut ws,
+        3,
+        "permission.resolve",
+        json!({"request_seq": seq, "allow": true, "message": "ok"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), asker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "allow", "{d}");
+    let r = call(&mut ws, 4, "instance.stop", json!({"instance":"w6"})).await;
+    assert!(r.get("result").is_some(), "{r}");
     t.abort();
 }
 

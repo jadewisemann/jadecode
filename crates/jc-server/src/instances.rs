@@ -359,6 +359,16 @@ impl PermTable {
     fn cancel_instance(&self, instance: &str) {
         let mut st = self.state.lock().unwrap();
         st.live.remove(instance);
+        Self::deny_all(&mut st, instance, INSTANCE_STOPPED);
+    }
+
+    /// 프로세스를 다시 띄울 때 옛 프로세스의 대기만 거절로 끝낸다(인스턴스는 살아 있다).
+    fn cancel_waiters(&self, instance: &str) {
+        let mut st = self.state.lock().unwrap();
+        Self::deny_all(&mut st, instance, INSTANCE_RESTARTED);
+    }
+
+    fn deny_all(st: &mut PermState, instance: &str, message: &str) {
         let keys: Vec<u64> = st
             .waiters
             .iter()
@@ -367,9 +377,19 @@ impl PermTable {
             .collect();
         for k in keys {
             if let Some((_, tx)) = st.waiters.remove(&k) {
-                let _ = tx.send((false, INSTANCE_STOPPED.to_string()));
+                let _ = tx.send((false, message.to_string()));
             }
         }
+    }
+
+    /// 인스턴스에 아직 답을 기다리는 요청이 있는가.
+    fn has_waiters(&self, instance: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .waiters
+            .values()
+            .any(|(i, _)| i == instance)
     }
 
     /// 대기자를 넣는다. 인스턴스가 이미 멈췄으면 넣지 않고 거짓을 돌려준다.
@@ -398,6 +418,8 @@ impl PermTable {
 
 /// 인스턴스가 멈춰 권한 대기를 끝낼 때의 메시지.
 const INSTANCE_STOPPED: &str = "instance stopped";
+/// 프로세스가 죽어 다시 띄워 옛 권한 대기를 끝낼 때의 메시지.
+const INSTANCE_RESTARTED: &str = "instance restarted";
 
 type PendingPerms = Arc<PermTable>;
 
@@ -789,6 +811,7 @@ impl Manager {
         let root = self.root.clone();
         let store_cmd = self.store_cmd.clone();
         let mgr = self.self_tx.clone();
+        let perms = self.pending_perms.clone();
         tokio::spawn(async move {
             let id = spec.id.clone();
             let exited = |info| async {
@@ -799,7 +822,7 @@ impl Manager {
             match launch(&spec, cfg, hooks, &info, &store_cmd).await {
                 Ok(driver) => {
                     let _ = reply.send(Ok(info.lock().unwrap().clone()));
-                    run_instance(spec, driver, rx, info.clone(), store_cmd, root).await;
+                    run_instance(spec, driver, rx, info.clone(), store_cmd, root, perms).await;
                     exited(info).await;
                 }
                 Err(e) => {
@@ -1231,10 +1254,17 @@ fn kill_group(pid: u32) {
 
 /// 옛 프로세스를 그룹째 끝내고, 잠깐 쉬었다가 같은 세션(`--resume`)으로 다시 띄운다.
 /// 두 프로세스가 같은 폴더를 동시에 만지지 않게 옛 것을 먼저 끝낸다.
-async fn respawn(spec: &InstanceSpec, old: AgentDriver, attempt: u32) -> Result<AgentDriver> {
+/// 옛 프로세스의 권한 대기는 더 답할 수 없으니 거절로 끝낸다(카드가 사람 대기로 남지 않게).
+async fn respawn(
+    spec: &InstanceSpec,
+    old: AgentDriver,
+    attempt: u32,
+    perms: &PermTable,
+) -> Result<AgentDriver> {
     let pid = old.pid();
     let _ = old.terminate().await;
     kill_group(pid);
+    perms.cancel_waiters(&spec.id);
     tokio::time::sleep(restart_delay(attempt)).await;
     let mut cfg = spec.driver_config.clone();
     cfg.resume = true;
@@ -1257,6 +1287,7 @@ async fn run_instance(
     info: Arc<Mutex<InstanceInfo>>,
     store_cmd: mpsc::Sender<crate::server::Cmd>,
     root: PathBuf,
+    perms: PendingPerms,
 ) {
     let mut turns: u64 = 0;
     let mut restarts = 0u32;
@@ -1365,7 +1396,7 @@ async fn run_instance(
                             kill_group(pid);
                             break;
                         }
-                        match respawn(&spec, driver, restarts).await {
+                        match respawn(&spec, driver, restarts, &perms).await {
                             Ok(d) => {
                                 driver = d;
                                 set_info(&info, |i| {
@@ -1419,7 +1450,7 @@ async fn run_instance(
                                         break;
                                     }
                                     // 옛 프로세스는 브리프를 이미 받아 일하고 있다. 먼저 끝내고 이어 붙인 뒤 다시 지시한다.
-                                    match respawn(&spec, driver, restarts).await {
+                                    match respawn(&spec, driver, restarts, &perms).await {
                                         Ok(d) => {
                                             driver = d;
                                             let pid = driver.pid();
@@ -1956,27 +1987,36 @@ async fn decide_permission_task(
         Err(_) => (false, "사람 응답 시간 초과".to_string()),
     };
     let stopped = message == INSTANCE_STOPPED;
+    let restarted = message == INSTANCE_RESTARTED;
     let _ = emit(
         &store_cmd,
         NewEvent::new(
             topic,
             "permission.resolved",
             json!({"instance":instance,"tool":tool,"decision": if allow {"allow"} else {"deny"},
-                   "source": if stopped {"instance"} else if timed_out {"timeout"} else {"human"},
-                   "request_seq":seq,"message":message}),
+                    "source": if stopped || restarted {"instance"} else if timed_out {"timeout"} else {"human"},
+                    "request_seq":seq,"message":message}),
         ),
     )
     .await;
     // 멈춘 인스턴스의 대기거나, 그새 카드 상태가 바뀌었으면 카드를 건드리지 않는다
     // (같은 카드에서 새 인스턴스가 일하고 있을 수 있다).
-    if let Some(card) = info.card.as_ref().filter(|_| !stopped) {
+    // 다시 띄운 경우는 새 프로세스가 일을 잇는다: 막힘이 아니라 "작업 중"으로 돌린다
+    // (새 프로세스가 그새 다시 물었으면 사람 대기를 그대로 둔다).
+    let touch = !stopped && !(restarted && pending.has_waiters(&instance));
+    if let Some(card) = info.card.as_ref().filter(|_| touch) {
         if card_status(&root, card).as_deref() == Some("waiting_human") {
             set_status(
                 &store_cmd,
                 card.clone(),
-                if allow { "working" } else { "blocked" },
+                if allow || restarted {
+                    "working"
+                } else {
+                    "blocked"
+                },
                 "card.permission_resolved",
-                json!({"instance":instance,"allow":allow,"request_seq":seq}),
+                json!({"instance":instance,"allow":allow,"request_seq":seq,
+                       "restarted":restarted}),
             )
             .await;
         }
