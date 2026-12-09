@@ -1,13 +1,17 @@
 //! MCP 도구 정의와 처리. 전송(stdio)과 분리해 단위 테스트할 수 있게 한다.
 
-use crate::rpc_client;
 use anyhow::Result;
 use jc_core::proto::body::{
     Actor, EventBody, MsgAck, MsgAsk, MsgDirect, MsgError, MsgEscalation, MsgInstruction,
     MsgPropose, MsgReply, MsgReport, MsgReportDone,
 };
-use jc_core::proto::{Method, ReportStatus};
+use jc_core::proto::method::m;
+use jc_core::proto::params::{
+    from_params, CardRefParams, CardSetStatusParams, EventsAppendParams, InstanceSendParams,
+};
+use jc_core::proto::{Method, ReportStatus, Rpc};
 use jc_core::topic::instance_topic;
+use jc_rpc::{BlockingClient, Endpoint, Timeout, TIMEOUT_ENV};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -26,6 +30,11 @@ pub struct Handle {
 
 pub struct Tools {
     pub handle: Handle,
+    /// 서버 클라이언트 하나. 호출마다 새로 붙고 런타임은 같이 쓴다.
+    /// 오래 기다리는 `permission`이 다른 도구 호출을 막지 않는다.
+    client: BlockingClient,
+    /// `JADECODE_RPC_TIMEOUT` 값(만들 때 한 번 읽는다).
+    timeout_env: Option<String>,
     _lock: Mutex<()>,
 }
 
@@ -35,10 +44,24 @@ fn tool(name: &str, description: &str, schema: Value) -> Value {
 
 impl Tools {
     pub fn new(handle: Handle) -> Self {
+        Self::with_timeout_env(handle, std::env::var(TIMEOUT_ENV).ok())
+    }
+
+    /// `JADECODE_RPC_TIMEOUT` 값을 인자로 받는다(시험은 환경 변수를 건드리지 않는다).
+    fn with_timeout_env(handle: Handle, timeout_env: Option<String>) -> Self {
         Self {
+            client: BlockingClient::new(Endpoint::unix(&handle.socket)),
             handle,
+            timeout_env,
             _lock: Mutex::new(()),
         }
+    }
+
+    /// 메서드 하나의 응답 한도(`Timeout::for_method`). `JADECODE_RPC_TIMEOUT`을 정했으면 그 값,
+    /// 아니면 메서드 표를 따른다: `permission.request`는 사람 답을 기다려 1560초,
+    /// `card.advance`는 종료 조건 명령을 기다려 끝없이, 나머지는 30초.
+    pub fn timeout(&self, method: Method) -> Timeout {
+        Timeout::for_method_with(self.timeout_env.as_deref(), method.name())
     }
 
     /// 역할별 도구 목록. 권한 도구는 두 역할 모두에게 준다(권한 RPC가 여기로 온다).
@@ -247,17 +270,40 @@ impl Tools {
         out
     }
 
-    /// 서버 호출 한 번. 연결은 호출마다 새로 연다.
-    fn rpc(&self, method: Method, params: Value) -> Result<Value> {
-        rpc_client::call(&self.handle.socket, method.name(), params)
+    /// 서버 호출 한 번. 인자·결과 형은 메서드 표(`proto::method::m`)가 정한다.
+    fn call_typed<P: Rpc>(&self, params: &P::Params) -> Result<P::Result> {
+        let name = P::METHOD.name();
+        let v = self.client.call_within(
+            name,
+            serde_json::to_value(params)?,
+            self.timeout(P::METHOD),
+        )?;
+        serde_json::from_value(v).map_err(|e| anyhow::anyhow!("{name}: result: {e}"))
+    }
+
+    /// 모델이 준 인자로 부른다. 먼저 인자 형으로 읽으므로 빠지거나 어긋난 칸은
+    /// 서버와 같은 `-32602` 한 줄로 끝나고 서버까지 가지 않는다.
+    /// 값이 `null`인 칸은 빠진 칸으로 본다(`args["card"]`가 없으면 `null`이다).
+    fn call_args<P: Rpc>(&self, args: Value) -> Result<Value> {
+        let args = match args {
+            Value::Object(o) => {
+                Value::Object(o.into_iter().filter(|(_, v)| !v.is_null()).collect())
+            }
+            v => v,
+        };
+        let p: P::Params = from_params(&args)?;
+        Ok(serde_json::to_value(self.call_typed::<P>(&p)?)?)
     }
 
     /// 정해진 모양의 본문을 한 주제에 남긴다(`events.append`). 종류는 본문 형이 정한다.
     fn append<B: EventBody>(&self, topic: &str, body: &B) -> Result<Value> {
-        self.rpc(
-            Method::EventsAppend,
-            json!({"topic": topic, "kind": B::KIND, "body": serde_json::to_value(body)?}),
-        )
+        let p = EventsAppendParams {
+            topic: topic.to_string(),
+            kind: Some(B::KIND.to_string()),
+            body: Some(serde_json::to_value(body)?),
+        };
+        let r = self.call_typed::<m::EventsAppend>(&p)?;
+        Ok(serde_json::to_value(r)?)
     }
 
     /// 말한 쪽(나).
@@ -306,10 +352,10 @@ impl Tools {
                 // 보고가 곧 상태 신호다. 카드 상태 칸도 함께 움직인다.
                 if let Some(card) = &self.handle.card {
                     let st = status.card_status();
-                    let _ = self.rpc(
-                        Method::CardSetStatus,
-                        json!({"card": card, "status": st.as_str()}),
-                    );
+                    let _ = self.call_typed::<m::CardSetStatus>(&CardSetStatusParams {
+                        card: card.clone(),
+                        status: st.as_str().to_string(),
+                    });
                 }
                 let topic = self.topic();
                 match status {
@@ -355,21 +401,19 @@ impl Tools {
                 let Some(card) = &self.handle.card else {
                     anyhow::bail!("no card bound");
                 };
-                let v = self.rpc(Method::CardGet, json!({"card": card}))?;
+                let v = self.call_typed::<m::CardGet>(&CardRefParams { card: card.clone() })?;
                 Ok(json!({"markdown": v["markdown"], "path": v["path"]}))
             }
             "permission" => {
                 // 권한 RPC: 서버가 정책으로 답한다. 서버가 없거나 실패하면 도구 오류로 끝난다(S2 H2).
-                self.rpc(
-                    Method::PermissionRequest,
-                    json!({
-                        "tool_name": args["tool_name"],
-                        "input": args["input"],
-                        "tool_use_id": args["tool_use_id"],
-                        "instance": self.handle.instance_id,
-                        "card": self.handle.card,
-                    }),
-                )
+                // 사람 답을 기다리므로 한도가 길다(`timeout`).
+                self.call_args::<m::PermissionRequest>(json!({
+                    "tool_name": args["tool_name"],
+                    "input": args["input"],
+                    "tool_use_id": args["tool_use_id"],
+                    "instance": self.handle.instance_id,
+                    "card": self.handle.card,
+                }))
             }
             "ack" => {
                 let body = MsgAck {
@@ -389,15 +433,13 @@ impl Tools {
                 };
                 // 먼저 전달한다. 실패(없는·끝난 인스턴스)는 도구 오류로 돌려 성공처럼 보이지 않게 한다.
                 // `from`을 넘겨 서버가 사람 말(`human`)로 남기지 않게 한다.
-                let sent = self.rpc(
-                    Method::InstanceSend,
-                    json!({"instance": inst, "text": msg, "from": self.handle.role.as_str()}),
-                )?;
+                let sent = self.call_typed::<m::InstanceSend>(&InstanceSendParams {
+                    instance: inst,
+                    text: msg,
+                    from: Some(self.handle.role.as_str().to_string()),
+                })?;
                 // 받는 쪽 주제(카드 대화)에 한 번만 남긴다. 서버가 주제를 모르면 내 주제에.
-                let topic = sent["topic"]
-                    .as_str()
-                    .map(String::from)
-                    .unwrap_or_else(|| self.topic());
+                let topic = sent.topic.unwrap_or_else(|| self.topic());
                 if name == "reply" {
                     self.append(&topic, &MsgReply(body))
                 } else {
@@ -433,9 +475,9 @@ impl Tools {
                         p[k] = v.clone();
                     }
                 }
-                self.rpc(Method::CardAdd, p)
+                self.call_args::<m::CardAdd>(p)
             }
-            "card_advance" => self.rpc(Method::CardAdvance, json!({"card": args["card"]})),
+            "card_advance" => self.call_args::<m::CardAdvance>(json!({"card": args["card"]})),
             "instance_start" => {
                 let card = args["card"].as_str().unwrap_or("");
                 let project = self.handle.project.clone();
@@ -448,28 +490,25 @@ impl Tools {
                 if let Some(m) = args.get("model") {
                     p["model"] = m.clone();
                 }
-                self.rpc(Method::InstanceStart, p)
+                self.call_args::<m::InstanceStart>(p)
             }
             "intake_list" => {
                 let mut p = json!({"project": self.handle.project});
                 if let Some(st) = args.get("state") {
                     p["state"] = st.clone();
                 }
-                self.rpc(Method::IntakeList, p)
+                self.call_args::<m::IntakeList>(p)
             }
-            "intake_get" => self.rpc(Method::IntakeGet, json!({"id": args["id"]})),
-            "intake_triage" => self.rpc(Method::IntakeTriage, args.clone()),
+            "intake_get" => self.call_args::<m::IntakeGet>(json!({"id": args["id"]})),
+            "intake_triage" => self.call_args::<m::IntakeTriage>(args.clone()),
             // 주제를 주지 않으면 내 프로젝트(카드 대화 포함)만 본다. 빈 목록은 모든 주제다.
-            "read_event" => self.rpc(
-                Method::EventsTail,
-                json!({
-                    "topics": args
-                        .get("topics")
-                        .cloned()
-                        .unwrap_or_else(|| json!([instance_topic(None, &self.handle.project)])),
-                    "limit": args.get("limit").cloned().unwrap_or(json!(30)),
-                }),
-            ),
+            "read_event" => self.call_args::<m::EventsTail>(json!({
+                "topics": args
+                    .get("topics")
+                    .cloned()
+                    .unwrap_or_else(|| json!([instance_topic(None, &self.handle.project)])),
+                "limit": args.get("limit").cloned().unwrap_or(json!(30)),
+            })),
             other => anyhow::bail!("unknown tool {other}"),
         }
     }
@@ -499,6 +538,8 @@ pub fn arc_tools(handle: Handle) -> Arc<Tools> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jc_core::testkit::TempRoot;
+    use std::time::Duration;
 
     fn worker() -> Tools {
         Tools::new(Handle {
@@ -590,13 +631,43 @@ mod tests {
 
     type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
 
-    /// 가짜 jadecode 서버: 받은 (method, params)를 적는다. `fail_send`면 instance.send에 오류로 답한다.
-    fn fake_server(fail_send: bool) -> (PathBuf, CallLog) {
+    /// 가짜 서버 하나. 폴더(`root`)가 살아 있는 동안 소켓이 남는다.
+    struct Fake {
+        _root: TempRoot,
+        sock: PathBuf,
+        log: CallLog,
+    }
+
+    /// 메서드와 인자로 응답(`result` 또는 `error` 칸)을 정한다. `None`이면 답하지 않는다.
+    type Reply = fn(&str, &Value) -> Option<Value>;
+
+    /// 진짜 서버와 같은 모양으로 답한다.
+    fn ok_reply(m: &str, p: &Value) -> Option<Value> {
+        Some(json!({"result": match m {
+            "events.append" => json!({"seqs": [5], "seq": 5}),
+            "card.set_status" => json!({"path": p["card"], "status": p["status"], "seqs": [4]}),
+            "card.get" => json!({"markdown": "# c", "path": p["card"]}),
+            "instance.send" => json!({"instance": p["instance"], "sent": true,
+                                      "topic": "project/p1/card/0001-x"}),
+            "events.tail" => json!({"events": [], "head_seq": 5}),
+            _ => json!({"seq": 5}),
+        }}))
+    }
+
+    /// `instance.send`를 없는 인스턴스로 거절한다.
+    fn fail_send_reply(m: &str, p: &Value) -> Option<Value> {
+        if m == "instance.send" {
+            return Some(json!({"error": {"code": -32001, "message": "unknown instance"}}));
+        }
+        ok_reply(m, p)
+    }
+
+    /// 가짜 jadecode 서버: 받은 (method, params)를 적고 `reply`로 답한다. 연결마다 따로 처리한다.
+    fn fake_server(reply: Reply) -> Fake {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
-        let dir = std::env::temp_dir().join(format!("jc-mcp-{}", jc_core::ulid::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("s.sock");
+        let root = TempRoot::new("jcmcp");
+        let sock = root.path().join("s.sock");
         let log: CallLog = Arc::default();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (l2, s2) = (log.clone(), sock.clone());
@@ -610,27 +681,32 @@ mod tests {
                 ready_tx.send(()).unwrap();
                 loop {
                     let (st, _) = lis.accept().await.unwrap();
-                    let mut ws = tokio_tungstenite::accept_async(st).await.unwrap();
-                    if let Some(Ok(Message::Text(t))) = ws.next().await {
-                        let v: Value = serde_json::from_str(&t).unwrap();
-                        let m = v["method"].as_str().unwrap().to_string();
-                        l2.lock().unwrap().push((m.clone(), v["params"].clone()));
-                        let resp = if m == "instance.send" && fail_send {
-                            json!({"jsonrpc":"2.0","id":1,
-                                   "error":{"code":-32001,"message":"unknown instance"}})
-                        } else if m == "instance.send" {
-                            json!({"jsonrpc":"2.0","id":1,"result":{"sent":true,
-                                   "topic":"project/p1/card/0001-x"}})
-                        } else {
-                            json!({"jsonrpc":"2.0","id":1,"result":{"seq":5}})
-                        };
-                        let _ = ws.send(Message::text(resp.to_string())).await;
-                    }
+                    let l3 = l2.clone();
+                    tokio::spawn(async move {
+                        let mut ws = tokio_tungstenite::accept_async(st).await.unwrap();
+                        while let Some(Ok(msg)) = ws.next().await {
+                            let Message::Text(t) = msg else { continue };
+                            let v: Value = serde_json::from_str(&t).unwrap();
+                            let m = v["method"].as_str().unwrap().to_string();
+                            l3.lock().unwrap().push((m.clone(), v["params"].clone()));
+                            // 답하지 않으면 연결을 쥔 채 다음 프레임(닫기)을 기다린다.
+                            let Some(mut resp) = reply(&m, &v["params"]) else {
+                                continue;
+                            };
+                            resp["jsonrpc"] = json!("2.0");
+                            resp["id"] = v["id"].clone();
+                            let _ = ws.send(Message::text(resp.to_string())).await;
+                        }
+                    });
                 }
             });
         });
         ready_rx.recv().unwrap();
-        (sock, log)
+        Fake {
+            _root: root,
+            sock,
+            log,
+        }
     }
 
     fn orchestrator(socket: PathBuf) -> Tools {
@@ -645,8 +721,9 @@ mod tests {
 
     #[test]
     fn send_failure_is_reported_and_not_journaled() {
-        let (sock, log) = fake_server(true);
-        let t = orchestrator(sock);
+        let f = fake_server(fail_send_reply);
+        let t = orchestrator(f.sock.clone());
+        let log = &f.log;
         let r = t.call("send", &json!({"instance": "gone", "text": "do it"}));
         assert_eq!(r["isError"], true, "{r}");
         let log = log.lock().unwrap();
@@ -656,8 +733,9 @@ mod tests {
 
     #[test]
     fn send_is_attributed_to_the_orchestrator() {
-        let (sock, log) = fake_server(false);
-        let t = orchestrator(sock);
+        let f = fake_server(ok_reply);
+        let t = orchestrator(f.sock.clone());
+        let log = &f.log;
         let r = t.call("reply", &json!({"instance": "w1", "text": "yes"}));
         assert_eq!(r["isError"], false, "{r}");
         let log = log.lock().unwrap();
@@ -670,8 +748,9 @@ mod tests {
     /// 보낸 말은 받는 쪽 주제(서버가 알려 준 카드 주제)에 남는다. 내 프로젝트 주제가 아니다.
     #[test]
     fn send_is_journaled_on_the_recipient_topic() {
-        let (sock, log) = fake_server(false);
-        let t = orchestrator(sock);
+        let f = fake_server(ok_reply);
+        let t = orchestrator(f.sock.clone());
+        let log = &f.log;
         let r = t.call("send", &json!({"instance": "w1", "text": "go"}));
         assert_eq!(r["isError"], false, "{r}");
         let log = log.lock().unwrap();
@@ -709,8 +788,9 @@ mod tests {
     /// 본문 형으로 바꾼 뒤에도 보고·질문 본문은 예전 `json!` 모양(칸·순서·값) 그대로다.
     #[test]
     fn report_and_ask_bodies_keep_the_old_shape() {
-        let (sock, log) = fake_server(false);
-        let t = worker_on(sock, Some("work/p1/c1"));
+        let f = fake_server(ok_reply);
+        let t = worker_on(f.sock.clone(), Some("work/p1/c1"));
+        let log = &f.log;
         let r = t.call(
             "report",
             &json!({"status": "done", "summary": "s", "evidence": ["a.txt"]}),
@@ -735,7 +815,7 @@ mod tests {
                 json!({"status": "progress", "summary": "p", "evidence": [], "actor": actor}),
             ),
         ];
-        let got = appends(&log);
+        let got = appends(log);
         assert_eq!(got.len(), old.len(), "{got:?}");
         for (g, (kind, body)) in got.iter().zip(old) {
             assert_eq!(g["topic"], "project/p1/card/c1");
@@ -757,8 +837,9 @@ mod tests {
     /// 카드 없는 워커의 보고도 프로젝트 주제에 남는다(`global`이면 오케스트레이터를 깨우지 못한다).
     #[test]
     fn cardless_worker_reports_to_the_project_topic() {
-        let (sock, log) = fake_server(false);
-        let t = worker_on(sock, None);
+        let f = fake_server(ok_reply);
+        let t = worker_on(f.sock.clone(), None);
+        let log = &f.log;
         for (tool, args) in [
             ("report", json!({"status": "done", "summary": "s"})),
             ("ask", json!({"question": "q"})),
@@ -767,7 +848,7 @@ mod tests {
             let r = t.call(tool, &args);
             assert_eq!(r["isError"], false, "{tool}: {r}");
         }
-        let got = appends(&log);
+        let got = appends(log);
         assert_eq!(got.len(), 3, "{got:?}");
         for g in &got {
             assert_eq!(g["topic"], "project/p1", "{g}");
@@ -784,8 +865,9 @@ mod tests {
     /// 빈 요약으로는 사람에게 올리지 않는다(ask·propose와 같다).
     #[test]
     fn escalate_needs_a_summary() {
-        let (sock, log) = fake_server(false);
-        let t = orchestrator(sock);
+        let f = fake_server(ok_reply);
+        let t = orchestrator(f.sock.clone());
+        let log = &f.log;
         for args in [json!({}), json!({"summary": ""}), json!({"summary": 3})] {
             let r = t.call("escalate", &args);
             assert_eq!(r["isError"], true, "{args}: {r}");
@@ -797,7 +879,7 @@ mod tests {
         assert!(log.lock().unwrap().is_empty(), "아무것도 남기지 않는다");
         let r = t.call("escalate", &json!({"summary": "merge?"}));
         assert_eq!(r["isError"], false, "{r}");
-        let got = appends(&log);
+        let got = appends(log);
         assert_eq!(got[0]["kind"], "msg.escalation");
         assert_eq!(got[0]["body"]["summary"], "merge?");
     }
@@ -805,8 +887,9 @@ mod tests {
     /// 주제 없이 읽으면 내 프로젝트 주제를 묻는다(다른 프로젝트 이벤트까지 읽지 않게).
     #[test]
     fn read_event_defaults_to_the_project_topic() {
-        let (sock, log) = fake_server(false);
-        let t = orchestrator(sock);
+        let f = fake_server(ok_reply);
+        let t = orchestrator(f.sock.clone());
+        let log = &f.log;
         let r = t.call("read_event", &json!({}));
         assert_eq!(r["isError"], false, "{r}");
         let r = t.call("read_event", &json!({"topics": ["global"], "limit": 5}));
@@ -819,5 +902,145 @@ mod tests {
         // 준 주제는 그대로 넘긴다.
         assert_eq!(log[1].1["topics"], json!(["global"]));
         assert_eq!(log[1].1["limit"], 5);
+    }
+
+    /// 답하지 않는다.
+    fn silent_reply(_: &str, _: &Value) -> Option<Value> {
+        None
+    }
+
+    /// 도구 결과의 글.
+    fn text_of(r: &Value) -> &str {
+        r["content"][0]["text"].as_str().unwrap()
+    }
+
+    /// 연결을 받고 답하지 않는 서버에도 `read_card`가 한도 안에 도구 오류로 끝난다(예전엔 끝없이 기다렸다).
+    #[test]
+    fn read_card_times_out_on_a_silent_server() {
+        let f = fake_server(silent_reply);
+        let h = worker_on(f.sock.clone(), Some("work/p1/c1")).handle;
+        let t = Tools::with_timeout_env(h, Some("1".into()));
+        let t0 = std::time::Instant::now();
+        let r = t.call("read_card", &json!({}));
+        let took = t0.elapsed();
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(text_of(&r).contains("시간 초과"), "{r}");
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// 환경 변수가 없으면 권한 요청은 사람 답을 1560초까지 기다리고 나머지는 30초다.
+    /// 정했으면 모든 메서드가 그 값을 쓴다.
+    #[test]
+    fn permission_waits_for_a_human_unless_the_env_says_otherwise() {
+        let h = worker().handle;
+        let t = Tools::with_timeout_env(h.clone(), None);
+        assert_eq!(
+            t.timeout(Method::PermissionRequest),
+            Timeout::Total(Duration::from_secs(1560))
+        );
+        assert_eq!(
+            t.timeout(Method::CardGet),
+            Timeout::Total(Duration::from_secs(30))
+        );
+        let t = Tools::with_timeout_env(h, Some("7".into()));
+        for m in [Method::PermissionRequest, Method::CardGet] {
+            assert_eq!(t.timeout(m), Timeout::Total(Duration::from_secs(7)));
+        }
+    }
+
+    /// `card_advance`는 종료 조건 명령(기본 600초)을 기다린다. 30초로 끊으면 서버는 카드를
+    /// 옮기는데 오케스트레이터는 실패로 알고 다시 불러 단계를 건너뛸 수 있다.
+    #[test]
+    fn card_advance_waits_for_exit_commands_unless_the_env_says_otherwise() {
+        let h = orchestrator(PathBuf::from("/nonexistent")).handle;
+        let t = Tools::with_timeout_env(h.clone(), None);
+        assert_eq!(t.timeout(Method::CardAdvance), Timeout::Infinite);
+        let t = Tools::with_timeout_env(h, Some("7".into()));
+        assert_eq!(
+            t.timeout(Method::CardAdvance),
+            Timeout::Total(Duration::from_secs(7))
+        );
+    }
+
+    /// 오래 걸리는 권한 요청이 같은 인스턴스의 다른 도구 호출을 막지 않는다.
+    #[test]
+    fn a_pending_permission_does_not_block_other_tools() {
+        fn reply(m: &str, p: &Value) -> Option<Value> {
+            if m == "permission.request" {
+                return None;
+            }
+            ok_reply(m, p)
+        }
+        let f = fake_server(reply);
+        let h = worker_on(f.sock.clone(), Some("work/p1/c1")).handle;
+        let t = Arc::new(Tools::with_timeout_env(h, Some("3".into())));
+        let t2 = t.clone();
+        let perm = std::thread::spawn(move || {
+            t2.call(
+                "permission",
+                &json!({"tool_name": "Bash", "input": {"command": "ls"}, "tool_use_id": "u1"}),
+            )
+        });
+        // 권한 요청이 서버에 닿은 뒤에 읽는다.
+        let t0 = std::time::Instant::now();
+        while !f
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "permission.request")
+        {
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "권한 요청이 오지 않았다"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let t1 = std::time::Instant::now();
+        let r = t.call("read_card", &json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(t1.elapsed() < Duration::from_secs(2), "{:?}", t1.elapsed());
+        let r = perm.join().unwrap();
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(text_of(&r).contains("시간 초과"), "{r}");
+    }
+
+    /// 서버 거절 이유가 도구 오류 글에 남는다(e2e `expect_error = "exit_unmet"`과 같은 꼴).
+    #[test]
+    fn refusal_reason_stays_in_the_error_text() {
+        fn reply(m: &str, p: &Value) -> Option<Value> {
+            if m == "card.advance" {
+                return Some(json!({"error": {"code": 4000,
+                    "message": "exit conditions of stage implement are not met",
+                    "data": {"reason": "exit_unmet"}}}));
+            }
+            ok_reply(m, p)
+        }
+        let f = fake_server(reply);
+        let t = orchestrator(f.sock.clone());
+        let r = t.call("card_advance", &json!({"card": "work/p1/c1"}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(
+            text_of(&r),
+            "error: 4000: exit conditions of stage implement are not met (exit_unmet)"
+        );
+    }
+
+    /// 모델이 빠뜨린 칸은 인자 형이 잡는다. 서버와 같은 글이고 서버에는 보내지 않는다.
+    #[test]
+    fn missing_params_fail_like_the_server_without_a_call() {
+        let f = fake_server(ok_reply);
+        let t = orchestrator(f.sock.clone());
+        let r = t.call("card_advance", &json!({}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(text_of(&r), "error: -32602: params.card required");
+        let r = t.call("intake_get", &json!({}));
+        assert_eq!(text_of(&r), "error: -32602: params.id required");
+        assert!(f.log.lock().unwrap().is_empty());
+        // 숫자 문자열 limit은 숫자로 넘긴다.
+        let r = t.call("read_event", &json!({"limit": "7"}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(f.log.lock().unwrap()[0].1["limit"], 7);
     }
 }

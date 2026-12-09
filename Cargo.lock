@@ -2968,7 +2968,6 @@ dependencies = [
  "futures-util",
  "jc-core",
  "jc-rpc",
- "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",

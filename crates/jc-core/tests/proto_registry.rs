@@ -452,6 +452,7 @@ fn method_flags() {
         let want = match m.name() {
             "permission.request" => Wait::Human,
             "connectors.sync" | "connectors.test" | "intake.sync_github" => Wait::Long,
+            "card.advance" => Wait::Gate,
             _ => Wait::Default,
         };
         assert_eq!(m.spec().wait, want, "{}", m.name());
