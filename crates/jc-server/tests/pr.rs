@@ -611,3 +611,50 @@ async fn repo_hooks_and_command_config_do_not_run_with_auth() {
     assert_eq!(h.gh_log().len(), n);
     assert!(!marker.exists());
 }
+
+/// PR(C6)과 워크트리 정리(C10)를 함께: 카드 브랜치를 올려 PR을 연 뒤 카드가 끝나면
+/// 워크트리는 지워지고(커밋이 원격에 있다), 그 뒤에도 PR 상태는 카드 폴더에서 주소로 읽는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn pushed_pr_worktree_is_cleaned_on_done_and_still_polled() {
+    let mut h = setup().await;
+    std::fs::create_dir_all(h.srv.root.join("policy")).unwrap();
+    std::fs::write(
+        h.srv.root.join("policy/stages.toml"),
+        "[worktree]\ncleanup = \"on_done\"\n",
+    )
+    .unwrap();
+    h.commit("a.txt");
+    let r = h.open(json!({})).await;
+    assert_eq!(r["result"]["pr"]["number"], 7, "{r}");
+    let card = h.card.clone();
+    let r =
+        h.ws.call("card.set_status", json!({"card": card, "status": "done"}))
+            .await;
+    assert!(r["result"].is_object(), "{r}");
+    let t0 = Instant::now();
+    loop {
+        if !h.card_events("card.worktree_removed").await.is_empty() {
+            break;
+        }
+        let kept = h.card_events("card.worktree_preserved").await;
+        assert!(kept.is_empty(), "{kept:?}");
+        assert!(t0.elapsed() < Duration::from_secs(10), "정리되지 않았다");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!h.wt.exists());
+    // 체크가 끝났다. 워크트리 없이도 읽고 남긴다.
+    h.set_view(view(
+        7,
+        "OPEN",
+        json!([{"status": "COMPLETED", "conclusion": "SUCCESS"}]),
+    ));
+    let r = h.status().await;
+    assert_eq!(r["result"]["changed"], true, "{r}");
+    assert_eq!(r["result"]["pr"]["checks"]["passing"], 1, "{r}");
+    let last = h.gh_log().last().cloned().unwrap_or_default();
+    assert!(
+        last.starts_with("pr view https://github.com/o/r/pull/7"),
+        "{last}"
+    );
+    assert_eq!(h.listed_pr().await["number"], 7);
+}
