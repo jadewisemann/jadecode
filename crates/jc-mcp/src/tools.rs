@@ -176,6 +176,7 @@ impl Tools {
                         "path": {"type": "array", "items": {"type": "string"}},
                         "repos": {"type": "array", "items": {"type": "object"}},
                         "depends_on": {"type": "array", "items": {"type": "string"}},
+                        "parent": {"type": "string", "description": "상위 카드(나눠 만든 카드면)"},
                         "body": {"type": "string", "description": "task.md 본문(markdown)"}
                     },
                     "required": ["project", "title"]
@@ -401,7 +402,7 @@ impl Tools {
                     "project": project,
                     "title": args["title"],
                 });
-                for k in ["path", "repos", "depends_on", "body"] {
+                for k in ["path", "repos", "depends_on", "parent", "body"] {
                     if let Some(v) = args.get(k) {
                         p[k] = v.clone();
                     }
@@ -599,6 +600,7 @@ mod tests {
             "msg.post" => json!({"kind": format!("msg.{}", p["msg"]["kind"].as_str().unwrap()),
                                  "topic": "project/p1/card/0001-x", "seqs": [5]}),
             "card.get" => json!({"markdown": "# c", "path": p["card"]}),
+            "card.add" => json!({"path": "work/p1/c2", "id": "c2", "seqs": [5]}),
             "events.tail" => json!({"events": [], "head_seq": 5}),
             _ => json!({"seq": 5}),
         }}))
@@ -795,6 +797,25 @@ mod tests {
         let got = posts(log);
         assert_eq!(got[0]["msg"]["kind"], "escalation");
         assert_eq!(got[0]["msg"]["summary"], "merge?");
+    }
+
+    /// `card_add`는 상위 카드(`parent`)도 넘긴다. 프로젝트를 주지 않으면 내 프로젝트다.
+    #[test]
+    fn card_add_forwards_parent() {
+        let f = fake_server(ok_reply);
+        let t = orchestrator(f.sock.clone());
+        let r = t.call(
+            "card_add",
+            &json!({"title": "sub", "parent": "work/p1/c1", "depends_on": ["work/p1/c0"]}),
+        );
+        assert_eq!(r["isError"], false, "{r}");
+        let log = f.log.lock().unwrap();
+        assert_eq!(log[0].0, "card.add");
+        assert_eq!(
+            log[0].1,
+            json!({"project": "p1", "title": "sub", "depends_on": ["work/p1/c0"],
+                   "parent": "work/p1/c1"})
+        );
     }
 
     /// 주제 없이 읽으면 내 프로젝트 주제를 묻는다(다른 프로젝트 이벤트까지 읽지 않게).
