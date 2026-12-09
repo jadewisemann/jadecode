@@ -61,6 +61,7 @@ label{display:block;margin:14px 0 6px;color:var(--muted);font-size:13px}
 .fab{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom))}
 .code{letter-spacing:2px;text-transform:uppercase}
 .tile .row+.row{margin-top:10px;flex-wrap:wrap}
+.hint{margin-top:8px}
 </style>
 </head>
 <body>
@@ -100,7 +101,7 @@ function waitPills(w){const out=[];for(const k of["permission","question","gate"
 function viewHome(){
   const ws=(S.home&&S.home.workspaces)||[];
   const list=ws.length?ws.map(w=>h("div",{class:"tile",on:{click:()=>openWs(w)}},
-    h("div",{class:"row"},h("span",{class:"dot"+(w.running?" on":"")}),h("div",{class:"grow"},h("div",{class:"name"},w.name||"(이름 없음)"),h("div",{class:"path"},w.path)),h("span",{class:"faint"},w.running?"켜짐":"꺼짐")),
+    h("div",{class:"row"},h("span",{class:"dot"+(w.running?" on":"")}),h("div",{class:"grow"},h("div",{class:"name"},w.name||"(이름 없음)"),h("div",{class:"path"},w.short||w.path)),h("span",{class:"faint"},w.running?"켜짐":"꺼짐")),
     waitPills(w).length?h("div",{class:"row",style:null},...waitPills(w)):null)):[h("div",{class:"empty"},"아직 워크스페이스가 없습니다")];
   return[bar("워크스페이스",S.device?S.device.name+"에서 접속":""),h("main",{},...list,errLine()),h("button",{class:"primary fab",on:{click:()=>show("create")}},"+ 새 워크스페이스")]
 }
@@ -108,15 +109,15 @@ function viewCreate(){
   const roots=(S.home&&S.home.roots)||[];
   const name=h("input",{placeholder:"예: 결제 서비스",maxlength:"80"});
   const folder=h("input",{placeholder:"영문 폴더 이름(비우면 이름에서 만듦)",autocapitalize:"off",autocomplete:"off",maxlength:"64"});
-  const root=h("select",{},...roots.map(r=>h("option",{value:r},r)));
+  const root=h("select",{},...roots.map(r=>h("option",{value:r.path},r.label)));
   let mode="init";
   const url=h("input",{placeholder:"https://github.com/…/….git",autocapitalize:"off",autocomplete:"off",disabled:true});
   const seg=h("div",{class:"seg"});
-  const modes=[["init","빈 git 저장소"],["clone","저장소 복제"],["none","git 없이"]];
+  const modes=[["init","빈 저장소"],["clone","복제"],["none","git 없이"]];
   function drawSeg(){seg.replaceChildren(...modes.map(([k,t])=>h("button",{class:mode===k?"sel":"",on:{click:()=>{mode=k;url.disabled=k!=="clone";drawSeg()}}},t)))}
   drawSeg();
   const go=h("button",{class:"primary",on:{click:async()=>{go.disabled=true;go.textContent="만드는 중…";try{const w=await api("POST","workspaces",{name:name.value,folder:folder.value,root:root.value,clone:mode==="clone"?url.value:"",git_init:mode==="init"});S.home=await api("GET","home");openWs(w)}catch(e){go.disabled=false;go.textContent="만들기";fail(e)}}}},"만들기");
-  return[bar("새 워크스페이스",null,()=>openHome()),h("main",{},h("div",{class:"tile"},h("label",{},"이름"),name,h("label",{},"폴더"),folder,h("label",{},"위치"),root,h("label",{},"시작"),seg,h("label",{},"복제할 주소"),url,h("div",{class:"faint",style:null},"허용한 위치 바로 아래에만 만듭니다. 만든 뒤 서버를 켭니다."),h("div",{class:"actions"},go),errLine()))]
+  return[bar("새 워크스페이스",null,()=>openHome()),h("main",{},h("div",{class:"tile"},h("label",{},"이름"),name,h("label",{},"폴더"),folder,h("label",{},"위치"),root,h("label",{},"시작"),seg,h("label",{},"복제할 주소"),url,h("div",{class:"faint hint"},"허용한 위치 바로 아래에만 만듭니다. 만든 뒤 서버를 켭니다."),h("div",{class:"actions"},go),errLine()))]
 }
 async function openWs(w){S.ws=w;S.tab="inbox";S.items=null;S.rows=null;S.stages=null;show("ws");await loadProjects();refresh()}
 async function loadProjects(){if(!S.ws.running)return;try{const r=await api("GET","ws/"+S.ws.id+"/projects");S.projects=(r.projects||[]).map(p=>p.slug);if(!S.projects.includes(S.project))S.project=S.projects[0]||""}catch(_){S.projects=[]}}
@@ -138,13 +139,13 @@ function viewWs(){
   const tabs=h("nav",{class:"tabs"},...[["inbox","확인"],["chat","대화"],["board","보드"]].map(([k,t])=>h("button",{class:S.tab===k?"sel":"",on:{click:()=>{S.tab=k;refresh()}}},t)));
   if(!w.running){
     const go=h("button",{class:"primary",on:{click:async()=>{go.disabled=true;go.textContent="켜는 중…";try{S.ws=await api("POST","ws/"+w.id+"/start",{});await loadProjects();refresh()}catch(e){go.disabled=false;go.textContent="서버 켜기";fail(e)}}}},"서버 켜기");
-    return[bar(w.name,w.path,()=>openHome()),h("main",{},h("div",{class:"tile"},h("div",{class:"muted"},"이 워크스페이스의 서버가 꺼져 있습니다."),h("div",{class:"actions"},go),errLine()))]
+    return[bar(w.name,w.short||w.path,()=>openHome()),h("main",{},h("div",{class:"tile"},h("div",{class:"muted"},"이 워크스페이스의 서버가 꺼져 있습니다."),h("div",{class:"actions"},go),errLine()))]
   }
   let body;
   if(S.tab==="inbox")body=inboxView();
   else if(S.tab==="chat")body=chatView();
   else body=boardView();
-  return[bar(w.name,w.path,()=>openHome()),tabs,...body]
+  return[bar(w.name,w.short||w.path,()=>openHome()),tabs,...body]
 }
 function inboxView(){
   if(S.items==null)return[h("main",{},h("div",{class:"empty"},"불러오는 중…"))];
@@ -158,7 +159,7 @@ function itemTile(it){
   const id=S.ws.id;
   const act=async(path,body,btn)=>{btn.disabled=true;try{await api("POST","ws/"+id+"/"+path,body);S.items=(await api("GET","ws/"+id+"/inbox")).items;render()}catch(e){btn.disabled=false;fail(e)}};
   if(it.kind==="permission"){
-    t.append(h("div",{class:"name",style:null},it.title),it.detail?h("div",{class:"mono"},it.detail):null);
+    t.append(h("div",{class:"name",style:null},it.title),...(it.detail?[h("div",{class:"mono"},it.detail)]:[]));
     const yes=h("button",{class:"primary",on:{click:()=>act("resolve",{seq:it.seq,allow:true},yes)}},"허용");
     const no=h("button",{class:"danger",on:{click:()=>act("resolve",{seq:it.seq,allow:false,message:"원격에서 거절"},no)}},"거절");
     t.append(h("div",{class:"actions"},no,yes));
@@ -167,7 +168,7 @@ function itemTile(it){
     const ok=h("button",{class:"primary",on:{click:()=>act("approve",{card:it.card},ok)}},"승인");
     t.append(h("div",{class:"actions"},ok));
   }else{
-    t.append(h("div",{},it.title),it.detail?h("div",{class:"mono"},it.detail):null);
+    t.append(h("div",{},it.title),...(it.detail?[h("div",{class:"mono"},it.detail)]:[]));
     const box=h("textarea",{placeholder:"답을 적으세요"});
     const send=(text,btn)=>act("answer",{instance:it.instance,text},btn);
     const opts=(it.options||[]).map(o=>{const b=h("button",{on:{click:()=>send(o,b)}},o);return b});

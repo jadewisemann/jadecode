@@ -437,10 +437,10 @@ async fn home(gw: &Gateway, who: &Who) -> ApiResult {
     for root in gw.workspaces() {
         list.push(ws_summary(&root).await);
     }
-    let roots: Vec<String> = cfg
+    let roots: Vec<Value> = cfg
         .root_dirs()
         .iter()
-        .map(|p| p.display().to_string())
+        .map(|p| json!({"path": p.display().to_string(), "label": short_path(p)}))
         .collect();
     Ok(Response::json(
         200,
@@ -460,6 +460,7 @@ async fn ws_summary(root: &Path) -> Value {
         "id": store::workspace_id(root),
         "name": name,
         "path": root.display().to_string(),
+        "short": short_path(root),
         "running": false,
         "waiting": {"permission": 0, "question": 0, "gate": 0},
     });
@@ -478,6 +479,15 @@ async fn ws_summary(root: &Path) -> Value {
         }
     }
     v
+}
+
+/// 보이는 경로: 홈 아래면 `~/…`.
+fn short_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    match std::env::var("HOME") {
+        Ok(h) if !h.is_empty() && s.starts_with(&format!("{h}/")) => format!("~{}", &s[h.len()..]),
+        _ => s,
+    }
 }
 
 async fn create_ws(gw: &Gateway, req: &Request, who: &Who) -> ApiResult {
