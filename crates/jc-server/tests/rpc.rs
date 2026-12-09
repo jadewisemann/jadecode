@@ -983,3 +983,46 @@ async fn oversized_event_body_is_rejected() {
     }
     h.client.abort();
 }
+
+/// 서버가 꺼진 동안 고친 카드의 `card.reconciled`는 BatchGroup에서도 시작 직후
+/// 첫 쓰기 명령 없이 `events.tail`로 보여야 한다(head 아래 색인에 다 있다).
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_reconcile_is_indexed_before_head_batch_group() {
+    let dir = jc_core::short_temp_root("jcz");
+    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
+    ws.add_project("p1", None).unwrap();
+    ws.add_card(NewCard {
+        project: "p1".into(),
+        title: "card".into(),
+        path: vec!["refine".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let rel = ws.cards().unwrap()[0].rel.clone();
+    drop(ws);
+    let p = dir.join(&rel).join("task.md");
+    let md = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(&p, md.replace("## 목표", "## 목표\n\n꺼진 동안 고침")).unwrap();
+
+    let socket = dir.join(".jadecode/s.sock");
+    let cfg = ServerConfig {
+        fsync: jc_core::store::Fsync::BatchGroup,
+        watch: false,
+        mcp_socket: socket.clone(),
+        ..Default::default()
+    };
+    let (root, sock) = (dir.clone(), socket.clone());
+    let client = tokio::spawn(async move {
+        let _ = serve(root, Bind::Unix(sock), cfg, |_| {}).await;
+    });
+    let mut c = connect(&socket).await;
+    let head = call(&mut c, 1, "events.head", json!({})).await["result"]["seq"]
+        .as_u64()
+        .unwrap();
+    let t = call(&mut c, 2, "events.tail", json!({"limit": 100})).await;
+    let evs = t["result"]["events"].as_array().unwrap();
+    assert!(evs.iter().any(|e| e["kind"] == "card.reconciled"), "{t}");
+    let max = evs.iter().filter_map(|e| e["seq"].as_u64()).max().unwrap();
+    assert_eq!(max, head, "head는 색인에 있는 seq여야 한다");
+    client.abort();
+}

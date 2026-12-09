@@ -327,19 +327,34 @@ pub fn default_socket(root: &std::path::Path) -> PathBuf {
         .collect();
     let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let h = crate::index::sha(canon.as_os_str().as_bytes());
-    private_socket_dir().join(format!("jc-{tag}-{}.sock", &h[..12]))
+    match private_socket_dir() {
+        Some(d) => d.join(format!("jc-{tag}-{}.sock", &h[..12])),
+        // 믿을 만한 폴더가 없다: 남의 폴더 대신 긴 경로를 돌려 bind가 분명히 실패하게 한다.
+        None => inside,
+    }
 }
 
-/// 사용자 전용 소켓 폴더 `/tmp/jc-<uid>`(0700). 다른 사용자가 먼저 만들어 두었으면
-/// 사용자 임시 폴더 아래로 물러난다(공유 /tmp에서 남의 소켓에 붙지 않게).
-fn private_socket_dir() -> PathBuf {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+/// 사용자 전용 소켓 폴더(0700, 내 uid 소유). 차례로 `/tmp/jc-<uid>` →
+/// `$XDG_RUNTIME_DIR/jc` → `<임시 폴더>/jc-<uid>` → `$HOME/.jc-sock`.
+/// 다른 사용자가 먼저 만들어 둔 폴더(공유 /tmp)는 건너뛰고, 검증된 폴더가 없으면 `None`.
+fn private_socket_dir() -> Option<PathBuf> {
     let uid = unsafe { libc::getuid() };
-    let cands = [
-        PathBuf::from(format!("/tmp/jc-{uid}")),
-        std::env::temp_dir().join(format!("jc-{uid}")),
-    ];
-    for d in &cands {
+    let mut cands = vec![PathBuf::from(format!("/tmp/jc-{uid}"))];
+    if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR").filter(|x| !x.is_empty()) {
+        cands.push(PathBuf::from(x).join("jc"));
+    }
+    cands.push(std::env::temp_dir().join(format!("jc-{uid}")));
+    if let Some(h) = std::env::var_os("HOME").filter(|x| !x.is_empty()) {
+        cands.push(PathBuf::from(h).join(".jc-sock"));
+    }
+    pick_private_dir(&cands, uid)
+}
+
+/// 후보 중 `uid` 소유의 진짜 폴더(링크 아님)이고 0700인 첫 폴더. 없으면 만든다.
+/// 검증을 통과하지 못한 폴더는 절대 돌려주지 않는다.
+fn pick_private_dir(cands: &[PathBuf], uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    for d in cands {
         let _ = std::fs::DirBuilder::new().mode(0o700).create(d);
         let Ok(m) = std::fs::symlink_metadata(d) else {
             continue;
@@ -352,9 +367,9 @@ fn private_socket_dir() -> PathBuf {
         {
             continue;
         }
-        return d.clone();
+        return Some(d.clone());
     }
-    cands[1].clone()
+    None
 }
 
 /// 유닉스 소켓 경로가 플랫폼 한도 안에 드는지(진단용).
@@ -404,6 +419,31 @@ mod sock_tests {
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::metadata(sa.parent().unwrap()).unwrap();
         assert_eq!(m.mode() & 0o077, 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn private_dir_skips_untrusted_candidates() {
+        use std::os::unix::fs::MetadataExt;
+        let base = short_temp_root("jcp");
+        let uid = unsafe { libc::getuid() };
+        // 폴더가 아닌 것(파일), 남의 폴더로 가는 링크는 건너뛴다.
+        let file = base.join("f");
+        std::fs::write(&file, "x").unwrap();
+        let target = base.join("t");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.join("l");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let good = base.join("g");
+        let got = pick_private_dir(&[file.clone(), link.clone(), good.clone()], uid);
+        assert_eq!(got.as_deref(), Some(good.as_path()));
+        assert_eq!(std::fs::metadata(&good).unwrap().mode() & 0o077, 0);
+        // 남이 가진 폴더만 있으면(다른 uid로 흉내) 아무것도 돌려주지 않는다.
+        let other = uid.wrapping_add(1);
+        assert_eq!(
+            pick_private_dir(&[good.clone(), target.clone()], other),
+            None
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

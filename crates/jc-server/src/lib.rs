@@ -16,4 +16,4 @@ pub mod worktree;
 
 pub use instances::{InstanceInfo, InstanceManager, InstanceSpec, Role};
 pub use rpc::{error_codes, Method};
-pub use server::{serve, serve_unix, Cmd, ServerConfig, Shared};
+pub use server::{serve, serve_unix, serve_until, Cmd, ServerConfig, Shared};

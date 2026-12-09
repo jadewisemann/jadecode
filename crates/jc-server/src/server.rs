@@ -85,6 +85,10 @@ pub enum Cmd {
     Stats {
         reply: oneshot::Sender<Value>,
     },
+    /// 정상 종료: 앞선 명령을 마저 확정하고 저장소를 닫는다(clean=1). 이후 명령은 받지 않는다.
+    Shutdown {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 pub struct Shared {
@@ -260,6 +264,7 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
     let mut batches = 0u64;
     let mut appended = 0u64;
     let mut watch_checks = 0u64;
+    let mut shutdown: Vec<oneshot::Sender<Result<(), String>>> = vec![];
     while let Some(first) = rx.blocking_recv() {
         let mut cmds = vec![first];
         while cmds.len() < 512 {
@@ -356,6 +361,7 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                     });
                     replies.push(Reply::Stats(reply, v));
                 }
+                Cmd::Shutdown { reply } => shutdown.push(reply),
             }
         }
         flush_appends(
@@ -386,12 +392,17 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                 }
             }
         }
-    }
-    // 채널이 닫혔다(서버 종료). 남은 것을 확정한다.
-    if st.has_pending() {
-        if let Err(e) = st.flush_sync() {
-            eprintln!("final fsync: {e}");
+        if !shutdown.is_empty() {
+            break;
         }
+    }
+    // 종료 요청이 왔거나 채널이 닫혔다. 남은 것을 확정하고 clean=1을 남긴다.
+    let r = st.close().map_err(|e| e.to_string());
+    if let Err(e) = &r {
+        eprintln!("store close: {e}");
+    }
+    for s in shutdown {
+        let _ = s.send(r.clone());
     }
 }
 
@@ -592,9 +603,26 @@ fn start_watcher(root: PathBuf, cmd: mpsc::Sender<Cmd>, debounce: Duration) -> R
 }
 
 /// 서버를 띄운다. `listener`가 준비되면 `on_ready`를 부른다(테스트·CLI가 포트를 알 수 있게).
+/// 스스로 끝나지 않는다. 정상 종료가 필요하면 `serve_until`을 쓴다.
 pub async fn serve<F>(root: PathBuf, bind: Bind, config: ServerConfig, on_ready: F) -> Result<()>
 where
     F: FnOnce(&Bound),
+{
+    serve_until(root, bind, config, on_ready, std::future::pending()).await
+}
+
+/// `serve`와 같되 `shutdown`이 끝나면 정상 종료한다: 연결 받기를 멈추고, 쓰기 스레드가
+/// 남은 줄을 확정·저장소를 닫은 뒤(clean=1) 돌아온다. 다음 시작은 quick_check를 건너뛴다.
+pub async fn serve_until<F, S>(
+    root: PathBuf,
+    bind: Bind,
+    config: ServerConfig,
+    on_ready: F,
+    shutdown: S,
+) -> Result<()>
+where
+    F: FnOnce(&Bound),
+    S: std::future::Future<Output = ()>,
 {
     let t0 = Instant::now();
     let root = std::fs::canonicalize(&root)
@@ -611,6 +639,10 @@ where
     let (head_tx, head_rx) = watch::channel(st.last_seq());
     if !reconcile.is_empty() {
         st.append(reconcile)?;
+        // BatchGroup이면 아직 fsync·색인 커밋 전이다. 확정한 뒤에만 head를 올린다.
+        if st.has_pending() {
+            st.flush_sync()?;
+        }
         let _ = head_tx.send(st.last_seq());
     }
     std::thread::spawn(move || writer_thread(st, cmd_rx, head_tx));
@@ -688,16 +720,20 @@ where
         spawn_connector_loop(shared.clone());
     }
 
-    // Ctrl-C·SIGTERM: 인스턴스를 멈추고 쓰기 줄을 비우고 server.json·소켓을 지운 뒤
-    // 시그널의 기본 동작처럼 프로세스를 끝낸다(앱에 묻힌 서버도 같은 동작).
-    tokio::select! {
-        r = accept_loop(bound, shared.clone()) => r,
-        code = shutdown_signal() => {
-            eprintln!("jadecode server: shutting down");
-            shutdown(&shared, unix_path.as_deref()).await;
-            std::process::exit(code);
-        }
+    // 종료는 이 한 곳에서만 한다. 외부 요청(`shutdown`)이면 정리한 뒤 돌아오고,
+    // Ctrl-C·SIGTERM이면 정리한 뒤 신호의 기본 동작처럼 프로세스를 끝낸다(앱에 묻힌 서버도 같다).
+    tokio::pin!(shutdown);
+    let code = tokio::select! {
+        r = accept_loop(bound, shared.clone()) => return r,
+        _ = &mut shutdown => None,
+        code = shutdown_signal() => Some(code),
+    };
+    eprintln!("jadecode server: shutting down");
+    graceful_shutdown(&shared, unix_path.as_deref()).await;
+    if let Some(code) = code {
+        std::process::exit(code);
     }
+    Ok(())
 }
 
 /// 받기 루프. `accept` 오류(EMFILE 등)는 기록하고 잠깐 쉰 뒤 계속한다(서버 전체를 끝내지 않는다).
@@ -839,21 +875,21 @@ async fn shutdown_signal() -> i32 {
     }
 }
 
-/// 끝내기 전 정리: 인스턴스(프로세스 그룹) 멈춤 → 쓰기 줄 비우기 → server.json·소켓 지우기.
-async fn shutdown(sh: &Shared, socket: Option<&std::path::Path>) {
-    let list = sh.instances.list().await;
-    let stops = list.iter().map(|i| sh.instances.stop(&i.id));
-    let _ = tokio::time::timeout(
-        Duration::from_secs(10),
-        futures_util::future::join_all(stops),
-    )
-    .await;
-    // `Stats`는 앞선 명령을 모두 커밋한 뒤에 답한다.
+/// 끝내기 전 정리. 순서가 중요하다.
+/// 1. 인스턴스(프로세스 그룹)를 모두 멈춘다. 이후 시작은 거절된다.
+/// 2. 쓰기 스레드에 `Shutdown`을 보낸다. 앞선 명령을 마저 확정하고 저장소를 닫는다(clean=1).
+///    그래서 인스턴스가 마지막으로 쓴 `instance.exited`까지 색인에 들어간 뒤에 끝난다.
+/// 3. server.json·소켓을 지운다(다른 서버가 덮어쓴 것은 건드리지 않는다).
+async fn graceful_shutdown(sh: &Shared, socket: Option<&std::path::Path>) {
+    let _ = tokio::time::timeout(Duration::from_secs(10), sh.instances.shutdown()).await;
     let (tx, rx) = oneshot::channel();
-    if sh.cmd.send(Cmd::Stats { reply: tx }).await.is_ok() {
-        let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+    if sh.cmd.send(Cmd::Shutdown { reply: tx }).await.is_ok() {
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(Err(e))) => eprintln!("shutdown: {e}"),
+            Err(_) => eprintln!("shutdown: writer did not finish in 10s"),
+            _ => {}
+        }
     }
-    // 다른 서버가 덮어쓴 server.json은 건드리지 않는다.
     let sj = sh.root.join(".jadecode/server.json");
     let ours = std::fs::read_to_string(&sj)
         .ok()

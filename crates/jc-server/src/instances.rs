@@ -214,7 +214,6 @@ impl InstanceManager {
             started: jc_core::event::now_ms(),
         };
         tokio::spawn(mgr.run(rx, head, wake_interval));
-        spawn_signal_shutdown(tx.downgrade());
         Self { tx, instances_dir }
     }
 
@@ -1210,33 +1209,6 @@ async fn prompt_instance(tx: &mpsc::Sender<InstMsg>, text: String) -> Result<()>
         .map_err(|_| anyhow::anyhow!("instance gone"))?;
     rrx.await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("instance gone")))
-}
-
-/// SIGINT·SIGTERM을 받으면 인스턴스를 프로세스 그룹째 멈추고 나서 끝낸다.
-/// 에이전트는 자기 프로세스 그룹에서 돌아 터미널 신호를 받지 못하므로, 그냥 죽으면 고아로 남는다.
-fn spawn_signal_shutdown(mgr: mpsc::WeakSender<ManagerMsg>) {
-    #[cfg(unix)]
-    tokio::spawn(async move {
-        use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut term), Ok(mut int)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) else {
-            return;
-        };
-        let code = tokio::select! {
-            _ = term.recv() => 143,
-            _ = int.recv() => 130,
-        };
-        eprintln!("jadecode: 종료 신호를 받아 인스턴스를 멈춘다");
-        if let Some(tx) = mgr.upgrade() {
-            let (rtx, rrx) = oneshot::channel();
-            if tx.send(ManagerMsg::Shutdown { reply: rtx }).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(10), rrx).await;
-            }
-        }
-        std::process::exit(code);
-    });
 }
 
 /// 재시작 한도(건강한 턴이 끝나면 다시 센다).

@@ -440,13 +440,11 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     spawn_subscription_thread(rt, board, backend.clone(), live.clone());
 
     Application::new().run(move |cx: &mut App| {
-        // 로컬 백엔드는 앱과 함께 사라지므로 닫기 전에 에이전트를 멈춘다.
+        // 로컬 백엔드는 앱과 함께 사라진다. 어떤 길로 닫든 정상 종료한다:
+        // 서버가 에이전트를 프로세스 그룹째 멈추고, 남은 줄을 확정하고, 색인을 clean으로 닫는다.
         if backend.kind == crate::local::BackendKind::Embedded {
-            let b = backend.clone();
             cx.on_app_quit(move |_| {
-                if let Err(e) = b.stop_instances(Duration::from_secs(5)) {
-                    eprintln!("종료 중 인스턴스 멈추기 실패: {e:#}");
-                }
+                crate::local::stop_embedded(Duration::from_secs(15));
                 async {}
             })
             .detach();
