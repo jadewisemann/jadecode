@@ -1,24 +1,17 @@
 //! 단계 종료 조건(C1)과 사람만 하는 일(C2) 통합 테스트: 실제 유닉스 소켓 위의 JSON-RPC.
 
-use futures_util::{SinkExt, StreamExt};
-use jc_core::topic::card_topic;
-use jc_core::workspace::Workspace;
-use jc_core::NewCard;
-use jc_server::{serve, server::Bind, Caller, ServerConfig};
-use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
+mod common;
 
-type Conn = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
+use common::{Client, Opts, TestServer};
+use jc_core::topic::card_topic;
+use jc_server::Caller;
+use serde_json::{json, Value};
+use std::path::Path;
 
 struct H {
-    dir: PathBuf,
-    socket: PathBuf,
+    srv: TestServer,
     card: String,
-    server: tokio::task::JoinHandle<()>,
-    ws: Conn,
-    next: u64,
+    ws: Client,
 }
 
 /// 워크스페이스 하나, 프로젝트 p1, 카드 하나(`path`), 그리고 `stages.toml`.
@@ -28,77 +21,24 @@ async fn setup(path: &[&str], stages: Option<&str>) -> H {
 
 /// `peer`가 있으면 서버가 모든 연결을 그 분류로 본다(`ServerConfig::peer_override`).
 async fn setup_as(path: &[&str], stages: Option<&str>, peer: Option<Caller>) -> H {
-    let dir = jc_core::short_temp_root("jcs");
-    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
-    ws.add_project("p1", None).unwrap();
-    ws.add_card(NewCard {
-        project: "p1".into(),
-        title: "gate".into(),
-        path: path.iter().map(|s| s.to_string()).collect(),
-        ..Default::default()
-    })
-    .unwrap();
-    let card = ws.cards().unwrap()[0].rel.clone();
-    if let Some(s) = stages {
-        std::fs::write(dir.join("policy/stages.toml"), s).unwrap();
-    }
-    let socket = dir.join(".jadecode/s.sock");
-    let cfg = ServerConfig {
-        watch: false,
-        mcp_socket: socket.clone(),
-        peer_override: peer,
-        ..Default::default()
-    };
-    let (root, sock) = (dir.clone(), socket.clone());
-    let server = tokio::spawn(async move {
-        let _ = serve(root, Bind::Unix(sock), cfg, |_| {}).await;
-    });
-    let ws = connect(&socket).await;
+    let srv = TestServer::start(
+        Opts::new(path)
+            .stages(stages)
+            .watch(false)
+            .peer_override(peer),
+    )
+    .await;
+    let ws = srv.client().await;
     H {
-        dir,
-        socket,
-        card,
-        server,
+        card: srv.cards[0].rel.clone(),
+        srv,
         ws,
-        next: 1,
     }
-}
-
-async fn connect(socket: &Path) -> Conn {
-    for _ in 0..250 {
-        if let Ok(s) = tokio::net::UnixStream::connect(socket).await {
-            if let Ok((ws, _)) = tokio_tungstenite::client_async("ws://localhost/", s).await {
-                return ws;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("cannot connect to {}", socket.display());
 }
 
 impl H {
     async fn call(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next;
-        self.next += 1;
-        self.ws
-            .send(Message::text(
-                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
-            ))
-            .await
-            .unwrap();
-        loop {
-            let msg = tokio::time::timeout(Duration::from_secs(20), self.ws.next())
-                .await
-                .expect("timeout")
-                .expect("closed")
-                .unwrap();
-            if let Message::Text(t) = msg {
-                let v: Value = serde_json::from_str(&t).unwrap();
-                if v["id"].as_u64() == Some(id) {
-                    return v;
-                }
-            }
-        }
+        self.ws.call(method, params).await
     }
 
     async fn advance(&mut self) -> Value {
@@ -107,16 +47,7 @@ impl H {
     }
 
     async fn events(&mut self, topic: &str, kind: &str) -> Vec<Value> {
-        let r = self
-            .call("events.tail", json!({"topics": [topic], "limit": 1000}))
-            .await;
-        r["result"]["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["kind"] == kind)
-            .cloned()
-            .collect()
+        self.ws.tail(topic, kind).await
     }
 
     async fn card_events(&mut self, kind: &str) -> Vec<Value> {
@@ -131,13 +62,6 @@ impl H {
             json!({"topic": t, "kind": kind, "body": body}),
         )
         .await
-    }
-}
-
-impl Drop for H {
-    fn drop(&mut self) {
-        self.server.abort();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -180,7 +104,7 @@ async fn command_condition_blocks_until_it_passes() {
     assert_eq!(st["result"]["ok"], false);
 
     // 명령은 카드 폴더에서 돈다
-    std::fs::write(h.dir.join(&h.card).join("done.txt"), "x").unwrap();
+    std::fs::write(h.srv.dir.join(&h.card).join("done.txt"), "x").unwrap();
     let r = h.advance().await;
     assert_eq!(r["result"]["stage"], "verify", "{r}");
     let checked = h.card_events("card.exit_checked").await;
@@ -364,7 +288,7 @@ async fn project_override_and_bad_config() {
     // 조건이 없던 단계면 exit_checked를 남기지 않는다(예전과 같다)
     assert!(h.card_events("card.exit_checked").await.is_empty());
     // 고장 난 설정은 관문을 여는 대신 이동을 막는다
-    std::fs::write(h.dir.join("policy/stages.toml"), "[stage.verify\n").unwrap();
+    std::fs::write(h.srv.dir.join("policy/stages.toml"), "[stage.verify\n").unwrap();
     let c = h.card.clone();
     let r = h
         .call("card.advance", json!({"card": c, "to": "implement"}))
@@ -393,21 +317,9 @@ fn child_client_helper() {
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let v = rt.block_on(async move {
-        let mut ws = connect(Path::new(&sock)).await;
+        let mut ws = Client::connect(Path::new(&sock)).await;
         let p: Value = serde_json::from_str(&params).unwrap();
-        ws.send(Message::text(
-            json!({"jsonrpc":"2.0","id":1,"method":method,"params":p}).to_string(),
-        ))
-        .await
-        .unwrap();
-        loop {
-            if let Some(Ok(Message::Text(t))) = ws.next().await {
-                let v: Value = serde_json::from_str(&t).unwrap();
-                if v["id"] == 1 {
-                    return v;
-                }
-            }
-        }
+        ws.call(&method, p).await
     });
     println!("CHILD:{v}");
 }
@@ -441,7 +353,7 @@ async fn agent_child_cannot_call_human_only_methods() {
         Some("[stage.verify]\nexit = [ { human = true } ]\n"),
     )
     .await;
-    let sock = h.socket.clone();
+    let sock = h.srv.socket.clone();
     let c = h.card.clone();
     for (method, params) in [
         ("card.approve", json!({"card": c})),
