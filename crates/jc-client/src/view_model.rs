@@ -1263,12 +1263,9 @@ pub fn tool_summary(tool: &str, input: &serde_json::Value) -> String {
         .or_else(|| input["question"].as_str())
         .or_else(|| input["text"].as_str())
         .unwrap_or("");
-    let name = tool
-        .strip_prefix("mcp__jadecode__")
-        .or_else(|| tool.strip_prefix("jadecode_"))
-        .unwrap_or(tool);
+    let name = crate::format::tool_label(tool);
     if detail.is_empty() {
-        name.to_string()
+        name
     } else {
         format!("{name} · {}", short(detail, 140))
     }
@@ -1464,11 +1461,16 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             (
                 Bubble::System,
                 String::new(),
-                format!(
-                    "권한 #{} {}",
-                    b["request_seq"].as_u64().unwrap_or(0),
-                    if allowed { "승인됨" } else { "거절됨" }
-                ),
+                {
+                    // 무엇을 답했는지 도구로 말한다. 도구가 없는 예전 줄은 '권한 요청'.
+                    let what = crate::format::tool_label(b["tool"].as_str().unwrap_or(""));
+                    let what = if what.is_empty() {
+                        "권한 요청".into()
+                    } else {
+                        what
+                    };
+                    format!("{what} {}", if allowed { "승인됨" } else { "거절됨" })
+                },
                 "muted",
             )
         }
@@ -2106,11 +2108,7 @@ pub fn action_of(e: &EventRow) -> Option<ChatAction> {
             icon: "card",
         }),
         kind::INSTANCE_TOOL_USE => {
-            let tool = b["tool"].as_str().unwrap_or("");
-            let name = tool
-                .strip_prefix("mcp__jadecode__")
-                .or_else(|| tool.strip_prefix("jadecode_"))
-                .unwrap_or(tool);
+            let name = crate::format::tool_name(b["tool"].as_str().unwrap_or(""));
             let input = &b["input"];
             let card = input["card"]
                 .as_str()
@@ -3564,22 +3562,22 @@ mod tests {
             "permission.resolved",
             body("allow"),
         ));
-        assert_eq!(ok.text, "권한 #7 승인됨");
+        assert_eq!(ok.text, "명령 실행 승인됨");
         let no = thread_item(&ev(
             9,
             "project/a/card/1",
             "permission.resolved",
             body("deny"),
         ));
-        assert_eq!(no.text, "권한 #7 거절됨");
+        assert_eq!(no.text, "명령 실행 거절됨");
         // 정책 허용은 `message`가 없다.
         let policy = json!({"instance":"w-1","tool":"Read","decision":"allow","source":"policy","request_seq":3});
         let p = thread_item(&ev(4, "project/a/card/1", "permission.resolved", policy));
-        assert_eq!(p.text, "권한 #3 승인됨");
+        assert_eq!(p.text, "파일 읽기 승인됨");
         // 데모 시드·옛 일지의 줄에는 `instance`·`tool`이 없다.
         let legacy = json!({"decision":"allow","source":"human","message":"","request_seq":3});
         let l = thread_item(&ev(5, "project/a/card/1", "permission.resolved", legacy));
-        assert_eq!(l.text, "권한 #3 승인됨");
+        assert_eq!(l.text, "권한 요청 승인됨");
     }
 
     /// task.md를 읽지 못하면 스레드에 그 까닭이 보인다.
@@ -3642,11 +3640,12 @@ mod tests {
     #[test]
     fn tool_lines_are_short() {
         let s = tool_summary("Bash", &json!({"command": "cargo test\n  --all"}));
-        assert_eq!(s, "Bash · cargo test --all");
+        assert_eq!(s, "명령 실행 · cargo test --all");
         assert_eq!(
             tool_summary("mcp__jadecode__report", &json!({"summary":"done"})),
-            "report · done"
+            "보고 · done"
         );
+        assert_eq!(tool_summary("TodoWrite", &json!({})), "할 일 정리");
     }
 
     #[test]

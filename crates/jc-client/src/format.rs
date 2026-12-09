@@ -145,19 +145,71 @@ pub fn ago(now_ms: u64, ts_ms: u64) -> String {
     }
 }
 
-/// 권한 요청 한 줄(무엇을 승인하는지).
+/// jadecode MCP 도구 이름에서 앞머리(`mcp__jadecode__`, pi의 `jadecode_`)를 뗀다.
+pub fn tool_name(tool: &str) -> &str {
+    tool.strip_prefix("mcp__jadecode__")
+        .or_else(|| tool.strip_prefix("jadecode_"))
+        .unwrap_or(tool)
+}
+
+/// 도구 이름을 한국어 동작으로. 에이전트마다 이름 꼴이 달라 대소문자를 가리지 않는다.
+/// 다른 MCP 서버의 도구는 `서버/도구`, 모르는 이름은 그대로.
+pub fn tool_label(tool: &str) -> String {
+    let name = tool_name(tool);
+    let label = match name.to_ascii_lowercase().as_str() {
+        "bash" | "shell" | "local_shell" | "exec_command" => "명령 실행",
+        "read" | "read_file" | "view" => "파일 읽기",
+        "write" | "write_file" => "파일 쓰기",
+        "edit" | "multiedit" | "str_replace" | "apply_patch" | "patch" => "파일 고치기",
+        "glob" | "find" => "파일 찾기",
+        "ls" | "list" => "폴더 보기",
+        "grep" | "search" => "내용 찾기",
+        "webfetch" | "fetch" => "웹 페이지 읽기",
+        "websearch" => "웹 검색",
+        "todowrite" | "todoread" | "update_plan" => "할 일 정리",
+        "task" | "agent" => "하위 작업",
+        "notebookedit" => "노트북 고치기",
+        // jadecode 도구(`jc-mcp/src/tools.rs`).
+        "report" => "보고",
+        "ask" => "질문",
+        "propose" => "제안",
+        "error" => "오류 알림",
+        "read_card" => "카드 읽기",
+        "permission" => "권한 묻기",
+        "ack" => "받음 알림",
+        "escalate" => "사람에게 넘기기",
+        "card_add" => "카드 만들기",
+        "card_advance" => "다음 단계로",
+        "instance_start" => "봇 붙이기",
+        "intake_list" => "수집함 보기",
+        "intake_get" => "수집 항목 읽기",
+        "intake_triage" => "수집 항목 분류",
+        "read_event" => "일지 읽기",
+        _ => {
+            return match name.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {
+                Some((server, t)) => format!("{server}/{t}"),
+                None => name.to_string(),
+            }
+        }
+    };
+    label.to_string()
+}
+
+/// 권한 요청 한 줄(무엇을 승인하는지): `명령 실행 · npm test`.
 pub fn permission_line(e: &EventRow) -> String {
-    let tool = e.body["tool"].as_str().unwrap_or("");
+    let tool = tool_label(e.body["tool"].as_str().unwrap_or(""));
     let input = &e.body["input"];
     let detail = input["command"]
         .as_str()
         .or_else(|| input["title"].as_str())
         .or_else(|| input["file_path"].as_str())
-        .unwrap_or("");
-    if detail.is_empty() {
-        format!("#{} {tool}", e.seq)
-    } else {
-        format!("#{} {tool}: {detail}", e.seq)
+        .unwrap_or("")
+        .trim();
+    match (tool.is_empty(), detail.is_empty()) {
+        (true, true) => "권한 요청".into(),
+        (true, false) => detail.to_string(),
+        (false, true) => tool,
+        (false, false) => format!("{tool} · {detail}"),
     }
 }
 
@@ -259,7 +311,62 @@ mod tests {
             kind: "permission.requested".into(),
             body: json!({"tool":"Bash","input":{"command":"chmod +x du.sh"}}),
         };
-        assert_eq!(permission_line(&e), "#42 Bash: chmod +x du.sh");
+        assert_eq!(permission_line(&e), "명령 실행 · chmod +x du.sh");
+        let row = |body: serde_json::Value| EventRow { body, ..e.clone() };
+        assert_eq!(
+            permission_line(&row(
+                json!({"tool":"mcp__jadecode__card_add","input":{"title":"쿠폰"}})
+            )),
+            "카드 만들기 · 쿠폰"
+        );
+        assert_eq!(
+            permission_line(&row(json!({"tool":"Write","input":{}}))),
+            "파일 쓰기"
+        );
+        assert_eq!(permission_line(&row(json!({}))), "권한 요청");
+    }
+
+    #[test]
+    fn tool_labels() {
+        for (tool, want) in [
+            ("Bash", "명령 실행"),
+            ("bash", "명령 실행"),
+            ("exec_command", "명령 실행"),
+            ("Read", "파일 읽기"),
+            ("Write", "파일 쓰기"),
+            ("Edit", "파일 고치기"),
+            ("MultiEdit", "파일 고치기"),
+            ("apply_patch", "파일 고치기"),
+            ("Glob", "파일 찾기"),
+            ("LS", "폴더 보기"),
+            ("Grep", "내용 찾기"),
+            ("WebFetch", "웹 페이지 읽기"),
+            ("WebSearch", "웹 검색"),
+            ("TodoWrite", "할 일 정리"),
+            ("update_plan", "할 일 정리"),
+            ("Task", "하위 작업"),
+            ("NotebookEdit", "노트북 고치기"),
+            ("mcp__jadecode__report", "보고"),
+            ("jadecode_ask", "질문"),
+            ("mcp__jadecode__propose", "제안"),
+            ("mcp__jadecode__error", "오류 알림"),
+            ("mcp__jadecode__read_card", "카드 읽기"),
+            ("mcp__jadecode__permission", "권한 묻기"),
+            ("mcp__jadecode__ack", "받음 알림"),
+            ("mcp__jadecode__escalate", "사람에게 넘기기"),
+            ("mcp__jadecode__card_add", "카드 만들기"),
+            ("mcp__jadecode__card_advance", "다음 단계로"),
+            ("mcp__jadecode__instance_start", "봇 붙이기"),
+            ("mcp__jadecode__intake_list", "수집함 보기"),
+            ("mcp__jadecode__intake_get", "수집 항목 읽기"),
+            ("mcp__jadecode__intake_triage", "수집 항목 분류"),
+            ("mcp__jadecode__read_event", "일지 읽기"),
+            ("mcp__slack__post_message", "slack/post_message"),
+            ("SomethingNew", "SomethingNew"),
+            ("", ""),
+        ] {
+            assert_eq!(tool_label(tool), want, "{tool}");
+        }
     }
 
     #[test]
