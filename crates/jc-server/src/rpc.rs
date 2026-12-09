@@ -55,21 +55,6 @@ pub fn notify(method: &str, params: Value) -> String {
     json!({"jsonrpc":"2.0","method":method,"params":params}).to_string()
 }
 
-/// 외부 사이클(수집함·커넥터) 메서드인가. `ext_call`이 이름으로 처리한다.
-pub fn is_ext(m: Method) -> bool {
-    let n = m.name();
-    n.starts_with("intake.") || n.starts_with("connectors.")
-}
-
-/// 외부 사이클 메서드 이름(표 순서).
-pub fn ext_methods() -> Vec<&'static str> {
-    Method::ALL
-        .iter()
-        .filter(|m| is_ext(**m))
-        .map(|m| m.name())
-        .collect()
-}
-
 /// 지원 메서드 이름(자기 서술·계약 테스트용). 표 순서 그대로다(`server.info`의 `methods`).
 pub fn names() -> Vec<&'static str> {
     jc_core::proto::method::names()
@@ -123,12 +108,5 @@ mod tests {
             assert_eq!(e.code, error_codes::INVALID_REQUEST, "{text}");
             assert_eq!(id, want, "{text}");
         }
-    }
-
-    #[test]
-    fn ext_methods_are_the_last_thirteen() {
-        let ext = ext_methods();
-        assert_eq!(ext.len(), 13);
-        assert_eq!(&names()[26..], ext.as_slice());
     }
 }

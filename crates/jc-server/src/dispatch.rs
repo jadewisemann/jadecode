@@ -263,9 +263,12 @@ macro_rules! conn {
     };
 }
 
-/// 메서드마다 처리기 하나(한 줄에 하나).
+/// 메서드마다 처리기 하나(한 줄에 하나). 표에 있는 메서드가 여기 없으면 컴파일이 안 된다.
 #[rustfmt::skip]
 macro_rules! handler {
+    // 서버
+    ($a:tt, ServerInfo) => { run!($a, ServerInfo, server::server_info) };
+    ($a:tt, ServerStats) => { run!($a, ServerStats, server::server_stats) };
     // 일지
     ($a:tt, EventsAppend) => { run!($a, EventsAppend, server::events_append) };
     ($a:tt, EventsSubscribe) => { conn!($a, EventsSubscribe, subscribe) };
@@ -280,6 +283,9 @@ macro_rules! handler {
     ($a:tt, CardExitStatus) => { blocking!($a, CardExitStatus, server::card_exit_status) };
     ($a:tt, CardAppendEvent) => { run!($a, CardAppendEvent, server::card_append) };
     ($a:tt, CardAdd) => { run!($a, CardAdd, |cx: Cx, p| server::card_add(cx.sh, p)) };
+    // 프로젝트
+    ($a:tt, ProjectAdd) => { run!($a, ProjectAdd, server::project_add) };
+    ($a:tt, ProjectsList) => { blocking!($a, ProjectsList, server::projects_list) };
     // 인스턴스·권한
     ($a:tt, InstancesList) => { run!($a, InstancesList, server::instances_list) };
     ($a:tt, InstanceStart) => { run!($a, InstanceStart, server::instance_start) };
@@ -288,6 +294,10 @@ macro_rules! handler {
     ($a:tt, PermissionRequest) => { run!($a, PermissionRequest, server::permission_request) };
     ($a:tt, PermissionResolve) => { run!($a, PermissionResolve, server::permission_resolve) };
     ($a:tt, PermissionsPending) => { run!($a, PermissionsPending, server::permissions_pending) };
+    // 봇·백엔드·정책
+    ($a:tt, BotsList) => { blocking!($a, BotsList, server::bots_list) };
+    ($a:tt, AgentsList) => { blocking!($a, AgentsList, server::agents_list) };
+    ($a:tt, PolicyGet) => { blocking!($a, PolicyGet, server::policy_get) };
     // 수집함
     ($a:tt, IntakeAdd) => { run!($a, IntakeAdd, intake::add) };
     ($a:tt, IntakeList) => { blocking!($a, IntakeList, intake::list) };
@@ -303,10 +313,6 @@ macro_rules! handler {
     ($a:tt, ConnectorsRemove) => { blocking!($a, ConnectorsRemove, server::connectors_remove) };
     ($a:tt, ConnectorsSync) => { run!($a, ConnectorsSync, server::connectors_sync) };
     ($a:tt, ConnectorsTest) => { run!($a, ConnectorsTest, server::connectors_test) };
-    // 옮기는 중: 예전 `server.rs`의 큰 `match`가 처리한다.
-    (($cn:ident, $id:ident, $p:ident), $v:ident) => {
-        server::legacy($cn, Method::$v, $id, $p).await
-    };
 }
 
 /// 메서드 표를 펼쳐 `match Method`를 만든다(`_` 갈래 없음).

@@ -2,7 +2,7 @@
 
 use crate::caller::{Caller, Peer};
 use crate::dispatch::Cx;
-use crate::rpc::{self, Error, Method, Request};
+use crate::rpc::{self, Error, Request};
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::index::{self, CardRow};
@@ -22,7 +22,6 @@ use jc_core::{NewEvent, Workspace};
 use notify::{RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1019,17 +1018,6 @@ pub async fn serve_unix(root: PathBuf, socket: PathBuf, config: ServerConfig) ->
     serve(root, Bind::Unix(socket), config, |_| {}).await
 }
 
-/// 요청 작업을 띄운다. 끝날 때까지 연결의 동시 요청 허가를 쥔다.
-fn spawn_req<F>(permit: tokio::sync::OwnedSemaphorePermit, f: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    tokio::spawn(async move {
-        f.await;
-        drop(permit);
-    });
-}
-
 /// 사건 본문 크기 검사.
 fn check_body(body: &Value) -> Result<(), Error> {
     let n = serde_json::to_string(body).map(|s| s.len()).unwrap_or(0);
@@ -1147,99 +1135,27 @@ where
     end
 }
 
-/// 옮기는 중인 메서드의 예전 처리(`dispatch.rs`의 `legacy` 갈래).
-pub(crate) async fn legacy(
-    cn: &mut crate::dispatch::Conn,
-    method: Method,
-    id: Value,
-    params: Value,
-) -> ControlFlow<()> {
-    let sh = cn.cx.sh.clone();
-    let _peer = cn.cx.peer.clone();
-    let sh2 = sh.clone();
-    let out = cn.out.clone();
-    let Ok(permit) = cn.inflight.clone().acquire_owned().await else {
-        return ControlFlow::Break(());
-    };
-    match method {
-        Method::ServerInfo => {
-            let _ = out
-                .send(rpc::ok(
-                    &id,
-                    json!({
-                        "name": "jadecode",
-                        "version": jc_core::version::VERSION,
-                        "methods": rpc::names(),
-                        "workspace": sh.root.display().to_string(),
-                        "transport": "websocket+jsonrpc2",
-                    }),
-                ))
-                .await;
-        }
-        Method::ServerStats => {
-            spawn_req(permit, async move {
-                let (tx, rx) = oneshot::channel();
-                let _ = sh2.cmd.send(Cmd::Stats { reply: tx }).await;
-                let mut v = rx.await.unwrap_or(json!({}));
-                v["sent_notifications"] = json!(sh2.sent.load(Ordering::Relaxed));
-                v["uptime_ms"] = json!(sh2.started.elapsed().as_millis() as u64);
-                v["subscriptions"] = json!(sh2.subs_live.load(Ordering::Relaxed));
-                let _ = out.send(rpc::ok(&id, v)).await;
-            });
-        }
-        Method::ProjectAdd => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match project_add(sh2, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::BotsList => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match crate::dispatch::blocking(move || bots_list(&sh2)).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::AgentsList => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match crate::dispatch::blocking(move || agents_list(&sh2)).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::PolicyGet => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match crate::dispatch::blocking(move || policy_get(&sh2)).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        Method::ProjectsList => {
-            let sh2 = sh.clone();
-            spawn_req(permit, async move {
-                let resp = match crate::dispatch::blocking(move || projects_list(&sh2)).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
-            });
-        }
-        _ => unreachable!("{} is served by dispatch.rs", method.name()),
-    }
-    ControlFlow::Continue(())
+/// `server.info` — 이름·판·메서드 목록(표 순서)·작업 공간.
+pub(crate) async fn server_info(cx: Cx, _: NoParams) -> Result<Value, Error> {
+    Ok(json!({
+        "name": "jadecode",
+        "version": jc_core::version::VERSION,
+        "methods": rpc::names(),
+        "workspace": cx.sh.root.display().to_string(),
+        "transport": "websocket+jsonrpc2",
+    }))
+}
+
+/// `server.stats` — 쓰기 스레드 수치에 알림·구독·가동 시간을 더한다.
+pub(crate) async fn server_stats(cx: Cx, _: NoParams) -> Result<Value, Error> {
+    let sh = cx.sh;
+    let (tx, rx) = oneshot::channel();
+    let _ = sh.cmd.send(Cmd::Stats { reply: tx }).await;
+    let mut v = rx.await.unwrap_or(json!({}));
+    v["sent_notifications"] = json!(sh.sent.load(Ordering::Relaxed));
+    v["uptime_ms"] = json!(sh.started.elapsed().as_millis() as u64);
+    v["subscriptions"] = json!(sh.subs_live.load(Ordering::Relaxed));
+    Ok(v)
 }
 
 /// 카드 상태·단계 칸을 바꾸고 사건을 남긴다. 인스턴스 관리자·권한 처리에서 쓴다.
@@ -1346,14 +1262,6 @@ pub(crate) async fn events_tail(cx: Cx, p: EventsTailParams) -> Result<EventsPag
         events: rows.0,
         head_seq: rows.1,
     })
-}
-
-fn require_str(params: &Value, key: &str) -> Result<String, Error> {
-    params
-        .get(key)
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .ok_or_else(|| Error::invalid_params(format!("params.{key} required")))
 }
 
 /// 봇·프로젝트 이름을 경로 칸으로 쓸 수 있는지 검사한다(숨은 폴더 이름도 막는다).
@@ -1764,7 +1672,8 @@ pub(crate) fn card_exit_status(sh: &Shared, p: CardRefParams) -> Result<Value, E
     )
 }
 
-fn projects_list(sh: &Shared) -> Result<Value, Error> {
+/// `projects.list`
+pub(crate) fn projects_list(sh: &Shared, _: NoParams) -> Result<Value, Error> {
     let layout = index::scan_layout(&sh.root).map_err(|e| Error::internal(e.to_string()))?;
     let cards = card_rows(sh)?;
     let rows: Vec<Value> = layout
@@ -2087,7 +1996,7 @@ async fn ask_user_question(sh: Arc<Shared>, inst: &str, input: &Value) -> Result
 }
 
 /// `bots.list`
-fn bots_list(sh: &Shared) -> Result<Value, Error> {
+pub(crate) fn bots_list(sh: &Shared, _: NoParams) -> Result<Value, Error> {
     let dir = sh.root.join("bots");
     let mut out = vec![];
     if dir.is_dir() {
@@ -2118,7 +2027,7 @@ fn bots_list(sh: &Shared) -> Result<Value, Error> {
 }
 
 /// `policy.get` — 사람이 정한 값(봇 수 상한·예산·사람 절차·권한 시간 상한).
-fn policy_get(sh: &Shared) -> Result<Value, Error> {
+pub(crate) fn policy_get(sh: &Shared, _: NoParams) -> Result<Value, Error> {
     let p = sh.root.join(jc_core::policy::POLICY_FILE);
     let text = std::fs::read_to_string(&p).unwrap_or_default();
     let table: toml::Table = text.parse().unwrap_or_default();
@@ -2226,13 +2135,15 @@ pub(crate) async fn card_add(sh: Arc<Shared>, p: CardAddParams) -> Result<CardAd
     })
 }
 
-/// `project.add {name, repo?}`
-async fn project_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
-    let name = require_str(params, "name")?;
-    // `repo_path`: 사람 컴퓨터의 레포 폴더. 카드마다 여기서 워크트리를 연다.
-    let repo_path = params
-        .get("repo_path")
-        .and_then(|v| v.as_str())
+/// `project.add {name, repo_path?, repo?}`
+/// - `repo_path`: 사람 컴퓨터의 레포 폴더(`~/` 허용). 카드마다 여기서 워크트리를 연다.
+/// - `repo`: 레포 이름(카드 폴더 아래 한 칸). 없으면 `repo_path`의 폴더 이름.
+pub(crate) async fn project_add(cx: Cx, p: ProjectAddParams) -> Result<ProjectAddResult, Error> {
+    let sh = cx.sh;
+    let name = p.name;
+    let repo_path = p
+        .repo_path
+        .as_deref()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(|s| {
@@ -2250,9 +2161,9 @@ async fn project_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             )));
         }
     }
-    let repo = params
-        .get("repo")
-        .and_then(|v| v.as_str())
+    let repo = p
+        .repo
+        .as_deref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -2312,7 +2223,11 @@ async fn project_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             },
         )])
         .await?;
-    Ok(json!({"path": rel, "slug": slug, "seqs": seqs}))
+    Ok(ProjectAddResult {
+        path: rel,
+        slug,
+        seqs,
+    })
 }
 
 // ---------- 커넥터 RPC ----------
@@ -2428,7 +2343,7 @@ fn spawn_connector_loop(sh: Arc<Shared>) {
 }
 
 /// `agents.list` — 지원 백엔드와 설치 여부.
-fn agents_list(sh: &Shared) -> Result<Value, Error> {
+pub(crate) fn agents_list(sh: &Shared, _: NoParams) -> Result<Value, Error> {
     let bins = sh.agent_bins.lock().unwrap().clone();
     let rows: Vec<Value> = jc_driver::AgentKind::all()
         .iter()
