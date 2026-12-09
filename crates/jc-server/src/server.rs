@@ -102,6 +102,8 @@ pub struct Shared {
     pub instances: crate::instances::InstanceManager,
     /// 백엔드별 실행 파일 경로(설정에서 온 것).
     pub agent_bins: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// 연결 분류를 고정한다(시험용, `ServerConfig::peer_override`).
+    pub peer_override: Option<Caller>,
 }
 
 impl Shared {
@@ -133,6 +135,9 @@ pub struct ServerConfig {
     pub wake_interval: Duration,
     /// 백엔드별 실행 파일 경로(`jadecode.toml`의 `[agents]`).
     pub bins: std::collections::BTreeMap<String, String>,
+    /// 시험용: 모든 연결을 이 분류로 본다(프로세스 트리를 보지 않는다). 운영에서는 `None`.
+    #[doc(hidden)]
+    pub peer_override: Option<Caller>,
 }
 
 impl Default for ServerConfig {
@@ -146,6 +151,7 @@ impl Default for ServerConfig {
             claude_bin: None,
             wake_interval: Duration::from_secs(2),
             bins: Default::default(),
+            peer_override: None,
         }
     }
 }
@@ -714,6 +720,7 @@ where
         subs_live: AtomicU64::new(0),
         instances,
         agent_bins: std::sync::Mutex::new(config.bins.clone()),
+        peer_override: config.peer_override,
     });
 
     if std::env::var("JADECODE_NO_CONNECTORS").is_err() {
@@ -769,6 +776,9 @@ async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
                 {
                     Ok(ws) => {
                         let peer = Arc::new(Peer::tcp());
+                        if let Some(k) = sh.peer_override {
+                            peer.force(k);
+                        }
                         if let Err(e) = handle_ws(sh, ws, peer).await {
                             eprintln!("conn end: {e}");
                         }
@@ -788,6 +798,9 @@ async fn accept_loop(bound: Bound, shared: Arc<Shared>) -> Result<()> {
             };
             // 상대 pid는 연결할 때 정해진다. 분류는 사람만 하는 메서드를 부를 때 한다(caller.rs).
             let peer = Arc::new(Peer::unix(sock.peer_cred().ok().and_then(|c| c.pid())));
+            if let Some(k) = shared.peer_override {
+                peer.force(k);
+            }
             let sh = shared.clone();
             tokio::spawn(async move {
                 match tokio_tungstenite::accept_async_with_config(sock, Some(ws_config())).await {

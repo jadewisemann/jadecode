@@ -4,7 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use jc_core::topic::card_topic;
 use jc_core::workspace::Workspace;
 use jc_core::NewCard;
-use jc_server::{serve, server::Bind, ServerConfig};
+use jc_server::{serve, server::Bind, Caller, ServerConfig};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,6 +23,11 @@ struct H {
 
 /// 워크스페이스 하나, 프로젝트 p1, 카드 하나(`path`), 그리고 `stages.toml`.
 async fn setup(path: &[&str], stages: Option<&str>) -> H {
+    setup_as(path, stages, None).await
+}
+
+/// `peer`가 있으면 서버가 모든 연결을 그 분류로 본다(`ServerConfig::peer_override`).
+async fn setup_as(path: &[&str], stages: Option<&str>, peer: Option<Caller>) -> H {
     let dir = jc_core::short_temp_root("jcs");
     let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
     ws.add_project("p1", None).unwrap();
@@ -41,6 +46,7 @@ async fn setup(path: &[&str], stages: Option<&str>) -> H {
     let cfg = ServerConfig {
         watch: false,
         mcp_socket: socket.clone(),
+        peer_override: peer,
         ..Default::default()
     };
     let (root, sock) = (dir.clone(), socket.clone());
@@ -477,4 +483,15 @@ async fn agent_child_cannot_call_human_only_methods() {
     // 같은 프로세스의 연결(사람)은 된다
     let a = h.call("card.approve", json!({"card": c})).await;
     assert_eq!(a["result"]["stage"], "verify", "{a}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_override_forces_the_connection_kind() {
+    let mut h = setup_as(&["verify", "pr"], None, Some(Caller::Agent)).await;
+    let c = h.card.clone();
+    // 같은 프로세스의 연결이지만 에이전트로 본다
+    let v = h.call("card.approve", json!({"card": c})).await;
+    assert_eq!(reason(&v), "human_only", "{v}");
+    let v = h.call("card.exit_status", json!({"card": c})).await;
+    assert_eq!(v["result"]["stage"], "verify", "{v}");
 }

@@ -58,6 +58,11 @@ impl Peer {
         }
     }
 
+    /// 분류를 미리 정한다(시험용 `ServerConfig::peer_override`).
+    pub fn force(&self, k: Caller) {
+        let _ = self.kind.set(k);
+    }
+
     /// 처음 물을 때 분류하고 기억한다. 프로세스 표를 읽으므로 블로킹 풀에서 돈다.
     pub async fn kind(&self) -> Caller {
         if let Some(k) = self.kind.get() {
