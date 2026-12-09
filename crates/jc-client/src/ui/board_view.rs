@@ -114,8 +114,8 @@ fn gate_folded(summary: String) -> Div {
         .child(txt(FS_XS, 0x86e2b6).flex_none().child("채움"))
 }
 
-/// 조건 줄 안에 들어가는 작은 승인 단추.
-fn gate_approve_btn(id: &'static str) -> Stateful<Div> {
+/// 조건 줄 안에 들어가는 작은 승인 단추. 보내고 답을 기다리는 동안은 누를 수 없다.
+fn gate_approve_btn(id: &'static str, busy: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
@@ -131,9 +131,15 @@ fn gate_approve_btn(id: &'static str) -> Stateful<Div> {
         .font_weight(W_MEDIUM)
         .text_color(rgb(0x7fe0b2))
         .whitespace_nowrap()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(alpha(GREEN, 0.26))))
-        .child("승인하기")
+        .when(busy, |d| d.opacity(0.6))
+        .when(!busy, |d| {
+            d.cursor_pointer().hover(|s| s.bg(rgba(alpha(GREEN, 0.26))))
+        })
+        .child(if busy {
+            "승인 중…"
+        } else {
+            "승인하기"
+        })
 }
 
 /// 남은 조건이 있는 '다음 단계' 단추: 흐리게 그리고 남은 수를 붙인다.
@@ -144,13 +150,13 @@ fn btn_gated(id: &'static str, left: usize) -> Stateful<Div> {
         .flex()
         .flex_none()
         .items_center()
+        .gap(px(6.))
         .h(px(30.))
         .px(px(11.))
         .rounded(px(9.))
         .border_1()
         .border_color(rgb(LINE))
         .text_size(px(FS_SUB))
-        .gap(px(6.))
         .font_weight(W_MEDIUM)
         .text_color(rgb(FAINT))
         .whitespace_nowrap()
@@ -1015,10 +1021,13 @@ impl Workspace {
             && card.status != CardStatus::Done.as_str())
         .then(|| {
             let c = card.path.clone();
-            gate_approve_btn("approve-stage")
-                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                    this.approve_card(c.clone(), cx);
-                }))
+            let busy = self.approving.as_deref() == Some(card.path.as_str());
+            gate_approve_btn("approve-stage", busy)
+                .when(!busy, |b| {
+                    b.on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.approve_card(c.clone(), None, cx);
+                    }))
+                })
                 .into_any_element()
         });
         let (folded, rows) = vm::gate_lines(&g.conditions);

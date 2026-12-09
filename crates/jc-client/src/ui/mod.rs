@@ -255,6 +255,8 @@ enum Outcome {
     Gate(CardExitStatusResult),
     /// 종료 조건 목록을 읽지 못했다.
     GateFailed,
+    /// 승인 요청이 끝났다(성공·실패 모두). 카드 경로.
+    ApproveDone(String),
     /// 종료 조건 때문에 단계를 옮기지 못했다(카드 경로, 못 채운 조건 안내).
     GateRefused(String, String),
     History {
@@ -371,6 +373,8 @@ pub struct Workspace {
     gate_again: bool,
     /// 조건을 다시 읽을지 본 마지막 이벤트 seq.
     gate_seen: u64,
+    /// 승인을 보내고 답을 기다리는 카드(그동안 승인 단추를 막는다).
+    approving: Option<String>,
     histories: HashMap<String, Vec<EventRow>>,
     /// 이력 키별로 빠짐없이 반영한 마지막 seq.
     hist_synced: HashMap<String, u64>,
@@ -745,6 +749,9 @@ fn spawn_action_thread(
             let mut board: Option<Board> = None;
             let mut ws_root: Option<std::path::PathBuf> = None;
             while let Ok(a) = rx.recv() {
+                // 답을 못 받고 끝나도 화면이 기다림을 풀 수 있게 보낼 알림.
+                let dropped = dropped_outcome(&a);
+                let settled = settled_outcome(&a);
                 // 바깥 명령(curl·git·업데이트)은 따로 돌려 승인·보내기가 뒤에 막히지 않게 한다.
                 if matches!(a, Action::CheckUpdate(_) | Action::RunUpdate) {
                     spawn_local_action(None, a, out.clone());
@@ -758,6 +765,9 @@ fn spawn_action_thread(
                         Err(e) => {
                             let _ = out
                                 .send(Outcome::Error(format!("백엔드에 연결하지 못했습니다: {e}")));
+                            for o in dropped.into_iter().chain(settled) {
+                                let _ = out.send(o);
+                            }
                             continue;
                         }
                     };
@@ -785,6 +795,9 @@ fn spawn_action_thread(
                     Err(_) => {
                         eprintln!("동작 중 패닉: {what}");
                         board = None;
+                        if let Some(o) = dropped {
+                            let _ = out.send(o);
+                        }
                         Outcome::Error(
                             "내부 오류로 동작을 끝내지 못했습니다 (도움말 → 로그 폴더 열기)".into(),
                         )
@@ -796,9 +809,26 @@ fn spawn_action_thread(
                     board = None;
                 }
                 let _ = out.send(r);
+                if let Some(o) = settled {
+                    let _ = out.send(o);
+                }
             }
         })
         .ok();
+}
+
+/// 동작이 답 없이 끝났을 때(연결 실패·패닉) 대신 보낼 알림. 하나씩만 보내는 읽기가
+/// 답을 기다리다 영영 멈추지 않게 한다.
+fn dropped_outcome(a: &Action) -> Option<Outcome> {
+    matches!(a, Action::LoadGate(_)).then_some(Outcome::GateFailed)
+}
+
+/// 동작이 어떻게 끝나든 마지막에 보낼 알림("하는 중" 표시를 푼다).
+fn settled_outcome(a: &Action) -> Option<Outcome> {
+    match a {
+        Action::Approve { card, .. } => Some(Outcome::ApproveDone(card.clone())),
+        _ => None,
+    }
 }
 
 fn run_action(
@@ -1572,6 +1602,7 @@ impl Workspace {
             gate_loading: None,
             gate_again: false,
             gate_seen: 0,
+            approving: None,
             histories: HashMap::new(),
             hist_synced: HashMap::new(),
             hist_loading: Default::default(),
@@ -1723,6 +1754,11 @@ impl Workspace {
                 Outcome::GateFailed => {
                     self.gate_loading = None;
                     self.gate_follow_up();
+                }
+                Outcome::ApproveDone(card) => {
+                    if self.approving.as_deref() == Some(card.as_str()) {
+                        self.approving = None;
+                    }
                 }
                 Outcome::GateRefused(card, text) => {
                     self.toast(text, true);
@@ -2336,18 +2372,30 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 카드의 지금 단계를 승인한다(사람 승인 조건).
-    fn approve_card(&mut self, card: String, cx: &mut Context<Self>) {
-        self.send(Action::Approve { card, note: None });
+    /// 카드의 지금 단계를 승인한다(사람 승인 조건). 답이 오기 전에는 다시 보내지 않는다.
+    fn approve_card(&mut self, card: String, note: Option<String>, cx: &mut Context<Self>) {
+        if self.approving.as_deref() == Some(card.as_str()) {
+            return;
+        }
+        self.approving = Some(card.clone());
+        self.send(Action::Approve { card, note });
         cx.notify();
     }
 
-    /// 고른 확인 요청이 단계 승인이면 승인한다.
+    /// 고른 확인 요청이 단계 승인이면 승인한다. 아래 입력칸에 쓴 말은 승인 메모로 남긴다.
     fn approve_selected(&mut self, cx: &mut Context<Self>) {
         let items = self.inbox_items();
         if let Some(InboxItem::Gate(e)) = items.get(self.inbox_sel) {
             if let Some(card) = vm::card_of_topic(&e.topic) {
-                self.approve_card(card, cx);
+                if self.approving.as_deref() == Some(card.as_str()) {
+                    return;
+                }
+                let note = self.answer_input.read(cx).text();
+                let note = (!note.trim().is_empty()).then_some(note);
+                if note.is_some() {
+                    self.answer_input.update(cx, |i, cx| i.clear(cx));
+                }
+                self.approve_card(card, note, cx);
             }
         }
     }
