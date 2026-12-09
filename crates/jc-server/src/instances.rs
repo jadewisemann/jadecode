@@ -1242,7 +1242,8 @@ async fn launch(
                 cwd: spec.cwd_label(),
                 card: spec.card.clone(),
                 policy: spec.policy.default_mode.clone(),
-                project: None,
+                // 화면이 이 줄만 보고 인스턴스의 프로젝트를 안다(새로 더한 칸).
+                project: Some(spec.project.clone()),
             },
         )],
     )

@@ -1095,3 +1095,62 @@ async fn permissions_pending_lists_only_unresolved_requests() {
     assert!(pending_seqs(&mut ws, 7).await.is_empty());
     t.abort();
 }
+
+/// `topic` 아래에서 `kind`이고 `pick`이 맞는 첫 이벤트를 기다린다.
+async fn wait_event_where(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    topic: &str,
+    kind: &str,
+    pick: impl Fn(&Value) -> bool,
+    secs: u64,
+) -> Value {
+    let t0 = std::time::Instant::now();
+    loop {
+        let tail = call(
+            ws,
+            8000,
+            "events.tail",
+            json!({"topics":[topic],"limit":200}),
+        )
+        .await;
+        if let Some(e) = tail["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == kind && pick(e))
+        {
+            return e.clone();
+        }
+        if t0.elapsed() > Duration::from_secs(secs) {
+            panic!("no {kind} on {topic}: {tail}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `instance.started`는 프로젝트를 적는다. 화면은 이 줄만 보고 살아 있는 인스턴스의 프로젝트를 안다.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_started_records_project() {
+    let (_d, socket, t, card) = setup().await;
+    let mut ws = connect(&socket).await;
+    let starts = [
+        json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w10"}),
+        json!({"role":"orchestrator","project":"p1","bot":"orchestrator","id":"o10"}),
+    ];
+    for (i, p) in starts.iter().enumerate() {
+        let r = call(&mut ws, 1 + i as u64, "instance.start", p.clone()).await;
+        assert!(r.get("result").is_some(), "{r}");
+    }
+    for inst in ["w10", "o10"] {
+        let ev = wait_event_where(
+            &mut ws,
+            "project/p1",
+            "instance.started",
+            |e| e["body"]["instance"] == inst,
+            10,
+        )
+        .await;
+        assert_eq!(ev["body"]["project"], "p1", "{ev}");
+    }
+    t.abort();
+}
