@@ -568,6 +568,10 @@ where
     let (head_tx, head_rx) = watch::channel(st.last_seq());
     if !reconcile.is_empty() {
         st.append(reconcile)?;
+        // BatchGroup이면 아직 fsync·색인 커밋 전이다. 확정한 뒤에만 head를 올린다.
+        if st.has_pending() {
+            st.flush_sync()?;
+        }
         let _ = head_tx.send(st.last_seq());
     }
     std::thread::spawn(move || writer_thread(st, cmd_rx, head_tx));
