@@ -222,13 +222,14 @@ pub fn status_text(spec: &Spec, st: &service::Status, srv: &ServerInfo) -> Strin
         spec.unit_path().display(),
         if st.installed { "있음" } else { "없음" }
     ));
-    let state = match (st.running, st.loaded) {
-        (true, _) => match st.pid {
+    let state = match (st.running, st.starting, st.loaded) {
+        (true, _, _) => match st.pid {
             Some(p) => format!("도는 중 (pid {p})"),
             None => "도는 중".to_string(),
         },
-        (false, true) => "올라가 있지만 멈춤".to_string(),
-        (false, false) => "내려가 있음".to_string(),
+        (false, true, _) => "멈춤, 곧 다시 띄움".to_string(),
+        (false, false, true) => "올라가 있지만 멈춤".to_string(),
+        (false, false, false) => "내려가 있음".to_string(),
     };
     o.push_str(&format!("상태: {state}\n"));
     let server = if !srv.alive {
@@ -302,6 +303,7 @@ mod tests {
             installed: true,
             loaded: true,
             running: true,
+            starting: false,
             pid: Some(42),
         };
         let t = status_text(&s, &st, &up);

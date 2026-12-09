@@ -516,7 +516,16 @@ pub struct Status {
     pub loaded: bool,
     /// 지금 돈다.
     pub running: bool,
+    /// 지금은 안 돌지만 서비스 관리자가 곧 (다시) 띄운다(재시작 간격).
+    pub starting: bool,
     pub pid: Option<u32>,
+}
+
+impl Status {
+    /// 서버가 돌거나 곧 뜬다. 앱은 이때 로컬 백엔드를 띄우지 않고 기다린다.
+    pub fn up_or_coming(&self) -> bool {
+        self.installed && (self.running || self.starting)
+    }
 }
 
 /// 유닛 파일과 서비스 관리자에게 물어 상태를 낸다. 읽기만 한다.
@@ -526,10 +535,13 @@ pub fn status(spec: &Spec, runner: &mut dyn Runner) -> Status {
         Platform::Launchd => {
             let out = runner.run(&cmd(&["launchctl", "print", &spec.target()]));
             let (running, pid) = parse_launchctl_print(&out.stdout);
+            let loaded = out.ok() && !out.stdout.trim().is_empty();
             Status {
                 installed,
-                loaded: out.ok() && !out.stdout.trim().is_empty(),
+                loaded,
                 running,
+                // KeepAlive라 올라가 있으면 곧 다시 띄운다.
+                starting: loaded && !running,
                 pid,
             }
         }
@@ -545,11 +557,13 @@ pub fn status(spec: &Spec, runner: &mut dyn Runner) -> Status {
                 "-p",
                 "MainPID",
             ]));
-            let (enabled, running, pid) = parse_systemctl_show(&out.stdout);
+            let (enabled, active, pid) = parse_systemctl_show(&out.stdout);
             Status {
                 installed,
                 loaded: out.ok() && enabled,
-                running: out.ok() && running,
+                running: out.ok() && active == "active",
+                // 재시작 간격(auto-restart)이나 띄우는 중.
+                starting: out.ok() && active == "activating",
                 pid,
             }
         }
@@ -573,16 +587,16 @@ pub fn parse_launchctl_print(out: &str) -> (bool, Option<u32>) {
     (running, pid.filter(|p| *p > 0))
 }
 
-/// `systemctl show -p UnitFileState -p ActiveState -p MainPID`에서 (enabled, active, pid).
-pub fn parse_systemctl_show(out: &str) -> (bool, bool, Option<u32>) {
-    let (mut enabled, mut active, mut pid) = (false, false, None);
+/// `systemctl show -p UnitFileState -p ActiveState -p MainPID`에서 (enabled, ActiveState, pid).
+pub fn parse_systemctl_show(out: &str) -> (bool, &str, Option<u32>) {
+    let (mut enabled, mut active, mut pid) = (false, "", None);
     for l in out.lines() {
         let Some((k, v)) = l.trim().split_once('=') else {
             continue;
         };
         match k {
             "UnitFileState" => enabled = v == "enabled",
-            "ActiveState" => active = v == "active",
+            "ActiveState" => active = v,
             "MainPID" => pid = v.parse::<u32>().ok().filter(|p| *p > 0),
             _ => {}
         }
@@ -1053,9 +1067,36 @@ mod tests {
             (false, None)
         );
         let show = "MainPID=77\nActiveState=active\nUnitFileState=enabled\n";
-        assert_eq!(parse_systemctl_show(show), (true, true, Some(77)));
+        assert_eq!(parse_systemctl_show(show), (true, "active", Some(77)));
         let show = "MainPID=0\nActiveState=activating\nUnitFileState=disabled\n";
-        assert_eq!(parse_systemctl_show(show), (false, false, None));
+        assert_eq!(parse_systemctl_show(show), (false, "activating", None));
+    }
+
+    /// 재시작 간격에 있는 서비스는 곧 뜬다고 본다(앱이 로컬 백엔드를 띄우지 않고 기다리게).
+    #[test]
+    fn status_tells_restart_gap() {
+        let (s, _tmp) = temp_spec(Platform::Systemd);
+        install(&s, &mut DryRun::new(false)).unwrap();
+        let ask =
+            |show: &'static str| status(&s, &mut DryRun::answering(move |_| RunOut::success(show)));
+        let st = ask("UnitFileState=enabled\nActiveState=activating\nMainPID=0\n");
+        assert!(st.loaded && !st.running && st.starting && st.up_or_coming());
+        let st = ask("UnitFileState=enabled\nActiveState=inactive\nMainPID=0\n");
+        assert!(
+            st.loaded && !st.up_or_coming(),
+            "멈춘 서비스는 기다리지 않는다"
+        );
+        let st = ask("UnitFileState=enabled\nActiveState=active\nMainPID=5\n");
+        assert!(st.running && st.up_or_coming());
+
+        let (s, _tmp) = temp_spec(Platform::Launchd);
+        let print = |out: RunOut| status(&s, &mut DryRun::answering(move |_| out.clone()));
+        // 유닛 파일이 없으면 무엇이 올라가 있든 기다리지 않는다.
+        assert!(!print(RunOut::success("state = running\n")).up_or_coming());
+        install(&s, &mut DryRun::new(false)).unwrap();
+        let st = print(RunOut::success("state = not running\n"));
+        assert!(st.starting && st.up_or_coming());
+        assert!(!print(RunOut::failure(113, "")).up_or_coming());
     }
 
     #[test]
@@ -1169,6 +1210,7 @@ mod tests {
                 installed: true,
                 loaded: true,
                 running: true,
+                starting: false,
                 pid: Some(9)
             }
         );

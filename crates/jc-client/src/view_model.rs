@@ -2113,11 +2113,12 @@ pub fn service_line(v: &crate::local::ServiceView) -> String {
     if !st.installed {
         return format!("{mgr} 서비스 · 설치 안 됨");
     }
-    match (st.running, st.loaded, st.pid) {
-        (true, _, Some(p)) => format!("{mgr} 서비스 · 도는 중 (pid {p})"),
-        (true, _, None) => format!("{mgr} 서비스 · 도는 중"),
-        (false, true, _) => format!("{mgr} 서비스 · 멈춤 (곧 다시 띄웁니다)"),
-        (false, false, _) => format!("{mgr} 서비스 · 설치됨, 올라가 있지 않음"),
+    match (st.running, st.starting, st.loaded, st.pid) {
+        (true, _, _, Some(p)) => format!("{mgr} 서비스 · 도는 중 (pid {p})"),
+        (true, _, _, None) => format!("{mgr} 서비스 · 도는 중"),
+        (false, true, _, _) => format!("{mgr} 서비스 · 멈춤 (곧 다시 띄웁니다)"),
+        (false, false, true, _) => format!("{mgr} 서비스 · 멈춤"),
+        (false, false, false, _) => format!("{mgr} 서비스 · 설치됨, 올라가 있지 않음"),
     }
 }
 
@@ -2176,6 +2177,7 @@ mod tests {
             installed: true,
             loaded: true,
             running: true,
+            starting: false,
             pid: Some(42),
         };
         v.current = K::Service;
@@ -2184,7 +2186,10 @@ mod tests {
             .unwrap()
             .contains("로컬 백엔드로 돌아갑니다"));
         v.status.running = false;
+        v.status.starting = true;
         assert_eq!(service_line(&v), "launchd 서비스 · 멈춤 (곧 다시 띄웁니다)");
+        v.status.starting = false;
+        assert_eq!(service_line(&v), "launchd 서비스 · 멈춤");
         v.status.loaded = false;
         assert_eq!(
             service_line(&v),

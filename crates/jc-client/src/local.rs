@@ -11,12 +11,16 @@
 //!    `~/jc/work`가 없으면 만든다.
 //! 3. 워크스페이스의 서버(`Endpoint::discover`: `server.json`의 소켓 또는 TCP + 토큰, 없으면
 //!    기본 소켓)에 붙으면 그 서버를 쓴다.
-//! 4. 안 붙으면 백그라운드 스레드에서 `jc_server::serve`를 돌리고(기본 소켓), 준비되면 그 소켓을 돌려준다.
+//! 4. 안 붙는데 이 워크스페이스의 서비스가 돌거나 재시작 간격에 있으면 잠시(최대 15초) 기다려 붙는다
+//!    (그 사이 로컬 백엔드가 쓰기 잠금을 잡아 서비스를 막지 않게).
+//! 5. 그래도 없으면 백그라운드 스레드에서 `jc_server::serve`를 돌리고(기본 소켓), 준비되면 그 소켓을 돌려준다.
 //!
-//! `JADECODE_NO_EMBED=1`이면 4번을 하지 않고 연결 오류를 낸다(외부 서버만 쓰고 싶을 때).
+//! `JADECODE_NO_EMBED=1`이면 5번을 하지 않고 연결 오류를 낸다(외부 서버만 쓰고 싶을 때).
 //!
-//! 3번에서 붙은 서버(서비스든 직접 띄운 서버든)는 앱을 닫아도 멈추지 않는다. 앱이 정상 종료·인스턴스
-//! 멈춤을 하는 것은 4번의 로컬 백엔드뿐이다. 설정 화면의 서비스 설치·제거는 `jc_server::service`를 부른다.
+//! 3·4번에서 붙은 서버(서비스든 직접 띄운 서버든)는 앱을 닫아도 멈추지 않는다. 앱이 정상 종료·인스턴스
+//! 멈춤을 하는 것은 5번의 로컬 백엔드뿐이다. 붙어 있던 서버가 사라지고 다시 뜰 기미가 없으면
+//! (서비스를 지웠거나 직접 띄운 서버가 끝났다) 로컬 백엔드로 이어 간다(`Backend::revive`).
+//! 설정 화면의 서비스 설치·제거는 `jc_server::service`를 부른다.
 
 use crate::board::{Connection, Endpoint};
 use anyhow::{anyhow, Context, Result};
@@ -53,15 +57,26 @@ impl BackendKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pick {
     Attach(BackendKind),
+    /// 서비스가 곧 뜬다: 잠시 기다렸다가 다시 본다.
+    Wait,
     Embed,
     /// `JADECODE_NO_EMBED=1`이라 띄우지 않는다.
     Refuse,
 }
 
 /// `alive`: 찾은 서버에 실제로 붙는가. `server_json`: 그 워크스페이스의 `server.json`.
-pub fn pick(alive: bool, server_json: Option<&serde_json::Value>, no_embed: bool) -> Pick {
+/// `service_coming`: 이 워크스페이스의 서비스가 돌거나 재시작 간격에 있다(`Status::up_or_coming`).
+pub fn pick(
+    alive: bool,
+    server_json: Option<&serde_json::Value>,
+    no_embed: bool,
+    service_coming: bool,
+) -> Pick {
     if alive {
         return Pick::Attach(kind_of(server_json));
+    }
+    if service_coming {
+        return Pick::Wait;
     }
     if no_embed {
         Pick::Refuse
@@ -90,6 +105,30 @@ pub fn read_server_json(ws: &Path) -> Option<serde_json::Value> {
 
 fn no_embed() -> bool {
     std::env::var("JADECODE_NO_EMBED").ok().as_deref() == Some("1")
+}
+
+/// 서비스가 다시 띄우기를 기다리는 최대 시간(재시작 간격 10초 + 뜨는 시간).
+const SERVICE_WAIT: Duration = Duration::from_secs(15);
+/// 붙어 있던 서버가 사라진 뒤 로컬 백엔드로 이어 가기 전에 다시 붙어 보는 횟수(2초 간격).
+pub const TAKEOVER_MISSES: u32 = 3;
+
+/// 이 워크스페이스의 서비스가 돌거나 곧 뜨는가. 유닛 파일이 없으면 서비스 관리자를 부르지 않는다.
+pub fn service_coming(ws: &Path, runner: &mut dyn jc_server::service::Runner) -> bool {
+    // 상태만 보므로 실행 파일 경로는 쓰지 않는다.
+    let Ok(spec) = jc_server::service::Spec::from_env(ws, Path::new("/")) else {
+        return false;
+    };
+    if !spec.unit_path().exists() {
+        return false;
+    }
+    jc_server::service::status(&spec, runner).up_or_coming()
+}
+
+/// 붙어 있던 서버(서비스·바깥 서버)가 끊긴 뒤 로컬 백엔드로 이어 갈까.
+/// 잠깐 끊긴 것일 수 있어 `TAKEOVER_MISSES`번은 다시 붙어 보고, 서비스가 곧 다시 뜨면 기다린다.
+/// `coming`은 앞 조건을 넘었을 때만 부른다(서비스 관리자를 자주 부르지 않게).
+pub fn take_over(misses: u32, no_embed: bool, coming: impl FnOnce() -> bool) -> bool {
+    misses >= TAKEOVER_MISSES && !no_embed && !coming()
 }
 
 #[derive(Debug, Clone)]
@@ -126,19 +165,32 @@ impl Backend {
         }
     }
 
-    /// 로컬 백엔드를 띄워도 되는데 끝나 있으면 같은 소켓으로 다시 띄운다. 다시 띄웠으면 true.
-    /// 서비스·바깥 서버는 되살리지 않는다(잠시 재시작하는 동안 쓰기 잠금을 가로채지 않게).
-    pub fn revive(&self) -> Result<bool> {
+    /// 끊겼을 때 부른다(`misses`: 연달아 붙지 못한 횟수). 로컬 백엔드를 띄워도 되는데 끝나 있으면
+    /// 같은 소켓으로 다시 띄운다. 다시 띄웠으면 true.
+    /// 서비스·바깥 서버에 붙어 있었으면 그 서버가 정말 사라졌을 때만 이어 간다(`take_over`):
+    /// 서비스가 재시작하는 동안 쓰기 잠금을 가로채지 않게.
+    pub fn revive(&self, misses: u32) -> Result<bool> {
         let Some(ws) = &self.workspace else {
             return Ok(false);
         };
-        if !self.embed.load(Ordering::SeqCst) || self.alive.load(Ordering::SeqCst) {
+        if self.alive.load(Ordering::SeqCst) {
             return Ok(false);
         }
         // 로컬 백엔드는 늘 유닉스 소켓이다.
         let Endpoint::Unix(socket) = &self.conn.endpoint else {
             return Ok(false);
         };
+        if !self.embed.load(Ordering::SeqCst) {
+            let coming = || {
+                service_coming(ws, jc_server::service::runner_from_env().as_mut())
+                    || probe_alive(&self.conn.endpoint)
+            };
+            if !take_over(misses, no_embed(), coming) {
+                return Ok(false);
+            }
+            eprintln!("붙어 있던 서버가 사라져 로컬 백엔드로 이어 간다");
+            self.embed.store(true, Ordering::SeqCst);
+        }
         spawn_embedded(ws, socket.clone(), self.alive.clone())?;
         Ok(true)
     }
@@ -220,6 +272,14 @@ pub fn resolve_workspace(arg: Option<&Path>) -> Result<PathBuf> {
 
 /// 떠 있는 서버에 붙거나, 없으면 로컬 백엔드를 띄운다.
 pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
+    ensure_backend_with(workspace, jc_server::service::runner_from_env().as_mut())
+}
+
+/// `ensure_backend`와 같고, 서비스 상태를 `runner`로 묻는다(시험은 가짜 관리자를 넣는다).
+pub fn ensure_backend_with(
+    workspace: Option<&Path>,
+    runner: &mut dyn jc_server::service::Runner,
+) -> Result<Backend> {
     let off = || Arc::new(AtomicBool::new(false));
     // 소켓을 바로 정했고 붙으면 워크스페이스를 찾지도 만들지도 않는다.
     if let Some(p) = std::env::var_os(jc_rpc::SOCKET_ENV).filter(|p| !p.is_empty()) {
@@ -235,9 +295,23 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
         }
     }
     let ws = resolve_workspace(workspace)?;
-    let found = Connection::discover(Some(&ws))?;
-    let info = read_server_json(&ws);
-    match pick(probe_alive(&found.endpoint), info.as_ref(), no_embed()) {
+    let mut found = Connection::discover(Some(&ws))?;
+    let alive = probe_alive(&found.endpoint);
+    let coming = !alive && service_coming(&ws, runner);
+    let mut picked = pick(alive, read_server_json(&ws).as_ref(), no_embed(), coming);
+    if picked == Pick::Wait {
+        eprintln!("서비스가 뜨기를 기다린다: {}", ws.display());
+        let t0 = std::time::Instant::now();
+        while picked == Pick::Wait {
+            std::thread::sleep(Duration::from_millis(250));
+            found = Connection::discover(Some(&ws))?;
+            let alive = probe_alive(&found.endpoint);
+            let still = t0.elapsed() < SERVICE_WAIT;
+            picked = pick(alive, read_server_json(&ws).as_ref(), no_embed(), still);
+        }
+    }
+    match picked {
+        Pick::Wait => unreachable!("기다림은 위에서 끝난다"),
         Pick::Attach(kind) => Ok(Backend {
             kind,
             workspace: Some(ws),
@@ -547,22 +621,40 @@ mod cli_tests {
         let manual = serde_json::json!({"pid": 7, "socket": "/s"});
         let blank = serde_json::json!({"pid": 7, "service": ""});
         assert_eq!(
-            pick(true, Some(&svc), false),
+            pick(true, Some(&svc), false, false),
             Pick::Attach(BackendKind::Service)
         );
         assert_eq!(
-            pick(true, Some(&manual), true),
+            pick(true, Some(&manual), true, false),
             Pick::Attach(BackendKind::External)
         );
         assert_eq!(
-            pick(true, Some(&blank), false),
+            pick(true, Some(&blank), false, true),
             Pick::Attach(BackendKind::External)
         );
         // JADECODE_SOCKET 등으로 server.json 없이 붙은 서버.
-        assert_eq!(pick(true, None, false), Pick::Attach(BackendKind::External));
+        assert_eq!(
+            pick(true, None, false, false),
+            Pick::Attach(BackendKind::External)
+        );
         // 죽은 서버가 남긴 server.json은 보지 않는다.
-        assert_eq!(pick(false, Some(&svc), false), Pick::Embed);
-        assert_eq!(pick(false, None, true), Pick::Refuse);
+        assert_eq!(pick(false, Some(&svc), false, false), Pick::Embed);
+        assert_eq!(pick(false, None, true, false), Pick::Refuse);
+        // 서비스가 재시작 간격에 있으면 로컬 백엔드로 잠금을 잡지 않고 기다린다.
+        assert_eq!(pick(false, None, false, true), Pick::Wait);
+        assert_eq!(pick(false, None, true, true), Pick::Wait);
+    }
+
+    /// 붙어 있던 서버가 사라지면: 몇 번 다시 붙어 보고, 서비스가 곧 뜨지 않을 때만 이어 간다.
+    #[test]
+    fn take_over_waits_for_service_and_retries() {
+        let never = || -> bool { panic!("앞 조건에서 끝나야 한다") };
+        assert!(!take_over(0, false, never));
+        assert!(!take_over(TAKEOVER_MISSES - 1, false, never));
+        assert!(!take_over(TAKEOVER_MISSES, true, never));
+        assert!(!take_over(TAKEOVER_MISSES, false, || true));
+        assert!(take_over(TAKEOVER_MISSES, false, || false));
+        assert!(take_over(TAKEOVER_MISSES + 5, false, || false));
     }
 
     /// 업데이트는 드라이버처럼 `JADECODE_BIN`을 따른다(예전엔 실행 파일 옆만 봤다).

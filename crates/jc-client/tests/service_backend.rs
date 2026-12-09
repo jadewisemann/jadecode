@@ -5,7 +5,9 @@
 //! `server.json`에 서비스 이름을 남기는 서버를 띄우고, `disable --now`면 멈춘다.
 //! 환경 변수(HOME 등)를 바꾸므로 이 파일의 시험은 하나뿐이다(시험 파일마다 프로세스가 따로다).
 
-use jc_client::local::{install_service, service_view, uninstall_service};
+use jc_client::local::{
+    ensure_backend_with, install_service, service_view, uninstall_service, TAKEOVER_MISSES,
+};
 use jc_client::{ensure_backend, BackendKind};
 use jc_server::service::{DryRun, RunOut, Status};
 use std::path::{Path, PathBuf};
@@ -74,6 +76,8 @@ fn embedded_hands_over_to_service_and_back() {
     std::env::set_var(jc_client::local::JADECODE_BIN_ENV, "/bin/sh");
     std::env::remove_var("JADECODE_NO_EMBED");
     std::env::remove_var(jc_rpc::SOCKET_ENV);
+    // 가짜 관리자를 넣지 않은 곳(`revive`)이 실제 systemctl을 부르지 않게 한다.
+    std::env::set_var(jc_server::service::DRYRUN_ENV, "1");
 
     // 1) 서버가 없으면 로컬 백엔드.
     let b = ensure_backend(Some(&ws)).expect("로컬 백엔드");
@@ -124,7 +128,7 @@ fn embedded_hands_over_to_service_and_back() {
         service_in_json(&ws).as_deref() == Some(id.as_str())
     });
     assert_eq!(b.current(), BackendKind::Service);
-    assert!(!b.revive().unwrap());
+    assert!(!b.revive(0).unwrap());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -141,6 +145,7 @@ fn embedded_hands_over_to_service_and_back() {
             installed: true,
             loaded: true,
             running: true,
+            starting: false,
             pid: Some(1)
         }
     );
@@ -150,16 +155,71 @@ fn embedded_hands_over_to_service_and_back() {
     assert_eq!(again.kind, BackendKind::Service);
     assert_eq!(again.label(), "서비스 연결");
     assert_eq!(again.stop_instances(Duration::from_secs(5)).unwrap(), 0);
-    assert!(!again.revive().unwrap());
+    assert!(!again.revive(0).unwrap());
 
     // 4) 제거: 서비스가 멈추고, 끊긴 앱은 로컬 백엔드를 다시 띄운다.
     assert!(uninstall_service(&b, &mut runner).unwrap());
     assert!(!got.unit.exists());
     assert!(b.embed.load(Ordering::SeqCst));
-    assert!(b.revive().unwrap(), "로컬 백엔드를 다시 띄운다");
+    assert!(b.revive(0).unwrap(), "로컬 백엔드를 다시 띄운다");
     assert_eq!(b.current(), BackendKind::Embedded);
     let board = rt.block_on(b.conn.open()).expect("로컬 백엔드에 붙는다");
     drop(board);
+
+    // 5) 서비스를 앱 밖(CLI)에서 지우면, 서비스에 붙어 있던 앱은 몇 번 다시 붙어 본 뒤
+    //    로컬 백엔드로 이어 간다. 다른 창은 살아 있는 그 백엔드를 보고 또 띄우지 않는다.
+    install_service(&b, &mut runner).expect("다시 설치");
+    wait("서비스가 다시 뜨지 않았다", || {
+        service_in_json(&ws).as_deref() == Some(id.as_str())
+    });
+    let c = ensure_backend_with(Some(&ws), &mut runner).unwrap();
+    assert_eq!(c.kind, BackendKind::Service);
+    let spec = jc_server::service::Spec::from_env(&ws, Path::new("/bin/sh")).unwrap();
+    assert!(jc_server::service::uninstall(&spec, &mut runner).unwrap());
+    assert!(
+        !c.revive(TAKEOVER_MISSES - 1).unwrap(),
+        "잠깐 끊긴 것일 수 있다"
+    );
+    assert!(
+        c.revive(TAKEOVER_MISSES).unwrap(),
+        "서버가 사라졌으면 이어 간다"
+    );
+    assert_eq!(c.current(), BackendKind::Embedded);
+    assert!(!b.revive(TAKEOVER_MISSES).unwrap());
     jc_client::local::stop_embedded(Duration::from_secs(10));
+    wait("로컬 백엔드가 끝나지 않았다", || {
+        !c.alive.load(Ordering::SeqCst)
+    });
+
+    // 6) 서비스가 재시작 간격에 있으면 앱은 로컬 백엔드로 쓰기 잠금을 잡지 않고 서비스를 기다린다.
+    jc_server::service::install(&spec, &mut DryRun::new(false)).unwrap();
+    let late: Arc<Mutex<Option<FakeService>>> = Arc::default();
+    let starter = {
+        let (late, ws, id) = (late.clone(), ws.clone(), id.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            *late.lock().unwrap() = Some(start_service(&ws, &id));
+        })
+    };
+    let mut gap = DryRun::answering(|_| {
+        RunOut::success("UnitFileState=enabled\nActiveState=activating\nMainPID=0\n")
+    });
+    let t0 = Instant::now();
+    let d = ensure_backend_with(Some(&ws), &mut gap).unwrap();
+    assert_eq!(d.kind, BackendKind::Service);
+    assert!(
+        !d.alive.load(Ordering::SeqCst),
+        "로컬 백엔드를 띄우지 않았다"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(15));
+    assert!(gap
+        .calls
+        .iter()
+        .all(|c| c.starts_with("systemctl --user show")));
+    starter.join().unwrap();
+    let s = late.lock().unwrap().take().unwrap();
+    let _ = s.stop.send(());
+    s.thread.join().unwrap().unwrap();
+    jc_server::service::uninstall(&spec, &mut DryRun::new(false)).unwrap();
     let _: PathBuf = ws;
 }

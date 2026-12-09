@@ -1263,12 +1263,15 @@ fn spawn_subscription_thread(
                     if !board.is_connected() {
                         live.connected.store(false, Ordering::Relaxed);
                         live.version.fetch_add(1, Ordering::Relaxed);
+                        let mut misses = 0;
                         loop {
                             tokio::time::sleep(Duration::from_secs(2)).await;
-                            // 로컬 백엔드가 죽었으면 다시 띄운다(안 그러면 영영 못 붙는다).
-                            if let Err(e) = backend.revive() {
+                            // 로컬 백엔드가 죽었거나 붙어 있던 서버가 사라졌으면 로컬 백엔드를 띄운다
+                            // (안 그러면 영영 못 붙는다). 서비스가 다시 뜨는 중이면 기다린다.
+                            if let Err(e) = backend.revive(misses) {
                                 eprintln!("로컬 백엔드 다시 띄우기 실패: {e:#}");
                             }
+                            misses += 1;
                             if let Ok(b) = conn.open().await {
                                 board = b;
                                 break;
