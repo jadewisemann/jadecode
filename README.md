@@ -194,17 +194,23 @@ open /Applications/jadecode.app    # macOS 앱 (또는 jadecode-client)
 jadecode service install --root ~/jc/work   # 설치하고 띄운다(다시 불러도 된다)
 jadecode service status  --root ~/jc/work   # 유닛·상태·지금 답하는 서버
 jadecode service logs    --root ~/jc/work   # .jadecode/logs/server.log 끝 50줄(-n 200)
-jadecode service uninstall --root ~/jc/work # 내리고 유닛 파일을 지운다
+jadecode service uninstall --root ~/jc/work # 내리고 유닛 파일을 지운다(워크스페이스를 지운 뒤에도 된다)
+jadecode service list                       # 설치된 jadecode 서비스(워크스페이스가 없는 것은 표시)
+jadecode service uninstall --id <이름>      # list에서 본 이름으로 내리기
 ```
 
 - 워크스페이스마다 서비스 하나다. 이름은 정규화한 경로의 해시로 정한다(`jadecode-<폴더>-<해시 12자>`).
   유닛 파일은 `~/Library/LaunchAgents/dev.jadewisemann.<이름>.plist` 또는 `~/.config/systemd/user/<이름>.service`.
+- 유닛은 워크스페이스(`jadecode.toml`)가 있는 동안만 서버를 다시 띄운다. 워크스페이스를 지우면 멈추고, 남은 유닛은 `service list`로 찾는다.
 - 유닛은 지금 `jadecode`의 절대 경로로 `server --root <ws>`를 돌린다. 설치할 때의 `PATH`·`LANG`을 유닛에 적는다
   (서비스 관리자의 PATH는 짧아 `claude` 등을 못 찾는다). API 키 같은 다른 환경 변수는 넣지 않는다.
 - 끝낼 때는 SIGTERM이 먼저다(launchd `ExitTimeOut` 30초, systemd `KillMode=mixed`·`TimeoutStopSec=30`).
   서버는 인스턴스를 멈추고 남은 줄을 확정한 뒤 143으로 끝난다.
 - 같은 워크스페이스에 서버가 이미 돌면 두 번째 서버는 소켓·`server.json`을 건드리지 않고 75로 물러난다.
   서비스 관리자는 10초 뒤 다시 띄우므로, 먼저 돌던 서버가 끝나면 서비스가 이어받는다.
+  서비스가 재시작하는 사이에 앱을 열면 앱은 로컬 백엔드를 띄우지 않고 서비스를 기다린다(최대 15초).
+  붙어 있던 서버가 사라지고(CLI로 서비스를 지웠거나 직접 띄운 서버가 끝남) 다시 뜨지 않으면 앱은 로컬 백엔드로 이어 간다.
+- 서비스 로그는 뜰 때 8MiB를 넘으면 `server.log.1`로 넘긴다. 서비스 관리자가 내리지 못하면 제거는 유닛을 남기고 실패한다.
 - 앱의 설정 → 일반 → 백엔드에서도 설치·제거할 수 있다(같은 코드, `jc_server::service`). 로컬 백엔드로 돌던 앱은
   로컬 백엔드를 정상 종료해 넘기고(돌던 워커는 멈춘다) 같은 소켓으로 서비스에 다시 붙는다. 제거하면 로컬 백엔드로 돌아간다.
 - 리눅스에서 로그아웃한 뒤에도 돌리려면 `loginctl enable-linger $USER`가 필요하다(설치가 알려 주지만 대신 하지는 않는다).
