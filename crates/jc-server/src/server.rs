@@ -1121,7 +1121,8 @@ where
         let t: String = t.to_string();
         let req: Request = match rpc::parse_request(&t) {
             Ok(r) => r,
-            Err((id, e)) => {
+            Err(bad) => {
+                let (id, e) = *bad;
                 let _ = out_tx.send(rpc::err(&id, e)).await;
                 continue;
             }

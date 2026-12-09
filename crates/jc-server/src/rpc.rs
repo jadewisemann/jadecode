@@ -21,11 +21,13 @@ pub struct Request {
 /// - JSON이 아니다: `PARSE`(-32700), id는 null(읽지 못했으므로).
 /// - JSON이지만 요청 모양이 아니다(객체가 아님, `jsonrpc`가 "2.0"이 아님, `method` 문자열이 없음):
 ///   `INVALID_REQUEST`(-32600), id는 보낸 그대로.
-pub fn parse_request(text: &str) -> Result<Request, (Value, Error)> {
+///
+/// 오류 쪽은 상자에 담는다(`Value`가 큰 빌드에서도 `Result`가 커지지 않게).
+pub fn parse_request(text: &str) -> Result<Request, Box<(Value, Error)>> {
     let v: Value = serde_json::from_str(text)
-        .map_err(|e| (Value::Null, Error::new(error_codes::PARSE, e.to_string())))?;
+        .map_err(|e| Box::new((Value::Null, Error::new(error_codes::PARSE, e.to_string()))))?;
     let id = v.get("id").cloned().unwrap_or(Value::Null);
-    let bad = |m: &str| (id.clone(), Error::new(error_codes::INVALID_REQUEST, m));
+    let bad = |m: &str| Box::new((id.clone(), Error::new(error_codes::INVALID_REQUEST, m)));
     let Value::Object(mut o) = v else {
         return Err(bad("request must be a JSON object"));
     };
@@ -105,7 +107,7 @@ mod tests {
             (r.id, r.method.as_str(), r.params),
             (json!(3), "events.head", Value::Null)
         );
-        let (id, e) = parse_request("{nope").unwrap_err();
+        let (id, e) = *parse_request("{nope").unwrap_err();
         assert_eq!((id, e.code), (Value::Null, error_codes::PARSE));
         for (text, want) in [
             (r#"{"jsonrpc":"2.0","id":7}"#, json!(7)),
@@ -121,7 +123,7 @@ mod tests {
             ),
             ("3", Value::Null),
         ] {
-            let (id, e) = parse_request(text).unwrap_err();
+            let (id, e) = *parse_request(text).unwrap_err();
             assert_eq!(e.code, error_codes::INVALID_REQUEST, "{text}");
             assert_eq!(id, want, "{text}");
         }
