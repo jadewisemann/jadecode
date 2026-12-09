@@ -23,7 +23,7 @@ use jc_core::proto::status::default_path;
 use jc_core::proto::{CardStatus, Method, Source};
 use jc_core::store::Fsync;
 use jc_core::taskmd::RepoRef;
-use jc_core::workspace::Workspace;
+use jc_core::workspace::{CardEntry, Workspace};
 use jc_core::NewCard;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -213,7 +213,6 @@ fn main() -> Result<()> {
                     let Some(next) = c.state.front.next_stage() else {
                         bail!("card at end of path ({})", c.state.front.stage);
                     };
-                    let from = c.state.front.stage.clone();
                     if let Some(sock) = server_up(&ws, &args) {
                         let out = rt().block_on(rpc_call(
                             &sock,
@@ -228,18 +227,8 @@ fn main() -> Result<()> {
                         );
                         return Ok(());
                     }
-                    let mut front = c.state.front.clone();
-                    front.path_index += 1;
-                    front.stage = next.to_string();
-                    front.status = CardStatus::Idle.as_str().into();
-                    let mut store = ws.store()?;
-                    let seqs = store.set_front(
-                        &c.rel,
-                        &front,
-                        CardStageChanged::KIND,
-                        stage_changed_body(&from, next),
-                    )?;
-                    println!("{}\t{}\t{}", c.rel, next, seqs.last().copied().unwrap_or(0));
+                    let seq = offline_next(&ws, &c)?;
+                    println!("{}\t{}\t{seq}", c.rel, next);
                     Ok(())
                 }
                 // 사람 승인과 조건 보기는 서버가 있어야 한다(승인은 서버만 기록한다).
@@ -843,6 +832,40 @@ fn card_add_params(c: &NewCard) -> Value {
            "depends_on": c.depends_on, "parent": c.parent})
 }
 
+/// 서버 없이 다음 단계로 옮긴다. 마지막 seq를 돌려준다.
+/// 지금 단계에 종료 조건(`policy/stages.toml`)이 있으면 옮기지 않는다.
+/// 조건 확인(명령 실행·보고·승인)은 서버만 하므로, 여기서 옮기면 관문을 건너뛴다.
+fn offline_next(ws: &Workspace, c: &CardEntry) -> Result<u64> {
+    let front = &c.state.front;
+    let Some(next) = front.next_stage() else {
+        bail!("card at end of path ({})", front.stage);
+    };
+    let project = jc_core::topic::project_of_rel(&c.rel);
+    let conds = jc_server::stages::load(&ws.root, project, &front.stage)
+        .map_err(|e| anyhow!("{e} (단계 종료 조건을 읽을 수 없어 옮기지 않았다)"))?;
+    if !conds.is_empty() {
+        let list: Vec<String> = conds.iter().map(|c| c.describe()).collect();
+        bail!(
+            "단계 {}에 종료 조건이 있다({}). 서버 없이는 확인할 수 없어 옮기지 않았다. \
+             서버를 띄우고(jadecode server) 다시 하라",
+            front.stage,
+            list.join(", ")
+        );
+    }
+    let mut to = front.clone();
+    to.path_index += 1;
+    to.stage = next.to_string();
+    to.status = CardStatus::Idle.as_str().into();
+    let mut store = ws.store()?;
+    let seqs = store.set_front(
+        &c.rel,
+        &to,
+        CardStageChanged::KIND,
+        stage_changed_body(&front.stage, next),
+    )?;
+    Ok(seqs.last().copied().unwrap_or(0))
+}
+
 /// 상태 칸 값 검사. 서버 `card.set_status`와 같은 목록(`CardStatus`)을 쓴다.
 fn check_status(status: &str) -> Result<CardStatus> {
     CardStatus::parse(status).ok_or_else(|| {
@@ -1350,6 +1373,56 @@ mod tests {
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0].branch, "feat");
         assert_eq!(repos[0].base, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 오프라인 `card next`는 종료 조건이 있는 단계를 건너뛰지 않는다(예전에는 그냥 옮겼다).
+    #[test]
+    fn offline_next_refuses_gated_stage() {
+        let dir = test_dir("next-gate");
+        let (mut ws, _) = Workspace::init(dir.join("ws"), "t").unwrap();
+        ws.add_project("p1", None).unwrap();
+        let a = argv(&[
+            "card",
+            "add",
+            "t",
+            "--project",
+            "p1",
+            "--path",
+            "refine,implement",
+        ]);
+        ws.add_card(card_add_args(&a).unwrap()).unwrap();
+        let c = ws.cards().unwrap().remove(0);
+        let task = ws.root.join(&c.rel).join("task.md");
+        let before = std::fs::read(&task).unwrap();
+        let stages = ws.root.join(jc_server::stages::STAGES_FILE);
+        std::fs::create_dir_all(stages.parent().unwrap()).unwrap();
+
+        // 조건이 있으면 거절하고 파일은 그대로다.
+        std::fs::write(&stages, "[stage.refine]\nexit = [ { human = true } ]\n").unwrap();
+        let e = offline_next(&ws, &c).unwrap_err().to_string();
+        assert!(
+            e.contains("종료 조건") && e.contains("human approval"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read(&task).unwrap(), before);
+
+        // 설정이 깨져도 옮기지 않는다(서버는 exit_config로 거절한다).
+        std::fs::write(&stages, "[stage.refine]\nexit = \"x\"\n").unwrap();
+        assert!(offline_next(&ws, &c).is_err());
+        assert_eq!(std::fs::read(&task).unwrap(), before);
+
+        // 이 프로젝트에서 조건을 비우면 예전처럼 옮긴다.
+        std::fs::write(
+            &stages,
+            "[stage.refine]\nexit = [ { human = true } ]\n[project.p1.stage.refine]\nexit = []\n",
+        )
+        .unwrap();
+        let seq = offline_next(&ws, &c).unwrap();
+        assert!(seq > 0);
+        let c2 = ws.find_card(&c.rel).unwrap();
+        assert_eq!(c2.state.front.stage, "implement");
+        assert_eq!(c2.state.front.status, "idle");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
