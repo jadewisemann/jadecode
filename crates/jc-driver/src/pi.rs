@@ -13,13 +13,13 @@
 use crate::proc::{kill_group_now, spawn_stderr_drain, terminate_group, DriverState, PgGuard};
 use crate::spec::PermissionPolicy;
 use crate::stream::{AssistantBlock, DriverEvent, Usage};
+use crate::sys;
 use anyhow::{Context, Result};
-use jc_core::proto::body::Actor;
-use jc_core::proto::kind as k;
-use jc_core::proto::{Method, ReportStatus, Role, Wait};
-use jc_core::topic::instance_topic;
+use jc_core::proto::params::AgentMsg;
+use jc_core::proto::{Method, ReportStatus, Wait};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -303,20 +303,13 @@ fn js_str(s: &str) -> String {
     serde_json::to_string(s).expect("string serializes")
 }
 
-/// 확장 머리: 이벤트 종류·RPC 메서드·보고 상태 표·주제·말한 쪽·한도.
+/// 확장 머리: RPC 메서드·에이전트 말 종류·보고 상태·한도.
 /// 모두 `jc_core::proto`에서 만든다(JS에 손으로 옮겨 적지 않는다).
-pub fn extension_header(instance: &str, card: Option<&str>, project: &str) -> Result<String> {
-    let kinds = [("MSG_ASK", k::MSG_ASK), ("MSG_PROPOSE", k::MSG_PROPOSE)];
-    let kind_js = js_object(
-        &kinds
-            .iter()
-            .map(|(n, v)| (js_str(n), js_str(v)))
-            .collect::<Vec<_>>(),
-    );
+/// 말한 쪽·주제·카드 상태는 넣지 않는다: `msg.post`를 받은 서버가 연결의 프로세스로 정한다.
+pub fn extension_header() -> Result<String> {
     let methods = [
-        ("EVENTS_APPEND", Method::EventsAppend),
+        ("MSG_POST", Method::MsgPost),
         ("CARD_GET", Method::CardGet),
-        ("CARD_SET_STATUS", Method::CardSetStatus),
         ("PERMISSION_REQUEST", Method::PermissionRequest),
     ];
     let method_js = js_object(
@@ -325,31 +318,49 @@ pub fn extension_header(instance: &str, card: Option<&str>, project: &str) -> Re
             .map(|(n, m)| (js_str(n), js_str(m.name())))
             .collect::<Vec<_>>(),
     );
-    let status_js = js_object(
-        &ReportStatus::ALL
+    let msgs = [
+        (
+            "REPORT",
+            AgentMsg::Report {
+                status: ReportStatus::Done,
+                summary: String::new(),
+                evidence: vec![],
+            },
+        ),
+        (
+            "ASK",
+            AgentMsg::Ask {
+                question: String::new(),
+                options: vec![],
+            },
+        ),
+        (
+            "PROPOSE",
+            AgentMsg::Propose {
+                summary: String::new(),
+                detail: String::new(),
+            },
+        ),
+    ];
+    let msg_js = js_object(
+        &msgs
             .iter()
-            .map(|s| {
-                let v = js_object(&[
-                    (js_str("card"), js_str(s.card_status().as_str())),
-                    (js_str("kind"), js_str(s.kind())),
-                ]);
-                (js_str(s.as_str()), v)
-            })
+            .map(|(n, m)| (js_str(n), js_str(m.kind())))
             .collect::<Vec<_>>(),
     );
-    let topic_js = js_str(&instance_topic(card, project));
-    let actor_js =
-        serde_json::to_string(&Actor::new(Role::Worker, instance, card.map(String::from)))?;
+    let status_js = serde_json::to_string(
+        &ReportStatus::ALL
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>(),
+    )?;
     let perm = Wait::HUMAN_SECS;
     Ok(format!(
-        r#"// 이벤트 종류·RPC 메서드(jc_core::proto에서 만든다).
-const KIND = {kind_js};
+        r#"// RPC 메서드·msg.post 말 종류(jc_core::proto에서 만든다).
 const METHOD = {method_js};
-// 보고 상태 → 카드 상태 칸·이벤트 종류.
-const REPORT_STATUS = {status_js};
-// 내가 말을 남기는 주제(카드 주제, 카드가 없으면 프로젝트 주제).
-const TOPIC = {topic_js};
-const actor = {actor_js};
+const MSG = {msg_js};
+// 보고 상태. 카드 상태 칸은 서버가 바꾼다.
+const REPORT_STATUS: string[] = {status_js};
 
 // jadecode CLI 응답 한도(초). CLI에도 넘기고, node는 조금 더 기다린 뒤 죽인다.
 const RPC_TIMEOUT_S = {RPC_TIMEOUT_S};
@@ -391,7 +402,7 @@ pub fn write_extension(
     let tools_js = serde_json::to_string(&rules.tools)?;
     let bash_allow_js = serde_json::to_string(&rules.bash_allow)?;
     let bash_deny_js = serde_json::to_string(&rules.bash_deny)?;
-    let header = extension_header(instance, card, project)?;
+    let header = extension_header()?;
     let src = format!(
         r#"// jadecode 확장 (자동 생성). pi에는 MCP가 없어 도구를 여기에 등록한다.
 import type {{ ExtensionAPI }} from "@mariozechner/pi-coding-agent";
@@ -420,19 +431,14 @@ export default function (pi: ExtensionAPI) {{
     description: "카드 작업 상황을 오케스트레이터에게 보고한다. 단계를 끝냈으면 status=done, 계속이면 progress, 막혔으면 blocked.",
     promptGuidelines: ["Use jadecode_report when you finish the card stage (status=done), are blocked (blocked), or have progress worth reporting."],
     parameters: Type.Object({{
-      status: Type.Union(Object.keys(REPORT_STATUS).map((s) => Type.Literal(s))),
+      status: Type.Union(REPORT_STATUS.map((s) => Type.Literal(s))),
       summary: Type.String({{ description: "한두 문장 요약" }}),
+      evidence: Type.Optional(Type.Array(Type.String(), {{ description: "근거 파일·명령·링크" }})),
     }}),
     async execute(_id, params) {{
-      const rs = REPORT_STATUS[params.status];
-      if (!rs) throw new Error("error: status must be " + Object.keys(REPORT_STATUS).join("|"));
-      if (CARD) {{
-        rpc(METHOD.CARD_SET_STATUS, {{ card: CARD, status: rs.card }});
-      }}
-      const out = rpc(METHOD.EVENTS_APPEND, {{
-        topic: TOPIC,
-        kind: rs.kind,
-        body: {{ status: params.status, summary: params.summary, actor }},
+      if (!REPORT_STATUS.includes(params.status)) throw new Error("error: status must be " + REPORT_STATUS.join("|"));
+      const out = rpc(METHOD.MSG_POST, {{
+        msg: {{ kind: MSG.REPORT, status: params.status, summary: params.summary, evidence: params.evidence || [] }},
       }});
       return toolResult("reported: ", out);
     }},
@@ -443,13 +449,14 @@ export default function (pi: ExtensionAPI) {{
     label: "jadecode 질문",
     description: "사람이나 오케스트레이터에게 질문한다. 답은 나중에 새 메시지로 온다.",
     promptGuidelines: ["Use jadecode_ask when you need a decision you cannot make yourself."],
-    parameters: Type.Object({{ question: Type.String() }}),
+    parameters: Type.Object({{
+      question: Type.String(),
+      options: Type.Optional(Type.Array(Type.String(), {{ description: "고를 수 있는 답(선택)" }})),
+    }}),
     async execute(_id, params) {{
       if (isBlank(params.question)) throw new Error("error: question required");
-      const out = rpc(METHOD.EVENTS_APPEND, {{
-        topic: TOPIC,
-        kind: KIND.MSG_ASK,
-        body: {{ question: params.question, actor }},
+      const out = rpc(METHOD.MSG_POST, {{
+        msg: {{ kind: MSG.ASK, question: params.question, options: params.options || [] }},
       }});
       return toolResult("asked: ", out);
     }},
@@ -463,10 +470,8 @@ export default function (pi: ExtensionAPI) {{
     parameters: Type.Object({{ summary: Type.String(), detail: Type.Optional(Type.String()) }}),
     async execute(_id, params) {{
       if (isBlank(params.summary)) throw new Error("error: summary required");
-      const out = rpc(METHOD.EVENTS_APPEND, {{
-        topic: TOPIC,
-        kind: KIND.MSG_PROPOSE,
-        body: {{ summary: params.summary, detail: params.detail || "", kind: "human_procedure", actor }},
+      const out = rpc(METHOD.MSG_POST, {{
+        msg: {{ kind: MSG.PROPOSE, summary: params.summary, detail: params.detail || "" }},
       }});
       return toolResult("proposed: ", out);
     }},
@@ -496,6 +501,7 @@ export default function (pi: ExtensionAPI) {{
 }
 
 impl PiDriver {
+    /// `env`는 에이전트 환경(`sys::child_env`)이다. 그것만 넘기고 새 프로세스 그룹에서 띄운다.
     pub async fn spawn(
         bin: &str,
         cwd: &Path,
@@ -504,28 +510,21 @@ impl PiDriver {
         stderr_path: PathBuf,
         extra_args: &[String],
     ) -> Result<Self> {
-        let mut cmd = tokio::process::Command::new(bin);
-        cmd.arg("--mode")
-            .arg("rpc")
-            .arg("--no-session")
-            .arg("-e")
-            .arg(extension)
-            .args(extra_args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        let mut args: Vec<OsString> = ["--mode", "rpc", "--no-session", "-e"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        args.push(extension.into());
+        args.extend(extra_args.iter().map(OsString::from));
+        // Claude·ACP와 같은 길: 비운 환경에 `env`만, 새 프로세스 그룹.
+        let mut cmd = tokio::process::Command::from(sys::isolated_command(
+            bin,
+            &args,
+            Some(cwd),
+            env,
+            Stdio::piped(),
+        ));
+        cmd.kill_on_drop(false);
         let mut child = cmd.spawn().with_context(|| format!("spawn {bin}"))?;
         let pid = child.id().unwrap_or(0);
         // 아래가 실패하면 그룹을 죽이고 거둔다(실패마다 프로세스가 남지 않게).
@@ -1011,18 +1010,15 @@ mod tests {
         assert_eq!(const_value(&s, "CARD"), Value::Null);
     }
 
-    /// 확장 머리는 Rust 표에서 만든다. 종류·메서드·보고 상태·주제가 바뀌면 여기서 드러난다.
+    /// 확장 머리는 Rust 표에서 만든다. 메서드·말 종류·보고 상태가 바뀌면 여기서 드러난다.
     #[test]
     fn extension_header_snapshot() {
-        let h = extension_header("w-1", Some("work/p/c"), "p").unwrap();
-        let want = r#"// 이벤트 종류·RPC 메서드(jc_core::proto에서 만든다).
-const KIND = {"MSG_ASK": "msg.ask", "MSG_PROPOSE": "msg.propose"};
-const METHOD = {"EVENTS_APPEND": "events.append", "CARD_GET": "card.get", "CARD_SET_STATUS": "card.set_status", "PERMISSION_REQUEST": "permission.request"};
-// 보고 상태 → 카드 상태 칸·이벤트 종류.
-const REPORT_STATUS = {"done": {"card": "waiting_human", "kind": "msg.report_done"}, "progress": {"card": "working", "kind": "msg.report"}, "blocked": {"card": "blocked", "kind": "msg.report"}};
-// 내가 말을 남기는 주제(카드 주제, 카드가 없으면 프로젝트 주제).
-const TOPIC = "project/p/card/c";
-const actor = {"role":"worker","instance":"w-1","card":"work/p/c"};
+        let h = extension_header().unwrap();
+        let want = r#"// RPC 메서드·msg.post 말 종류(jc_core::proto에서 만든다).
+const METHOD = {"MSG_POST": "msg.post", "CARD_GET": "card.get", "PERMISSION_REQUEST": "permission.request"};
+const MSG = {"REPORT": "report", "ASK": "ask", "PROPOSE": "propose"};
+// 보고 상태. 카드 상태 칸은 서버가 바꾼다.
+const REPORT_STATUS: string[] = ["done","progress","blocked"];
 
 // jadecode CLI 응답 한도(초). CLI에도 넘기고, node는 조금 더 기다린 뒤 죽인다.
 const RPC_TIMEOUT_S = 30;
@@ -1032,42 +1028,93 @@ const RPC_GRACE_MS = 5000;
 "#;
         assert_eq!(h, want);
         // 표는 JSON으로도 읽힌다(값은 모두 serde_json이 썼다).
-        assert_eq!(
-            const_value(&h, "REPORT_STATUS")["blocked"]["card"],
-            json!("blocked")
-        );
-        // 카드가 없으면 프로젝트 주제, 말한 쪽의 카드는 null.
-        let h = extension_header("w-1", None, "p").unwrap();
-        assert_eq!(const_value(&h, "TOPIC"), json!("project/p"));
-        assert_eq!(const_value(&h, "actor")["card"], Value::Null);
+        assert_eq!(const_value(&h, "MSG")["REPORT"], json!("report"));
     }
 
-    /// 프로젝트 이름의 따옴표는 주제 문자열 안에서 이스케이프된다(코드가 되지 않는다).
+    /// 머리 밖의 TS에는 메서드·이벤트 종류 이름을 따옴표로 적지 않는다(머리의 표만 쓴다).
     #[test]
-    fn quoted_project_is_escaped_in_topic() {
+    fn extension_body_names_no_methods_or_kinds() {
         let tmp = TempRoot::new("jcpi");
         let p = tmp.path().join("ext.ts");
-        let project = "a\";require(\"child_process\");\"";
         write_extension(
             &p,
             Path::new("/s"),
             "i",
-            None,
-            project,
+            Some("work/p/c"),
+            "p",
             "b",
             Path::new("/w"),
             &gate(),
         )
         .unwrap();
         let s = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(
-            const_value(&s, "TOPIC"),
-            json!(format!("project/{project}"))
-        );
-        assert!(
-            !s.contains("require(\"child_process\")"),
-            "값이 코드로 새어 나왔다"
-        );
+        let body = s.replace(&extension_header().unwrap(), "");
+        let mut names: Vec<String> = Method::ALL.iter().map(|m| m.name().to_string()).collect();
+        names.extend(jc_core::proto::kind::ALL.iter().map(|k| k.name.to_string()));
+        names.push("human_procedure".into());
+        for n in names {
+            for q in ['"', '\''] {
+                assert!(!body.contains(&format!("{q}{n}{q}")), "{q}{n}{q}");
+            }
+        }
+        // 말한 쪽·주제를 지어 보내지 않는다.
+        for v in ["actor", "TOPIC", "topic:"] {
+            assert!(!s.contains(v), "{v}");
+        }
+    }
+
+    /// pi는 비운 환경에 넘긴 것만 받고 자기 프로세스 그룹에서 돈다(Claude·ACP와 같다).
+    #[tokio::test]
+    async fn spawn_isolates_env_and_group() {
+        let tmp = TempRoot::new("jcpi");
+        let d = tmp.path();
+        let bin = d.join("fake-pi");
+        let out = d.join("out.txt");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n{{ env; echo pgid=$(ps -o pgid= -p $$ | tr -d ' '); }} > \"{}.tmp\"\nmv \"{0}.tmp\" \"{0}\"\ncat >/dev/null\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let env: BTreeMap<String, String> = [
+            (
+                "PATH".to_string(),
+                std::env::var("PATH").unwrap_or_default(),
+            ),
+            ("JC_PI_ONLY".to_string(), "1".to_string()),
+        ]
+        .into();
+        // 부모에만 있는 변수(cargo가 시험에 넣는다)는 넘어가지 않아야 한다.
+        assert!(std::env::var("CARGO_PKG_NAME").is_ok());
+        let ext = d.join("ext.ts");
+        let drv = PiDriver::spawn(
+            bin.to_str().unwrap(),
+            d,
+            &env,
+            &ext,
+            d.join("stderr.log"),
+            &[],
+        )
+        .await
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        while !out.exists() {
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(10),
+                "no output"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let text = std::fs::read_to_string(&out).unwrap();
+        let pid = drv.pid;
+        drv.terminate().await.unwrap();
+        assert!(text.lines().any(|l| l == "JC_PI_ONLY=1"), "{text}");
+        assert!(!text.contains("CARGO_PKG_NAME"), "{text}");
+        assert!(text.lines().any(|l| l == format!("pgid={pid}")), "{text}");
     }
 
     /// 만든 확장의 게이트를 node로 직접 돌려 본다(node가 없으면 건너뛴다).
@@ -1092,10 +1139,11 @@ const RPC_GRACE_MS = 5000;
             r#"#!/bin/sh
 case "$2" in
   card.get) echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"no card","data":{"reason":"not_found"}}}'; exit 1 ;;
-  events.append)
+  msg.post)
+    printf '%s\n' "$3" >> "$JC_POSTS"
     case "$3" in
-      *'"msg.ask"'*) exec sleep 30 ;;
-      *) echo '{"jsonrpc":"2.0","id":1,"result":{"seq":7}}'; exit 0 ;;
+      *'"kind":"ask"'*) exec sleep 30 ;;
+      *) echo '{"jsonrpc":"2.0","id":1,"result":{"kind":"msg.x","topic":"t","seqs":[7]}}'; exit 0 ;;
     esac ;;
 esac
 case "$3" in
@@ -1190,28 +1238,31 @@ for (const [n, i] of [
 const call = (p: Promise<any>) =>
   p.then((r: any) => ({ ok: r.content[0].text }), (e: any) => ({ err: e.message }));
 const t0 = Date.now();
-const askR = await call(tools.jadecode_ask.execute("t", { question: "q" }));
+const askR = await call(tools.jadecode_ask.execute("t", { question: "q", options: ["x", "y"] }));
 const askMs = Date.now() - t0;
 const cardR = await call(tools.jadecode_read_card.execute());
 const proposeR = await call(tools.jadecode_propose.execute("t", { summary: "merge" }));
+const reportR = await call(tools.jadecode_report.execute("t", { status: "done", summary: "s", evidence: ["a.txt"] }));
 // 빈 질문·요약, 모르는 보고 상태는 서버에 묻기 전에 도구 오류다.
 const invalid = [
   await call(tools.jadecode_ask.execute("t", { question: "" })),
   await call(tools.jadecode_propose.execute("t", { summary: "" })),
   await call(tools.jadecode_report.execute("t", { status: "nope", summary: "s" })),
 ];
-console.log(JSON.stringify({ local, gated, askR, askMs, cardR, proposeR, invalid }));
+console.log(JSON.stringify({ local, gated, askR, askMs, cardR, proposeR, reportR, invalid }));
 "#;
         let src = src.replace(
             "export default function",
             "(globalThis as any).__ext = function",
         ) + harness;
         let run = d.join("run.mts");
+        let posts = d.join("posts.log");
         std::fs::write(&run, src).unwrap();
         let out = std::process::Command::new("node")
             .args(["--experimental-strip-types", "--no-warnings"])
             .arg(&run)
             .env("JC_CARD", &c)
+            .env("JC_POSTS", &posts)
             .output()
             .unwrap();
         assert!(
@@ -1260,9 +1311,33 @@ console.log(JSON.stringify({ local, gated, askR, askMs, cardR, proposeR, invalid
         // 성공한 호출은 던지지 않고 값을 돌려준다.
         let proposed = v["proposeR"]["ok"].as_str().unwrap();
         assert!(
-            proposed.starts_with("proposed: ") && proposed.contains("\"seq\":7"),
+            proposed.starts_with("proposed: ") && proposed.contains("\"seqs\":[7]"),
             "{}",
             v["proposeR"]
+        );
+        assert!(
+            v["reportR"]["ok"]
+                .as_str()
+                .unwrap()
+                .starts_with("reported: "),
+            "{}",
+            v["reportR"]
+        );
+        // 질문·제안·보고는 모델이 한 말만 `msg.post`로 보낸다(말한 쪽·주제·카드 상태는 서버가 정한다).
+        // 멈춘 질문도 CLI까지는 갔다.
+        let posted: Vec<Value> = std::fs::read_to_string(&posts)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            posted,
+            [
+                json!({"msg": {"kind": "ask", "question": "q", "options": ["x", "y"]}}),
+                json!({"msg": {"kind": "propose", "summary": "merge", "detail": ""}}),
+                json!({"msg": {"kind": "report", "status": "done", "summary": "s",
+                               "evidence": ["a.txt"]}}),
+            ]
         );
         assert_eq!(
             v["invalid"],

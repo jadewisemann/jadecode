@@ -1,14 +1,8 @@
 //! MCP 도구 정의와 처리. 전송(stdio)과 분리해 단위 테스트할 수 있게 한다.
 
 use anyhow::Result;
-use jc_core::proto::body::{
-    Actor, EventBody, MsgAck, MsgAsk, MsgDirect, MsgError, MsgEscalation, MsgInstruction,
-    MsgPropose, MsgReply, MsgReport, MsgReportDone,
-};
 use jc_core::proto::method::m;
-use jc_core::proto::params::{
-    from_params, CardRefParams, CardSetStatusParams, EventsAppendParams, InstanceSendParams,
-};
+use jc_core::proto::params::{from_params, AgentMsg, CardRefParams, MsgPostParams};
 use jc_core::proto::{Method, ReportStatus, Rpc};
 use jc_core::topic::instance_topic;
 use jc_rpc::{BlockingClient, Endpoint, Timeout, TIMEOUT_ENV};
@@ -182,6 +176,7 @@ impl Tools {
                         "path": {"type": "array", "items": {"type": "string"}},
                         "repos": {"type": "array", "items": {"type": "object"}},
                         "depends_on": {"type": "array", "items": {"type": "string"}},
+                        "parent": {"type": "string", "description": "상위 카드(나눠 만든 카드면)"},
                         "body": {"type": "string", "description": "task.md 본문(markdown)"}
                     },
                     "required": ["project", "title"]
@@ -295,24 +290,10 @@ impl Tools {
         Ok(serde_json::to_value(self.call_typed::<P>(&p)?)?)
     }
 
-    /// 정해진 모양의 본문을 한 주제에 남긴다(`events.append`). 종류는 본문 형이 정한다.
-    fn append<B: EventBody>(&self, topic: &str, body: &B) -> Result<Value> {
-        let p = EventsAppendParams {
-            topic: topic.to_string(),
-            kind: Some(B::KIND.to_string()),
-            body: Some(serde_json::to_value(body)?),
-        };
-        let r = self.call_typed::<m::EventsAppend>(&p)?;
+    /// 에이전트의 말 하나(`msg.post`). 말한 쪽·주제·카드 상태는 서버가 연결의 프로세스로 정한다.
+    fn post(&self, msg: AgentMsg) -> Result<Value> {
+        let r = self.call_typed::<m::MsgPost>(&MsgPostParams { msg })?;
         Ok(serde_json::to_value(r)?)
-    }
-
-    /// 말한 쪽(나).
-    fn actor(&self) -> Actor {
-        Actor::new(
-            self.handle.role,
-            self.handle.instance_id.clone(),
-            self.handle.card.clone(),
-        )
     }
 
     /// 호출 하나를 처리하고 MCP `content` 응답을 만든다.
@@ -328,13 +309,7 @@ impl Tools {
         }
     }
 
-    /// 내가 말을 남기는 주제. 서버(`journal_topic`)와 같다: 카드 주제, 카드가 없으면 프로젝트 주제.
-    fn topic(&self) -> String {
-        instance_topic(self.handle.card.as_deref(), &self.handle.project)
-    }
-
     fn call_inner(&self, name: &str, args: &Value) -> Result<Value> {
-        let actor = self.actor();
         let text = |k: &str| args[k].as_str().unwrap_or("").to_string();
         match name {
             "report" => {
@@ -342,61 +317,35 @@ impl Tools {
                 let Some(status) = ReportStatus::parse(status) else {
                     anyhow::bail!("status must be done|progress|blocked");
                 };
-                let body = MsgReport {
-                    status: Some(status),
+                self.post(AgentMsg::Report {
+                    status,
                     summary: text("summary"),
-                    evidence: Some(args.get("evidence").cloned().unwrap_or(json!([]))),
-                    auto: None,
-                    actor,
-                };
-                // 보고가 곧 상태 신호다. 카드 상태 칸도 함께 움직인다.
-                if let Some(card) = &self.handle.card {
-                    let st = status.card_status();
-                    let _ = self.call_typed::<m::CardSetStatus>(&CardSetStatusParams {
-                        card: card.clone(),
-                        status: st.as_str().to_string(),
-                    });
-                }
-                let topic = self.topic();
-                match status {
-                    ReportStatus::Done => self.append(&topic, &MsgReportDone(body)),
-                    _ => self.append(&topic, &body),
-                }
+                    evidence: strings(args.get("evidence")),
+                })
             }
             "ask" => {
                 let q = text("question");
                 if q.is_empty() {
                     anyhow::bail!("question required");
                 }
-                let body = MsgAsk {
+                self.post(AgentMsg::Ask {
                     question: q,
-                    options: Some(args.get("options").cloned().unwrap_or(json!([]))),
-                    via: None,
-                    instance: None,
-                    actor,
-                };
-                self.append(&self.topic(), &body)
+                    options: strings(args.get("options")),
+                })
             }
             "propose" => {
                 let s = text("summary");
                 if s.is_empty() {
                     anyhow::bail!("summary required");
                 }
-                let body = MsgPropose {
+                self.post(AgentMsg::Propose {
                     summary: s,
                     detail: text("detail"),
-                    propose_kind: "human_procedure".into(),
-                    actor,
-                };
-                self.append(&self.topic(), &body)
+                })
             }
-            "error" => {
-                let body = MsgError {
-                    message: text("message"),
-                    actor,
-                };
-                self.append(&self.topic(), &body)
-            }
+            "error" => self.post(AgentMsg::Error {
+                message: text("message"),
+            }),
             "read_card" => {
                 let Some(card) = &self.handle.card else {
                     anyhow::bail!("no card bound");
@@ -415,49 +364,32 @@ impl Tools {
                     "card": self.handle.card,
                 }))
             }
-            "ack" => {
-                let body = MsgAck {
-                    upto: args["upto"].as_u64().unwrap_or(0),
-                    actor,
-                };
-                self.append(&self.topic(), &body)
-            }
+            "ack" => self.post(AgentMsg::Ack {
+                upto: lenient_u64(&args["upto"]).unwrap_or(0),
+            }),
+            // 서버가 받는 인스턴스에 먼저 전하고(실패면 도구 오류) 받는 쪽 주제에 남긴다.
             "send" | "reply" => {
-                let inst = text("instance");
-                let msg = text("text");
-                let body = MsgDirect {
-                    to: inst.clone(),
-                    text: msg.clone(),
-                    reply_to: args.get("reply_to").cloned().unwrap_or(Value::Null),
-                    actor,
-                };
-                // 먼저 전달한다. 실패(없는·끝난 인스턴스)는 도구 오류로 돌려 성공처럼 보이지 않게 한다.
-                // `from`을 넘겨 서버가 사람 말(`human`)로 남기지 않게 한다.
-                let sent = self.call_typed::<m::InstanceSend>(&InstanceSendParams {
-                    instance: inst,
-                    text: msg,
-                    from: Some(self.handle.role.as_str().to_string()),
-                })?;
-                // 받는 쪽 주제(카드 대화)에 한 번만 남긴다. 서버가 주제를 모르면 내 주제에.
-                let topic = sent.topic.unwrap_or_else(|| self.topic());
-                if name == "reply" {
-                    self.append(&topic, &MsgReply(body))
+                let (to, text, reply_to) = (
+                    text("instance"),
+                    text("text"),
+                    args.get("reply_to").cloned().unwrap_or(Value::Null),
+                );
+                self.post(if name == "reply" {
+                    AgentMsg::Reply { to, text, reply_to }
                 } else {
-                    self.append(&topic, &MsgInstruction(body))
-                }
+                    AgentMsg::Instruction { to, text, reply_to }
+                })
             }
             "escalate" => {
                 let s = text("summary");
                 if s.is_empty() {
                     anyhow::bail!("summary required");
                 }
-                let body = MsgEscalation {
+                self.post(AgentMsg::Escalation {
                     summary: s,
                     detail: text("detail"),
                     escalated_from: args.get("escalated_from").cloned().unwrap_or(Value::Null),
-                    actor,
-                };
-                self.append(&self.topic(), &body)
+                })
             }
             "card_add" => {
                 let project = self.handle.project.clone();
@@ -470,7 +402,7 @@ impl Tools {
                     "project": project,
                     "title": args["title"],
                 });
-                for k in ["path", "repos", "depends_on", "body"] {
+                for k in ["path", "repos", "depends_on", "parent", "body"] {
                     if let Some(v) = args.get(k) {
                         p[k] = v.clone();
                     }
@@ -512,6 +444,27 @@ impl Tools {
             other => anyhow::bail!("unknown tool {other}"),
         }
     }
+}
+
+/// 모델이 준 문자열 목록. 배열의 문자열이 아닌 값은 JSON 글로, 문자열 하나는 한 칸 목록으로 받는다.
+fn strings(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| x.to_string())
+            })
+            .collect(),
+        Some(Value::String(s)) => vec![s.clone()],
+        _ => vec![],
+    }
+}
+
+/// 숫자나 숫자 글(`"12"`).
+fn lenient_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())
 }
 
 /// 권한 응답 형태(Claude Code `--permission-prompt-tool` 계약).
@@ -644,20 +597,20 @@ mod tests {
     /// 진짜 서버와 같은 모양으로 답한다.
     fn ok_reply(m: &str, p: &Value) -> Option<Value> {
         Some(json!({"result": match m {
-            "events.append" => json!({"seqs": [5], "seq": 5}),
-            "card.set_status" => json!({"path": p["card"], "status": p["status"], "seqs": [4]}),
+            "msg.post" => json!({"kind": format!("msg.{}", p["msg"]["kind"].as_str().unwrap()),
+                                 "topic": "project/p1/card/0001-x", "seqs": [5]}),
             "card.get" => json!({"markdown": "# c", "path": p["card"]}),
-            "instance.send" => json!({"instance": p["instance"], "sent": true,
-                                      "topic": "project/p1/card/0001-x"}),
+            "card.add" => json!({"path": "work/p1/c2", "id": "c2", "seqs": [5]}),
             "events.tail" => json!({"events": [], "head_seq": 5}),
             _ => json!({"seq": 5}),
         }}))
     }
 
-    /// `instance.send`를 없는 인스턴스로 거절한다.
+    /// 보내기(`msg.post` 지시)를 없는 인스턴스로 거절한다.
     fn fail_send_reply(m: &str, p: &Value) -> Option<Value> {
-        if m == "instance.send" {
-            return Some(json!({"error": {"code": -32001, "message": "unknown instance"}}));
+        if m == "msg.post" && p["msg"]["kind"] == "instruction" {
+            let e = json!({"code": 4000, "message": "unknown instance", "data": {"reason": "instance"}});
+            return Some(json!({ "error": e }));
         }
         ok_reply(m, p)
     }
@@ -719,50 +672,27 @@ mod tests {
         })
     }
 
+    /// 받는 쪽에 닿지 못한 보내기는 도구 오류다(서버가 거절하고 아무것도 남기지 않는다).
     #[test]
-    fn send_failure_is_reported_and_not_journaled() {
+    fn send_failure_is_a_tool_error() {
         let f = fake_server(fail_send_reply);
         let t = orchestrator(f.sock.clone());
-        let log = &f.log;
         let r = t.call("send", &json!({"instance": "gone", "text": "do it"}));
         assert_eq!(r["isError"], true, "{r}");
-        let log = log.lock().unwrap();
-        assert_eq!(log.len(), 1, "{log:?}");
-        assert_eq!(log[0].0, "instance.send");
-    }
-
-    #[test]
-    fn send_is_attributed_to_the_orchestrator() {
-        let f = fake_server(ok_reply);
-        let t = orchestrator(f.sock.clone());
-        let log = &f.log;
-        let r = t.call("reply", &json!({"instance": "w1", "text": "yes"}));
-        assert_eq!(r["isError"], false, "{r}");
-        let log = log.lock().unwrap();
+        assert!(text_of(&r).contains("(instance)"), "{r}");
+        let log = f.log.lock().unwrap();
         let methods: Vec<&str> = log.iter().map(|(m, _)| m.as_str()).collect();
-        assert_eq!(methods, ["instance.send", "events.append"]);
-        assert_eq!(log[0].1["from"], "orchestrator");
-        assert_eq!(log[1].1["kind"], "msg.reply");
+        assert_eq!(methods, ["msg.post"]);
     }
 
-    /// 보낸 말은 받는 쪽 주제(서버가 알려 준 카드 주제)에 남는다. 내 프로젝트 주제가 아니다.
-    #[test]
-    fn send_is_journaled_on_the_recipient_topic() {
-        let f = fake_server(ok_reply);
-        let t = orchestrator(f.sock.clone());
-        let log = &f.log;
-        let r = t.call("send", &json!({"instance": "w1", "text": "go"}));
-        assert_eq!(r["isError"], false, "{r}");
-        let log = log.lock().unwrap();
-        let appends: Vec<&Value> = log
+    /// `msg.post`로 보낸 인자들.
+    fn posts(log: &CallLog) -> Vec<Value> {
+        log.lock()
+            .unwrap()
             .iter()
-            .filter(|(m, _)| m == "events.append")
-            .map(|(_, p)| p)
-            .collect();
-        assert_eq!(appends.len(), 1, "{log:?}");
-        assert_eq!(appends[0]["kind"], "msg.instruction");
-        assert_eq!(appends[0]["topic"], "project/p1/card/0001-x");
-        assert_eq!(appends[0]["body"]["to"], "w1");
+            .filter(|(m, _)| m == "msg.post")
+            .map(|(_, p)| p.clone())
+            .collect()
     }
 
     fn worker_on(socket: PathBuf, card: Option<&str>) -> Tools {
@@ -775,91 +705,76 @@ mod tests {
         })
     }
 
-    /// `events.append`로 보낸 인자들.
-    fn appends(log: &CallLog) -> Vec<Value> {
-        log.lock()
-            .unwrap()
-            .iter()
-            .filter(|(m, _)| m == "events.append")
-            .map(|(_, p)| p.clone())
-            .collect()
-    }
-
-    /// 본문 형으로 바꾼 뒤에도 보고·질문 본문은 예전 `json!` 모양(칸·순서·값) 그대로다.
+    /// 에이전트의 말은 `msg.post` 하나로 간다. 모델이 한 말만 넘기고 말한 쪽·주제·카드 상태는
+    /// 넘기지 않는다(서버가 연결의 프로세스로 정한다). 모델이 `actor`를 지어 넣어도 버린다.
     #[test]
-    fn report_and_ask_bodies_keep_the_old_shape() {
+    fn agent_messages_post_only_what_the_model_said() {
         let f = fake_server(ok_reply);
-        let t = worker_on(f.sock.clone(), Some("work/p1/c1"));
-        let log = &f.log;
-        let r = t.call(
-            "report",
-            &json!({"status": "done", "summary": "s", "evidence": ["a.txt"]}),
-        );
-        assert_eq!(r["isError"], false, "{r}");
-        let r = t.call("ask", &json!({"question": "q?", "options": ["x", "y"]}));
-        assert_eq!(r["isError"], false, "{r}");
-        let r = t.call("report", &json!({"status": "progress", "summary": "p"}));
-        assert_eq!(r["isError"], false, "{r}");
-        let actor = json!({"role": "worker", "instance": "w1", "card": "work/p1/c1"});
-        let old = [
+        let w = worker_on(f.sock.clone(), Some("work/p1/c1"));
+        let forged = json!({"role": "orchestrator", "instance": "o9", "card": "work/p1/x"});
+        let worker_calls = [
             (
-                "msg.report_done",
-                json!({"status": "done", "summary": "s", "evidence": ["a.txt"], "actor": actor}),
+                "report",
+                json!({"status": "done", "summary": "s", "evidence": ["a.txt"], "actor": forged}),
+                json!({"kind": "report", "status": "done", "summary": "s", "evidence": ["a.txt"]}),
             ),
             (
-                "msg.ask",
-                json!({"question": "q?", "options": ["x", "y"], "actor": actor}),
+                "report",
+                json!({"status": "progress", "summary": "p", "topic": "global"}),
+                json!({"kind": "report", "status": "progress", "summary": "p", "evidence": []}),
             ),
             (
-                "msg.report",
-                json!({"status": "progress", "summary": "p", "evidence": [], "actor": actor}),
+                "ask",
+                json!({"question": "q?", "options": ["x", "y"]}),
+                json!({"kind": "ask", "question": "q?", "options": ["x", "y"]}),
+            ),
+            (
+                "propose",
+                json!({"summary": "merge", "kind": "other"}),
+                json!({"kind": "propose", "summary": "merge", "detail": ""}),
+            ),
+            (
+                "error",
+                json!({"message": "m"}),
+                json!({"kind": "error", "message": "m"}),
             ),
         ];
-        let got = appends(log);
-        assert_eq!(got.len(), old.len(), "{got:?}");
-        for (g, (kind, body)) in got.iter().zip(old) {
-            assert_eq!(g["topic"], "project/p1/card/c1");
-            assert_eq!(g["kind"], kind);
-            assert_eq!(g["body"], body);
-            assert_eq!(g["body"].to_string(), body.to_string());
+        let o = orchestrator(f.sock.clone());
+        let orch_calls = [
+            (
+                "ack",
+                json!({"upto": "12"}),
+                json!({"kind": "ack", "upto": 12}),
+            ),
+            (
+                "send",
+                json!({"instance": "w1", "text": "go", "actor": forged}),
+                json!({"kind": "instruction", "to": "w1", "text": "go", "reply_to": null}),
+            ),
+            (
+                "reply",
+                json!({"instance": "w1", "text": "yes", "reply_to": 7}),
+                json!({"kind": "reply", "to": "w1", "text": "yes", "reply_to": 7}),
+            ),
+            (
+                "escalate",
+                json!({"summary": "merge?", "escalated_from": 3}),
+                json!({"kind": "escalation", "summary": "merge?", "detail": "",
+                       "escalated_from": 3}),
+            ),
+        ];
+        let mut want = vec![];
+        for (t, calls) in [(&w, &worker_calls[..]), (&o, &orch_calls[..])] {
+            for (tool, args, msg) in calls {
+                let r = t.call(tool, args);
+                assert_eq!(r["isError"], false, "{tool}: {r}");
+                want.push(json!({ "msg": msg }));
+            }
         }
-        // 카드 상태 칸도 함께 움직인다(done → waiting_human, progress → working).
-        let st: Vec<Value> = log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(m, _)| m == "card.set_status")
-            .map(|(_, p)| p["status"].clone())
-            .collect();
-        assert_eq!(st, [json!("waiting_human"), json!("working")]);
-    }
-
-    /// 카드 없는 워커의 보고도 프로젝트 주제에 남는다(`global`이면 오케스트레이터를 깨우지 못한다).
-    #[test]
-    fn cardless_worker_reports_to_the_project_topic() {
-        let f = fake_server(ok_reply);
-        let t = worker_on(f.sock.clone(), None);
-        let log = &f.log;
-        for (tool, args) in [
-            ("report", json!({"status": "done", "summary": "s"})),
-            ("ask", json!({"question": "q"})),
-            ("error", json!({"message": "m"})),
-        ] {
-            let r = t.call(tool, &args);
-            assert_eq!(r["isError"], false, "{tool}: {r}");
-        }
-        let got = appends(log);
-        assert_eq!(got.len(), 3, "{got:?}");
-        for g in &got {
-            assert_eq!(g["topic"], "project/p1", "{g}");
-            assert_eq!(g["body"]["actor"]["card"], Value::Null);
-        }
-        // 카드가 없으니 카드 상태 칸은 건드리지 않는다.
-        assert!(!log
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(m, _)| m == "card.set_status"));
+        assert_eq!(posts(&f.log), want);
+        // 다른 메서드는 부르지 않는다(카드 상태·이벤트 쓰기·전달은 서버가 한다).
+        let log = f.log.lock().unwrap();
+        assert!(log.iter().all(|(m, _)| m == "msg.post"), "{log:?}");
     }
 
     /// 빈 요약으로는 사람에게 올리지 않는다(ask·propose와 같다).
@@ -879,9 +794,80 @@ mod tests {
         assert!(log.lock().unwrap().is_empty(), "아무것도 남기지 않는다");
         let r = t.call("escalate", &json!({"summary": "merge?"}));
         assert_eq!(r["isError"], false, "{r}");
-        let got = appends(log);
-        assert_eq!(got[0]["kind"], "msg.escalation");
-        assert_eq!(got[0]["body"]["summary"], "merge?");
+        let got = posts(log);
+        assert_eq!(got[0]["msg"]["kind"], "escalation");
+        assert_eq!(got[0]["msg"]["summary"], "merge?");
+    }
+
+    /// `card_add`는 상위 카드(`parent`)도 넘긴다. 프로젝트를 주지 않으면 내 프로젝트다.
+    #[test]
+    fn card_add_forwards_parent() {
+        let f = fake_server(ok_reply);
+        let t = orchestrator(f.sock.clone());
+        let r = t.call(
+            "card_add",
+            &json!({"title": "sub", "parent": "work/p1/c1", "depends_on": ["work/p1/c0"]}),
+        );
+        assert_eq!(r["isError"], false, "{r}");
+        let log = f.log.lock().unwrap();
+        assert_eq!(log[0].0, "card.add");
+        assert_eq!(
+            log[0].1,
+            json!({"project": "p1", "title": "sub", "depends_on": ["work/p1/c0"],
+                   "parent": "work/p1/c1"})
+        );
+    }
+
+    /// 서버 메서드에 그대로 넘기는 도구의 인자 칸은 그 메서드의 인자 칸(`FIELDS`)에 있다.
+    /// 형도 맞고, 서버가 꼭 받아야 하는 칸은 도구가 필수로 받거나 스스로 채운다.
+    #[test]
+    fn one_to_one_tool_schemas_match_param_fields() {
+        // (도구, 메서드, 도구가 핸들에서 채우는 칸)
+        let table: [(&str, Method, &[&str]); 5] = [
+            ("card_add", Method::CardAdd, &[]),
+            ("card_advance", Method::CardAdvance, &[]),
+            ("intake_triage", Method::IntakeTriage, &[]),
+            (
+                "instance_start",
+                Method::InstanceStart,
+                &["role", "project"],
+            ),
+            ("read_card", Method::CardGet, &["card"]),
+        ];
+        let w = worker();
+        let o = orchestrator(PathBuf::from("/nonexistent"));
+        let tools: Vec<Value> = w.list().into_iter().chain(o.list()).collect();
+        // JSON 스키마 형을 `ParamSpec::ty` 이름으로.
+        let ty_of = |p: &Value| match (p["type"].as_str(), p["items"]["type"].as_str()) {
+            (Some("array"), Some("string")) => "string[]".to_string(),
+            (Some(t), _) => t.to_string(),
+            _ => "any".to_string(),
+        };
+        for (name, method, filled) in table {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let schema = &tool["inputSchema"];
+            let fields = method.params_spec();
+            for (prop, p) in schema["properties"].as_object().unwrap() {
+                let Some(f) = fields.iter().find(|f| f.name == prop) else {
+                    panic!("{name}.{prop}: {} 인자에 없다", method.name());
+                };
+                let ty = ty_of(p);
+                let ok = f.ty == ty || f.ty == "any" || (f.ty == "array" && ty == "string[]");
+                assert!(ok, "{name}.{prop}: 스키마 {ty}, 인자 {}", f.ty);
+            }
+            let required: Vec<&str> = schema["required"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            for f in fields.iter().filter(|f| f.required) {
+                assert!(
+                    required.contains(&f.name) || filled.contains(&f.name),
+                    "{name}: {} 필수 칸 {}을 받지 않는다",
+                    method.name(),
+                    f.name
+                );
+            }
+        }
     }
 
     /// 주제 없이 읽으면 내 프로젝트 주제를 묻는다(다른 프로젝트 이벤트까지 읽지 않게).
@@ -1042,5 +1028,279 @@ mod tests {
         let r = t.call("read_event", &json!({"limit": "7"}));
         assert_eq!(r["isError"], false, "{r}");
         assert_eq!(f.log.lock().unwrap()[0].1["limit"], 7);
+    }
+
+    // ---- 진짜 서버: 말한 쪽·주제는 서버가 정한다 ----
+
+    /// 이 프로세스 안에서 도는 jadecode 서버. 인스턴스는 가짜 claude다.
+    /// 가짜 claude는 `RUN_AGENT_CHILD`가 든 줄을 받으면 이 시험 실행 파일을 `agent_child_helper`만
+    /// 돌리게 다시 부른다. 그 프로세스는 인스턴스의 자손이라 서버가 그 인스턴스의 말로 본다.
+    struct Real {
+        root: TempRoot,
+        socket: PathBuf,
+        cards: Vec<String>,
+        rt: Option<tokio::runtime::Runtime>,
+    }
+
+    impl Drop for Real {
+        fn drop(&mut self) {
+            for i in ["w1", "o1"] {
+                let _ = self.human("instance.stop", json!({ "instance": i }));
+            }
+            if let Some(rt) = self.rt.take() {
+                rt.shutdown_background();
+            }
+        }
+    }
+
+    const CHILD_ENV: &str = "JC_MCP_AGENT_CHILD";
+
+    fn fake_claude(dir: &std::path::Path) -> String {
+        let script = dir.join("fake-claude.sh");
+        let body = format!(
+            r#"#!/bin/sh
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"fake","mcp_servers":[{{"name":"jadecode","status":"connected"}}],"tools":[]}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *RUN_AGENT_CHILD*) {env}="{dir}" "{exe}" tools::tests::agent_child_helper --exact --quiet >/dev/null 2>&1 ;;
+  esac
+  echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok","num_turns":1,"session_id":"s","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+done
+"#,
+            log = dir.join("fake.log").display(),
+            env = CHILD_ENV,
+            dir = dir.display(),
+            exe = std::env::current_exe().unwrap().display(),
+        );
+        std::fs::write(&script, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script.display().to_string()
+    }
+
+    impl Real {
+        /// 프로젝트 p1, 카드 하나, 워커 w1(카드)과 오케스트레이터 o1(카드 없음).
+        fn start() -> Self {
+            use jc_core::workspace::Workspace;
+            let root = TempRoot::new("jcmr");
+            let dir = root.path().to_path_buf();
+            let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
+            ws.add_project("p1", None).unwrap();
+            ws.add_card(jc_core::NewCard {
+                project: "p1".into(),
+                title: "card".into(),
+                path: vec!["implement".into()],
+                ..Default::default()
+            })
+            .unwrap();
+            let cards = ws.cards().unwrap().into_iter().map(|c| c.rel).collect();
+            let socket = dir.join(".jadecode/s.sock");
+            let cfg = jc_server::ServerConfig {
+                fsync: jc_core::store::Fsync::Batch,
+                watch: false,
+                mcp_socket: socket.clone(),
+                claude_bin: Some(fake_claude(&dir)),
+                ..Default::default()
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let bind = jc_server::server::Bind::Unix(socket.clone());
+            rt.spawn(async move {
+                let _ = jc_server::serve(dir, bind, cfg, move |_| {
+                    let _ = tx.send(());
+                })
+                .await;
+            });
+            rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            let me = Real {
+                root,
+                socket,
+                cards,
+                rt: Some(rt),
+            };
+            let card = me.cards[0].clone();
+            for p in [
+                json!({"role": "worker", "project": "p1", "bot": "worker", "card": card, "id": "w1"}),
+                json!({"role": "orchestrator", "project": "p1", "bot": "orchestrator", "id": "o1"}),
+            ] {
+                me.human("instance.start", p).unwrap();
+            }
+            me
+        }
+
+        /// 사람 연결(이 프로세스는 서버 자신이라 사람이다).
+        fn human(&self, method: &str, params: Value) -> Result<Value, jc_rpc::ClientError> {
+            BlockingClient::new(Endpoint::unix(&self.socket)).call(method, params)
+        }
+
+        fn card_topic(&self) -> String {
+            jc_core::topic::card_topic(&self.cards[0])
+        }
+
+        /// 인스턴스 `inst`의 자손이 `handle`로 도구 `calls`(`[[도구, 인자], ...]`)를 부르고 결과를 돌려준다.
+        fn agent_calls(&self, inst: &str, handle: Value, calls: Value) -> Vec<Value> {
+            let dir = self.root.path();
+            let resp = dir.join("resp.json");
+            let _ = std::fs::remove_file(&resp);
+            let req = json!({"socket": self.socket, "handle": handle, "calls": calls});
+            std::fs::write(dir.join("req.json"), req.to_string()).unwrap();
+            // 막 떴으면 잠깐 거절될 수 있어 다시 해 본다.
+            let t0 = std::time::Instant::now();
+            let send = json!({"instance": inst, "text": "RUN_AGENT_CHILD", "from": "test"});
+            while let Err(e) = self.human("instance.send", send.clone()) {
+                assert!(t0.elapsed() < Duration::from_secs(10), "{inst}: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            while !resp.exists() {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(60),
+                    "agent child never answered"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            serde_json::from_str(&std::fs::read_to_string(&resp).unwrap()).unwrap()
+        }
+
+        /// `msg.post` 결과(`{kind, topic, seqs}`)가 가리키는 이벤트(턴 끝 자동 보고와 섞이지 않게 seq로 찾는다).
+        fn posted(&self, r: &Value) -> Value {
+            let seq = r["seqs"].as_array().unwrap().last().unwrap().clone();
+            let evs = self.events_on(r["topic"].as_str().unwrap());
+            let ev = evs.into_iter().find(|e| e["seq"] == seq).unwrap();
+            assert_eq!(ev["kind"], r["kind"], "{ev}");
+            ev
+        }
+
+        /// 그 주제에 바로 남은 이벤트(`events.tail`은 아래 주제까지 준다).
+        fn events_on(&self, topic: &str) -> Vec<Value> {
+            let r = self
+                .human("events.tail", json!({"topics": [topic], "limit": 200}))
+                .unwrap();
+            let evs = r["events"].as_array().unwrap();
+            evs.iter()
+                .filter(|e| e["topic"] == topic)
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// 가짜 claude가 부르는 도우미. 환경 변수가 없으면(보통 시험 실행) 바로 끝난다.
+    #[test]
+    fn agent_child_helper() {
+        let Ok(dir) = std::env::var(CHILD_ENV) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let req: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("req.json")).unwrap()).unwrap();
+        let h = &req["handle"];
+        let t = Tools::new(Handle {
+            role: serde_json::from_value(h["role"].clone()).unwrap(),
+            instance_id: h["instance"].as_str().unwrap().into(),
+            card: h["card"].as_str().map(String::from),
+            project: h["project"].as_str().unwrap().into(),
+            socket: req["socket"].as_str().unwrap().into(),
+        });
+        let out: Vec<Value> = req["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| t.call(c[0].as_str().unwrap(), &c[1]))
+            .collect();
+        let tmp = dir.join("resp.tmp");
+        std::fs::write(&tmp, Value::Array(out).to_string()).unwrap();
+        std::fs::rename(&tmp, dir.join("resp.json")).unwrap();
+    }
+
+    /// 도구 결과 글(JSON)을 읽는다.
+    fn result_of(r: &Value) -> Value {
+        assert_eq!(r["isError"], false, "{r}");
+        serde_json::from_str(text_of(r)).unwrap()
+    }
+
+    /// 카드 없는 인스턴스의 보고는 프로젝트 주제에 서버가 붙인 말한 쪽으로 남는다.
+    /// MCP 쪽 핸들이 다른 역할·id를 말해도, 모델이 `actor`를 지어 넣어도 따르지 않는다.
+    #[test]
+    fn real_server_stamps_actor_and_topic() {
+        let s = Real::start();
+        let lying = json!({"role": "worker", "instance": "liar", "card": null, "project": "p1"});
+        let forged = json!({"role": "worker", "instance": "w1", "card": s.cards[0]});
+        let out = s.agent_calls(
+            "o1",
+            lying,
+            json!([["report", {"status": "blocked", "summary": "stuck", "actor": forged}]]),
+        );
+        let r = result_of(&out[0]);
+        assert_eq!(r["kind"], "msg.report", "{r}");
+        assert_eq!(r["topic"], "project/p1", "{r}");
+        let ev = s.posted(&r);
+        assert_eq!(
+            ev["body"],
+            json!({"status": "blocked", "summary": "stuck", "evidence": [],
+                   "actor": {"role": "orchestrator", "instance": "o1", "card": null}})
+        );
+        // 워커가 지어 넣은 말한 쪽도 버린다: 카드 주제에 진짜 워커로 남는다.
+        let handle =
+            json!({"role": "worker", "instance": "w1", "card": s.cards[0], "project": "p1"});
+        let fake = json!({"role": "orchestrator", "instance": "o1", "card": null});
+        let out = s.agent_calls(
+            "w1",
+            handle,
+            json!([["ask", {"question": "q?", "actor": fake}]]),
+        );
+        let r = result_of(&out[0]);
+        assert_eq!(r["topic"], s.card_topic());
+        let ask = s.posted(&r);
+        assert_eq!(
+            ask["body"],
+            json!({"question": "q?", "options": [],
+                   "actor": {"role": "worker", "instance": "w1", "card": s.cards[0]}})
+        );
+    }
+
+    /// 오케스트레이터가 워커에게 보낸 말은 워커에게 닿고 워커의 카드 주제에 한 번 남는다.
+    /// 사람 말(`msg.human`)로는 남지 않는다.
+    #[test]
+    fn real_server_send_lands_on_the_worker_card_topic() {
+        let s = Real::start();
+        let handle =
+            json!({"role": "orchestrator", "instance": "o1", "card": null, "project": "p1"});
+        let out = s.agent_calls(
+            "o1",
+            handle,
+            json!([["send", {"instance": "w1", "text": "do-this", "reply_to": 4}]]),
+        );
+        let r = result_of(&out[0]);
+        assert_eq!(r["kind"], "msg.instruction", "{r}");
+        assert_eq!(r["topic"], s.card_topic(), "{r}");
+        let evs = s.events_on(&s.card_topic());
+        let ins: Vec<&Value> = evs
+            .iter()
+            .filter(|e| e["kind"] == "msg.instruction")
+            .collect();
+        assert_eq!(ins.len(), 1, "{evs:?}");
+        assert_eq!(
+            ins[0]["body"],
+            json!({"to": "w1", "text": "do-this", "reply_to": 4,
+                   "actor": {"role": "orchestrator", "instance": "o1", "card": null}})
+        );
+        assert!(!evs.iter().any(|e| e["kind"] == "msg.human"), "{evs:?}");
+        assert!(s
+            .events_on("project/p1")
+            .iter()
+            .all(|e| e["kind"] != "msg.instruction"));
+        // 말은 워커에 닿는다.
+        let log = s.root.path().join("fake.log");
+        let t0 = std::time::Instant::now();
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("do-this")
+        {
+            assert!(t0.elapsed() < Duration::from_secs(10), "never delivered");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
