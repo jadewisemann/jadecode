@@ -1158,7 +1158,8 @@ pub fn full_check(root: &Path) -> Result<CheckReport> {
     }
     // 카드 파일 쓰기와 색인의 카드 줄 갱신은 한 번에 일어나지 않는다(바깥 편집은 감시가 조금 늦게 본다).
     // 어긋난 카드만 잠깐씩 기다리며 다시 본다. 마지막 두 번이 똑같이 어긋나면 진짜 어긋남,
-    // 그 사이에도 바뀌고 있으면(파일·카드 줄·카드 주제의 최고 seq) 쓰는 중으로만 센다.
+    // 그 사이에도 파일이나 카드 줄이 바뀌고 있으면 쓰는 중으로만 센다.
+    // 카드 주제에 사건이 늘어나는 것만으로는 쓰는 중으로 보지 않는다(낡은 카드 줄을 숨긴다).
     live = live || writer_lock_held(root);
     let waits: &[u64] = if live { &[20, 50, 100, 200, 400] } else { &[] };
     for (i, ms) in waits.iter().enumerate() {
@@ -1277,8 +1278,6 @@ struct CardLook {
     ok: bool,
     file: (String, String, String),
     row: Option<(String, String, String)>,
-    /// 카드 주제의 최고 seq(서버가 카드를 바꾸면 사건도 남으므로 늘어난다)
-    seq: i64,
 }
 
 fn look_card(conn: &Connection, root: &Path, c: &str) -> Result<CardLook> {
@@ -1289,18 +1288,12 @@ fn look_card(conn: &Connection, root: &Path, c: &str) -> Result<CardLook> {
             |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
         )
         .ok();
-    let seq: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(seq),0) FROM events WHERE topic=?1",
-        [card_topic(c)],
-        |x| x.get(0),
-    )?;
     let cs = read_card(root, c)?;
     let file = (cs.file_hash, cs.front.stage, cs.front.status);
     Ok(CardLook {
         ok: row.as_ref() == Some(&file),
         file,
         row,
-        seq,
     })
 }
 

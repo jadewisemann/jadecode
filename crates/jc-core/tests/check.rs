@@ -275,3 +275,46 @@ fn stale_card_row_is_still_detected() {
     assert_eq!(r.card_projection_mismatch, 1, "{r:?}");
     assert_eq!(r.cards_in_flight, 0, "{r:?}");
 }
+
+#[test]
+fn stale_card_row_is_detected_while_its_topic_gets_events() {
+    // 서버가 카드 주제에 msg 사건을 계속 남겨도, 파일·카드 줄이 그대로 어긋나 있으면 어긋남이다.
+    let (ws, tmp, cards) = workspace_with_cards(1);
+    let d = tmp.to_path_buf();
+    let topic = jc_core::topic::card_topic(&cards[0].rel);
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = stop.clone();
+    let (opened_tx, opened) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let mut s = ws.store_with(Fsync::Off).unwrap();
+        opened_tx.send(()).unwrap();
+        let mut i = 0usize;
+        while !st.load(Ordering::Relaxed) {
+            s.append(vec![NewEvent::new(
+                topic.clone(),
+                "msg.note",
+                serde_json::json!({"i": i}),
+            )])
+            .unwrap();
+            i += 1;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        i
+    });
+    // 서버가 연 뒤(시작 복구가 카드 줄을 고친 뒤)에 카드 줄을 낡게 만든다.
+    opened.recv().unwrap();
+    let conn = jc_core::index::open_index(&d).unwrap();
+    conn.execute(
+        "UPDATE cards SET status='done' WHERE path=?1",
+        [&cards[0].rel],
+    )
+    .unwrap();
+    drop(conn);
+    let r = full_check(&d).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    assert!(writer.join().unwrap() > 0);
+    assert!(r.writer_live, "{r:?}");
+    assert!(!r.ok, "{r:?}");
+    assert_eq!(r.card_projection_mismatch, 1, "{r:?}");
+    assert_eq!(r.cards_in_flight, 0, "{r:?}");
+}
