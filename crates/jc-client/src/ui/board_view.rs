@@ -646,16 +646,7 @@ impl Workspace {
         }
         let snap = self.snap();
         for (i, it) in items.iter().enumerate() {
-            let src = if it.connector.is_empty() {
-                it.source.clone()
-            } else {
-                it.connector.clone()
-            };
-            let src = if it.from.is_empty() {
-                src
-            } else {
-                format!("{src} · {}", it.from)
-            };
+            let src = format::intake_source_line(&it.source, &it.connector, &it.from);
             let iid = it.id.clone();
             let open = self.side == Side::Intake(it.id.clone());
             let drag = DragIntake {
@@ -819,11 +810,7 @@ impl Workspace {
                 .into_any_element();
         };
         let reply = it.state == "reply_pending";
-        let src = if it.connector.is_empty() {
-            it.source.clone()
-        } else {
-            it.connector.clone()
-        };
+        let src = format::intake_source_line(&it.source, &it.connector, "");
         let head = div()
             .flex()
             .flex_col()

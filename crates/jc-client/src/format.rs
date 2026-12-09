@@ -52,6 +52,41 @@ pub fn agent_label(a: &str) -> String {
     }
 }
 
+/// 들어온 일의 출처 이름(`memo` → 메모). 사람이 붙인 커넥터 이름은 그대로 쓴다.
+pub fn source_label(s: &str) -> String {
+    match s {
+        "memo" => "메모".into(),
+        "github" => "GitHub".into(),
+        "email" => "메일".into(),
+        "slack" => "Slack".into(),
+        other => other.to_string(),
+    }
+}
+
+/// 들어온 일의 출처 한 줄(`메모`, `Slack · 김하늘`). 커넥터가 있으면 커넥터 이름을 쓰고,
+/// 보낸 이가 비었거나 `나`면 출처만 쓴다.
+pub fn intake_source_line(source: &str, connector: &str, from: &str) -> String {
+    let src = source_label(if connector.is_empty() {
+        source
+    } else {
+        connector
+    });
+    if from.is_empty() || from == "나" {
+        src
+    } else {
+        format!("{src} · {from}")
+    }
+}
+
+/// 커넥터 프리셋 이름(`custom` → 서버가 준 이름표). 목록에 없으면 코드 그대로.
+pub fn preset_label(preset: &str, presets: &[crate::board::PresetInfo]) -> String {
+    presets
+        .iter()
+        .find(|p| p.preset == preset && !p.label.is_empty())
+        .map(|p| p.label.clone())
+        .unwrap_or_else(|| source_label(preset))
+}
+
 /// 인스턴스 한 줄(상태·에이전트·턴).
 pub fn instance_line(i: &Instance) -> String {
     format!(
@@ -129,6 +164,42 @@ mod tests {
         // 카드 상태가 아닌 값(인스턴스 상태)은 그대로.
         assert_eq!(status_label("busy"), "busy");
         assert_eq!(status_label("idle"), "대기");
+    }
+
+    #[test]
+    fn sources_read_in_korean() {
+        assert_eq!(source_label("memo"), "메모");
+        assert_eq!(source_label("github"), "GitHub");
+        assert_eq!(source_label("email"), "메일");
+        assert_eq!(source_label("slack"), "Slack");
+        assert_eq!(source_label("team-ops"), "team-ops");
+        assert_eq!(intake_source_line("memo", "", "나"), "메모");
+        assert_eq!(intake_source_line("memo", "", ""), "메모");
+        assert_eq!(intake_source_line("slack", "", "김하늘"), "Slack · 김하늘");
+        assert_eq!(
+            intake_source_line("mcp", "team-ops", "octocat"),
+            "team-ops · octocat"
+        );
+        assert_eq!(
+            intake_source_line("github", "", "octocat"),
+            "GitHub · octocat"
+        );
+        let presets = vec![
+            crate::board::PresetInfo {
+                preset: "custom".into(),
+                label: "MCP 서버 직접 설정".into(),
+                fields: vec![],
+            },
+            crate::board::PresetInfo {
+                preset: "odd".into(),
+                label: String::new(),
+                fields: vec![],
+            },
+        ];
+        assert_eq!(preset_label("custom", &presets), "MCP 서버 직접 설정");
+        assert_eq!(preset_label("slack", &presets), "Slack");
+        assert_eq!(preset_label("odd", &presets), "odd");
+        assert_eq!(preset_label("custom", &[]), "custom");
     }
 
     #[test]

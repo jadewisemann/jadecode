@@ -1395,7 +1395,7 @@ impl Workspace {
                             ))
                             .child(txt(FS_SUB, FAINT).child(format!(
                                 "{} · {}{}",
-                                c.preset,
+                                format::preset_label(&c.preset, &self.presets),
                                 c.project,
                                 if c.can_reply { " · 회신 가능" } else { "" }
                             )))

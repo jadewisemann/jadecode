@@ -1321,28 +1321,16 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             format!("카드를 만들었습니다 · {}", txt("title")),
             "info",
         ),
-        kind::INTAKE_RECEIVED => {
-            let src = if txt("connector").is_empty() {
-                txt("source")
-            } else {
-                txt("connector")
-            };
-            let from = txt("from");
-            (
-                Bubble::System,
-                String::new(),
-                format!(
-                    "새 일이 들어왔습니다 · {} · {}",
-                    if from.is_empty() || from == "나" {
-                        src
-                    } else {
-                        format!("{src} {from}")
-                    },
-                    txt("title")
-                ),
-                "info",
-            )
-        }
+        kind::INTAKE_RECEIVED => (
+            Bubble::System,
+            String::new(),
+            format!(
+                "새 일이 들어왔습니다 · {} · {}",
+                crate::format::intake_source_line(&txt("source"), &txt("connector"), &txt("from")),
+                txt("title")
+            ),
+            "info",
+        ),
         kind::INTAKE_TRIAGED => (
             Bubble::System,
             String::new(),
@@ -1395,7 +1383,7 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             String::new(),
             format!(
                 "출처 · {}{}{}",
-                b["source"].as_str().unwrap_or(""),
+                crate::format::source_label(b["source"].as_str().unwrap_or("")),
                 if txt("from").is_empty() {
                     String::new()
                 } else {
@@ -5008,5 +4996,33 @@ mod tests {
             rpc_error_text("x", &anyhow::anyhow!("로컬 오류")),
             "x · 로컬 오류"
         );
+    }
+
+    #[test]
+    fn intake_lines_name_the_source_in_korean() {
+        let t = |b: serde_json::Value| {
+            thread_item(&ev(1, "project/p/intake", "intake.received", b)).text
+        };
+        assert_eq!(
+            t(json!({"id":"i1","source":"memo","from":"나","title":"로그인 페이지가 깨져요"})),
+            "새 일이 들어왔습니다 · 메모 · 로그인 페이지가 깨져요"
+        );
+        assert_eq!(
+            t(
+                json!({"id":"i1","source":"slack","connector":"slack","from":"김하늘","title":"쿠폰"})
+            ),
+            "새 일이 들어왔습니다 · Slack · 김하늘 · 쿠폰"
+        );
+        assert_eq!(
+            t(json!({"id":"i1","source":"mcp","connector":"team-ops","from":"","title":"x"})),
+            "새 일이 들어왔습니다 · team-ops · x"
+        );
+        let from = thread_item(&ev(
+            2,
+            "project/p/card/c",
+            "card.from_intake",
+            json!({"intake":"i1","source":"github","url":"","from":"octocat"}),
+        ));
+        assert_eq!(from.text, "출처 · GitHub · octocat");
     }
 }
