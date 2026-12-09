@@ -59,7 +59,7 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 
 ### 워크트리를 준비하고, 끝나면 치운다
 
-같은 `policy/stages.toml`의 `[worktree]`에 셋업 명령(`pnpm install` 등), 공유 경로(`node_modules`, `.env.local`), 정리 방식(`cleanup = "on_done"`)을 적는다. 워커를 띄우기 전에 서버가 새 워크트리에서 셋업을 돌리고(API 키 없는 도구 환경, 명령마다 시간 상한, 출력은 `.jadecode/logs/worktree/`), 원본 체크아웃에서 추적하지 않는 공유 경로를 심볼릭 링크로 건다. 카드가 끝나면 깨끗하고 푸시·병합된 워크트리만 지우고, 커밋하지 않은 변경이나 푸시하지 않은 커밋이 있으면 남긴 채 이유를 카드 패널에 보인다.
+같은 `policy/stages.toml`의 `[worktree]`에 셋업 명령(`pnpm install` 등), 공유 경로(`node_modules`, `.env.local`), 정리 방식(`cleanup = "on_done"`)을 적는다. 워커를 띄우기 전에 서버가 새 워크트리에서 셋업을 돌리고(API 키 없는 도구 환경, 명령마다 시간 상한, 출력은 `.jadecode/logs/worktree/`), 원본 체크아웃에서 추적하지 않는 공유 경로를 심볼릭 링크로 건다. 카드가 끝나면 깨끗하고 푸시·병합된 워크트리만 지우고, 커밋하지 않은 변경이나 푸시하지 않은 커밋이 있으면 남긴 채 이유를 카드 패널에 보인다. 끝난 카드에 아직 워커가 떠 있으면 남겼다가 워커가 멈출 때 다시 정리한다.
 
 ```toml
 [worktree]
