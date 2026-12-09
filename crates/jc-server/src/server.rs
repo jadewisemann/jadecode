@@ -10,7 +10,7 @@ use jc_core::proto::body::{
     CardStatusChanged, MsgAsk, MsgHuman, PermissionRequested, ProjectCreated, SecurityRefused,
 };
 use jc_core::proto::kind::{self as k, Writer};
-use jc_core::proto::params::{from_params, PermissionResolveParams};
+use jc_core::proto::params::{from_params, EventsAppendParams, PermissionResolveParams};
 use jc_core::proto::{CardStatus, Reason, Role, Source};
 use jc_core::store::{Fsync, Store};
 use jc_core::taskmd::{card_state, read_card, Front, TASK_MD};
@@ -1261,21 +1261,11 @@ where
                 }));
             }
             Method::EventsAppend => {
-                let topic = params["topic"].as_str().unwrap_or("").to_string();
-                let kind = params["kind"].as_str().unwrap_or("msg").to_string();
-                let body = params.get("body").cloned().unwrap_or(Value::Null);
                 let peer = peer.clone();
                 spawn_req(permit, async move {
-                    let checked = match check_body(&body) {
-                        Ok(()) => check_writer(&peer, &kind, &body).await,
-                        Err(e) => Err(e),
-                    };
-                    let resp = match checked {
+                    let resp = match events_append(sh2, &peer, &params).await {
+                        Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
-                        Ok(()) => match append(sh2, vec![NewEvent::new(topic, kind, body)]).await {
-                            Ok(seqs) => rpc::ok(&id, json!({"seqs": seqs, "seq": seqs.last()})),
-                            Err(e) => rpc::err(&id, e),
-                        },
                     };
                     let _ = out.send(resp).await;
                 });
@@ -1595,6 +1585,19 @@ async fn append(sh: Arc<Shared>, events: Vec<NewEvent>) -> Result<Vec<u64>, Erro
     rx.await
         .map_err(|_| Error::internal("writer gone"))?
         .map_err(Error::internal)
+}
+
+/// `events.append {topic, kind?, body?}`. 주제가 없거나 비었으면 -32602다(쓰기까지 가서 -32603이 나지 않게).
+async fn events_append(sh: Arc<Shared>, peer: &Peer, params: &Value) -> Result<Value, Error> {
+    let p: EventsAppendParams = from_params(params)?;
+    if p.topic.trim().is_empty() {
+        return Err(Error::invalid_params("params.topic required"));
+    }
+    let (kind, body) = (p.kind().to_string(), p.body());
+    check_body(&body)?;
+    check_writer(peer, &kind, &body).await?;
+    let seqs = append(sh, vec![NewEvent::new(p.topic, kind, body)]).await?;
+    Ok(json!({"seqs": seqs, "seq": seqs.last()}))
 }
 
 async fn events_tail(sh: &Shared, params: &Value) -> Result<Value, Error> {

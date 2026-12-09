@@ -1720,3 +1720,27 @@ async fn permission_resolve_needs_allow_and_request_seq() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 주제 없는 `events.append`는 인자 오류(-32602)다. 예전에는 쓰기까지 가서 -32603이 났다.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_append_needs_a_topic() {
+    let (h, _cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    for (i, p) in [
+        json!({"kind": "card.note", "body": {}}),
+        json!({"topic": "", "kind": "card.note"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = call(&mut ws, 1 + i as u64, "events.append", p).await;
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert_eq!(r["error"]["message"], "params.topic required", "{r}");
+    }
+    let r = call(&mut ws, 9, "events.append", json!({"topic": 3})).await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let r = call(&mut ws, 10, "events.append", json!({"topic": "global"})).await;
+    assert!(r["result"]["seq"].is_u64(), "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
