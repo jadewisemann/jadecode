@@ -141,7 +141,9 @@ pub enum ManagerMsg {
     /// 깨우기 다이제스트를 넣어 봤다(넣었으면 커서를 `upto`로 옮긴다).
     WakeSent {
         instance: String,
+        /// 여기까지 봤다(커서). 고른 이벤트 뒤의 깨우지 않는 줄까지 포함한다.
         upto: u64,
+        /// 마지막으로 고른 seq. `instance.wake_digest`의 `upto`로 남는다.
         last: u64,
         events: usize,
         ok: bool,
