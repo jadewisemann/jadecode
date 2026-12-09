@@ -746,8 +746,9 @@ fn spawn_action_thread(
                     .next()
                     .unwrap_or("")
                     .to_string();
+                let lost = std::cell::Cell::new(false);
                 let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_action(&rt, b, ws_root.as_deref(), a)
+                    run_action(&rt, b, ws_root.as_deref(), a, &lost)
                 })) {
                     Ok(r) => r,
                     Err(_) => {
@@ -758,11 +759,10 @@ fn spawn_action_thread(
                         )
                     }
                 };
-                // RPC가 실패했으면 다음 동작 전에 다시 붙도록 연결을 버린다.
-                if let Outcome::Error(e) = &r {
-                    if e.contains("연결") || e.contains("closed") {
-                        board = None;
-                    }
+                // 연결이 끊겨 실패했으면 다음 동작 전에 다시 붙도록 버린다.
+                // 서버 거절은 연결 문제가 아니다(오류 글에 무엇이 들었든).
+                if lost.get() {
+                    board = None;
                 }
                 let _ = out.send(r);
             }
@@ -775,8 +775,14 @@ fn run_action(
     b: &mut Board,
     ws: Option<&std::path::Path>,
     a: Action,
+    lost: &std::cell::Cell<bool>,
 ) -> Outcome {
-    let fail = |what: &str, e: anyhow::Error| Outcome::Error(format!("{what}: {e:#}"));
+    let fail = |what: &str, e: anyhow::Error| {
+        if crate::board::connection_lost(&e) {
+            lost.set(true);
+        }
+        Outcome::Error(format!("{what}: {e:#}"))
+    };
     match a {
         Action::Advance(card) => match rt.block_on(b.advance(&card)) {
             Ok(stage) => Outcome::Info(format!("다음 단계로: {}", format::stage_label(&stage))),

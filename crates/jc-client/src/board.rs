@@ -1203,6 +1203,15 @@ fn list_of<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().map(Vec::as_slice).unwrap_or(&[])
 }
 
+/// 연결이 끊겨 난 오류인가(다시 붙어 볼 만한가). 서버 거절·시간 초과는 아니다.
+/// 오류 글이 아니라 사슬 안의 `jc_rpc::ClientError`를 본다.
+pub fn connection_lost(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<ClientError>()
+            .is_some_and(ClientError::is_connection_lost)
+    })
+}
+
 /// 구독 알림에서 이벤트를 꺼낸다. 다른 알림이면 `None`.
 fn event_of_note(n: &Value) -> Option<EventRow> {
     if n["method"].as_str() != Some(EVENT_NOTE) {
@@ -1843,6 +1852,38 @@ mod tests {
             let stage = b.move_to_stage("work/p/c1", "verify", "pr").await.unwrap();
             assert_eq!(stage, "pr");
         });
+    }
+
+    /// 연결 문제인지는 오류 글이 아니라 형으로 가린다. 예전엔 글에 "연결"·"closed"가 있으면
+    /// 멀쩡한 연결을 버렸다(커넥터 "연결 시험 실패", 서버 글의 "closed" 등).
+    #[test]
+    fn connection_lost_reads_the_error_type() {
+        let refused = |msg: &str| {
+            anyhow::Error::from(ClientError::Rpc(jc_core::proto::RpcError::refused(
+                msg,
+                jc_core::proto::Reason::State,
+            )))
+        };
+        assert!(!connection_lost(
+            &refused("intake item is closed").context("연결 시험 실패")
+        ));
+        assert!(!connection_lost(&anyhow::anyhow!("연결 끊김(글만)")));
+        assert!(!connection_lost(&anyhow::Error::from(
+            ClientError::Timeout {
+                method: "card.get".into(),
+                after: std::time::Duration::from_secs(1),
+            }
+        )));
+        assert!(connection_lost(
+            &anyhow::Error::from(ClientError::Closed).context("보내기 실패")
+        ));
+        let gone = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert!(connection_lost(&anyhow::Error::from(
+            ClientError::Connect {
+                endpoint: "/x.sock".into(),
+                source: gone,
+            }
+        )));
     }
 
     /// 알림만 보내고 답하지 않는 서버에서도 RPC는 기한 안에 끝난다.
