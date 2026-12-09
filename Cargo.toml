@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/jc-core", "crates/jc-driver", "crates/jc-mcp", "crates/jc-server", "crates/jc-client", "crates/jc-bench", "crates/jadecode-cli", "crates/jc-e2e"]
+members = ["crates/jc-core", "crates/jc-driver", "crates/jc-mcp", "crates/jc-server", "crates/jc-client", "crates/jc-bench", "crates/jadecode-cli", "crates/jc-e2e", "crates/jc-rpc"]
 
 [workspace.package]
 version = "0.1.0"
@@ -26,6 +26,7 @@ jc-server = { path = "crates/jc-server" }
 jc-driver = { path = "crates/jc-driver" }
 jc-mcp = { path = "crates/jc-mcp" }
 jc-client = { path = "crates/jc-client" }
+jc-rpc = { path = "crates/jc-rpc" }
 
 [profile.release]
 # 배포 바이너리를 가볍게. 스택 트레이스가 필요하면 `--profile release-debug`를 쓴다.

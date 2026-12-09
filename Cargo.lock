@@ -2969,6 +2969,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jc-rpc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "jc-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "jc-server"
 version = "0.1.0"
 dependencies = [
