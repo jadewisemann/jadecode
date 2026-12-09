@@ -9,7 +9,9 @@ use jc_core::proto::body::{
 };
 use jc_core::proto::kind::Group;
 use jc_core::proto::params::ExitCondition;
-use jc_core::proto::{kind, CardStatus, Decision, InstanceState, KeepReason, Role, DEFAULT_PATH};
+use jc_core::proto::{
+    kind, CardStatus, CleanupTrigger, Decision, InstanceState, KeepReason, Role, DEFAULT_PATH,
+};
 use jc_core::text::ellipsize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -2203,11 +2205,12 @@ pub fn worktree_event(e: &EventRow) -> Option<(String, String, &'static str)> {
         }
         kind::CARD_WORKTREE_PRESERVED => {
             let b = e.body_as::<CardWorktreePreserved>()?;
-            Some((
-                format!("워크트리를 남겼습니다 · {}", keep_reason_label(b.reason)),
-                b.detail,
-                "warn",
-            ))
+            let mut text = format!("워크트리를 남겼습니다 · {}", keep_reason_label(b.reason));
+            // 끝난 카드의 봇이 멈추면 서버가 다시 정리한다.
+            if b.reason == KeepReason::Running && b.trigger == CleanupTrigger::Done {
+                text.push_str(" · 봇이 끝나면 다시 정리합니다");
+            }
+            Some((text, b.detail, "warn"))
         }
         kind::CARD_WORKTREE_REMOVED => {
             let b = e.body_as::<CardWorktreeRemoved>()?;
@@ -3545,8 +3548,20 @@ mod tests {
         assert_eq!(it.bubble, Bubble::System);
         assert_eq!(
             it.text,
-            "app 워크트리를 남겼습니다 · 아직 일하는 봇이 있습니다"
+            "app 워크트리를 남겼습니다 · 아직 일하는 봇이 있습니다 · 봇이 끝나면 다시 정리합니다"
         );
         assert_eq!(it.tone, "warn");
+        // 손으로 부른 정리는 다시 하지 않는다.
+        let manual = ev(
+            2,
+            "project/p/card/c",
+            kind::CARD_WORKTREE_PRESERVED,
+            json!({"repo": "app", "path": "work/p/c/app", "reason": "running",
+                "detail": "an instance is still running", "trigger": "manual"}),
+        );
+        assert_eq!(
+            thread_item(&manual).text,
+            "app 워크트리를 남겼습니다 · 아직 일하는 봇이 있습니다"
+        );
     }
 }
