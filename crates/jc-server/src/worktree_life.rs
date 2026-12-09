@@ -593,15 +593,35 @@ fn is_shared_link(wt: &Path, shared: &[String], p: &str) -> bool {
 }
 
 /// 워크트리를 지운다: 공유 링크를 걷고 `git worktree remove`(강제면 `--force`) 뒤 `prune`.
+/// git이 거절하면 걷은 링크를 다시 건다.
 pub fn remove(wt: &Path, shared: &[String], force: bool) -> Result<(), String> {
     let common = common_dir(wt)?;
+    let mut unlinked: Vec<(PathBuf, PathBuf)> = vec![];
+    let relink = |links: &[(PathBuf, PathBuf)]| {
+        for (p, target) in links {
+            let _ = std::os::unix::fs::symlink(target, p);
+        }
+    };
     for s in shared {
         if check_shared_path(s).is_err() {
             continue;
         }
         let p = wt.join(s);
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-            std::fs::remove_file(&p).map_err(|e| format!("unlink {s}: {e}"))?;
+        if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        let target = std::fs::read_link(&p).map_err(|e| format!("readlink {s}: {e}"));
+        let res = target.and_then(|t| {
+            std::fs::remove_file(&p)
+                .map(|_| t)
+                .map_err(|e| format!("unlink {s}: {e}"))
+        });
+        match res {
+            Ok(t) => unlinked.push((p, t)),
+            Err(e) => {
+                relink(&unlinked);
+                return Err(e);
+            }
         }
     }
     let wt_s = wt.display().to_string();
@@ -610,7 +630,10 @@ pub fn remove(wt: &Path, shared: &[String], force: bool) -> Result<(), String> {
         args.push("--force");
     }
     args.push(&wt_s);
-    git_out(&common, &args)?;
+    if let Err(e) = git_out(&common, &args) {
+        relink(&unlinked);
+        return Err(e);
+    }
     git_out(&common, &["worktree", "prune"])?;
     Ok(())
 }

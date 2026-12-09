@@ -670,3 +670,28 @@ async fn a_real_folder_at_a_shared_path_keeps_the_worktree() {
     assert_eq!(r["result"]["results"][0]["removed"], true, "{r}");
     assert!(!wt.exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_removal_puts_the_shared_links_back() {
+    let mut h = setup("[worktree]\nshared = [\"node_modules\", \".env.local\"]\n").await;
+    std::fs::create_dir_all(h.src.join("node_modules")).unwrap();
+    std::fs::write(h.src.join(".env.local"), "K=v\n").unwrap();
+    let card = h.card("locked").await;
+    let r = h.start(&card).await;
+    assert!(r["result"].is_object(), "{r}");
+    let wt = h.srv.root.join(&card).join("app");
+    h.wait_no_instance(&card).await;
+    // 잠긴 워크트리는 git이 지우기를 거절한다(강제 하나로도).
+    git(&h.src, &["worktree", "lock", &wt.display().to_string()]);
+    let r = h.cleanup(&card, Some(true)).await;
+    let row = &r["result"]["results"][0];
+    assert_eq!(row["removed"], false, "{r}");
+    assert_eq!(row["reason"], "error");
+    assert!(wt.join("README").exists());
+    assert!(is_link(&wt.join("node_modules")));
+    assert!(is_link(&wt.join(".env.local")));
+    assert_eq!(
+        std::fs::read_to_string(wt.join(".env.local")).unwrap(),
+        "K=v\n"
+    );
+}
