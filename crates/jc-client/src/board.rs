@@ -5,7 +5,9 @@
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use jc_core::proto::body::{self as proto_body, Decoded, EventBody, InstanceStarted};
+use jc_core::proto::body::{
+    self as proto_body, CardStageChanged, Decoded, EventBody, InstanceStarted,
+};
 use jc_core::proto::{kind, CardStatus, InstanceState, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -207,6 +209,15 @@ impl BoardSnapshot {
                 }
             }
         }
+        // 카드 상태 칸은 서버가 task.md에 쓰는 규칙(`card_status_effect`)을 그대로 따른다.
+        // 권한 해결은 `to`가 있으면 그 값, 없으면 허용·재시작이면 working이다.
+        // 만들기는 아래에서 카드를 넣으며 정한다(다시 온 생성 줄이 상태를 되돌리지 않게).
+        if ev.kind.starts_with("card.") && ev.kind != kind::CARD_CREATED {
+            let effect = ev.decode().typed().and_then(|b| b.card_status_effect());
+            if let (Some(st), Some(c)) = (effect, self.card_mut(&ev.topic)) {
+                c.status = st.as_str().into();
+            }
+        }
         match ev.kind.as_str() {
             kind::CARD_CREATED => {
                 let id = ev.body["id"].as_str().unwrap_or("").to_string();
@@ -236,42 +247,10 @@ impl BoardSnapshot {
                 });
             }
             kind::CARD_STAGE_CHANGED => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    c.stage = ev.body["to"].as_str().unwrap_or(&c.stage).to_string();
-                    c.status = CardStatus::Idle.as_str().into();
-                }
-            }
-            kind::CARD_STATUS_CHANGED => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    c.status = ev.body["to"].as_str().unwrap_or(&c.status).to_string();
-                }
-            }
-            // 권한 관문이 앞머리 상태를 바꾼다(본문에 `to`가 없다).
-            kind::CARD_BLOCKED_ON_PERMISSION => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    c.status = CardStatus::WaitingHuman.as_str().into();
-                }
-            }
-            kind::CARD_PERMISSION_RESOLVED => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    let allow = ev.body["allow"].as_bool() == Some(true);
-                    c.status = if allow {
-                        CardStatus::Working
-                    } else {
-                        CardStatus::Blocked
-                    }
-                    .as_str()
-                    .into();
-                }
-            }
-            kind::CARD_FILE_CHANGED | kind::CARD_RECONCILED => {
-                // 본문 변경은 보드에 영향 없다(상세 화면이 다시 읽는다).
-            }
-            kind::CARD_STATE_CHANGE_REJECTED => {
-                if let Some(c) = self.card_mut(&ev.topic) {
-                    if let Some(k) = ev.body["kept"]["status"].as_str() {
-                        c.status = k.to_string();
-                    }
+                if let (Some(b), Some(c)) =
+                    (ev.body_as::<CardStageChanged>(), self.card_mut(&ev.topic))
+                {
+                    c.stage = b.to;
                 }
             }
             kind::INSTANCE_STARTED => {
@@ -1295,7 +1274,7 @@ mod tests {
             3,
             "project/api/card/c1",
             "card.stage_changed",
-            json!({"from":"refine","to":"implement"}),
+            json!({"from":"refine","to":"implement","source":"rpc"}),
         ));
         assert_eq!(b.snapshot.cards[0].stage, "implement");
         b.apply(&ev(
@@ -1449,16 +1428,78 @@ mod tests {
             3,
             "project/api/card/c1",
             "card.permission_resolved",
-            json!({"instance":"i1","allow":false,"request_seq":9}),
+            json!({"instance":"i1","allow":false,"request_seq":9,"restarted":false}),
         ));
         assert_eq!(b.snapshot.cards[0].status, "blocked");
         b.apply(&ev(
             4,
             "project/api/card/c1",
             "card.permission_resolved",
-            json!({"instance":"i1","allow":true,"request_seq":10}),
+            json!({"instance":"i1","allow":true,"request_seq":10,"restarted":false}),
         ));
         assert_eq!(b.snapshot.cards[0].status, "working");
+    }
+
+    /// 서버와 같은 규칙: 거절이어도 인스턴스를 다시 띄웠으면 working, `to`가 있으면 그 값.
+    #[test]
+    fn permission_resolved_follows_server_status_rule() {
+        let mut b = board();
+        b.apply(&ev(
+            1,
+            "project/api/card/c1",
+            "card.created",
+            json!({"id":"01A","title":"t","project":"api","path":["implement"]}),
+        ));
+        b.apply(&ev(
+            2,
+            "project/api/card/c1",
+            "card.permission_resolved",
+            json!({"instance":"i1","allow":false,"request_seq":9,"restarted":true}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "working");
+        b.apply(&ev(
+            3,
+            "project/api/card/c1",
+            "card.permission_resolved",
+            json!({"instance":"i1","allow":true,"request_seq":10,"restarted":false,"to":"blocked"}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "blocked");
+        // 재시작 정리 줄(`{allow:false, source:restart}`)은 blocked.
+        b.apply(&ev(
+            4,
+            "project/api/card/c1",
+            "card.permission_resolved",
+            json!({"allow":false,"source":"restart"}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "blocked");
+        // 다시 온 생성 줄은 상태를 되돌리지 않는다.
+        b.apply(&ev(
+            5,
+            "project/api/card/c1",
+            "card.status_changed",
+            json!({"from":"blocked","to":"working"}),
+        ));
+        b.apply(&ev(
+            6,
+            "project/api/card/c1",
+            "card.created",
+            json!({"id":"01A","title":"t","project":"api","path":["implement"]}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "working");
+        // 단계를 옮기면 idle.
+        b.apply(&ev(
+            7,
+            "project/api/card/c1",
+            "card.stage_changed",
+            json!({"from":"implement","to":"verify","source":"rpc"}),
+        ));
+        assert_eq!(
+            (
+                b.snapshot.cards[0].stage.as_str(),
+                b.snapshot.cards[0].status.as_str()
+            ),
+            ("verify", "idle")
+        );
     }
 
     #[test]
