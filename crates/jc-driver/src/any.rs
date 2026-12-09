@@ -6,9 +6,12 @@ use crate::pi::PiDriver;
 use crate::proc::{Driver, DriverConfig, DriverState};
 use crate::spec::isolation_mcp_servers;
 use crate::stream::DriverEvent;
+use crate::sys;
 use anyhow::Result;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -244,16 +247,14 @@ pub fn resolve_bin(kind: AgentKind, explicit: Option<&str>) -> Result<String> {
 const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 짧게 돌려 출력(stdout, 비면 stderr)을 받는다. 한도를 넘기면 그룹째 죽이고 거둔 뒤 `None`.
-fn run_version(bin: &str, args: &[&str], limit: std::time::Duration) -> Option<String> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // 자손까지 한 번에 죽일 수 있게 그룹을 따로 둔다.
-        .process_group(0)
+/// 환경은 `env`만 넘긴다(서버의 인증·세션 변수를 물려주지 않는다).
+fn run_version(
+    bin: &str,
+    args: &[&str],
+    env: &BTreeMap<String, String>,
+    limit: std::time::Duration,
+) -> Option<String> {
+    let mut child = sys::isolated_command(bin, args, None, env, Stdio::null())
         .spawn()
         .ok()?;
     let start = std::time::Instant::now();
@@ -265,10 +266,7 @@ fn run_version(bin: &str, args: &[&str], limit: std::time::Duration) -> Option<S
             }
             _ => {
                 // 리더를 아직 거두지 않았으니 그룹 id가 다른 프로세스로 넘어가지 않았다.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
+                sys::kill_group(child.id() as i32, libc::SIGKILL);
                 let _ = child.wait();
                 return None;
             }
@@ -317,7 +315,8 @@ pub fn probe(kind: AgentKind, explicit: Option<&str>) -> Value {
     });
     let (available, version) = match &bin {
         Some(b) => {
-            let v = run_version(b, &["--version"], PROBE_LIMIT).unwrap_or_default();
+            let env = sys::tool_env(sys::parent_env(), &BTreeMap::new());
+            let v = run_version(b, &["--version"], &env, PROBE_LIMIT).unwrap_or_default();
             (true, v.lines().next().unwrap_or("").to_string())
         }
         None => (false, String::new()),
@@ -347,17 +346,8 @@ mod tests {
         assert_eq!(v["supports_mcp"], false);
     }
 
-    /// 살아 있는가(좀비는 죽은 것으로 본다).
-    fn alive(pid: i32) -> bool {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(s) => !s
-                .rsplit(')')
-                .next()
-                .unwrap_or("")
-                .trim_start()
-                .starts_with('Z'),
-            Err(_) => unsafe { libc::kill(pid, 0) == 0 },
-        }
+    fn env() -> BTreeMap<String, String> {
+        sys::tool_env(sys::parent_env(), &BTreeMap::new())
     }
 
     fn tmp_dir() -> PathBuf {
@@ -378,6 +368,7 @@ mod tests {
         let out = run_version(
             "sh",
             &["-c", &script],
+            &env(),
             std::time::Duration::from_millis(300),
         );
         assert!(out.is_none(), "{out:?}");
@@ -393,7 +384,7 @@ mod tests {
         // 자손 sleep도 죽었다.
         let mut gone = false;
         for _ in 0..100 {
-            if !alive(ids[1]) {
+            if !sys::pid_alive(ids[1]) {
                 gone = true;
                 break;
             }
@@ -417,12 +408,32 @@ mod tests {
     }
 
     #[test]
+    fn probe_does_not_pass_server_secrets() {
+        // 예전엔 서버 환경을 통째로 물려줘 API 키·세션 변수가 `--version`에 넘어갔다.
+        std::env::set_var("CLAUDECODE", "1");
+        std::env::set_var("AWS_SESSION_TOKEN", "tok");
+        std::env::set_var("JC_PROBE_LEAK_API_KEY", "leak");
+        let d = tmp_dir();
+        let bin = d.join("env-agent");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho \"v ${CLAUDECODE:-_}${AWS_SESSION_TOKEN:-_}${JC_PROBE_LEAK_API_KEY:-_}${PATH:+p}\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let v = probe(AgentKind::Pi, Some(bin.to_str().unwrap()));
+        assert_eq!(v["version"], "v ___p");
+    }
+
+    #[test]
     fn version_read_does_not_wait_for_pipe_holders() {
         // 리더는 끝났지만 자손이 stdout을 쥐고 있다.
         let t = std::time::Instant::now();
         let out = run_version(
             "sh",
             &["-c", "echo tool 1.2.3; sleep 3 &"],
+            &env(),
             std::time::Duration::from_secs(2),
         );
         assert_eq!(out.as_deref(), Some("tool 1.2.3"));
@@ -431,6 +442,7 @@ mod tests {
         let out = run_version(
             "sh",
             &["-c", "echo v9 >&2"],
+            &env(),
             std::time::Duration::from_secs(2),
         );
         assert_eq!(out.as_deref(), Some("v9"));
