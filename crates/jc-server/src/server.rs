@@ -1741,9 +1741,9 @@ pub(crate) async fn subscription(
             let n = rows.len();
             let mut last = cursor;
             for (seq, line) in rows {
-                let msg = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"method\":\"events.event\",\"params\":{{\"subscription\":{sid},\"event\":{line}}}}}"
-                );
+                // 일지 줄은 다시 쓰지 않고 그대로 붙인다(바이트가 일지와 같다).
+                let params = format!(r#"{{"subscription":{sid},"event":{line}}}"#);
+                let msg = rpc::notify("events.event", &params);
                 out.send(msg).await.map_err(|_| anyhow::anyhow!("closed"))?;
                 sh.sent.fetch_add(1, Ordering::Relaxed);
                 last = seq;

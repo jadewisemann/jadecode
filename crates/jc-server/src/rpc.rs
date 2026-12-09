@@ -51,8 +51,11 @@ pub fn err(id: &Value, e: Error) -> String {
     json!({"jsonrpc":"2.0","id":id,"error":e}).to_string()
 }
 
-pub fn notify(method: &str, params: Value) -> String {
-    json!({"jsonrpc":"2.0","method":method,"params":params}).to_string()
+/// 알림 틀. `params`는 이미 JSON인 글이다: 일지 줄을 다시 쓰지 않고 그대로 붙여
+/// 구독자가 일지와 같은 바이트를 받는다.
+pub fn notify(method: &str, params: &str) -> String {
+    let method = Value::from(method);
+    format!(r#"{{"jsonrpc":"2.0","method":{method},"params":{params}}}"#)
 }
 
 /// 지원 메서드 이름(자기 서술·계약 테스트용). 표 순서 그대로다(`server.info`의 `methods`).
@@ -79,6 +82,20 @@ mod tests {
             assert_eq!(Method::parse(n).map(|m| m.name()), Some(*n));
         }
         assert!(Method::parse("nope").is_none());
+    }
+
+    #[test]
+    fn event_notification_bytes_are_unchanged() {
+        let line = r#"{"seq":7,"ts":1,"topic":"global","kind":"msg","body":{"z":1,"a":[2]}}"#;
+        let sid = 3u64;
+        // 예전 `subscription`이 손으로 짜던 모양 그대로.
+        let old = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"events.event\",\"params\":{{\"subscription\":{sid},\"event\":{line}}}}}"
+        );
+        let params = format!(r#"{{"subscription":{sid},"event":{line}}}"#);
+        assert_eq!(notify("events.event", &params), old);
+        let v: Value = serde_json::from_str(&old).unwrap();
+        assert_eq!(v["params"]["event"]["body"]["z"], 1);
     }
 
     #[test]
