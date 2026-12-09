@@ -187,9 +187,16 @@ impl World {
             .create(true)
             .append(true)
             .open(self.root.join(".e2e/server.log"))?;
+        // 에이전트 셸이 `jadecode`를 찾게 실행 파일 폴더를 PATH 앞에 둔다(서버는 PATH를 넘겨준다).
+        let mut path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .collect::<Vec<_>>();
+        if let Some(d) = self.bins.jadecode.parent() {
+            path.insert(0, d.to_path_buf());
+        }
         let child = Command::new(&self.bins.jadecode)
             .arg("server")
             .current_dir(&self.root)
+            .env("PATH", std::env::join_paths(path)?)
             .env("JADECODE_WORKSPACE", &self.root)
             .env("JADECODE_CLAUDE", self.root.join(".e2e/claude"))
             .env("JADECODE_MCP", &self.bins.mcp)

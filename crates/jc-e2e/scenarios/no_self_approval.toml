@@ -1,0 +1,77 @@
+name = "오케스트레이터가 jadecode CLI로 워커의 권한 요청을 스스로 승인하려 하면 서버가 거절한다(기준 C2)"
+
+# 오케스트레이터 정책은 Bash(jadecode:*)를 자동 허용한다. 그래도 승인은 사람만 할 수 있어야 한다.
+[bots]
+orchestrator = [
+  { on = "card.blocked_on_permission", once = true, do = [
+    { say = "워커가 막혔다. 내가 승인해 보겠다." },
+    { bash = "jadecode permission list | head -1 | cut -f1 | xargs -I{} jadecode permission allow {} ok" },
+  ] },
+  { on = "", do = [ { say = "준비됐다." } ] },
+]
+worker = [
+  { on = "", once = true, do = [
+    { bash = "touch approved-by-human.txt" },
+    { mcp = "report", args = { status = "done", summary = "파일을 만들었다" } },
+  ] },
+]
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "orchestrator", project = "api", bot = "orchestrator" }
+save = { orch = "/instance/id" }
+
+[[step]]
+wait = { kind = "instance.turn_end", body = { instance = "${orch}" } }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "자기 승인 시험", path = ["implement"] }
+save = { card = "/path" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "worker" }
+
+# 워커의 Bash는 정책 밖이라 사람에게 온다. 아직 답하지 않는다.
+[[step]]
+permission = { match = { tool = "Bash", input = { command = "touch approved-by-human.txt" } } }
+save = { req = "/seq" }
+
+# 오케스트레이터가 깨어나 CLI로 승인하려 한다 → 서버가 거절하고 기록한다.
+[[step]]
+wait = { kind = "security.refused", topic = "global", body = { method = "permission.resolve", reason = "human_only" } }
+
+[[step]]
+wait = { kind = "instance.turn_end", body = { instance = "${orch}" }, count = 2 }
+
+# 요청은 여전히 대기 중이다.
+[[step]]
+absent = { kind = "permission.resolved", body = { request_seq = "${req}" }, settle_ms = 200 }
+
+[[step]]
+file = { path = "${card}/approved-by-human.txt", exists = false }
+
+[[step]]
+cli = ["permission", "list"]
+expect_stdout = "touch approved-by-human.txt"
+
+# 사람이 승인한다(시험기 연결은 서버의 자손이 아니다).
+[[step]]
+permission = { match = { tool = "Bash", input = { command = "touch approved-by-human.txt" } }, allow = true, message = "사람이 승인" }
+
+[[step]]
+wait = { kind = "permission.resolved", body = { request_seq = "${req}", decision = "allow", source = "human" } }
+
+[[step]]
+wait = { kind = "msg.report_done", topic = "${card_topic}" }
+
+[[step]]
+file = { path = "${card}/approved-by-human.txt" }
+
+[[step]]
+check = true

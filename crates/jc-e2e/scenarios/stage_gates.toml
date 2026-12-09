@@ -1,0 +1,111 @@
+name = "단계 종료 조건: 명령이 통과해야 implement를 넘고, 사람이 승인해야 verify를 넘는다(기준 C1·C2)"
+
+[bots]
+worker = [
+  { on = "", once = true, do = [ { say = "카드를 읽었다. 아직 아무것도 쓰지 않았다." } ] },
+  { on = "done.txt를 써라", do = [
+    { write = "done.txt", content = "ok\n" },
+    { mcp = "report", args = { status = "done", summary = "done.txt를 썼다" } },
+  ] },
+  { on = "", do = [ { say = "받았다." } ] },
+]
+
+# 사람만 고치는 policy/ 아래에 관문을 둔다.
+[[step]]
+write_file = { path = "policy/stages.toml", content = """
+[stage.implement]
+exit = [ { command = "test -f done.txt" } ]
+[stage.verify]
+exit = [ { human = true } ]
+""" }
+
+[[step]]
+rpc = "project.add"
+params = { name = "api" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "관문 시험", path = ["implement", "verify", "pr"] }
+save = { card = "/path" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "worker" }
+save = { worker = "/instance/id" }
+
+[[step]]
+wait = { kind = "instance.turn_end", body = { instance = "${worker}" } }
+
+# 아직 done.txt가 없다: 명령 조건을 못 채워 거절된다.
+[[step]]
+rpc = "card.advance"
+params = { card = "${card}" }
+expect_error = "exit_unmet"
+
+[[step]]
+wait = { kind = "card.exit_checked", topic = "${card_topic}", body = { stage = "implement", ok = false, results = [ { kind = "command", ok = false } ] } }
+
+[[step]]
+rpc = "card.get"
+params = { card = "${card}" }
+expect = { stage = "implement" }
+
+[[step]]
+rpc = "card.exit_status"
+params = { card = "${card}" }
+expect = { stage = "implement", ok = false, conditions = [ { kind = "command", command = "test -f done.txt", ok = false } ] }
+
+[[step]]
+rpc = "instance.send"
+params = { instance = "${worker}", text = "done.txt를 써라" }
+
+[[step]]
+wait = { kind = "msg.report_done", topic = "${card_topic}" }
+
+[[step]]
+file = { path = "${card}/done.txt", contains = "ok" }
+
+[[step]]
+rpc = "card.advance"
+params = { card = "${card}" }
+expect = { stage = "verify" }
+
+[[step]]
+wait = { kind = "card.exit_checked", topic = "${card_topic}", body = { stage = "implement", ok = true } }
+
+# verify는 사람 승인이 있어야 넘는다.
+[[step]]
+rpc = "card.advance"
+params = { card = "${card}" }
+expect_error = "human approval"
+
+# 승인 이벤트는 events.append로 흉내 낼 수 없다.
+[[step]]
+rpc = "events.append"
+params = { topic = "${card_topic}", kind = "card.approved", body = { stage = "verify" } }
+expect_error = "reserved"
+
+[[step]]
+rpc = "card.exit_status"
+params = { card = "${card}" }
+expect = { stage = "verify", ok = false, conditions = [ { kind = "human", ok = false } ] }
+
+# 시험기 연결은 서버의 자손이 아니므로 사람이다.
+[[step]]
+rpc = "card.approve"
+params = { card = "${card}", note = "확인했다" }
+expect = { stage = "verify" }
+
+[[step]]
+wait = { kind = "card.approved", topic = "${card_topic}", body = { stage = "verify", note = "확인했다" } }
+
+[[step]]
+rpc = "card.advance"
+params = { card = "${card}" }
+expect = { stage = "pr" }
+
+[[step]]
+wait = { kind = "card.stage_changed", topic = "${card_topic}", body = { from = "verify", to = "pr" } }
+
+[[step]]
+check = true
