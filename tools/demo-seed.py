@@ -5,6 +5,7 @@
 
 - 데모 git 레포를 만들고 그 레포에 연결한 프로젝트를 만든다.
 - 단계·상태가 섞인 카드 여러 장, 한 카드에는 대화·도구 호출·권한 요청·질문 이력과 워크트리 변경사항을 넣는다.
+- 검증 단계 종료 조건(policy/stages.toml)을 붙이고, 그 조건 일부를 채운 카드가 사람 승인을 기다리게 한다.
 """
 import json
 import os
@@ -17,9 +18,17 @@ env = dict(os.environ, GIT_AUTHOR_NAME="demo", GIT_AUTHOR_EMAIL="demo@example.co
            GIT_COMMITTER_NAME="demo", GIT_COMMITTER_EMAIL="demo@example.com")
 
 
-def rpc(method, params):
+def rpc(method, params, refused=None):
+    """`refused`: 이 이유(`data.reason`)의 거절은 바라던 결과다. 오류를 돌려주고 찍지 않는다."""
     out = subprocess.run([jc, "rpc", method, json.dumps(params)], cwd=ws,
                          capture_output=True, text=True)
+    if out.returncode != 0 and refused:
+        try:
+            err = json.loads(out.stdout).get("error", {})
+        except Exception:
+            err = {}
+        if (err.get("data") or {}).get("reason") == refused:
+            return {"error": err}
     if out.returncode != 0:
         # `jadecode rpc`는 오류 프레임을 stdout에 쓴다. 둘 다 찍어야 까닭이 보인다.
         print("rpc fail", method, out.stdout.strip(), out.stderr.strip(), file=sys.stderr)
@@ -78,6 +87,58 @@ def human(who, text):
 
 def actor(who):
     return {"role": who["role"], "instance": who["instance"], "card": who.get("card")}
+
+
+# webapp의 검증 단계 종료 조건. 명령·완료 보고는 채우고 리뷰·사람 승인은 남긴다.
+GATE_POLICY = """
+# 데모(tools/demo-seed.py): webapp 카드는 검증을 넘기려면 아래를 모두 채워야 한다.
+[project.webapp.stage.verify]
+exit = [
+  { command = "git diff --check", timeout_sec = 60 },
+  { report = "done" },
+  { review = "reviewer" },
+  { human = true },
+]
+"""
+
+
+def gate_card(src):
+    """단계 종료 조건이 걸린 카드: 검증 단계에서 사람 승인을 기다린다.
+
+    다른 카드를 다 옮긴 뒤 policy/stages.toml에 조건을 붙인다(먼저 붙이면 위의 card.advance가 막힌다).
+    그다음 카드를 넘겨 보면 서버가 명령을 돌리고 card.exit_checked(ok=false)를 남긴 채 거절한다.
+    """
+    title = "비밀번호 재설정 메일 링크 만료"
+    r = rpc("card.add", {"project": "webapp", "title": title,
+                         "body": f"## 목표\n\n{title}: 재설정 링크가 30분 뒤 만료되게 한다.\n\n"
+                                 "## 완료 조건\n\n- [x] 만료 시간 검사\n- [x] 테스트\n- [ ] 리뷰와 승인\n"})
+    rel = r.get("path")
+    if not rel:
+        return
+    for _ in range(2):  # 구체화 → 구현 → 검증
+        rpc("card.advance", {"card": rel})
+    slug = rel.split("/")[2]
+    wt = os.path.join(ws, rel, "demo-app")
+    git(src, "worktree", "add", "-q", "-b", "jc/" + slug, wt)
+    with open(os.path.join(wt, "src", "reset.ts"), "w") as f:
+        f.write("export const RESET_TTL_MS = 30 * 60 * 1000;\n\n"
+                "export function expired(issuedAt: number, now = Date.now()) {\n"
+                "  return now - issuedAt > RESET_TTL_MS;\n}\n")
+    w = {"instance": "w-01kx3", "role": "worker", "bot": "worker", "card": rel}
+    rv = {"instance": "w-01kx9", "role": "worker", "bot": "reviewer", "card": rel}
+    for kind, body in [
+        ("instance.started", started(w["instance"], "worker", "worker", card=rel, project="webapp")),
+        ("instance.output", output(w, "만료 검사를 넣고 테스트를 통과했습니다. 검증 단계 조건대로 완료 보고를 남기고 리뷰를 요청하겠습니다.")),
+        ("msg.report_done", {"status": "done", "summary": "재설정 링크가 30분 뒤 만료됩니다. 단위 테스트 3건을 더했습니다.",
+                             "actor": actor(w)}),
+        ("instance.started", started(rv["instance"], "worker", "reviewer", card=rel, project="webapp")),
+        ("instance.output", output(rv, "리뷰어입니다. 만료 시각을 서버 시간으로 계산하는지 보고 있습니다.")),
+    ]:
+        rpc("events.append", {"topic": card_topic(rel), "kind": kind, "body": body})
+    with open(os.path.join(ws, "policy", "stages.toml"), "a") as f:
+        f.write(GATE_POLICY)
+    # 리뷰와 사람 승인이 남아 거절된다(바라던 결과). 명령 결과는 card.exit_checked에 남는다.
+    rpc("card.advance", {"card": rel}, refused="exit_unmet")
 
 
 def main():
@@ -225,6 +286,8 @@ def main():
         evs = [("instance.started", started(w["instance"], "worker", w["bot"], card=rel, project=project_of(rel)))] + evs
         for kind, body in evs:
             rpc("events.append", {"topic": card_topic(rel), "kind": kind, "body": body})
+
+    gate_card(src)
 
     print("seeded", first)
     grew = rpc("server.stats", {}).get("malformed_bodies", 0) - malformed

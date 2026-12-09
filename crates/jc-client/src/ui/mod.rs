@@ -2892,7 +2892,9 @@ impl Workspace {
             let exec = cx.background_executor().clone();
             let wait = |ms: u64| exec.timer(Duration::from_millis(ms));
             wait(2500).await;
-            const STEPS: [&str; 15] = [
+            // 이름은 그대로 둔다(문서·잘라 내기 표가 이름으로 찾는다). 새 화면은 번호를 이어 붙이고,
+            // 창을 줄이는 15번은 늘 마지막에 찍는다.
+            const STEPS: [&str; 16] = [
                 "01-orchestrator",
                 "02-quick-ask",
                 "03-inbox",
@@ -2907,6 +2909,7 @@ impl Workspace {
                 "12-settings-agents",
                 "13-new-card",
                 "14-new-project",
+                "16-card-gate",
                 "15-narrow",
             ];
             // 수집함에 데모 항목을 넣는다.
@@ -3000,6 +3003,19 @@ impl Workspace {
                                 this.open_modal(Modal::NewCard, window, cx);
                             }
                             13 => this.open_modal(Modal::NewProject, window, cx),
+                            14 => {
+                                // 단계 종료 조건이 걸린 카드(데모의 검증 단계 카드).
+                                let gated = snap
+                                    .cards
+                                    .iter()
+                                    .find(|c| c.title.contains("재설정"))
+                                    .map(|c| c.path.clone());
+                                this.go(Nav::Board, window, cx);
+                                if let Some(p) = gated {
+                                    this.card_tab = CardTab::Thread;
+                                    this.open_card(p, cx);
+                                }
+                            }
                             _ => {
                                 this.go(Nav::Orchestrator, window, cx);
                                 window.resize(size(px(860.), px(640.)));

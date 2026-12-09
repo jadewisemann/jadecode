@@ -123,10 +123,43 @@ fn seed_writes_producer_shaped_bodies() {
         .into_iter()
         .filter(|e| e["kind"] == kind::INSTANCE_STARTED || e["kind"] == kind::INSTANCE_TURN_END)
         .collect();
-    assert_eq!(evs.len(), 5, "{evs:?}");
+    // 인스턴스 9개(오케스트레이터, Safari 워커·리뷰어, 다른 카드 넷, 승인 대기 카드 워커·리뷰어)의
+    // instance.started와 turn_end 둘.
+    assert_eq!(evs.len(), 11, "{evs:?}");
     for e in &evs {
         assert!(e["body"]["instance"].is_string(), "{e}");
     }
+    // 승인 대기 카드: 서버가 조건을 확인하고 거절했다. 명령·완료 보고는 채웠고 리뷰·사람 승인이 남았다.
+    let checked: Vec<_> = tail["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e["kind"] == kind::CARD_EXIT_CHECKED)
+        .collect();
+    assert_eq!(checked.len(), 1, "{checked:?}");
+    assert_eq!(checked[0]["body"]["ok"], false);
+    let card = jc_core::topic::card_rel_from_topic(checked[0]["topic"].as_str().unwrap()).unwrap();
+    let st = w
+        .rpc(Method::CardExitStatus.name(), json!({"card": card}))
+        .unwrap();
+    assert_eq!(st["stage"], "verify", "{st}");
+    let ok: Vec<_> = st["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["kind"].as_str().unwrap().to_string(), c["ok"].clone()))
+        .collect();
+    assert_eq!(
+        ok,
+        vec![
+            ("command".to_string(), json!(true)),
+            ("report".to_string(), json!(true)),
+            ("review".to_string(), json!(false)),
+            ("human".to_string(), json!(false)),
+        ],
+        "{st}"
+    );
     drop(w);
     let _ = std::fs::remove_dir_all(base().join("demo-app"));
     cleanup();
