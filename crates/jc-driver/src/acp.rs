@@ -174,20 +174,21 @@ impl AcpDriver {
                             let _ = ev_tx2.send(ev).await;
                         }
                     }
-                    "fs/read_text_file" => {
-                        let p = params["path"].as_str().unwrap_or("").to_string();
-                        let content = read_allowed(&host_r.root, &host_r.add_dirs, &p, None, None)
-                            .unwrap_or_default();
-                        let resp = json!({"jsonrpc":"2.0","id":rid,"result":{"content":content}});
-                        let _ = req_tx2.send(resp.to_string()).await;
-                    }
-                    "fs/write_text_file" => {
-                        let p = params["path"].as_str().unwrap_or("").to_string();
-                        let content = params["content"].as_str().unwrap_or("");
-                        let ok = write_allowed(&host_r.root, &host_r.add_dirs, &p, content).is_ok();
-                        (host_r.on_file)(&p, ok);
-                        let resp = json!({"jsonrpc":"2.0","id":rid,"result":null});
-                        let _ = req_tx2.send(resp.to_string()).await;
+                    "fs/read_text_file" | "fs/write_text_file" => {
+                        // 파일 IO는 블로킹 스레드에서 한다(FIFO·큰 파일이 읽기 태스크를 막지 않게).
+                        let h = host_r.clone();
+                        let rq = req_tx2.clone();
+                        let m = method.to_string();
+                        tokio::spawn(async move {
+                            let resp =
+                                tokio::task::spawn_blocking(move || fs_reply(&h, &m, &params, rid))
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        json!({"jsonrpc":"2.0","id":Value::Null,
+                                               "error":{"code":-32603,"message":e.to_string()}})
+                                    });
+                            let _ = rq.send(resp.to_string()).await;
+                        });
                     }
                     "session/request_permission" => {
                         let opts = params["options"].as_array().cloned().unwrap_or_default();
@@ -572,6 +573,25 @@ pub fn map_update(params: &Value) -> Vec<DriverEvent> {
     out
 }
 
+/// `fs/*` 요청 하나를 처리해 응답을 만든다. 실패는 성공으로 감추지 않고 오류로 돌려준다.
+fn fs_reply(host: &AcpHost, method: &str, params: &Value, rid: Value) -> Value {
+    let p = params["path"].as_str().unwrap_or("");
+    let r = if method == "fs/read_text_file" {
+        let line = params.get("line").and_then(|x| x.as_u64());
+        let limit = params.get("limit").and_then(|x| x.as_u64());
+        read_allowed(&host.root, &host.add_dirs, p, line, limit).map(|c| json!({"content": c}))
+    } else {
+        let content = params["content"].as_str().unwrap_or("");
+        let r = write_allowed(&host.root, &host.add_dirs, p, content);
+        (host.on_file)(p, r.is_ok());
+        r.map(|_| Value::Null)
+    };
+    match r {
+        Ok(v) => json!({"jsonrpc":"2.0","id":rid,"result":v}),
+        Err(e) => json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32603,"message":e}}),
+    }
+}
+
 /// 읽기 상한. 이보다 큰 파일은 거절한다.
 const READ_CAP: u64 = 10 * 1024 * 1024;
 
@@ -853,6 +873,77 @@ read l; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
         let dotdot = format!("{}/../outside/x.txt", root.display());
         assert!(write_allowed(&root, &[], &dotdot, "x").is_err());
         assert!(!out.join("x.txt").exists());
+    }
+
+    #[test]
+    fn fs_failures_are_reported_as_errors() {
+        let root = tmp_root();
+        let h = host(&root);
+        let out = fs_reply(
+            &h,
+            "fs/write_text_file",
+            &json!({"path":"/tmp/jc-never-here/x.txt","content":"x"}),
+            json!(7),
+        );
+        assert_eq!(out["id"], 7);
+        assert!(
+            out.get("result").is_none() && out["error"]["code"] == -32603,
+            "{out}"
+        );
+        let out = fs_reply(
+            &h,
+            "fs/read_text_file",
+            &json!({"path": root.join("missing").to_str().unwrap()}),
+            json!(8),
+        );
+        assert!(out.get("error").is_some(), "{out}");
+        let f = root.join("ok.txt");
+        let out = fs_reply(
+            &h,
+            "fs/write_text_file",
+            &json!({"path": f.to_str().unwrap(), "content":"a\nb\n"}),
+            json!(9),
+        );
+        assert!(
+            out.get("error").is_none() && out["result"].is_null(),
+            "{out}"
+        );
+        let out = fs_reply(
+            &h,
+            "fs/read_text_file",
+            &json!({"path": f.to_str().unwrap(), "line": 2, "limit": 1}),
+            json!(10),
+        );
+        assert_eq!(out["result"]["content"], "b\n");
+    }
+
+    #[tokio::test]
+    async fn fifo_read_does_not_block_the_stream() {
+        let root = tmp_root();
+        let fifo = root.join("p");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // 에이전트가 FIFO를 읽으라 하고, 답을 받은 뒤 턴을 끝낸다.
+        let mut d = fake_agent(
+            &root,
+            &format!(
+                r#"read l
+echo '{{"jsonrpc":"2.0","id":99,"method":"fs/read_text_file","params":{{"sessionId":"s1","path":"{}"}}}}'
+read reply
+case "$reply" in *error*) r=end_turn;; *) r=refusal;; esac
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"'$r'"}}}}'
+read l"#,
+                fifo.display()
+            ),
+        )
+        .await;
+        assert!(matches!(next(&mut d).await, Some(DriverEvent::Init { .. })));
+        d.prompt("hi").await.unwrap();
+        match next(&mut d).await {
+            Some(DriverEvent::Result { subtype, .. }) => assert_eq!(subtype, "end_turn"),
+            other => panic!("{other:?}"),
+        }
+        d.terminate().await.unwrap();
     }
 
     #[test]
