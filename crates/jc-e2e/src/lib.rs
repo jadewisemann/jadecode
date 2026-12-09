@@ -97,11 +97,9 @@ fn rpc_call(c: &BlockingClient, method: &str, params: Value) -> Result<Value> {
     Ok(c.call_within(method, params, rpc_timeout(env.as_deref(), method))?)
 }
 
+/// 워크스페이스 폴더 이름 꼬리. 시각(ms)과 pid로 다른 실행과 겹치지 않게 한다.
 fn now_tag() -> String {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}{:09}", t.as_secs(), t.subsec_nanos())
+    format!("{}-{}", jc_core::time::now_ms(), std::process::id())
 }
 
 /// `expect_error` 비교. 서버 거절의 이유(`data.reason`)가 같으면 맞다.
