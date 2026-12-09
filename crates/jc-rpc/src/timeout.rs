@@ -37,7 +37,8 @@ impl Timeout {
     }
 
     /// 메서드 하나의 한도. 환경 변수를 분명히 정했으면 모든 메서드에 그 값을 쓴다.
-    /// 정하지 않았을 때만 메서드 표의 기다림을 따른다(사람 1560초, 바깥 서비스 300초).
+    /// 정하지 않았을 때만 메서드 표의 기다림을 따른다(사람 1560초, 바깥 서비스 300초,
+    /// 종료 조건 확인은 끝없이).
     pub fn for_method(method: &str) -> Self {
         Self::for_method_with(std::env::var(TIMEOUT_ENV).ok().as_deref(), method)
     }
@@ -56,11 +57,13 @@ impl Timeout {
 
     /// 환경 변수가 없을 때 기다림 종류의 한도.
     pub fn for_wait(w: Wait) -> Self {
-        Self::Total(match w {
-            Wait::Default => Self::DEFAULT,
-            Wait::Long => Self::DEFAULT * Self::LONG_FACTOR,
-            Wait::Human => Duration::from_secs(Wait::HUMAN_SECS),
-        })
+        match w {
+            Wait::Default => Self::Total(Self::DEFAULT),
+            Wait::Long => Self::Total(Self::DEFAULT * Self::LONG_FACTOR),
+            Wait::Human => Self::Total(Duration::from_secs(Wait::HUMAN_SECS)),
+            // 종료 조건 명령은 서버가 명령마다 끊는다.
+            Wait::Gate => Self::Infinite,
+        }
     }
 
     /// 한도 시간(`Infinite`면 `None`).
@@ -120,6 +123,10 @@ mod tests {
             Timeout::Total(Duration::from_secs(1560))
         );
         assert_eq!(
+            Timeout::for_method_with(None, "card.advance"),
+            Timeout::Infinite
+        );
+        assert_eq!(
             Timeout::for_method_with(None, "no.such"),
             Timeout::Total(Duration::from_secs(30))
         );
@@ -127,7 +134,12 @@ mod tests {
 
     #[test]
     fn explicit_env_wins_for_every_method() {
-        for m in ["events.head", "connectors.sync", "permission.request"] {
+        for m in [
+            "events.head",
+            "connectors.sync",
+            "permission.request",
+            "card.advance",
+        ] {
             assert_eq!(
                 Timeout::for_method_with(Some("5"), m),
                 Timeout::Total(Duration::from_secs(5))

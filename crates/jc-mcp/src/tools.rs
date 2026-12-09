@@ -58,7 +58,8 @@ impl Tools {
     }
 
     /// 메서드 하나의 응답 한도(`Timeout::for_method`). `JADECODE_RPC_TIMEOUT`을 정했으면 그 값,
-    /// 아니면 메서드 표를 따른다: `permission.request`는 사람 답을 기다려 1560초, 나머지는 30초.
+    /// 아니면 메서드 표를 따른다: `permission.request`는 사람 답을 기다려 1560초,
+    /// `card.advance`는 종료 조건 명령을 기다려 끝없이, 나머지는 30초.
     pub fn timeout(&self, method: Method) -> Timeout {
         Timeout::for_method_with(self.timeout_env.as_deref(), method.name())
     }
@@ -946,6 +947,20 @@ mod tests {
         for m in [Method::PermissionRequest, Method::CardGet] {
             assert_eq!(t.timeout(m), Timeout::Total(Duration::from_secs(7)));
         }
+    }
+
+    /// `card_advance`는 종료 조건 명령(기본 600초)을 기다린다. 30초로 끊으면 서버는 카드를
+    /// 옮기는데 오케스트레이터는 실패로 알고 다시 불러 단계를 건너뛸 수 있다.
+    #[test]
+    fn card_advance_waits_for_exit_commands_unless_the_env_says_otherwise() {
+        let h = orchestrator(PathBuf::from("/nonexistent")).handle;
+        let t = Tools::with_timeout_env(h.clone(), None);
+        assert_eq!(t.timeout(Method::CardAdvance), Timeout::Infinite);
+        let t = Tools::with_timeout_env(h, Some("7".into()));
+        assert_eq!(
+            t.timeout(Method::CardAdvance),
+            Timeout::Total(Duration::from_secs(7))
+        );
     }
 
     /// 오래 걸리는 권한 요청이 같은 인스턴스의 다른 도구 호출을 막지 않는다.

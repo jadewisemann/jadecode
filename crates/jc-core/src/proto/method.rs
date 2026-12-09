@@ -14,6 +14,9 @@ pub enum Wait {
     Long,
     /// 사람 답을 기다린다(권한 요청).
     Human,
+    /// 단계 종료 조건 명령을 돌리고 답한다. 명령마다 서버가 한도(`timeout_sec`)를 두므로
+    /// 부르는 쪽은 끝없이 기다린다(보통 한도로 끊으면 서버는 카드를 옮기는데 부른 쪽은 실패로 안다).
+    Gate,
 }
 
 impl Wait {
@@ -46,7 +49,7 @@ macro_rules! __jc_method_table {
             (CardsList, "cards.list", $crate::proto::params::CardsListParams, $crate::proto::params::CardsListResult; human = false, wait = Default),
             (CardGet, "card.get", $crate::proto::params::CardRefParams, $crate::__serde_json::Value; human = false, wait = Default),
             (CardSetStatus, "card.set_status", $crate::proto::params::CardSetStatusParams, $crate::proto::params::CardSetStatusResult; human = false, wait = Default),
-            (CardAdvance, "card.advance", $crate::proto::params::CardAdvanceParams, $crate::proto::params::CardStageResult; human = false, wait = Default),
+            (CardAdvance, "card.advance", $crate::proto::params::CardAdvanceParams, $crate::proto::params::CardStageResult; human = false, wait = Gate),
             (CardApprove, "card.approve", $crate::proto::params::CardApproveParams, $crate::proto::params::CardStageResult; human = true, wait = Default),
             (CardExitStatus, "card.exit_status", $crate::proto::params::CardRefParams, $crate::__serde_json::Value; human = false, wait = Default),
             (CardAppendEvent, "card.append_event", $crate::proto::params::CardAppendEventParams, $crate::proto::params::CardAppendEventResult; human = false, wait = Default),
