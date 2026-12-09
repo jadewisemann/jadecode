@@ -2,7 +2,7 @@
 
 **말 한마디로 일을 맡기는 에이전트 작업 보드.** 오케스트레이터 봇이 카드를 만들고 워커를 붙인다.
 워커는 카드마다 자기 git 워크트리에서 일하고, 사람은 승인과 질문에만 답한다.
-Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(GPUI) 데스크톱 앱이다.
+Claude Code · OpenCode · omp · pi · Codex와 다른 ACP 에이전트를 한 보드에서 굴리는 네이티브(GPUI) 데스크톱 앱이다.
 
 <p align="center">
   <img src="docs/screenshots/latest/05-card-thread.png" alt="보드와 카드 스레드" width="100%">
@@ -13,7 +13,7 @@ Claude Code · OpenCode · omp · pi를 한 보드에서 굴리는 네이티브(
 - 지금 어디까지: [`docs/implementation.md`](docs/implementation.md)
 - 랜딩 페이지(배포 전): [`site/index.html`](site/index.html). 실제 스크린샷 위에서 사이드바·카드·탭·버튼을 눌러 볼 수 있다.
 
-서버 · 네 에이전트 백엔드(Claude Code·OpenCode·omp·pi) · MCP 메시지 도구 · CLI · **GPUI 데스크톱 클라이언트**까지 들어 있다.
+서버 · 에이전트 백엔드(Claude Code·OpenCode·omp·pi·Codex·일반 ACP) · MCP 메시지 도구 · CLI · **GPUI 데스크톱 클라이언트**까지 들어 있다.
 
 ## 한눈에 보기
 
@@ -252,14 +252,14 @@ jadecode service uninstall --id <이름>      # list에서 본 이름으로 내�
 에이전트는 각자 설치·로그인이 필요하다:
 
 ```sh
-jadecode agents     # claude·opencode·omp·pi 설치·버전 확인
+jadecode agents     # claude·opencode·omp·pi·codex 설치·버전 확인(일반 ACP는 봇마다)
 ```
 
 ## 빠르게
 
 ```sh
 cargo build --workspace --bins
-cargo test --workspace                      # 500개 남짓. e2e 시나리오 16개 포함(2초 안쪽)
+cargo test --workspace                      # 500개 남짓. e2e 시나리오 17개 포함(2초 안쪽)
 tools/gate.sh                               # 관문: fmt · clippy · 빌드 · 전체 테스트 · 키 순서 모드(--bench, --cov, --ui)
 
 J=target/debug/jadecode
@@ -289,7 +289,7 @@ jadecode-client --dump               # 창 없이 보드 스냅숏 JSON
 
 ### 끝에서 끝까지 시험(LLM 없이)
 
-`crates/jc-e2e`는 대본대로 움직이는 가짜 `claude`(`jc-fake-agent`)를 실제 서버·MCP·CLI에 붙여
+`crates/jc-e2e`는 대본대로 움직이는 가짜 `claude`(`jc-fake-agent`)와 가짜 ACP 에이전트(`jc-fake-acp`)를 실제 서버·MCP·CLI에 붙여
 시나리오를 처음부터 끝까지 돈다. 시나리오 하나가 워크스페이스 하나다(`crates/jc-e2e/scenarios/*.toml`).
 
 | 시나리오 | 확인하는 것 |
@@ -310,6 +310,7 @@ jadecode-client --dump               # 창 없이 보드 스냅숏 JSON
 | `agent_forgery` | 워커가 CLI로 `instance.started`를 꾸며 리뷰 관문을 열려 하면 `reserved`로 거절함 |
 | `card_pr` | 앞선 커밋이 없으면 거절, 워커가 커밋하면 사람이 PR을 열고(로컬 bare 원격으로 푸시, 가짜 `gh`), 다시 열면 같은 PR, 체크가 바뀌면 기록, 병합되면 읽기를 멈추고 단계는 그대로 |
 | `card_pr_agent` | 워커가 CLI로 워크트리를 `main`으로 바꿔 PR을 열거나 남의 카드 PR을 열면 거절(원격 `main`은 그대로), 자기 카드 PR은 초안으로 열림 |
+| `acp_generic` | `agent = "acp"`, `command = [가짜 ACP 에이전트, ...]` 봇이 카드를 읽고 클라이언트 fs로 쓰고 권한을 받아 보고한 뒤 멈춤. 명령이 없거나 PATH에 없는 봇은 띄우기 전에 거절, `env`에 적은 변수만 넘어감 |
 
 ```sh
 cargo test -p jc-e2e --test scenarios                 # 바이너리를 먼저 빌드해 둘 것
@@ -326,7 +327,7 @@ tools/coverage.sh                                     # 자식 프로세스까�
 ./tools/e2e.sh haiku        # 카드 생성 → 워커 작업 → report(done) → 단계 이동
 ./tools/wake.sh haiku       # 워커 이벤트 → 오케스트레이터 다이제스트 → ack
 ./tools/full.sh haiku       # 사람 발주 → 오케스트레이터 → 카드·워커 → 보고 → 깨우기(전체)
-./tools/agents.sh           # 네 백엔드로 카드 하나씩(각 에이전트 로그인 필요)
+./tools/agents.sh           # 설치된 백엔드로 카드 하나씩(claude·opencode·omp·pi·codex, 각 에이전트 로그인 필요)
 ./tools/client.sh           # 클라이언트 스냅숏 + 창 생성 시험
 ./tools/crash-test.sh 12 100  # kill -9 반복 복구
 JADECODE_LIVE=1 cargo test -p jc-driver --test live -- --test-threads=1   # 드라이버 계약
@@ -359,7 +360,7 @@ tools/site-assets.py                                       # site/assets/ (WebP)
 crates/jc-core      일지(정본)·색인(재생성 가능)·task.md·레이아웃·봇 스캐폴드
                     src/proto: 프로토콜 한 곳(이벤트 종류·본문, RPC 메서드·인자·결과·오류)
 crates/jc-rpc       RPC 클라이언트 하나(서버 찾기·응답 대기 한도·오류 서식). CLI·MCP·앱·e2e가 함께 쓴다
-crates/jc-driver    에이전트 백엔드: claude stream-json · ACP(opencode·omp) · pi RPC, 자식 환경·프로세스 그룹(sys)
+crates/jc-driver    에이전트 백엔드: claude stream-json · ACP(opencode·omp·codex·일반 ACP) · pi RPC, 자식 환경·프로세스 그룹(sys)
 crates/jc-mcp       인스턴스용 MCP 서버(report/ask/propose/error, ack/send/reply는 msg.post, permission RPC)
 crates/jc-server    JSON-RPC over WebSocket, 쓰기 스레드, 구독, 감시, 인스턴스·권한·깨우기
 crates/jc-client    GPUI 데스크톱 클라이언트(보드·카드·대화·봇)
@@ -380,11 +381,37 @@ tools/              e2e.sh · wake.sh · full.sh · agents.sh · client.sh · cr
 | `opencode` | `opencode acp` | ACP MCP |
 | `omp` | `omp acp` | ACP MCP |
 | `pi` | `pi --mode rpc` | **확장(extension)** — pi는 MCP를 지원하지 않는다 |
+| `codex` | `codex-acp`(Codex의 ACP 어댑터, `npm i -g @agentclientprotocol/codex-acp`) | ACP MCP |
+| `acp` | 봇 정의의 `command = [...]`(ACP를 말하는 아무 에이전트) | ACP MCP |
+
+`opencode`·`omp`·`codex`는 ACP 명령의 기본값(프리셋)이다. 봇 정의에 `command`를 적으면 그것으로 바꾼다
+(예: `agent = "codex"`, `command = ["npx", "-y", "@agentclientprotocol/codex-acp"]`).
+`codex`는 실제 `codex-acp`로 돌려 보지 않았다(가짜 ACP 에이전트로만 시험했다).
+
+일반 ACP 에이전트는 봇 정의에 명령을 argv 배열로 적는다. 셸을 거치지 않는다.
+
+```toml
+# bots/my/bot.toml
+name = "my"
+agent = "acp"
+agent_name = "My Agent"                      # 화면에 보일 이름(선택)
+command = ["my-agent", "--acp"]              # 첫 칸은 절대 경로나 PATH에 있는 이름
+env = ["MY_AGENT_API_KEY"]                   # 서버 환경에서 넘길 변수 이름(값은 적지 않는다)
+```
+
+- `command`가 없거나, 첫 칸이 비었거나, 상대 경로(`./x`)이거나, PATH에서 찾지 못하면 `instance.start`가 띄우기 전에 거절한다.
+- `codex`·`acp`는 인증 변수 목록(`ANTHROPIC_API_KEY` 등)을 통째로 받지 않는다. 화이트리스트(`HOME`·`PATH` 등)와
+  프록시·CA, 그리고 `env`에 적은 이름만 받는다. `codex` 프리셋은 `CODEX_API_KEY`·`OPENAI_API_KEY`·`CODEX_HOME`을 넘긴다.
+  부모 Claude Code 세션 변수는 적어도 넘기지 않는다. `env`는 다른 에이전트에도 쓸 수 있다(더 넘길 이름).
+- 일반 ACP 에이전트도 같은 ACP 호스트를 쓴다: 권한은 `session/request_permission`, jadecode 도구는 `mcpServers`,
+  `fs/write_text_file`로 쓰면 카드 폴더·워크트리 밖은 거절한다. 자기 도구로 직접 쓰는 에이전트(Codex 등)는 이 범위 밖이다.
 
 ```sh
-jadecode agents                                  # 설치·버전·MCP 지원 확인
+jadecode agents                                  # 설치·버전·MCP 지원 확인(일반 ACP는 acp:<봇> 한 줄씩)
 jadecode bot add fast --agent omp --model deepseek/deepseek-v4-flash
 jadecode instance start fast --project api --card <카드> --agent omp
+jadecode bot add cx --agent codex                # codex-acp 프리셋
+jadecode bot add my --agent acp --agent-name "My Agent" --env MY_AGENT_API_KEY -- my-agent --acp
 ```
 
 워크스페이스 모양(파일이 정본이다):

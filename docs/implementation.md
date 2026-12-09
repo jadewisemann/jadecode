@@ -46,7 +46,7 @@
 | S2 권한 무인 실행 | `crates/jc-server/src/instances.rs`, `permission.request` | 25분 상한, 장애 시 도구 오류, MCP 미연결이면 재시작 |
 | S3 메시지·깨우기 | `jc-mcp/src/tools.rs` → `msg.post`, `Manager::wake_loop` | head 알림 뒤 15ms 모아 다이제스트, ack, 자동 보고는 깨우지 않음 |
 | C1 봇 = 폴더 | `jc-core/src/scaffold.rs`, `jc-driver/src/spec.rs` | 봇 4개 기본, 정책은 `policy/`(봇 밖) |
-| 다중 에이전트(R2) | `jc-driver/src/agent.rs`, `acp.rs`, `pi.rs` | claude·opencode·omp·pi. ACP 2개, pi 확장 |
+| 다중 에이전트(R2) | `jc-driver/src/agent.rs`, `acp.rs`, `pi.rs` | claude·opencode·omp·pi·codex·일반 ACP. ACP는 명령 하나(프리셋 3개 + 봇 정의의 `command`), pi 확장 |
 | ④ D1 Mac GPUI | `jc-client/src/{board,format,ui}.rs` | 명세 첫 화면 5가지 |
 | 프로토콜 한 곳 | `jc-core/src/proto`, `jc-rpc` | 종류·본문·메서드·인자·오류 표 하나, 클라이언트 하나([아래](#프로토콜-한-곳)) |
 
@@ -69,12 +69,34 @@
 | OpenCode 2.1.1 | `opencode acp` | ACP | ACP `mcpServers` | **클라이언트 fs** | 통과 |
 | omp 18.12.2 | `omp acp` | ACP | ACP `mcpServers` | **클라이언트 fs** | 통과 |
 | pi 0.73.1 | `pi --mode rpc` | 자체 JSONL | **없음 → 확장(extension)** | 에이전트 자기 도구 | 통과 |
+| Codex(`codex-acp`) | `codex-acp` | ACP | ACP `mcpServers` | 에이전트 자기 도구 | 실기 미확인(가짜 ACP로만) |
+| 일반 ACP | 봇 정의의 `command` | ACP | ACP `mcpServers` | 에이전트에 따라 | e2e `acp_generic`(가짜 ACP) |
 
-- ACP는 에이전트가 파일을 직접 만지지 않는다. `fs/read_text_file`·`fs/write_text_file`을 클라이언트가 처리하므로 **카드 폴더·워크트리 밖 쓰기는 서버가 거부**한다(`acp::in_scope`).
+- OpenCode·omp는 파일을 직접 만지지 않는다. `fs/read_text_file`·`fs/write_text_file`을 클라이언트가 처리하므로 **카드 폴더·워크트리 밖 쓰기는 서버가 거부**한다(`acp::in_scope`).
 - ACP 권한은 `session/request_permission`으로 온다. 사람/정책 답을 `optionId`(allow_once/reject_once)로 돌려준다.
 - pi에는 MCP가 없다("does not include built-in MCP"). 그래서 `pi.registerTool()` 확장 파일을 생성해 `jadecode_report`/`ask`/`propose`/`read_card`를 주입하고, 도구 구현은 `jadecode rpc` CLI를 부른다(절대 경로 + `--socket`). `report`·`ask`·`propose`는 `msg.post`로 말의 내용만 보낸다(말한 쪽·주제·카드 상태는 서버가 정한다). 메서드 이름은 `jc_core::proto`에서 만들어 확장 파일에 넣는다.
-- 인증 환경변수(`ANTHROPIC_API_KEY`·`OPENAI_API_KEY`·`DEEPSEEK_API_KEY` 등)만 자식에 넘긴다. `CLAUDECODE*`는 계속 차단한다. 네 백엔드 모두 `jc_driver::sys::isolated_command`로 빈 환경(`sys::child_env`: 화이트리스트 + 인증 변수)에서 자기 프로세스 그룹으로 띄운다. 도구 환경은 아래 [자식 환경](#자식-환경)에 있다.
+- 인증 환경변수(`ANTHROPIC_API_KEY`·`OPENAI_API_KEY`·`DEEPSEEK_API_KEY` 등)만 자식에 넘긴다. `CLAUDECODE*`는 계속 차단한다. 모든 백엔드를 `jc_driver::sys::isolated_command`로 빈 환경(`sys::child_env`: 화이트리스트 + 인증 변수. Codex·일반 ACP는 적은 인증 변수만)에서 자기 프로세스 그룹으로 띄운다. 도구 환경은 아래 [자식 환경](#자식-환경)에 있다.
 - 봇의 `agent` 칸이 백엔드를 고른다. `instance.start --agent`로 덮어쓸 수 있다. `jadecode agents`가 설치·버전·MCP 지원을 보여 준다.
+
+### ACP 명령: 프리셋과 일반 ACP
+
+ACP 백엔드는 모두 `jc_driver::agent::AcpLaunch` 하나로 띄운다. 봇 정의(`bot.toml`)의 칸:
+
+| 칸 | 뜻 |
+|---|---|
+| `agent` | `opencode`·`omp`·`codex`(프리셋) 또는 `acp`(일반) |
+| `command` | argv 배열. 셸을 거치지 않는다. `acp`는 꼭 있어야 하고, 프리셋은 기본 명령 대신 쓴다(`codex`를 `["npx", "-y", "@agentclientprotocol/codex-acp"]`로 바꾸는 식) |
+| `env` | 서버 환경에서 넘길 변수 이름(값은 적지 않는다). 모든 종류에 쓸 수 있다 |
+| `agent_name` | 화면 이름(에이전트 화면·봇 목록). `name`은 봇 이름이라 따로 둔다 |
+| `bin` | 명령의 첫 칸(프로그램)만 바꾼다(예전과 같다) |
+
+- 프리셋: `opencode` → `opencode acp`, `omp` → `omp acp`, `codex` → `codex-acp`. Codex의 ACP 어댑터는 `@agentclientprotocol/codex-acp`(npm, 실행 파일 `codex-acp`, `npx -y @agentclientprotocol/codex-acp`로도 된다. 예전 `@zed-industries/codex-acp`에서 옮겨 갔다). 인자 없이 stdio ACP로 뜨고 `--version`을 받는다. 인증은 `CODEX_API_KEY`(우선)·`OPENAI_API_KEY` 또는 ChatGPT 로그인(`CODEX_HOME`, 기본 `~/.codex`)이다. 이 컨테이너에서는 실제 `codex-acp`를 돌려 보지 않았다.
+- 봇의 `command`·`env`·`agent_name`은 봇이 적은 종류로 띄울 때만 쓴다. `instance.start --agent codex`로 다른 봇을 Codex로 띄우면 프리셋을 쓴다. `--agent acp`는 봇 정의에 `command`가 있어야 한다.
+- 확인(`agent::check_bot`, `instance.start`와 `jadecode bot add`가 부른다): `acp`인데 `command`가 없음, 첫 칸이 빔, NUL, ACP가 아닌 종류(`claude`·`pi`)에 `command`, 변수 이름이 아닌 `env` 항목, 세션 변수(`CLAUDECODE*` 등), 빈·여러 줄·64자 넘는 `agent_name`. 사람이 적은 `command`의 프로그램은 절대 경로면 실행 파일인지, 이름이면 서버 PATH에 있는지 본다. 상대 경로(`./x`)는 받지 않는다. 못 찾으면 띄우기 전에 `invalid_params`로 거절한다(글에 "실행 파일을 찾을 수 없다"가 있어 `failure_code`는 `not_found`). 프리셋 실행 파일이 없으면 예전처럼 띄울 때 `instance.failed{code:"not_found"}`.
+- 환경: `codex`·`acp`는 인증 변수 목록을 통째로 받지 않는다(아래 [자식 환경](#자식-환경)). 다른 종류의 API 키가 Codex나 모르는 에이전트에 새지 않게 하려는 것이다.
+- 일지: `instance.started`의 `agent`에 `codex`·`acp`, `protocol`에 `acp`가 새 값으로 들어간다. 형식은 그대로다.
+- `agents.list`: 정해진 종류(claude·opencode·omp·pi·codex)는 예전처럼 `--version`을 2초 한도로 본다. 일반 ACP는 `agent = "acp"` 봇마다 한 줄(`bot`·`name`·`command`·`binary`·`available`)이고 실행 파일이 있는지만 본다(명령의 뜻을 모르므로 다른 인자로 돌리지 않는다). 실행 파일 찾기는 이제 셸(`command -v`) 없이 PATH를 직접 본다.
+- 한계: 봇 지침(`instructions.md`)은 ACP 에이전트에 아직 넘기지 않는다(OpenCode·omp와 같다. 첫 브리프만 간다). 일반 ACP 에이전트가 `fs/write_text_file`이 아니라 자기 도구로 쓰면 쓰기 범위(G9)는 그 에이전트에 달려 있다. ACP `session/load`는 쓰지 않으므로 다시 띄우면 새 세션이다.
 
 ## 클라이언트 (GPUI)
 
@@ -234,14 +256,15 @@ MCP 도구 `report`·`ask`·`propose`·`error`·`escalate`·`ack`·`send`·`repl
 
 | 자식 | 환경 |
 |---|---|
-| 에이전트(claude·opencode·omp·pi) | `sys::child_env`: 화이트리스트(`HOME`·`PATH`·`LANG`·`USER`·`SHELL`·`TERM`·`TMPDIR`) + 인증 변수(`AUTH_ENV`) + 서버가 정한 값 |
+| 에이전트(claude·opencode·omp·pi) | `sys::child_env`: 화이트리스트(`HOME`·`PATH`·`LANG`·`USER`·`SHELL`·`TERM`·`TMPDIR`) + 인증 변수(`AUTH_ENV`) + 봇 정의의 `env` + 서버가 정한 값 |
+| 에이전트(codex·일반 ACP) | `sys::agent_env(auth=false)`: 화이트리스트 + 프록시·CA(`NETWORK_ENV`) + 프리셋 목록(codex: `CODEX_API_KEY`·`OPENAI_API_KEY`·`CODEX_HOME`) + 봇 정의의 `env` + 서버가 정한 값. 인증 변수는 적은 것만 |
 | 단계 명령(`policy/stages.toml`) | `sys::tool_env`: 화이트리스트 + 빌드 도구(`CARGO_HOME`·`GOPATH`·`JAVA_HOME`·`VIRTUAL_ENV`·`CC` 등) + 네트워크(`HTTP(S)_PROXY`·`NO_PROXY`·CA 파일) + `LC_*` + 그 단계의 `env` 목록 |
 | 워크트리 셋업 명령(`[worktree] setup`) | `sys::tool_env`(더 넘기는 변수 없음) |
 | 커넥터 MCP 서버 | `sys::tool_env` + 그 커넥터의 `[connector.env]` |
 | `--version` 확인 | `sys::tool_env` |
 | 카드 PR의 `git`·`gh`(`jc-server/src/pr.rs`) | `sys::git_env`: `tool_env` + git·gh 인증(`GIT_AUTH_ENV`: `GH_TOKEN`·`GITHUB_TOKEN`·`GH_HOST`·`GH_CONFIG_DIR`·`XDG_CONFIG_HOME`·`SSH_AUTH_SOCK`·`GIT_SSH_COMMAND`·`GIT_CONFIG_GLOBAL`·작성자 이름과 메일 등) + 묻지 않기(`GIT_TERMINAL_PROMPT=0`·`GH_PROMPT_DISABLED=1`). 에이전트 API 키는 없다 |
 
-그 밖의 자식은 아직 서버 환경을 그대로 물려받는다: `git`(워크트리 열기·정리, `jc-server/src/worktree.rs`·`worktree_life.rs`), `gh`(`intake.sync_github`), 실행 파일 찾기(`sh -c 'command -v …'`, `jc-driver/src/any.rs`), 리눅스 밖에서 부모 pid를 보는 `ps`(`jc-server/src/caller.rs`). 이들에게는 서버의 API 키와 세션 변수가 보인다.
+그 밖의 자식은 아직 서버 환경을 그대로 물려받는다: `git`(워크트리 열기·정리, `jc-server/src/worktree.rs`·`worktree_life.rs`), `gh`(`intake.sync_github`), 리눅스 밖에서 부모 pid를 보는 `ps`(`jc-server/src/caller.rs`). 이들에게는 서버의 API 키와 세션 변수가 보인다.
 
 도구 환경에는 에이전트 API 키가 없다. 단계 명령에 키가 필요하면 `stages.toml`의 그 단계에 `env = ["이름"]`으로 적는다. 부모 Claude Code 세션 변수(`CLAUDECODE*`·`CLAUDE_CODE_*`, 인증 변수는 빼고)는 어디에도 넘기지 않고, `env`에 적으면 `exit_config`로 거절한다. 예전에는 단계 명령과 커넥터가 서버 환경을 통째로 물려받아 서버의 API 키와 세션 변수가 그대로 보였다.
 

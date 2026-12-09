@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 여러 에이전트 백엔드 시험: claude / opencode / omp / pi 각각으로 카드 하나를 끝까지 돌린다.
+# 여러 에이전트 백엔드 시험: claude / opencode / omp / pi / codex 각각으로 카드 하나를 끝까지 돌린다.
 #
 # 사용: tools/agents.sh [에이전트...]   (기본: 설치된 것 전부)
 # 전제: 각 CLI 로그인 또는 API 키. pi는 DEEPSEEK_API_KEY 등이 필요하다.
@@ -16,7 +16,7 @@ MCP=${JADECODE_MCP:-$HERE/target/release/jadecode-mcp}
 export JADECODE_MCP="$MCP" JADECODE_BIN="$BIN"
 
 AGENTS=("$@")
-if [ ${#AGENTS[@]} -eq 0 ]; then AGENTS=(claude opencode omp pi); fi
+if [ ${#AGENTS[@]} -eq 0 ]; then AGENTS=(claude opencode omp pi codex); fi
 
 WS=$(mktemp -d "${TMPDIR:-/tmp}/jc-agents-XXXXXX")
 KEEP=${JADECODE_KEEP:-0}

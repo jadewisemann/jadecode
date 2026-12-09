@@ -91,7 +91,7 @@ def main():
       jadecode run --open
 
     워크스페이스 기본 위치: ~/jc/work
-    에이전트(claude·opencode·omp·pi)는 각자 설치·로그인이 필요합니다:
+    에이전트(claude·opencode·omp·pi·codex)는 각자 설치·로그인이 필요합니다:
 
       jadecode agents
   EOS
