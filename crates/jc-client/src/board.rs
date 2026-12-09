@@ -553,6 +553,18 @@ impl Board {
                     c.status = ev.body["to"].as_str().unwrap_or(&c.status).to_string();
                 }
             }
+            // 권한 관문이 앞머리 상태를 바꾼다(본문에 `to`가 없다).
+            "card.blocked_on_permission" => {
+                if let Some(c) = self.card_mut(&ev.topic) {
+                    c.status = "waiting_human".into();
+                }
+            }
+            "card.permission_resolved" => {
+                if let Some(c) = self.card_mut(&ev.topic) {
+                    let allow = ev.body["allow"].as_bool() == Some(true);
+                    c.status = if allow { "working" } else { "blocked" }.into();
+                }
+            }
             "card.file_changed" | "card.reconciled" => {
                 // 본문 변경은 보드에 영향 없다(상세 화면이 다시 읽는다).
             }
@@ -1178,6 +1190,38 @@ mod tests {
             json!({"request_seq":10,"decision":"allow"}),
         ));
         assert!(b.snapshot.pending_permissions.is_empty());
+    }
+
+    #[test]
+    fn permission_gate_updates_card_status() {
+        let mut b = board();
+        b.apply(&ev(
+            1,
+            "project/api/card/c1",
+            "card.created",
+            json!({"id":"01A","title":"t","project":"api","path":["implement"]}),
+        ));
+        b.apply(&ev(
+            2,
+            "project/api/card/c1",
+            "card.blocked_on_permission",
+            json!({"instance":"i1","tool":"Bash","request_seq":9}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "waiting_human");
+        b.apply(&ev(
+            3,
+            "project/api/card/c1",
+            "card.permission_resolved",
+            json!({"instance":"i1","allow":false,"request_seq":9}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "blocked");
+        b.apply(&ev(
+            4,
+            "project/api/card/c1",
+            "card.permission_resolved",
+            json!({"instance":"i1","allow":true,"request_seq":10}),
+        ));
+        assert_eq!(b.snapshot.cards[0].status, "working");
     }
 
     #[test]
