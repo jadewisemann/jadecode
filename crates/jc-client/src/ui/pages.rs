@@ -1209,15 +1209,27 @@ impl Workspace {
                                     .child(format::agent_label(&a.name)),
                             )
                             .child(txt(FS_SUB, FAINT).truncate().child(if a.installed {
-                                format!("{} {}", a.version, a.detail)
+                                match format::agent_version(&a.version) {
+                                    v if v.is_empty() => "버전을 읽지 못했습니다".to_string(),
+                                    v => format!("버전 {v}"),
+                                }
                             } else {
                                 match a.name.as_str() {
                                     "claude" => "npm i -g @anthropic-ai/claude-code 로 설치합니다"
                                         .to_string(),
                                     "opencode" => "npm i -g opencode-ai 로 설치합니다".to_string(),
-                                    _ => "설치되지 않았습니다".to_string(),
+                                    _ => "PATH에서 실행 파일을 찾지 못했습니다".to_string(),
                                 }
-                            })),
+                            }))
+                            // 실행 파일 경로는 흐린 줄로 따로.
+                            .when(a.installed && !a.detail.is_empty(), |d| {
+                                d.child(
+                                    txt(11., LINE2)
+                                        .font_family(MONO)
+                                        .truncate()
+                                        .child(tilde(&a.detail)),
+                                )
+                            }),
                     )
                     .child(if a.installed {
                         pill("설치됨", Tone::Done)

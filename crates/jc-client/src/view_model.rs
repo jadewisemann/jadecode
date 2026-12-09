@@ -4964,7 +4964,10 @@ mod tests {
                 "x · 이미 답했거나 사라진 권한 요청입니다",
             ),
             (Reason::ExitConfig, "x · 설정 파일 오류 · english"),
-            (Reason::ExitUnmet, "x · 단계 종료 조건을 충족하지 못했습니다"),
+            (
+                Reason::ExitUnmet,
+                "x · 단계 종료 조건을 충족하지 못했습니다",
+            ),
             (Reason::Exists, "x · 이미 있습니다"),
             (Reason::State, "x · 지금 상태에서는 할 수 없습니다"),
             (Reason::NotFound, "x · 찾지 못했습니다"),

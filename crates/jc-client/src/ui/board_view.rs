@@ -1697,7 +1697,10 @@ impl Workspace {
                 .child(txt(FS_SM, FAINT).child(sub.to_string()))
         };
         let (agent_ok, agent_text) = match (claude, any_agent) {
-            (Some(c), _) if c.installed => (true, format!("Claude Code {} 확인됨", c.version)),
+            (Some(c), _) if c.installed => (
+                true,
+                format!("Claude Code {} 확인됨", format::agent_version(&c.version)),
+            ),
             (_, true) => (true, "에이전트 확인됨".to_string()),
             _ if self.agents.is_empty() => (false, "에이전트를 확인하는 중입니다".to_string()),
             _ => (

@@ -65,6 +65,17 @@ pub fn agent_label(a: &str) -> String {
     }
 }
 
+/// `--version` 출력에서 버전 번호만(`2.0.5 (Claude Code)` → `2.0.5`, `opencode v0.3.1` → `0.3.1`).
+/// 숫자로 시작하는 낱말이 없으면 첫 줄 그대로.
+pub fn agent_version(raw: &str) -> String {
+    let line = raw.lines().next().unwrap_or("").trim();
+    line.split_whitespace()
+        .map(|w| w.trim_start_matches('v'))
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(line)
+        .to_string()
+}
+
 /// 들어온 일의 출처 이름(`memo` → 메모). 사람이 붙인 커넥터 이름은 그대로 쓴다.
 pub fn source_label(s: &str) -> String {
     match s {
@@ -324,6 +335,19 @@ mod tests {
             "파일 쓰기"
         );
         assert_eq!(permission_line(&row(json!({}))), "권한 요청");
+    }
+
+    #[test]
+    fn agent_versions_drop_the_tool_name() {
+        for (raw, want) in [
+            ("2.0.5 (Claude Code)", "2.0.5"),
+            ("opencode v0.3.1\n", "0.3.1"),
+            ("  1.2.3", "1.2.3"),
+            ("dev build", "dev build"),
+            ("", ""),
+        ] {
+            assert_eq!(agent_version(raw), want, "{raw}");
+        }
     }
 
     #[test]
