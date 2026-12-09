@@ -15,20 +15,25 @@
 //! ```
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::{SinkExt, StreamExt};
 use jc_core::cli_args::{all_values, flag, has_flag};
 use jc_core::names::{check_git_ref, check_segment};
 use jc_core::proto::body::{CardStageChanged, CardStatusChanged, EventBody};
+use jc_core::proto::method::m;
+use jc_core::proto::params::{
+    CardAddParams, CardAdvanceParams, CardApproveParams, CardRefParams, CardSetStatusParams,
+    CardStageResult, CardsListParams, InstanceSendParams, InstanceStartParams, InstanceStopParams,
+    NoParams, PermissionResolveParams, ProjectAddParams,
+};
 use jc_core::proto::status::default_path;
-use jc_core::proto::{CardStatus, Method, Source};
+use jc_core::proto::{CardStatus, Role, Rpc, Source};
 use jc_core::store::Fsync;
 use jc_core::taskmd::RepoRef;
 use jc_core::workspace::{CardEntry, Workspace};
 use jc_core::NewCard;
+use jc_rpc::{probe_alive, BlockingClient, Client, Endpoint, Timeout};
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
 
 fn usage() -> &'static str {
     "jadecode <command>
@@ -70,12 +75,6 @@ fn usage() -> &'static str {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let rt = || {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    };
     match args.first().map(|s| s.as_str()) {
         Some("--version") | Some("-V") | Some("version") => {
             println!("jadecode {}", jc_core::version::VERSION);
@@ -109,16 +108,16 @@ fn main() -> Result<()> {
                     let name = args.get(2).context("project add <name>")?;
                     let repo = flag(&args, "--repo");
                     let repo_path = flag(&args, "--repo-path");
-                    if let Some(sock) = server_up(&ws, &args) {
-                        let out = rt().block_on(rpc_call(
-                            &sock,
-                            Method::ProjectAdd,
-                            json!({"name": name, "repo": repo, "repo_path": repo_path}),
-                        ))?;
-                        println!(
-                            "{}",
-                            ws.root.join(out["path"].as_str().unwrap_or("")).display()
-                        );
+                    if let Some(c) = server_up(&ws, &args) {
+                        let out = call::<m::ProjectAdd>(
+                            &c,
+                            &ProjectAddParams {
+                                name: name.clone(),
+                                repo_path: repo_path.clone(),
+                                repo: repo.clone(),
+                            },
+                        )?;
+                        println!("{}", ws.root.join(&out.path).display());
                         return Ok(());
                     }
                     if repo_path.is_some() {
@@ -137,16 +136,9 @@ fn main() -> Result<()> {
                 Some("add") => {
                     // 서버로 보내든 직접 쓰든 같은 값으로 만든다.
                     let card = card_add_args(&args)?;
-                    if let Some(sock) = server_up(&ws, &args) {
-                        let out = rt().block_on(rpc_call(
-                            &sock,
-                            Method::CardAdd,
-                            card_add_params(&card),
-                        ))?;
-                        println!(
-                            "{}",
-                            ws.root.join(out["path"].as_str().unwrap_or("")).display()
-                        );
+                    if let Some(c) = server_up(&ws, &args) {
+                        let out = call::<m::CardAdd>(&c, &card_add_params(&card))?;
+                        println!("{}", ws.root.join(&out.path).display());
                         return Ok(());
                     }
                     let p = ws.add_card(card)?;
@@ -186,13 +178,15 @@ fn main() -> Result<()> {
                     let status = args.get(3).context("card status <card> <status>")?;
                     let st = check_status(status)?;
                     let c = ws.find_card(needle)?;
-                    if let Some(sock) = server_up(&ws, &args) {
-                        let out = rt().block_on(rpc_call(
-                            &sock,
-                            Method::CardSetStatus,
-                            json!({"card": c.rel, "status": status}),
-                        ))?;
-                        println!("{}\t{}", c.rel, out["seqs"][0].as_u64().unwrap_or(0));
+                    if let Some(cl) = server_up(&ws, &args) {
+                        let out = call::<m::CardSetStatus>(
+                            &cl,
+                            &CardSetStatusParams {
+                                card: c.rel.clone(),
+                                status: status.clone(),
+                            },
+                        )?;
+                        println!("{}\t{}", c.rel, first_seq(&out.seqs));
                         return Ok(());
                     }
                     let mut store = ws.store()?;
@@ -213,18 +207,9 @@ fn main() -> Result<()> {
                     let Some(next) = c.state.front.next_stage() else {
                         bail!("card at end of path ({})", c.state.front.stage);
                     };
-                    if let Some(sock) = server_up(&ws, &args) {
-                        let out = rt().block_on(rpc_call(
-                            &sock,
-                            Method::CardAdvance,
-                            json!({"card": c.rel}),
-                        ))?;
-                        println!(
-                            "{}\t{}\t{}",
-                            c.rel,
-                            out["stage"].as_str().unwrap_or(""),
-                            out["seqs"][0].as_u64().unwrap_or(0)
-                        );
+                    if let Some(cl) = server_up(&ws, &args) {
+                        let out = card_next_online(&cl, &c)?;
+                        println!("{}\t{}\t{}", c.rel, out.stage, first_seq(&out.seqs));
                         return Ok(());
                     }
                     let seq = offline_next(&ws, &c)?;
@@ -235,20 +220,24 @@ fn main() -> Result<()> {
                 Some("approve") | Some("gates") => {
                     let needle = args.get(2).context("card approve|gates <card>")?;
                     let c = ws.find_card(needle)?;
-                    let sock = server_up(&ws, &args).context("서버가 떠 있지 않다")?;
+                    let cl = server_up(&ws, &args).context("서버가 떠 있지 않다")?;
                     let out = if args[1] == "approve" {
                         let note = args[3..].join(" ");
-                        rt().block_on(rpc_call(
-                            &sock,
-                            Method::CardApprove,
-                            json!({"card": c.rel, "note": note}),
-                        ))?
+                        let r = call::<m::CardApprove>(
+                            &cl,
+                            &CardApproveParams {
+                                card: c.rel.clone(),
+                                note: Some(note),
+                            },
+                        )?;
+                        serde_json::to_value(r)?
                     } else {
-                        rt().block_on(rpc_call(
-                            &sock,
-                            Method::CardExitStatus,
-                            json!({"card": c.rel}),
-                        ))?
+                        call::<m::CardExitStatus>(
+                            &cl,
+                            &CardRefParams {
+                                card: c.rel.clone(),
+                            },
+                        )?
                     };
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())
@@ -260,10 +249,10 @@ fn main() -> Result<()> {
         // 브라우저로 매번 내려받아 Gatekeeper 를 다시 겪지 않게 하는 것이 목적이다.
         Some("update") => {
             let check_only = has_flag(&args, "--check");
-            let rt = rt();
-            rt.block_on(async move {
+            // 내려받기는 curl 이라 런타임이 필요 없다.
+            (move || {
                 let cur = jc_core::version::VERSION;
-                let tag = match rt_fetch_latest_tag().await {
+                let tag = match fetch_latest_tag() {
                     Ok(t) => t,
                     Err(e) => anyhow::bail!("최신 버전을 확인할 수 없다: {e}"),
                 };
@@ -285,12 +274,10 @@ fn main() -> Result<()> {
                 let guard = TempDir(make_private_dir(&std::env::temp_dir(), "jc-update")?);
                 let tmp = guard.0.as_path();
                 println!("내려받는 중: {dir}.tar.gz");
-                rt_download(&format!("{base}/{dir}.tar.gz"), &tmp.join("a.tgz")).await?;
+                download(&format!("{base}/{dir}.tar.gz"), &tmp.join("a.tgz"))?;
                 // 체크섬은 반드시 검증한다(없거나 깨졌으면 갈아 끼우지 않는다).
                 let sha_url = format!("{base}/{dir}.tar.gz.sha256");
-                rt_download(&sha_url, &tmp.join("a.sha"))
-                    .await
-                    .context("체크섬 파일을 받을 수 없다")?;
+                download(&sha_url, &tmp.join("a.sha")).context("체크섬 파일을 받을 수 없다")?;
                 let expected = parse_sha256(&std::fs::read_to_string(tmp.join("a.sha"))?)?;
                 let actual = jc_core::index::sha_file(&tmp.join("a.tgz"))?;
                 if !actual.eq_ignore_ascii_case(&expected) {
@@ -334,7 +321,7 @@ fn main() -> Result<()> {
                     }
                 }
                 Ok(())
-            })
+            })()
         }
         // 앱이 부르는 경로: 워크스페이스 확인 → 서버가 없으면 띄운다 → (선택) 앱 열기.
         // 사용자가 터미널을 열 필요가 없게 하는 것이 목적이다.
@@ -358,7 +345,7 @@ fn main() -> Result<()> {
             let sock = default_socket(&ws.root);
 
             // 2) 서버가 이미 도는가
-            let alive = sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok();
+            let alive = probe_alive(&Endpoint::Unix(sock.clone()));
             if alive {
                 println!("서버가 이미 실행 중: {}", sock.display());
             } else {
@@ -426,9 +413,12 @@ fn main() -> Result<()> {
                 watch: !has_flag(&args, "--no-watch"),
                 ..Default::default()
             };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
             if let Some(port) = flag(&args, "--port") {
                 let port: u16 = port.parse()?;
-                rt().block_on(jc_server::serve(
+                rt.block_on(jc_server::serve(
                     ws.root.clone(),
                     jc_server::server::Bind::Tcp("127.0.0.1".into(), port),
                     config,
@@ -438,7 +428,7 @@ fn main() -> Result<()> {
                 let sock = flag(&args, "--socket")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| default_socket(&ws.root));
-                rt().block_on(jc_server::serve(
+                rt.block_on(jc_server::serve(
                     ws.root.clone(),
                     jc_server::server::Bind::Unix(sock),
                     config,
@@ -462,7 +452,6 @@ fn main() -> Result<()> {
         }
         Some("bot") => {
             let ws = open_ws()?;
-            let sock = socket_path(&ws, &args);
             if args.get(1).map(|s| s.as_str()) == Some("add") {
                 let name = args.get(2).context("bot add <name> --agent <a>")?;
                 let agent = flag(&args, "--agent").context("--agent claude|opencode|omp|pi")?;
@@ -487,7 +476,7 @@ fn main() -> Result<()> {
                 println!("{}", dir.display());
                 return Ok(());
             }
-            let out = rt().block_on(rpc_call(&sock, Method::BotsList, json!({})))?;
+            let out = call::<m::BotsList>(&client(&ws.root, &args), &NoParams {})?;
             for b in out["bots"].as_array().cloned().unwrap_or_default() {
                 println!(
                     "{}\t{}\t{}\t{}\t{}\t{}",
@@ -503,8 +492,7 @@ fn main() -> Result<()> {
         }
         Some("agents") => {
             let ws = open_ws()?;
-            let sock = socket_path(&ws, &args);
-            let out = rt().block_on(rpc_call(&sock, Method::AgentsList, json!({})))?;
+            let out = call::<m::AgentsList>(&client(&ws.root, &args), &NoParams {})?;
             println!(
                 "{:<10} {:<20} {:<8} {:<8} {:<10} version",
                 "agent", "protocol", "ready", "mcp", "client-fs"
@@ -536,16 +524,14 @@ fn main() -> Result<()> {
         }
         Some("policy") => {
             let ws = open_ws()?;
-            let sock = socket_path(&ws, &args);
-            let out = rt().block_on(rpc_call(&sock, Method::PolicyGet, json!({})))?;
+            let out = call::<m::PolicyGet>(&client(&ws.root, &args), &NoParams {})?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
         Some("top") => {
             let ws = open_ws()?;
-            let sock = socket_path(&ws, &args);
-            let out = rt().block_on(rpc_call(&sock, Method::CardsList, json!({})))?;
-            let cards = out["cards"].as_array().cloned().unwrap_or_default();
+            let cards =
+                call::<m::CardsList>(&client(&ws.root, &args), &CardsListParams::default())?.cards;
             // 단계별로 묶어 보드처럼 보여 준다.
             let mut by_stage: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
             for c in cards {
@@ -570,10 +556,10 @@ fn main() -> Result<()> {
         }
         Some("instance") => {
             let ws = open_ws()?;
-            let sock = socket_path(&ws, &args);
+            let cl = client(&ws.root, &args);
             match args.get(1).map(|s| s.as_str()) {
                 Some("list") => {
-                    let out = rt().block_on(rpc_call(&sock, Method::InstancesList, json!({})))?;
+                    let out = call::<m::InstancesList>(&cl, &NoParams {})?;
                     for i in out["instances"].as_array().cloned().unwrap_or_default() {
                         println!(
                             "{}\t{}\t{}\t{}\t{}\tturns={}\tpid={}",
@@ -591,27 +577,22 @@ fn main() -> Result<()> {
                 Some("start") => {
                     let bot = args.get(2).context("instance start <bot> --project <p>")?;
                     let project = flag(&args, "--project").context("--project <p>")?;
-                    let role = flag(&args, "--role").unwrap_or_else(|| {
-                        if bot == "orchestrator" {
-                            "orchestrator".into()
-                        } else {
-                            "worker".into()
-                        }
-                    });
-                    let mut params = json!({"role": role, "project": project, "bot": bot});
-                    if let Some(c) = flag(&args, "--card") {
-                        params["card"] = json!(c);
-                    }
-                    if let Some(m) = flag(&args, "--model") {
-                        params["model"] = json!(m);
-                    }
-                    if let Some(i) = flag(&args, "--id") {
-                        params["id"] = json!(i);
-                    }
-                    if let Some(a) = flag(&args, "--agent") {
-                        params["agent"] = json!(a);
-                    }
-                    let out = rt().block_on(rpc_call(&sock, Method::InstanceStart, params))?;
+                    // 모르는 역할은 서버처럼 워커로 읽는다.
+                    let role = match flag(&args, "--role") {
+                        Some(r) => Role::parse(&r),
+                        None if bot == "orchestrator" => Role::Orchestrator,
+                        None => Role::Worker,
+                    };
+                    let params = InstanceStartParams {
+                        role: Some(role),
+                        project,
+                        bot: Some(bot.clone()),
+                        card: flag(&args, "--card"),
+                        model: flag(&args, "--model"),
+                        agent: flag(&args, "--agent"),
+                        id: flag(&args, "--id"),
+                    };
+                    let out = call::<m::InstanceStart>(&cl, &params)?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())
                 }
@@ -621,22 +602,26 @@ fn main() -> Result<()> {
                     if text.trim().is_empty() {
                         bail!("text required");
                     }
-                    let out = rt().block_on(rpc_call(
-                        &sock,
-                        Method::InstanceSend,
-                        json!({"instance": inst, "text": text}),
-                    ))?;
-                    println!("{}", out);
+                    let out = call::<m::InstanceSend>(
+                        &cl,
+                        &InstanceSendParams {
+                            instance: inst.clone(),
+                            text,
+                            from: None,
+                        },
+                    )?;
+                    println!("{}", serde_json::to_value(out)?);
                     Ok(())
                 }
                 Some("stop") => {
                     let inst = args.get(2).context("instance stop <instance>")?;
-                    let out = rt().block_on(rpc_call(
-                        &sock,
-                        Method::InstanceStop,
-                        json!({"instance": inst}),
-                    ))?;
-                    println!("{}", out);
+                    let out = call::<m::InstanceStop>(
+                        &cl,
+                        &InstanceStopParams {
+                            instance: inst.clone(),
+                        },
+                    )?;
+                    println!("{}", serde_json::to_value(out)?);
                     Ok(())
                 }
                 _ => bail!(usage()),
@@ -644,16 +629,14 @@ fn main() -> Result<()> {
         }
         Some("permission") => {
             let ws = open_ws()?;
-            let sock = socket_path(&ws, &args);
             match args.get(1).map(|s| s.as_str()) {
                 Some("list") => {
                     // 서버가 돌면 RPC로 묻는다(쓰기 프로세스는 서버 하나).
                     // RPC가 실패하면(옛 서버 등) 색인을 직접 읽는다.
-                    let rpc = server_up(&ws, &args).map(|sock| {
-                        rt().block_on(rpc_call(&sock, Method::PermissionsPending, json!({})))
-                    });
+                    let rpc = server_up(&ws, &args)
+                        .map(|cl| call::<m::PermissionsPending>(&cl, &NoParams {}));
                     let open = match rpc {
-                        Some(Ok(v)) => v["events"].as_array().cloned().unwrap_or_default(),
+                        Some(Ok(page)) => page.events,
                         _ => pending_permissions(&ws.root)?,
                     };
                     if open.is_empty() {
@@ -686,12 +669,15 @@ fn main() -> Result<()> {
                     } else {
                         msg
                     };
-                    let out = rt().block_on(rpc_call(
-                        &sock,
-                        Method::PermissionResolve,
-                        json!({"request_seq": seq, "allow": allow, "message": msg}),
-                    ))?;
-                    println!("{out}");
+                    let out = call::<m::PermissionResolve>(
+                        &client(&ws.root, &args),
+                        &PermissionResolveParams {
+                            request_seq: seq,
+                            allow,
+                            message: Some(msg),
+                        },
+                    )?;
+                    println!("{}", serde_json::to_value(out)?);
                     Ok(())
                 }
                 _ => bail!(usage()),
@@ -708,20 +694,18 @@ fn main() -> Result<()> {
         }
         Some("rpc") => {
             let ws = open_ws()?;
-            let (method, params) = rpc_args(&args)?;
-            let sock = socket_path(&ws, &args);
-            let t = rt().block_on(rpc_raw(&sock, &method, params))?;
-            println!("{t}");
+            let env = std::env::var(jc_rpc::TIMEOUT_ENV).ok();
+            let (frame, code) = rpc_command(&ws.root, &args, env.as_deref())?;
+            println!("{frame}");
             // 오류 응답이면 실패 종료 코드로 알린다(스크립트가 `&&`로 이어 쓸 수 있게).
-            if frame_is_error(&t) {
-                std::process::exit(1);
+            if code != 0 {
+                std::process::exit(code);
             }
             Ok(())
         }
         // stdin의 JSON-RPC 줄을 한 연결로 보내고 응답을 그대로 찍는다(스크립트·부하 시험용).
         Some("rpc-stream") => {
             let ws = open_ws()?;
-            let sock = socket_path(&ws, &args);
             let mut lines: Vec<String> = vec![];
             {
                 use std::io::BufRead;
@@ -733,56 +717,18 @@ fn main() -> Result<()> {
                 }
             }
             let wait_all = !has_flag(&args, "--no-wait");
-            // 서버는 줄마다(알림·깨진 줄도 id:null 로) 한 번 답한다.
+            let env = std::env::var(jc_rpc::TIMEOUT_ENV).ok();
             let n = lines.len();
-            let timeout = rpc_timeout();
-            rt().block_on(async move {
-                let stream = with_timeout(timeout, async {
-                    let stream = tokio::net::UnixStream::connect(&sock)
-                        .await
-                        .with_context(|| format!("서버에 붙을 수 없다: {}", sock.display()))?;
-                    let (ws, _resp) =
-                        tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
-                    Ok(ws)
-                })
-                .await?;
-                let (mut w, mut r) = stream.split();
-                let reader = tokio::spawn(async move {
-                    let mut got = 0usize;
-                    while got < n {
-                        // 응답 사이 간격에 한도를 둔다(서버가 멈춰도 끝나게).
-                        let next = match timeout {
-                            Some(d) => match tokio::time::timeout(d, r.next()).await {
-                                Ok(x) => x,
-                                Err(_) => break,
-                            },
-                            None => r.next().await,
-                        };
-                        let Some(Ok(m)) = next else { break };
-                        if let Message::Text(t) = m {
-                            println!("{t}");
-                            let is_resp = serde_json::from_str::<Value>(&t)
-                                .map(|v| v.get("id").is_some())
-                                .unwrap_or(false);
-                            if is_resp {
-                                got += 1;
-                            }
-                        }
-                    }
-                    got
-                });
-                for l in &lines {
-                    w.send(Message::text(l.clone())).await?;
-                    tokio::task::yield_now().await;
-                }
-                if wait_all {
-                    let got = reader.await.unwrap_or(0);
-                    if got < n {
-                        bail!("응답 {got}/{n}개만 받았다(연결 끊김 또는 시간 초과)");
-                    }
-                }
-                Ok::<(), anyhow::Error>(())
-            })
+            let got = rpc_stream(
+                &endpoint(&ws.root, &args),
+                &lines,
+                env.as_deref(),
+                &mut std::io::stdout().lock(),
+            )?;
+            if wait_all && got < n {
+                bail!("응답 {got}/{n}개만 받았다(연결 끊김 또는 시간 초과)");
+            }
+            Ok(())
         }
         _ => bail!(usage()),
     }
@@ -848,9 +794,16 @@ fn rpc_args(args: &[String]) -> Result<(String, Value)> {
 }
 
 /// `card.add` 인자(예전과 같은 칸).
-fn card_add_params(c: &NewCard) -> Value {
-    json!({"project": c.project, "title": c.title, "path": c.path, "repos": c.repos,
-           "depends_on": c.depends_on, "parent": c.parent})
+fn card_add_params(c: &NewCard) -> CardAddParams {
+    CardAddParams {
+        project: c.project.clone(),
+        title: c.title.clone(),
+        path: Some(c.path.clone()),
+        repos: Some(c.repos.clone()),
+        depends_on: Some(c.depends_on.clone()),
+        parent: c.parent.clone(),
+        body: None,
+    }
 }
 
 /// 서버 없이 다음 단계로 옮긴다. 마지막 seq를 돌려준다.
@@ -930,92 +883,116 @@ fn pending_permissions(root: &Path) -> Result<Vec<Value>> {
     jc_core::index::pending_permissions(&conn)
 }
 
-/// RPC 응답 대기 한도. `JADECODE_RPC_TIMEOUT`(초), 0 이면 끝없이 기다린다.
-fn rpc_timeout() -> Option<Duration> {
-    parse_rpc_timeout(std::env::var("JADECODE_RPC_TIMEOUT").ok().as_deref())
-}
-
-fn parse_rpc_timeout(v: Option<&str>) -> Option<Duration> {
-    match v.and_then(|s| s.trim().parse::<u64>().ok()) {
-        Some(0) => None,
-        Some(n) => Some(Duration::from_secs(n)),
-        None => Some(Duration::from_secs(30)),
+/// 서버 주소: `--socket`이 있으면 그 소켓, 없으면 워크스페이스 기본 소켓.
+fn endpoint(root: &Path, args: &[String]) -> Endpoint {
+    match flag(args, "--socket") {
+        Some(p) => Endpoint::unix(p),
+        None => Endpoint::Unix(default_socket(root)),
     }
 }
 
-async fn with_timeout<T>(
-    limit: Option<Duration>,
-    fut: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
-    match limit {
-        None => fut.await,
-        Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| {
-            anyhow!(
-                "RPC 응답 시간 초과({}초). JADECODE_RPC_TIMEOUT 으로 늘릴 수 있다",
-                d.as_secs()
-            )
-        })?,
-    }
+fn client(root: &Path, args: &[String]) -> BlockingClient {
+    BlockingClient::new(endpoint(root, args))
 }
 
-/// 요청 하나를 보내고 첫 텍스트 프레임을 그대로 돌려준다.
-async fn rpc_raw(socket: &Path, method: &str, params: Value) -> Result<String> {
-    rpc_raw_with(rpc_timeout(), socket, method, params).await
+/// 형이 정해진 호출 하나. 서버 거절은 `코드: 메시지 (이유)` 한 줄이다.
+fn call<P: Rpc>(c: &BlockingClient, params: &P::Params) -> Result<P::Result> {
+    c.call_typed::<P>(params).map_err(|e| anyhow!("{e}"))
 }
 
-async fn rpc_raw_with(
-    limit: Option<Duration>,
-    socket: &Path,
-    method: &str,
-    params: Value,
-) -> Result<String> {
-    with_timeout(limit, async {
-        let stream = tokio::net::UnixStream::connect(socket)
+/// 첫 seq(없으면 0). 예전 출력과 같다.
+fn first_seq(seqs: &[u64]) -> u64 {
+    seqs.first().copied().unwrap_or(0)
+}
+
+/// 서버로 다음 단계에 옮긴다.
+fn card_next_online(c: &BlockingClient, card: &CardEntry) -> Result<CardStageResult> {
+    call::<m::CardAdvance>(
+        c,
+        &CardAdvanceParams {
+            card: card.rel.clone(),
+            ..Default::default()
+        },
+    )
+}
+
+/// RPC 대기 한도. `env`는 `JADECODE_RPC_TIMEOUT` 값(초, 0이면 끝없이). 없으면 30초.
+fn rpc_timeout(_method: &str, env: Option<&str>) -> Timeout {
+    Timeout::parse(env).unwrap_or(Timeout::Total(Timeout::DEFAULT))
+}
+
+/// `rpc <method> [json]`: 응답 프레임 글자 그대로와 종료 코드(오류 응답이면 1).
+fn rpc_command(root: &Path, args: &[String], env_timeout: Option<&str>) -> Result<(String, i32)> {
+    let (method, params) = rpc_args(args)?;
+    let frame = client(root, args)
+        .call_frame_within(&method, params, rpc_timeout(&method, env_timeout))
+        .map_err(|e| anyhow!("{e}"))?;
+    let code = if jc_rpc::result_of(&frame).is_err() {
+        1
+    } else {
+        0
+    };
+    Ok((frame, code))
+}
+
+/// `rpc-stream`: 줄마다 요청 하나를 한 연결로 차례로 보내고 응답 프레임을 그대로 찍는다.
+/// 응답의 `id`는 줄의 `id`로 돌려놓는다(없으면 null). JSON-RPC 요청이 아닌 줄은 건너뛰고 stderr에 알린다.
+/// 연결이 끊기거나 시간이 지나면 멈춘다. 받은 응답 수를 돌려준다.
+fn rpc_stream(
+    ep: &Endpoint,
+    lines: &[String],
+    env_timeout: Option<&str>,
+    out: &mut impl Write,
+) -> Result<usize> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let connect = Timeout::parse(env_timeout).unwrap_or(Timeout::Total(Timeout::DEFAULT));
+        let mut c = Client::connect_within(ep, connect)
             .await
-            .with_context(|| format!("서버에 붙을 수 없다: {}", socket.display()))?;
-        let (ws, _resp) = tokio_tungstenite::client_async("ws://localhost/rpc", stream).await?;
-        let (mut w, mut r) = ws.split();
-        w.send(Message::text(
-            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
-        ))
-        .await?;
-        while let Some(m) = r.next().await {
-            if let Message::Text(t) = m? {
-                return Ok(t.to_string());
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut got = 0usize;
+        for l in lines {
+            let req: Value = match serde_json::from_str(l) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("건너뜀(JSON 아님: {e}): {l}");
+                    continue;
+                }
+            };
+            let Some(method) = req["method"].as_str() else {
+                eprintln!("건너뜀(method 없음): {l}");
+                continue;
+            };
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let t = rpc_timeout(method, env_timeout);
+            match c.call_frame_within(method, params, t).await {
+                Ok(f) => {
+                    let id = req.get("id").unwrap_or(&Value::Null);
+                    writeln!(out, "{}", with_id(&f, id))?;
+                    got += 1;
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    break;
+                }
             }
         }
-        bail!("no response")
+        out.flush()?;
+        Ok(got)
     })
-    .await
 }
 
-/// JSON-RPC 오류 응답인가.
-fn frame_is_error(t: &str) -> bool {
-    serde_json::from_str::<Value>(t)
-        .map(|v| v.get("error").is_some())
-        .unwrap_or(false)
-}
-
-/// 오류 응답 한 줄: `코드: 메시지 (이유)`. 서버 거절의 `data.reason`을 붙인다(예: `exit_unmet`, `human_only`).
-fn error_text(e: &Value) -> String {
-    let mut s = format!(
-        "{}: {}",
-        e["code"],
-        e["message"].as_str().unwrap_or("error")
-    );
-    if let Some(r) = e["data"]["reason"].as_str() {
-        s.push_str(&format!(" ({r})"));
+/// 응답 프레임의 `id`를 `id`로 바꾼다. 이미 같으면 글자 그대로 둔다.
+fn with_id(frame: &str, id: &Value) -> String {
+    match serde_json::from_str::<Value>(frame) {
+        Ok(mut v) if v.get("id") != Some(id) => {
+            v["id"] = id.clone();
+            v.to_string()
+        }
+        _ => frame.to_string(),
     }
-    s
-}
-
-async fn rpc_call(socket: &Path, method: Method, params: Value) -> Result<Value> {
-    let t = rpc_raw(socket, method.name(), params).await?;
-    let v: Value = serde_json::from_str(&t)?;
-    if let Some(e) = v.get("error") {
-        bail!("{}", error_text(e));
-    }
-    Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
 /// `update`가 갈아 끼우는 실행 파일.
@@ -1176,22 +1153,34 @@ fn update_mac_app(new_app: &Path, app: &Path) -> Result<()> {
 }
 
 /// 서버가 살아 있으면 RPC를 쓴다(쓰기 프로세스는 하나여야 한다).
-/// 소켓 파일만 보지 않고 실제로 붙어 본다(SIGTERM·크래시 뒤 남은 소켓이면 오프라인으로).
-fn server_up(ws: &Workspace, args: &[String]) -> Option<PathBuf> {
-    let p = socket_path(ws, args);
-    match std::os::unix::net::UnixStream::connect(&p) {
-        Ok(_) => Some(p),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-            // 쓰기 잠금을 잡을 수 있을 때만 지운다(막 뜨는 서버의 소켓을 지우지 않게).
-            if let Ok(lock) = jc_core::store::acquire_writer_lock(&ws.root) {
-                let _ = std::fs::remove_file(&p);
-                drop(lock);
-            }
-            None
+fn server_up(ws: &Workspace, args: &[String]) -> Option<BlockingClient> {
+    server_endpoint(ws, args).map(BlockingClient::new)
+}
+
+/// 주소만 보지 않고 실제로 붙어 본다(SIGTERM·크래시 뒤 남은 소켓이면 오프라인으로).
+fn server_endpoint(ws: &Workspace, args: &[String]) -> Option<Endpoint> {
+    let ep = endpoint(&ws.root, args);
+    if probe_alive(&ep) {
+        return Some(ep);
+    }
+    if let Endpoint::Unix(p) = &ep {
+        clear_stale_socket(&ws.root, p);
+    }
+    None
+}
+
+/// 듣는 쪽이 없는 소켓 파일을 치운다. 쓰기 잠금을 잡을 수 있을 때만 지운다
+/// (막 뜨는 서버의 소켓을 지우지 않게). 권한 등 그 밖의 오류면 그대로 둔다.
+fn clear_stale_socket(root: &Path, p: &Path) {
+    let refused = matches!(
+        std::os::unix::net::UnixStream::connect(p),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused
+    );
+    if refused {
+        if let Ok(lock) = jc_core::store::acquire_writer_lock(root) {
+            let _ = std::fs::remove_file(p);
+            drop(lock);
         }
-        // 권한 등 그 밖의 오류는 RPC 경로에서 그대로 보이게 한다.
-        Err(_) => Some(p),
     }
 }
 
@@ -1217,8 +1206,8 @@ fn platform_tag() -> anyhow::Result<String> {
 }
 
 /// GitHub 최신 릴리즈 태그를 얻는다(`v` 포함).
-async fn rt_fetch_latest_tag() -> anyhow::Result<String> {
-    let body = rt_get("https://api.github.com/repos/jadewisemann/jadecode/releases").await?;
+fn fetch_latest_tag() -> anyhow::Result<String> {
+    let body = http_get("https://api.github.com/repos/jadewisemann/jadecode/releases")?;
     let v: serde_json::Value = serde_json::from_str(&body)?;
     let arr = v.as_array().cloned().unwrap_or_default();
     // 초안은 건너뛰고 첫 정식(pre-release 포함) 태그를 쓴다.
@@ -1233,7 +1222,7 @@ async fn rt_fetch_latest_tag() -> anyhow::Result<String> {
     anyhow::bail!("릴리즈를 찾을 수 없다")
 }
 
-async fn rt_get(url: &str) -> anyhow::Result<String> {
+fn http_get(url: &str) -> anyhow::Result<String> {
     // TLS 를 직접 붙이지 않으려고 curl 을 쓴다(설치 스크립트와 같은 경로).
     let out = std::process::Command::new("curl")
         .args(["-fsSL", "-H", "User-Agent: jadecode-update", url])
@@ -1244,7 +1233,7 @@ async fn rt_get(url: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-async fn rt_download(url: &str, dest: &std::path::Path) -> anyhow::Result<()> {
+fn download(url: &str, dest: &std::path::Path) -> anyhow::Result<()> {
     let out = std::process::Command::new("curl")
         .args(["-fsSL", "-o"])
         .arg(dest)
@@ -1263,15 +1252,13 @@ fn default_socket(root: &std::path::Path) -> PathBuf {
     jc_core::workspace::default_socket(root)
 }
 
-fn socket_path(ws: &Workspace, args: &[String]) -> PathBuf {
-    flag(args, "--socket")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_socket(&ws.root))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
 
     #[test]
     fn status_whitelist_matches_server() {
@@ -1339,7 +1326,7 @@ mod tests {
             }]
         );
         // 서버로 가는 인자도 같다.
-        let p = card_add_params(&c);
+        let p = serde_json::to_value(card_add_params(&c)).unwrap();
         assert_eq!(p["repos"][0]["base"], "");
         assert_eq!(p["project"], "p1");
         assert_eq!(p["path"], json!(jc_core::proto::DEFAULT_PATH));
@@ -1360,7 +1347,8 @@ mod tests {
         let c = card_add_args(&a).unwrap();
         let bases: Vec<&str> = c.repos.iter().map(|r| r.base.as_str()).collect();
         assert_eq!(bases, ["dev", "dev"]);
-        assert_eq!(card_add_params(&c)["repos"][1]["base"], "dev");
+        let p = serde_json::to_value(card_add_params(&c)).unwrap();
+        assert_eq!(p["repos"][1]["base"], "dev");
     }
 
     /// 레포 이름·브랜치·기준을 서버처럼 검사한다(오프라인에서 그대로 파일에 쓰지 않게).
@@ -1471,50 +1459,170 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rpc_error_frame_detected() {
-        assert!(frame_is_error(
-            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"x"}}"#
-        ));
-        assert!(!frame_is_error(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
-        assert!(!frame_is_error("not json"));
+    /// 시험 안의 가짜 서버(WebSocket over 유닉스 소켓). 받은 요청을 적고,
+    /// `reply`가 준 글자를 그대로 답한다(`None`이면 답하지 않는다).
+    struct Fake {
+        sock: PathBuf,
+        seen: Arc<Mutex<Vec<Value>>>,
+        _dir: jc_core::testkit::TempRoot,
     }
 
-    #[test]
-    fn rpc_timeout_env_parsing() {
-        assert_eq!(parse_rpc_timeout(None), Some(Duration::from_secs(30)));
-        assert_eq!(parse_rpc_timeout(Some("5")), Some(Duration::from_secs(5)));
-        assert_eq!(parse_rpc_timeout(Some("0")), None);
-        assert_eq!(parse_rpc_timeout(Some("x")), Some(Duration::from_secs(30)));
+    impl Fake {
+        fn args(&self, a: &[&str]) -> Vec<String> {
+            let mut v = argv(a);
+            v.push("--socket".into());
+            v.push(self.sock.display().to_string());
+            v
+        }
+
+        fn seen(&self) -> Vec<Value> {
+            self.seen.lock().unwrap().clone()
+        }
     }
 
-    /// 응답을 안 주는 서버에 붙어도 한도 안에 끝난다.
-    #[test]
-    fn rpc_times_out_on_silent_server() {
-        let tmp = test_dir("rpc-timeout");
-        let dir = tmp.path();
-        let sock = dir.join("s.sock");
+    fn fake_server(reply: impl Fn(&Value) -> Option<String> + Send + Sync + 'static) -> Fake {
+        let dir = test_dir("fake");
+        let sock = dir.path().join("s.sock");
         let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        // 연결은 받지만 아무 말도 하지 않는다(웹소켓 핸드셰이크도 하지 않는다).
-        let h = std::thread::spawn(move || {
-            let c = l.accept().unwrap();
-            std::thread::sleep(Duration::from_secs(1));
-            drop(c);
+        l.set_nonblocking(true).unwrap();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let (seen2, reply) = (seen.clone(), Arc::new(reply));
+        // 시험이 끝나면 프로세스와 함께 사라진다.
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let l = tokio::net::UnixListener::from_std(l).unwrap();
+                while let Ok((st, _)) = l.accept().await {
+                    let (seen, reply) = (seen2.clone(), reply.clone());
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(st).await else {
+                            return;
+                        };
+                        while let Some(Ok(m)) = ws.next().await {
+                            let Message::Text(t) = m else { continue };
+                            let Ok(v) = serde_json::from_str::<Value>(&t) else {
+                                continue;
+                            };
+                            seen.lock().unwrap().push(v.clone());
+                            if let Some(r) = reply(&v) {
+                                if ws.send(Message::text(r)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
         });
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        Fake {
+            sock,
+            seen,
+            _dir: dir,
+        }
+    }
+
+    fn ok_frame(req: &Value, result: Value) -> String {
+        json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string()
+    }
+
+    /// `rpc m {} --socket x`와 `rpc m --socket x`가 모두 서버에 닿는다.
+    #[test]
+    fn rpc_with_and_without_params_reaches_server() {
+        let fake = fake_server(|r| Some(ok_frame(r, json!({"m": r["method"]}))));
+        let root = test_dir("rpc-root");
+        let (f, code) = rpc_command(
+            root.path(),
+            &fake.args(&["rpc", "m.one", r#"{"a":1}"#]),
+            Some("5"),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(jc_rpc::result_of(&f).unwrap(), json!({"m": "m.one"}));
+        let (f, code) = rpc_command(root.path(), &fake.args(&["rpc", "m.two"]), Some("5")).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(jc_rpc::result_of(&f).unwrap(), json!({"m": "m.two"}));
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["params"], json!({"a": 1}));
+        assert_eq!(seen[1]["method"], "m.two");
+        assert_eq!(seen[1]["params"], json!({}));
+    }
+
+    /// 오류 응답은 프레임 글자 그대로 찍고 종료 코드 1이다.
+    #[test]
+    fn rpc_error_frame_is_raw_and_exits_1() {
+        let fake = fake_server(|r| {
+            Some(format!(
+                r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":4000,"message":"no","data":{{"reason":"stale"}}}}}}"#,
+                r["id"]
+            ))
+        });
+        let root = test_dir("rpc-root");
+        let (f, code) = rpc_command(root.path(), &fake.args(&["rpc", "x.y"]), Some("5")).unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(
+            f,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":4000,"message":"no","data":{"reason":"stale"}}}"#
+        );
+    }
+
+    /// `JADECODE_RPC_TIMEOUT=1`이면 답 없는 서버에서 1초쯤에 끝난다(권한 요청도).
+    #[test]
+    fn rpc_explicit_timeout_wins_on_silent_server() {
+        let fake = fake_server(|_| None);
+        let root = test_dir("rpc-root");
         let t0 = std::time::Instant::now();
-        let r = rt.block_on(rpc_raw_with(
-            Some(Duration::from_millis(300)),
-            &sock,
-            "ping",
-            json!({}),
-        ));
-        assert!(r.is_err());
-        assert!(t0.elapsed() < Duration::from_millis(900));
-        h.join().unwrap();
+        let e = rpc_command(
+            root.path(),
+            &fake.args(&["rpc", "permission.request", r#"{"instance":"w"}"#]),
+            Some("1"),
+        )
+        .unwrap_err()
+        .to_string();
+        let took = t0.elapsed();
+        assert!(e.contains("시간 초과"), "{e}");
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert_eq!(fake.seen()[0]["method"], "permission.request");
+    }
+
+    /// 한 연결로 줄마다 보내고, 응답 id는 줄의 id로 돌려놓는다.
+    #[test]
+    fn rpc_stream_sends_each_line() {
+        let fake = fake_server(|r| Some(ok_frame(r, r["params"].clone())));
+        let lines: Vec<String> = vec![
+            r#"{"jsonrpc":"2.0","id":7,"method":"a","params":{"i":1}}"#.into(),
+            "not json".into(),
+            r#"{"jsonrpc":"2.0","id":8,"method":"b","params":{"i":2}}"#.into(),
+        ];
+        let mut out = vec![];
+        let got = rpc_stream(
+            &Endpoint::Unix(fake.sock.clone()),
+            &lines,
+            Some("5"),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(got, 2);
+        let frames: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            (frames[0]["id"].clone(), frames[0]["result"]["i"].clone()),
+            (json!(7), json!(1))
+        );
+        assert_eq!(
+            (frames[1]["id"].clone(), frames[1]["result"]["i"].clone()),
+            (json!(8), json!(2))
+        );
+        let methods: Vec<Value> = fake.seen().iter().map(|r| r["method"].clone()).collect();
+        assert_eq!(methods, vec![json!("a"), json!("b")]);
     }
 
     #[test]
@@ -1525,14 +1633,17 @@ mod tests {
         let sock = dir.join("s.sock");
         let args: Vec<String> = vec!["--socket".into(), sock.display().to_string()];
         // 소켓 없음
-        assert_eq!(server_up(&ws, &args), None);
+        assert_eq!(server_endpoint(&ws, &args), None);
         // 살아 있는 서버
         let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        assert_eq!(server_up(&ws, &args), Some(sock.clone()));
+        assert_eq!(
+            server_endpoint(&ws, &args),
+            Some(Endpoint::Unix(sock.clone()))
+        );
         // 죽은 서버가 남긴 소켓: 오프라인으로 가고 소켓은 치운다
         drop(l);
         assert!(sock.exists());
-        assert_eq!(server_up(&ws, &args), None);
+        assert_eq!(server_endpoint(&ws, &args), None);
         assert!(!sock.exists());
     }
 
