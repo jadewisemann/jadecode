@@ -34,6 +34,7 @@ use jc_rpc::{probe_alive, BlockingClient, Client, Endpoint, Timeout};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn usage() -> &'static str {
     "jadecode <command>
@@ -362,7 +363,7 @@ fn main() -> Result<()> {
                     if sock.exists() {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(20));
                 }
             }
 
@@ -712,6 +713,7 @@ fn main() -> Result<()> {
                 &endpoint(&ws.root, &args),
                 &lines,
                 env.as_deref(),
+                wait_all,
                 &mut std::io::stdout().lock(),
             )?;
             if wait_all && got < n {
@@ -970,13 +972,17 @@ fn rpc_command(root: &Path, args: &[String], env_timeout: Option<&str>) -> Resul
     Ok((frame, code))
 }
 
-/// `rpc-stream`: 줄마다 요청 하나를 한 연결로 차례로 보내고 응답 프레임을 그대로 찍는다.
-/// 응답의 `id`는 줄의 `id`로 돌려놓는다(없으면 null). JSON-RPC 요청이 아닌 줄은 건너뛰고 stderr에 알린다.
-/// 연결이 끊기거나 시간이 지나면 멈춘다. 받은 응답 수를 돌려준다.
+/// `rpc-stream`: 줄을 글자 그대로 한 연결에 잇달아 보내고(답을 기다리지 않는다), 서버가 보내는 프레임은
+/// 따로 읽어 그대로 찍는다. 부하 시험과 크래시 시험(`tools/crash-test.sh`)이 쓰는 것이라, 여러 쓰기가
+/// 한꺼번에 서버에 걸려 묶음 fsync 도중에 죽는 경우를 만든다. 서버는 줄마다(깨진 줄도 `id:null` 오류로)
+/// 한 번 답하고, `id` 칸이 있는 프레임을 답으로 센다. 구독 뒤의 알림도 찍는다(세지는 않는다).
+/// `wait_all`이면 줄 수만큼 답을 받거나 연결이 끊기거나 답 사이가 한도를 넘을 때까지 읽는다.
+/// 받은 답 수를 돌려준다(`wait_all`이 아니면 보내고 바로 끝내며 0).
 fn rpc_stream(
     ep: &Endpoint,
     lines: &[String],
     env_timeout: Option<&str>,
+    wait_all: bool,
     out: &mut impl Write,
 ) -> Result<usize> {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -984,50 +990,65 @@ fn rpc_stream(
         .build()?;
     rt.block_on(async {
         let connect = Timeout::parse(env_timeout).unwrap_or(Timeout::Total(Timeout::DEFAULT));
-        let mut c = Client::connect_within(ep, connect)
+        let c = Client::connect_within(ep, connect)
             .await
             .map_err(|e| anyhow!("{e}"))?;
-        let mut got = 0usize;
-        for l in lines {
-            let req: Value = match serde_json::from_str(l) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("건너뜀(JSON 아님: {e}): {l}");
-                    continue;
-                }
-            };
-            let Some(method) = req["method"].as_str() else {
-                eprintln!("건너뜀(method 없음): {l}");
-                continue;
-            };
-            let params = req.get("params").cloned().unwrap_or(Value::Null);
-            let t = rpc_timeout(method, env_timeout);
-            match c.call_frame_within(method, params, t).await {
-                Ok(f) => {
-                    let id = req.get("id").unwrap_or(&Value::Null);
-                    writeln!(out, "{}", with_id(&f, id))?;
-                    got += 1;
-                }
-                Err(e) => {
+        let (mut w, mut r) = c.into_split();
+        let sent = lines.to_vec();
+        let writer = tokio::spawn(async move {
+            for l in sent {
+                if let Err(e) = w.send(l).await {
                     eprintln!("{e}");
-                    break;
+                    return;
                 }
+                tokio::task::yield_now().await;
+            }
+        });
+        if !wait_all {
+            let _ = writer.await;
+            return Ok(0);
+        }
+        let gap = stream_gap(lines, env_timeout);
+        let n = lines.len();
+        let mut got = 0usize;
+        while got < n {
+            let next = match gap {
+                Some(d) => match tokio::time::timeout(d, r.next()).await {
+                    Ok(x) => x,
+                    Err(_) => break,
+                },
+                None => r.next().await,
+            };
+            let Ok(t) = next else { break };
+            writeln!(out, "{t}")?;
+            let is_reply = serde_json::from_str::<Value>(&t)
+                .map(|v| v.get("id").is_some())
+                .unwrap_or(false);
+            if is_reply {
+                got += 1;
             }
         }
         out.flush()?;
+        writer.abort();
         Ok(got)
     })
 }
 
-/// 응답 프레임의 `id`를 `id`로 바꾼다. 이미 같으면 글자 그대로 둔다.
-fn with_id(frame: &str, id: &Value) -> String {
-    match serde_json::from_str::<Value>(frame) {
-        Ok(mut v) if v.get("id") != Some(id) => {
-            v["id"] = id.clone();
-            v.to_string()
-        }
-        _ => frame.to_string(),
+/// 답 사이 한도: 줄 메서드들의 한도 중 가장 긴 것(`JADECODE_RPC_TIMEOUT`이 있으면 그 값).
+/// 사람 답을 기다리는 `permission.request` 줄이 있으면 그만큼 기다린다. `None`이면 끝없이.
+fn stream_gap(lines: &[String], env_timeout: Option<&str>) -> Option<Duration> {
+    let mut gap = Some(Duration::ZERO);
+    for l in lines {
+        let m = serde_json::from_str::<Value>(l)
+            .ok()
+            .and_then(|v| v["method"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        gap = match (gap, rpc_timeout(&m, env_timeout).duration()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
     }
+    gap
 }
 
 /// `update`가 갈아 끼우는 실행 파일.
@@ -1560,7 +1581,13 @@ mod tests {
                         };
                         while let Some(Ok(m)) = ws.next().await {
                             let Message::Text(t) = m else { continue };
+                            // 진짜 서버처럼 깨진 줄에는 id:null 오류로 답한다.
                             let Ok(v) = serde_json::from_str::<Value>(&t) else {
+                                let e = json!({"jsonrpc": "2.0", "id": null,
+                                    "error": {"code": -32700, "message": "parse error"}});
+                                if ws.send(Message::text(e.to_string())).await.is_err() {
+                                    return;
+                                }
                                 continue;
                             };
                             seen.lock().unwrap().push(v.clone());
@@ -1835,40 +1862,123 @@ mod tests {
         assert_eq!(args, ["server", "--socket", "/s.sock"]);
     }
 
-    /// 한 연결로 줄마다 보내고, 응답 id는 줄의 id로 돌려놓는다.
+    /// 한 연결로 줄을 글자 그대로 보내고 프레임을 그대로 찍는다. 깨진 줄은 서버의 id:null 오류가
+    /// 답이 되어 함께 센다(예전에는 건너뛰고도 줄 수와 비교해 "응답 2/3개만"으로 실패했다).
     #[test]
     fn rpc_stream_sends_each_line() {
         let fake = fake_server(|r| Some(ok_frame(r, r["params"].clone())));
         let lines: Vec<String> = vec![
             r#"{"jsonrpc":"2.0","id":7,"method":"a","params":{"i":1}}"#.into(),
             "not json".into(),
-            r#"{"jsonrpc":"2.0","id":8,"method":"b","params":{"i":2}}"#.into(),
+            r#"{"jsonrpc":"2.0","id":"x","method":"b","params":{"i":2}}"#.into(),
         ];
         let mut out = vec![];
         let got = rpc_stream(
             &Endpoint::Unix(fake.sock.clone()),
             &lines,
             Some("5"),
+            true,
             &mut out,
         )
         .unwrap();
-        assert_eq!(got, 2);
+        assert_eq!(got, lines.len());
         let frames: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.len(), 3);
         assert_eq!(
             (frames[0]["id"].clone(), frames[0]["result"]["i"].clone()),
             (json!(7), json!(1))
         );
+        assert!(frames[1]["id"].is_null());
+        assert_eq!(frames[1]["error"]["code"], -32700);
         assert_eq!(
-            (frames[1]["id"].clone(), frames[1]["result"]["i"].clone()),
-            (json!(8), json!(2))
+            (frames[2]["id"].clone(), frames[2]["result"]["i"].clone()),
+            (json!("x"), json!(2))
         );
         let methods: Vec<Value> = fake.seen().iter().map(|r| r["method"].clone()).collect();
         assert_eq!(methods, vec![json!("a"), json!("b")]);
+    }
+
+    /// 답을 기다리지 않고 줄을 모두 보낸다(크래시 시험이 묶음 쓰기 도중에 죽이려면 여러 쓰기가 걸려 있어야 한다).
+    /// 이 서버는 셋을 다 받은 뒤에야 답하므로 하나씩 주고받으면 한도까지 멈춘다. 알림도 찍는다.
+    #[test]
+    fn rpc_stream_pipelines_and_prints_notifications() {
+        let dir = test_dir("pipe");
+        let sock = dir.path().join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        l.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let l = tokio::net::UnixListener::from_std(l).unwrap();
+                let (st, _) = l.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(st).await.unwrap();
+                let mut reqs: Vec<Value> = vec![];
+                while reqs.len() < 3 {
+                    let Some(Ok(Message::Text(t))) = ws.next().await else {
+                        return;
+                    };
+                    reqs.push(serde_json::from_str(&t).unwrap());
+                }
+                let note = json!({"jsonrpc": "2.0", "method": "events.event",
+                    "params": {"event": {"seq": 1}}});
+                ws.send(Message::text(note.to_string())).await.unwrap();
+                for r in &reqs {
+                    let f = ok_frame(r, json!({"n": reqs.len()}));
+                    ws.send(Message::text(f)).await.unwrap();
+                }
+                while ws.next().await.is_some() {}
+            });
+        });
+        let lines: Vec<String> = (1..=3)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "card.append_event"}).to_string())
+            .collect();
+        let mut out = vec![];
+        let got = rpc_stream(
+            &Endpoint::Unix(sock.clone()),
+            &lines,
+            Some("3"),
+            true,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(got, 3);
+        let frames: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 4, "{frames:?}");
+        assert_eq!(frames[0]["method"], "events.event", "알림도 찍는다");
+        let ids: Vec<Value> = frames[1..].iter().map(|f| f["id"].clone()).collect();
+        assert_eq!(ids, vec![json!(1), json!(2), json!(3)]);
+        assert!(frames[1..].iter().all(|f| f["result"]["n"] == 3));
+    }
+
+    /// 답 사이 한도는 줄 메서드 중 가장 긴 것. 환경 변수가 있으면 그 값.
+    #[test]
+    fn stream_gap_takes_longest_method_wait() {
+        let line = |m: &str| json!({"jsonrpc": "2.0", "id": 1, "method": m}).to_string();
+        let secs = |n| Some(Duration::from_secs(n));
+        assert_eq!(stream_gap(&[line("events.head")], None), secs(30));
+        assert_eq!(
+            stream_gap(
+                &[line("events.head"), line("permission.request"), "x".into()],
+                None
+            ),
+            secs(jc_core::proto::Wait::HUMAN_SECS)
+        );
+        assert_eq!(
+            stream_gap(&[line("permission.request")], Some("4")),
+            secs(4)
+        );
+        assert_eq!(stream_gap(&[line("events.head")], Some("0")), None);
     }
 
     #[test]
