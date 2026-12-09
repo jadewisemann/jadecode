@@ -25,6 +25,11 @@ pub struct ParamSpec {
 /// 인자 구조체가 자기 칸 목록을 알려 준다.
 pub trait ParamFields {
     const FIELDS: &'static [ParamSpec];
+
+    /// 있는 칸을 하나씩 읽어 보고 처음 틀린 칸과 이유를 돌려준다(오류 문구에 칸 이름을 넣는다).
+    fn field_error(_obj: &Map<String, Value>) -> Option<(&'static str, String)> {
+        None
+    }
 }
 
 /// 메서드 하나: 이름과 인자·결과 형. `proto::method::m`의 표지 형이 구현한다.
@@ -34,24 +39,45 @@ pub trait Rpc {
     type Result: Serialize + serde::de::DeserializeOwned;
 }
 
-/// 인자 JSON을 구조체로 읽는다. `null`은 `{}`로 본다.
-/// 빠진 필수 칸은 `params.<칸> required`, 그 밖의 모양 오류는 `bad params: ...`(둘 다 -32602).
-pub fn from_params<P: serde::de::DeserializeOwned>(v: &Value) -> Result<P, super::error::RpcError> {
+/// 인자 JSON을 구조체로 읽는다. `null`은 `{}`로 본다. 오류는 모두 -32602다.
+/// - 빠진 필수 칸: `params.<칸> required`
+/// - 칸의 모양이 틀림: `params.<칸>: <이유>`
+/// - 인자 전체가 객체가 아님 등: `params: <이유>`
+pub fn from_params<P: serde::de::DeserializeOwned + ParamFields>(
+    v: &Value,
+) -> Result<P, super::error::RpcError> {
     let v = if v.is_null() {
         Value::Object(Map::new())
     } else {
         v.clone()
     };
-    serde_json::from_value(v).map_err(|e| {
+    serde_json::from_value(v.clone()).map_err(|e| {
         let m = e.to_string();
-        match m
+        let missing = m
             .strip_prefix("missing field `")
             .and_then(|r| r.split('`').next())
-        {
-            Some(f) => super::error::RpcError::invalid_params(format!("params.{f} required")),
-            None => super::error::RpcError::invalid_params(format!("bad params: {m}")),
-        }
+            .filter(|f| P::FIELDS.iter().any(|s| s.name == *f));
+        let msg = match (missing, v.as_object().and_then(P::field_error)) {
+            (Some(f), _) => format!("params.{f} required"),
+            (None, Some((f, why))) => format!("params.{f}: {why}"),
+            (None, None) => format!("params: {m}"),
+        };
+        super::error::RpcError::invalid_params(msg)
     })
+}
+
+/// 칸 하나를 그 칸의 형으로 읽어 본다(`field_error`가 쓴다).
+#[doc(hidden)]
+pub fn check_field<'de, T, F>(
+    obj: &'de Map<String, Value>,
+    name: &'static str,
+    read: F,
+) -> Option<(&'static str, String)>
+where
+    F: FnOnce(&'de Value) -> Result<T, serde_json::Error>,
+{
+    let v = obj.get(name)?;
+    read(v).err().map(|e| (name, e.to_string()))
 }
 
 /// 너그러운 정수 읽기.
@@ -88,46 +114,55 @@ pub mod lenient {
 /// `None`, `int`·`req_int`는 너그러운 정수다. `req`·`req_int`는 없으면 오류다.
 macro_rules! params_struct {
     // 다 모았다.
-    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]) => {
+    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*] [$($chk:tt)*]) => {
         $(#[$sm])*
         #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
         pub struct $name { $($done)* }
         impl ParamFields for $name {
             const FIELDS: &'static [ParamSpec] = &[$($spec)*];
+            fn field_error(obj: &Map<String, Value>) -> Option<(&'static str, String)> {
+                type Check = fn(&Map<String, Value>) -> Option<(&'static str, String)>;
+                let checks: &[Check] = &[$($chk)*];
+                checks.iter().find_map(|c| c(obj))
+            }
         }
     };
-    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]
+    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*] [$($chk:tt)*]
         $(#[$fm:meta])* $f:ident : $t:ty => req $ty:literal, $($rest:tt)*) => {
         params_struct!(@build [$(#[$sm])*] $name
             [$($done)* $(#[$fm])* pub $f: $t,]
             [$($spec)* ParamSpec { name: stringify!($f), required: true, ty: $ty },]
+            [$($chk)* |obj: &Map<String, Value>| check_field(obj, stringify!($f), <$t as Deserialize>::deserialize),]
             $($rest)*);
     };
-    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]
+    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*] [$($chk:tt)*]
         $(#[$fm:meta])* $f:ident : $t:ty => req_int $ty:literal, $($rest:tt)*) => {
         params_struct!(@build [$(#[$sm])*] $name
             [$($done)* $(#[$fm])* #[serde(deserialize_with = "lenient::u64")] pub $f: $t,]
             [$($spec)* ParamSpec { name: stringify!($f), required: true, ty: $ty },]
+            [$($chk)* |obj: &Map<String, Value>| check_field(obj, stringify!($f), lenient::u64),]
             $($rest)*);
     };
-    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]
+    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*] [$($chk:tt)*]
         $(#[$fm:meta])* $f:ident : $t:ty => opt $ty:literal, $($rest:tt)*) => {
         params_struct!(@build [$(#[$sm])*] $name
             [$($done)* $(#[$fm])* #[serde(default, skip_serializing_if = "Option::is_none")] pub $f: $t,]
             [$($spec)* ParamSpec { name: stringify!($f), required: false, ty: $ty },]
+            [$($chk)* |obj: &Map<String, Value>| check_field(obj, stringify!($f), <$t as Deserialize>::deserialize),]
             $($rest)*);
     };
-    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*]
+    (@build [$(#[$sm:meta])*] $name:ident [$($done:tt)*] [$($spec:tt)*] [$($chk:tt)*]
         $(#[$fm:meta])* $f:ident : $t:ty => int $ty:literal, $($rest:tt)*) => {
         params_struct!(@build [$(#[$sm])*] $name
             [$($done)* $(#[$fm])*
              #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient::opt_u64")]
              pub $f: $t,]
             [$($spec)* ParamSpec { name: stringify!($f), required: false, ty: $ty },]
+            [$($chk)* |obj: &Map<String, Value>| check_field(obj, stringify!($f), lenient::opt_u64),]
             $($rest)*);
     };
     ($( $(#[$sm:meta])* pub struct $name:ident { $($body:tt)* } )*) => {
-        $( params_struct!(@build [$(#[$sm])*] $name [] [] $($body)*); )*
+        $( params_struct!(@build [$(#[$sm])*] $name [] [] [] $($body)*); )*
     };
 }
 
@@ -594,12 +629,33 @@ mod tests {
         assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
         assert_eq!(e.message, "params.card required");
         let e = from_params::<CardRefParams>(&json!({"card": 3})).unwrap_err();
-        assert!(e.message.starts_with("bad params: "), "{}", e.message);
+        assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
+        assert!(e.message.starts_with("params.card: "), "{}", e.message);
+        let e = from_params::<CardRefParams>(&json!("x")).unwrap_err();
+        assert!(e.message.starts_with("params: "), "{}", e.message);
         // 참·거짓은 엄격하다.
         assert!(from_params::<PermissionResolveParams>(&json!({"allow": "true"})).is_err());
         let p: PermissionResolveParams =
             from_params(&json!({"request_seq": "7", "allow": true})).unwrap();
         assert_eq!((p.request_seq, p.allow), (7, true));
+    }
+
+    #[test]
+    fn type_errors_name_the_field() {
+        let e = from_params::<PermissionResolveParams>(&json!({"request_seq": 7, "allow": "true"}))
+            .unwrap_err();
+        assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
+        assert!(e.message.starts_with("params.allow: "), "{}", e.message);
+        // 목록 안의 틀린 항목도 그 칸 이름으로 알린다(안쪽 칸이 빠진 것도).
+        for bad in [json!(["app"]), json!([{"branch": "x"}])] {
+            let e =
+                from_params::<CardAddParams>(&json!({"project": "p", "title": "t", "repos": bad}))
+                    .unwrap_err();
+            assert_eq!(e.code, super::super::error::codes::INVALID_PARAMS);
+            assert!(e.message.starts_with("params.repos: "), "{}", e.message);
+        }
+        let e = from_params::<EventsTailParams>(&json!({"limit": "abc"})).unwrap_err();
+        assert!(e.message.starts_with("params.limit: "), "{}", e.message);
     }
 
     #[test]
