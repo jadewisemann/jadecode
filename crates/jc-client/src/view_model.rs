@@ -2591,16 +2591,21 @@ pub fn backend_text(kind: crate::local::BackendKind) -> (&'static str, &'static 
 /// 서비스 상태 한 줄.
 pub fn service_line(v: &crate::local::ServiceView) -> String {
     let st = &v.status;
-    let mgr = v.platform;
-    if !st.installed {
-        return format!("{mgr} 서비스 · 설치 안 됨");
-    }
-    match (st.running, st.starting, st.loaded, st.pid) {
-        (true, _, _, Some(p)) => format!("{mgr} 서비스 · 도는 중 (pid {p})"),
-        (true, _, _, None) => format!("{mgr} 서비스 · 도는 중"),
-        (false, true, _, _) => format!("{mgr} 서비스 · 멈춤 (곧 다시 띄웁니다)"),
-        (false, false, true, _) => format!("{mgr} 서비스 · 멈춤"),
-        (false, false, false, _) => format!("{mgr} 서비스 · 설치됨, 올라가 있지 않음"),
+    let state = match (st.installed, st.running, st.starting, st.loaded) {
+        (false, ..) => "설치 안 됨",
+        (true, true, _, _) => "실행 중",
+        (true, false, true, _) => "멈춤 · 곧 다시 띄웁니다",
+        (true, false, false, true) => "멈춤",
+        (true, false, false, false) => "설치됨 · 올라가 있지 않음",
+    };
+    format!("백그라운드 서비스 · {state}")
+}
+
+/// 서비스 줄 아래 흐린 줄: 서비스 관리자와 pid.
+pub fn service_detail(v: &crate::local::ServiceView) -> String {
+    match (v.status.running, v.status.pid) {
+        (true, Some(p)) => format!("{} · pid {p}", v.platform),
+        _ => v.platform.to_string(),
     }
 }
 
@@ -2963,7 +2968,8 @@ mod tests {
             log: "/l".into(),
             status: Status::default(),
         };
-        assert_eq!(service_line(&v), "launchd 서비스 · 설치 안 됨");
+        assert_eq!(service_line(&v), "백그라운드 서비스 · 설치 안 됨");
+        assert_eq!(service_detail(&v), "launchd");
         assert!(service_hint(&v).unwrap().contains("로컬 백엔드를 닫고"));
         v.current = K::External;
         assert!(service_hint(&v).unwrap().contains("이어받습니다"));
@@ -2975,19 +2981,24 @@ mod tests {
             pid: Some(42),
         };
         v.current = K::Service;
-        assert_eq!(service_line(&v), "launchd 서비스 · 도는 중 (pid 42)");
+        assert_eq!(service_line(&v), "백그라운드 서비스 · 실행 중");
+        assert_eq!(service_detail(&v), "launchd · pid 42");
         assert!(service_hint(&v)
             .unwrap()
             .contains("로컬 백엔드로 돌아갑니다"));
         v.status.running = false;
         v.status.starting = true;
-        assert_eq!(service_line(&v), "launchd 서비스 · 멈춤 (곧 다시 띄웁니다)");
+        assert_eq!(
+            service_line(&v),
+            "백그라운드 서비스 · 멈춤 · 곧 다시 띄웁니다"
+        );
+        assert_eq!(service_detail(&v), "launchd");
         v.status.starting = false;
-        assert_eq!(service_line(&v), "launchd 서비스 · 멈춤");
+        assert_eq!(service_line(&v), "백그라운드 서비스 · 멈춤");
         v.status.loaded = false;
         assert_eq!(
             service_line(&v),
-            "launchd 서비스 · 설치됨, 올라가 있지 않음"
+            "백그라운드 서비스 · 설치됨 · 올라가 있지 않음"
         );
         // 서비스가 설치돼 있는데 다른 서버에 붙어 있으면 따로 말하지 않는다.
         v.current = K::External;

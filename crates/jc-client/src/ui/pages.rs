@@ -1067,20 +1067,20 @@ impl Workspace {
                                             .font_weight(W_MEDIUM)
                                             .child(vm::service_line(v)),
                                     )
-                                    .child(
-                                        txt(FS_XS, FAINT)
-                                            .truncate()
-                                            .child(tilde(&v.unit.display().to_string())),
-                                    ),
+                                    .child(txt(FS_XS, FAINT).child(vm::service_detail(v))),
                             )
                             .child(button),
                     )
                     .children(vm::service_hint(v).map(|h| txt(FS_SUB, MUTED).child(h)))
-                    .child(
-                        txt(FS_XS, FAINT)
-                            .truncate()
-                            .child(format!("로그 {}", tilde(&v.log.display().to_string()))),
-                    )
+                    // 경로는 설치된 뒤에만, 더 흐리게.
+                    .when(v.status.installed, |d| {
+                        d.child(
+                            txt(11., LINE2)
+                                .font_family(MONO)
+                                .truncate()
+                                .child(format!("로그 {}", tilde(&v.log.display().to_string()))),
+                        )
+                    })
             }
         };
         div()
