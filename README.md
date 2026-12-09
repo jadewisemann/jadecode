@@ -94,7 +94,7 @@ cleanup = "on_done"                          # 기본은 "never"
 
 ### 역할은 봇, 일은 인스턴스
 
-<img src="docs/screenshots/zoom/bots.png" alt="봇 목록: 오케스트레이터, 리서처, 리뷰어, 워커" width="880">
+<img src="docs/screenshots/zoom/bots.png" alt="봇 목록: 오케스트레이터, 리서처" width="880">
 
 <details>
 <summary><b>모든 화면 보기 (21장)</b></summary>
