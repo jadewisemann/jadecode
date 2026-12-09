@@ -1047,8 +1047,10 @@ fn save_recovery(root: &Path, j: &str, bytes: &[u8], why: &str) -> Result<()> {
 pub struct CheckReport {
     pub journal_events: usize,
     pub index_events: usize,
-    /// 색인 최고 seq. 일지는 이 seq까지만 대조한다.
+    /// 일지에 있는 최고 seq(색인 끝 뒤 꼬리 포함).
     pub last_seq: u64,
+    /// 색인 최고 seq. 일지는 이 seq까지만 대조한다.
+    pub index_last_seq: u64,
     pub seq_gaps: usize,
     pub seq_dups: usize,
     pub missing_in_index: usize,
@@ -1114,7 +1116,7 @@ pub fn full_check(root: &Path) -> Result<CheckReport> {
             check_journal(&mut r, &mut jmap, j, &text, off, hw);
         }
         r.journal_events = jmap.len();
-        r.last_seq = hw;
+        r.index_last_seq = hw;
         for s in 1..=hw {
             if !jmap.contains_key(&s) {
                 r.seq_gaps += 1;
@@ -1244,6 +1246,7 @@ fn check_journal(
             r.line_mismatch += 1;
             continue;
         };
+        r.last_seq = r.last_seq.max(seq);
         if seq > hw {
             if tail {
                 r.unindexed_tail += 1;

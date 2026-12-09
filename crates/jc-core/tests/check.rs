@@ -43,12 +43,14 @@ fn journal_ahead_of_index_is_in_flight_not_an_error() {
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
     assert_eq!(r.unindexed_tail, 2, "{r:?}");
-    assert_eq!(r.last_seq, last, "색인 최고 seq까지만 대조한다");
+    assert_eq!(r.index_last_seq, last, "색인 최고 seq까지만 대조한다");
+    assert_eq!(r.last_seq, last + 2, "일지 최고 seq는 꼬리까지 센다");
     s.flush_sync().unwrap();
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
     assert_eq!(r.unindexed_tail, 0, "{r:?}");
     assert_eq!(r.last_seq, last + 2);
+    assert_eq!(r.index_last_seq, last + 2);
 }
 
 /// 색인 끝 뒤에 fsync 뒤 색인 커밋 전에 멈춘 줄 하나와, 쓰는 중인 반쪽 줄을 붙인다.
@@ -75,7 +77,8 @@ fn unindexed_tail_line_and_partial_write_are_in_flight() {
     assert!(r.ok, "{r:?}");
     assert!(r.writer_live, "{r:?}");
     assert_eq!(r.unindexed_tail, 2, "{r:?}");
-    assert_eq!(r.last_seq, last);
+    assert_eq!(r.index_last_seq, last);
+    assert_eq!(r.last_seq, last + 1, "반쪽 줄은 seq를 읽지 못한다");
 }
 
 #[test]
@@ -176,7 +179,8 @@ fn truncated_journal_below_high_water_is_still_detected() {
     std::fs::write(&gp, &text[..keep]).unwrap();
     let r = full_check(tmp.path()).unwrap();
     assert!(!r.ok, "{r:?}");
-    assert_eq!(r.last_seq, last);
+    assert_eq!(r.index_last_seq, last);
+    assert_eq!(r.last_seq, last - 1, "일지에는 잘린 줄이 없다");
     assert_eq!(r.seq_gaps, 1, "{r:?}");
     assert_eq!(r.journal_offset_mismatch, 1, "{r:?}");
 }
