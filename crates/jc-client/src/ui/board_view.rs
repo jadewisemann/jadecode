@@ -98,7 +98,7 @@ impl Workspace {
 
     pub(super) fn board_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.snap();
-        let att = vm::attention_map(&snap);
+        let att = self.attention_map();
         let project = self.project.as_deref();
         let in_scope = |c: &&CardData| project.is_none_or(|p| c.project == p);
         let total = snap.cards.iter().filter(in_scope).count();
@@ -217,7 +217,7 @@ impl Workspace {
 
     fn kanban_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.snap();
-        let att = vm::attention_map(&snap);
+        let att = self.attention_map();
         let stages = vm::ordered_stages(&snap, self.project.as_deref());
         let project = self.project.as_deref();
         let pick = |state: &str| -> Vec<IntakeItem> {
@@ -807,7 +807,7 @@ impl Workspace {
             return parts::empty("카드를 찾을 수 없습니다", path).into_any_element();
         };
         let detail = self.details.get(&path);
-        let att = vm::attention_map(&snap);
+        let att = self.attention_map();
         let needs = att.get(&path) == Some(&Attention::NeedsYou);
         let running = att.get(&path) == Some(&Attention::Running);
         let stages = detail
@@ -1061,11 +1061,7 @@ impl Workspace {
 
         // 탭
         let tab = self.card_tab;
-        let diff_stat = self.diffs.get(&path).map(|t| {
-            let lines = vm::diff_lines(t);
-            let (_, a, d) = vm::diff_stat(&lines);
-            (a, d)
-        });
+        let diff_stat = self.diffs.get(&path).map(|d| (d.stat.1, d.stat.2));
         let mut tabs = div()
             .flex()
             .flex_row()
@@ -1148,7 +1144,7 @@ impl Workspace {
                 } else {
                     self.chat_view(
                         &snap,
-                        events,
+                        &events,
                         Scope::Card(&path),
                         &self.thread_scroll,
                         false,
@@ -1263,11 +1259,11 @@ impl Workspace {
     }
 
     fn diff_body(&self, card: &str, cx: &mut Context<Self>) -> AnyElement {
-        let Some(text) = self.diffs.get(card) else {
+        let Some(diff) = self.diffs.get(card).cloned() else {
             return parts::empty("변경사항을 읽는 중입니다", "").into_any_element();
         };
-        let lines = vm::diff_lines(text);
-        let (files, add, del) = vm::diff_stat(&lines);
+        let lines = &diff.lines;
+        let (files, add, del) = diff.stat;
         let c = card.to_string();
         let c2 = card.to_string();
         let bar = div()
@@ -1324,7 +1320,7 @@ impl Workspace {
             .font_family(MONO)
             .text_size(px(12.));
         let mut file_box: Option<Div> = None;
-        for (k, l) in lines {
+        for (k, l) in lines.iter().cloned() {
             if k == DiffKind::File {
                 if let Some(f) = file_box.take() {
                     body = body.child(f);
@@ -1365,7 +1361,11 @@ impl Workspace {
                 .bg(rgba(bg))
                 .text_color(rgb(fg))
                 .whitespace_nowrap()
-                .child(if l.is_empty() { " ".to_string() } else { l });
+                .child(if l.is_empty() {
+                    SharedString::from(" ")
+                } else {
+                    l
+                });
             match file_box.as_mut() {
                 Some(f) => {
                     let taken = std::mem::replace(f, div());

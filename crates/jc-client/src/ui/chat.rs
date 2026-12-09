@@ -21,7 +21,7 @@ impl Workspace {
     pub(super) fn chat_view(
         &self,
         snap: &BoardSnapshot,
-        events: Vec<EventRow>,
+        events: &[EventRow],
         scope: Scope,
         scroll: &ScrollHandle,
         wide: bool,
@@ -29,10 +29,9 @@ impl Workspace {
     ) -> AnyElement {
         let pending: std::collections::HashSet<u64> =
             snap.pending_permissions.iter().map(|p| p.seq).collect();
-        let open_q: std::collections::HashSet<u64> =
-            vm::open_questions(snap).iter().map(|e| e.seq).collect();
+        let open_q = self.open_question_seqs();
         let now = now_ms();
-        let by_seq: HashMap<u64, EventRow> = events.iter().map(|e| (e.seq, e.clone())).collect();
+        let by_seq: HashMap<u64, &EventRow> = events.iter().map(|e| (e.seq, e)).collect();
         let mut col = div()
             .flex()
             .flex_col()
@@ -43,8 +42,8 @@ impl Workspace {
             .pt(px(24.))
             .pb(px(12.));
 
-        let map = vm::bot_map(&events, &snap.instances);
-        for row in vm::chat_rows(&events, &map) {
+        let map = vm::bot_map(events, &snap.instances);
+        for row in vm::chat_rows(events, &map) {
             col = match row {
                 vm::ChatRow::Human { seq, ts, text } => col.child(parts::rise_in(
                     div()
@@ -225,7 +224,7 @@ impl Workspace {
         scope: Scope,
         pending: &std::collections::HashSet<u64>,
         open_q: &std::collections::HashSet<u64>,
-        by_seq: &HashMap<u64, EventRow>,
+        by_seq: &HashMap<u64, &EventRow>,
         now: u64,
         snap: &BoardSnapshot,
         cx: &mut Context<Self>,
@@ -386,7 +385,7 @@ impl Workspace {
                         if !opts.is_empty() {
                             let mut row = div().flex().flex_row().flex_wrap().gap(px(8.));
                             for (k, o) in opts.into_iter().enumerate() {
-                                let ev = e.clone();
+                                let ev = (*e).clone();
                                 let label = o.clone();
                                 row = row.child(
                                     btn_sm(("opt", seq as usize * 8 + k), o, Btn::Secondary)

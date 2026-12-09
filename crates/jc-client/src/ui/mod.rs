@@ -36,6 +36,7 @@ use gpui::{
 use input::{InputEvent, TextInput};
 use parts::Btn;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -254,6 +255,35 @@ enum Outcome {
     },
 }
 
+/// 화면이 한 프레임에 여러 번, 그리고 프레임마다 쓰는 파생 값.
+/// 열쇠(스냅숏 판, 이력 판)가 같으면 다시 계산하지 않는다(애니메이션은 매 프레임 그린다).
+#[derive(Default)]
+struct ViewCache {
+    key: (u64, u64),
+    attention: Option<Rc<HashMap<String, Attention>>>,
+    inbox: Option<Rc<Vec<InboxItem>>>,
+    open_q: Option<Rc<std::collections::HashSet<u64>>>,
+    threads: HashMap<String, Rc<Vec<EventRow>>>,
+}
+
+/// 읽어 둔 변경사항. 받을 때 한 번만 나눈다(프레임마다 4000줄을 다시 나누지 않게).
+struct ParsedDiff {
+    lines: Vec<(DiffKind, SharedString)>,
+    /// (파일, 더한 줄, 뺀 줄)
+    stat: (usize, usize, usize),
+}
+
+impl ParsedDiff {
+    fn new(text: &str) -> Self {
+        let lines = vm::diff_lines(text);
+        let stat = vm::diff_stat(&lines);
+        Self {
+            lines: lines.into_iter().map(|(k, l)| (k, l.into())).collect(),
+            stat,
+        }
+    }
+}
+
 /// 구독 스레드와 화면이 나누는 상태.
 struct Live {
     snap: Mutex<Arc<BoardSnapshot>>,
@@ -288,7 +318,7 @@ pub struct Workspace {
     /// 이력·카드 상세·변경사항을 최근에 쓴 순서(오래된 것부터 버린다).
     hist_lru: vm::RecentKeys,
     card_lru: vm::RecentKeys,
-    diffs: HashMap<String, String>,
+    diffs: HashMap<String, Rc<ParsedDiff>>,
     agents: Vec<AgentInfo>,
     bots: Vec<BotInfo>,
     intake: Vec<IntakeItem>,
@@ -350,6 +380,10 @@ pub struct Workspace {
     notify_done: bool,
     /// 이미 알린 완료 이벤트 중 가장 큰 seq.
     last_done_seq: u64,
+    /// 이력이 바뀔 때마다 오른다(파생 값 캐시의 열쇠).
+    hist_gen: u64,
+    /// 같은 데이터 판에서 다시 계산하지 않는 파생 값.
+    view: std::cell::RefCell<ViewCache>,
     _subs: Vec<Subscription>,
 }
 
@@ -1495,6 +1529,8 @@ impl Workspace {
             notify_inbox: prefs::get_bool("notify_inbox", true),
             notify_done: prefs::get_bool("notify_done", false),
             last_done_seq,
+            hist_gen: 0,
+            view: Default::default(),
             _subs: subs,
         }
     }
@@ -1584,13 +1620,14 @@ impl Workspace {
                     self.hist_lru.touch(&key);
                     self.hist_synced.insert(key.clone(), upto);
                     self.histories.insert(key, rows);
+                    self.hist_gen += 1;
                     self.evict_histories();
                     // 받는 사이에 온 실시간 이벤트를 바로 잇는다.
                     self.sync_histories();
                 }
                 Outcome::Diff { card, text } => {
                     self.card_lru.touch(&card);
-                    self.diffs.insert(card, text);
+                    self.diffs.insert(card, Rc::new(ParsedDiff::new(&text)));
                     self.evict_cards();
                 }
                 Outcome::ProjectAdded(slug) => {
@@ -1687,6 +1724,7 @@ impl Workspace {
     /// 불러 둔 이력에 실시간 이벤트를 붙인다. `recent`가 이력 끝과 이어지지 않으면
     /// (전역 상한에서 밀려났거나 다시 붙었으면) 보이는 대화는 다시 불러오고, 안 보이는 것은 버린다.
     fn sync_histories(&mut self) {
+        self.hist_gen += 1;
         let snap = self.snap();
         let visible = self.visible_history_keys();
         let keys: Vec<String> = self.histories.keys().cloned().collect();
@@ -1715,6 +1753,7 @@ impl Workspace {
         let visible = self.visible_history_keys();
         let keep: Vec<&str> = visible.iter().map(|s| s.as_str()).collect();
         for k in self.hist_lru.evict(CACHE_KEYS, &keep) {
+            self.hist_gen += 1;
             self.histories.remove(&k);
             self.hist_synced.remove(&k);
         }
@@ -1877,25 +1916,81 @@ impl Workspace {
         cx.notify();
     }
 
+    /// 지금 데이터 판의 캐시(판이 바뀌었으면 비운다).
+    fn cache(&self) -> std::cell::RefMut<'_, ViewCache> {
+        let key = (self.live.version.load(Ordering::Relaxed), self.hist_gen);
+        let mut c = self.view.borrow_mut();
+        if c.key != key {
+            *c = ViewCache {
+                key,
+                ..Default::default()
+            };
+        }
+        c
+    }
+
+    /// 카드별 급한 정도.
+    fn attention_map(&self) -> Rc<HashMap<String, Attention>> {
+        let hit = self.cache().attention.clone();
+        if let Some(a) = hit {
+            return a;
+        }
+        let a = Rc::new(vm::attention_map(&self.snap()));
+        self.cache().attention = Some(a.clone());
+        a
+    }
+
+    /// 받은편지함(권한 먼저, 그다음 질문).
+    fn inbox(&self) -> Rc<Vec<InboxItem>> {
+        let hit = self.cache().inbox.clone();
+        if let Some(v) = hit {
+            return v;
+        }
+        let v = Rc::new(vm::inbox(&self.snap()));
+        self.cache().inbox = Some(v.clone());
+        v
+    }
+
+    /// 답을 기다리는 질문의 seq.
+    fn open_question_seqs(&self) -> Rc<std::collections::HashSet<u64>> {
+        let hit = self.cache().open_q.clone();
+        if let Some(v) = hit {
+            return v;
+        }
+        let v: Rc<std::collections::HashSet<u64>> = Rc::new(
+            vm::open_questions(&self.snap())
+                .iter()
+                .map(|e| e.seq)
+                .collect(),
+        );
+        self.cache().open_q = Some(v.clone());
+        v
+    }
+
+    /// 이력 키의 대화(이력 + 실시간), 판마다 한 번만 만든다.
+    fn thread_of(&self, key: &str) -> Rc<Vec<EventRow>> {
+        let hit = self.cache().threads.get(key).cloned();
+        if let Some(v) = hit {
+            return v;
+        }
+        let hist = self.histories.get(key).map(|v| v.as_slice()).unwrap_or(&[]);
+        let recent = &self.snap().recent;
+        let v = Rc::new(match key.strip_prefix("orch/") {
+            Some(p) => vm::thread_topics(hist, recent, &vm::orchestrator_topics(p)),
+            None => vm::thread(hist, recent, key, false),
+        });
+        self.cache().threads.insert(key.to_string(), v.clone());
+        v
+    }
+
     /// 카드 대화 이벤트(이력 + 실시간).
-    fn card_events(&self, card: &str) -> Vec<EventRow> {
-        let topic = vm::card_topic(card);
-        let hist = self
-            .histories
-            .get(&topic)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        vm::thread(hist, &self.snap().recent, &topic, false)
+    fn card_events(&self, card: &str) -> Rc<Vec<EventRow>> {
+        self.thread_of(&vm::card_topic(card))
     }
 
     /// 오케스트레이터 대화 이벤트.
-    fn orch_events(&self, project: &str) -> Vec<EventRow> {
-        let hist = self
-            .histories
-            .get(&format!("orch/{project}"))
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        vm::thread_topics(hist, &self.snap().recent, &vm::orchestrator_topics(project))
+    fn orch_events(&self, project: &str) -> Rc<Vec<EventRow>> {
+        self.thread_of(&format!("orch/{project}"))
     }
 
     /// 카드 대화에서 말을 받을 봇과, 떠 있으면 그 인스턴스.
@@ -2012,7 +2107,7 @@ impl Workspace {
 
     /// 확인 요청 목록(오래 기다린 순).
     fn inbox_items(&self) -> Vec<InboxItem> {
-        let mut v = vm::inbox(&self.snap());
+        let mut v = (*self.inbox()).clone();
         v.sort_by_key(|i| i.event().seq);
         v
     }
@@ -2216,7 +2311,7 @@ impl Workspace {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.snap();
-        let att = vm::attention_map(&snap);
+        let att = self.attention_map();
         let needs_of = |p: Option<&str>| {
             snap.cards
                 .iter()
@@ -2225,7 +2320,7 @@ impl Workspace {
                 .count()
         };
         let connected = self.live.connected.load(Ordering::Relaxed);
-        let waiting = vm::inbox(&snap).len();
+        let waiting = self.inbox().len();
         let orch_busy = snap.instances.iter().any(|i| {
             i.role == "orchestrator"
                 && (i.state == "busy" || i.state == "starting")
@@ -2738,7 +2833,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 창 제목에 확인이 필요한 일 수를 보인다.
-        let n = vm::inbox(&self.snap()).len();
+        let n = self.inbox().len();
         let title = if n > 0 {
             format!("jadecode ({n})")
         } else {
