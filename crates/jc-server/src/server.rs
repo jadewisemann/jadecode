@@ -11,14 +11,8 @@ use jc_core::proto::body::{
     CardStatusChanged, MsgAsk, MsgHuman, PermissionRequested, ProjectCreated,
 };
 use jc_core::proto::kind::{self as k, Writer};
-use jc_core::proto::params::{
-    CardAddParams, CardAddResult, CardAdvanceParams, CardAppendEventParams, CardAppendEventResult,
-    CardApproveParams, CardRefParams, CardSetStatusParams, CardSetStatusResult, CardStageResult,
-    CardsListParams, CardsListResult, EventsAppendParams, EventsAppendResult, EventsHeadResult,
-    EventsPage, EventsTailParams, InstanceSendParams, InstanceSendResult, InstanceStartParams,
-    InstanceStopParams, InstanceStopResult, NoParams, PermissionRequestParams,
-    PermissionResolveParams, PermissionResolveResult,
-};
+// 메서드 인자·결과 형.
+use jc_core::proto::params::*;
 use jc_core::proto::{CardStatus, Reason, Role, Source};
 use jc_core::store::{Fsync, Store};
 use jc_core::taskmd::{card_state, read_card, Front, TASK_MD};
@@ -1161,7 +1155,7 @@ pub(crate) async fn legacy(
     params: Value,
 ) -> ControlFlow<()> {
     let sh = cn.cx.sh.clone();
-    let peer = cn.cx.peer.clone();
+    let _peer = cn.cx.peer.clone();
     let sh2 = sh.clone();
     let out = cn.out.clone();
     let Ok(permit) = cn.inflight.clone().acquire_owned().await else {
@@ -1191,30 +1185,6 @@ pub(crate) async fn legacy(
                 v["uptime_ms"] = json!(sh2.started.elapsed().as_millis() as u64);
                 v["subscriptions"] = json!(sh2.subs_live.load(Ordering::Relaxed));
                 let _ = out.send(rpc::ok(&id, v)).await;
-            });
-        }
-        Method::IntakeAdd
-        | Method::IntakeList
-        | Method::IntakeGet
-        | Method::IntakeTriage
-        | Method::IntakeClose
-        | Method::IntakeReply
-        | Method::IntakeSyncGithub
-        | Method::ConnectorsList
-        | Method::ConnectorsPresets
-        | Method::ConnectorsSave
-        | Method::ConnectorsRemove
-        | Method::ConnectorsSync
-        | Method::ConnectorsTest => {
-            let sh2 = sh.clone();
-            let name = method.name();
-            let peer = peer.clone();
-            spawn_req(permit, async move {
-                let resp = match ext_call(sh2, &peer, name, &params).await {
-                    Ok(v) => rpc::ok(&id, v),
-                    Err(e) => rpc::err(&id, e),
-                };
-                let _ = out.send(resp).await;
             });
         }
         Method::ProjectAdd => {
@@ -2345,96 +2315,91 @@ async fn project_add(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     Ok(json!({"path": rel, "slug": slug, "seqs": seqs}))
 }
 
-/// 외부 사이클(수집함·커넥터) RPC.
-async fn ext_call(
-    sh: Arc<Shared>,
-    peer: &Peer,
-    name: &str,
-    params: &Value,
-) -> Result<Value, Error> {
-    use crate::{connectors, intake};
-    let internal = |e: anyhow::Error| Error::internal(format!("{e:#}"));
-    match name {
-        "intake.add" => intake::add(sh, peer, params).await,
-        "intake.list" => intake::list(&sh, params),
-        "intake.get" => intake::get(&sh, params),
-        "intake.triage" => intake::triage(sh, params).await,
-        "intake.close" => intake::close(sh, params).await,
-        "intake.reply" => intake::reply(sh, params).await,
-        "intake.sync_github" => intake::sync_github(sh, params).await,
-        "connectors.presets" => Ok(json!({"presets": connectors::presets()})),
-        "connectors.list" => {
-            let list = connectors::load(&sh.root).map_err(internal)?;
-            let rows: Vec<Value> = list
-                .iter()
-                .map(|c| {
-                    let mut v = c.redacted();
-                    v["status"] = connectors::status_of(&c.name);
-                    v
-                })
-                .collect();
-            Ok(
-                json!({"connectors": rows, "path": connectors::config_path(&sh.root).display().to_string()}),
-            )
-        }
-        "connectors.save" => {
-            let name = require_str(params, "name")?;
-            let project = require_str(params, "project")?;
-            let preset = require_str(params, "preset")?;
-            check_project(&project)?;
-            if !sh.root.join("work").join(&project).is_dir() {
-                return Err(Error::invalid_params(format!("no project {project}")));
-            }
-            let fields = params["fields"].as_object().cloned().unwrap_or_default();
-            let c = connectors::from_preset(&preset, &name, &project, &fields)
-                .map_err(|e| Error::invalid_params(format!("{e:#}")))?;
-            let mut list = connectors::load(&sh.root).map_err(internal)?;
-            list.retain(|x| x.name != name);
-            list.push(c);
-            connectors::save(&sh.root, &list).map_err(internal)?;
-            Ok(json!({"saved": name}))
-        }
-        "connectors.remove" => {
-            let name = require_str(params, "name")?;
-            let mut list = connectors::load(&sh.root).map_err(internal)?;
-            list.retain(|x| x.name != name);
-            connectors::save(&sh.root, &list).map_err(internal)?;
-            Ok(json!({"removed": name}))
-        }
-        "connectors.test" => {
-            let name = require_str(params, "name")?;
-            let list = connectors::load(&sh.root).map_err(internal)?;
-            let c = list
-                .iter()
-                .find(|c| c.name == name)
-                .ok_or_else(|| Error::invalid_params(format!("no connector {name}")))?;
-            let tools = connectors::test(c)
-                .await
-                .map_err(|e| Error::refused(format!("{e:#}"), Reason::TestFailed))?;
-            Ok(json!({"ok": true, "tools": tools}))
-        }
-        "connectors.sync" => {
-            let only = params.get("name").and_then(|v| v.as_str());
-            let list = connectors::load(&sh.root).map_err(internal)?;
-            let mut out = vec![];
-            for c in list
-                .iter()
-                .filter(|c| only.map(|n| n == c.name).unwrap_or(c.is_enabled()))
-            {
-                let r = intake::sync_connector(sh.clone(), c).await;
-                connectors::record(&c.name, &r);
-                out.push(match r {
-                    Ok(n) => json!({"name": c.name, "added": n}),
-                    Err(e) => json!({"name": c.name, "error": e.message}),
-                });
-            }
-            Ok(json!({"results": out}))
-        }
-        other => Err(Error::new(
-            rpc::error_codes::METHOD_NOT_FOUND,
-            format!("no method {other}"),
-        )),
+// ---------- 커넥터 RPC ----------
+
+/// `connectors.presets`
+pub(crate) async fn connectors_presets(_: Cx, _: NoParams) -> Result<Value, Error> {
+    Ok(json!({"presets": crate::connectors::presets()}))
+}
+
+/// 설정 파일 읽기·쓰기 실패는 서버 쪽 문제다.
+fn connector_io(e: anyhow::Error) -> Error {
+    Error::internal(format!("{e:#}"))
+}
+
+/// `connectors.list` — 비밀 값을 가린 설정과 마지막 동기화 상태.
+pub(crate) fn connectors_list(sh: &Shared, _: NoParams) -> Result<Value, Error> {
+    use crate::connectors;
+    let list = connectors::load(&sh.root).map_err(connector_io)?;
+    let rows: Vec<Value> = list
+        .iter()
+        .map(|c| {
+            let mut v = c.redacted();
+            v["status"] = connectors::status_of(&c.name);
+            v
+        })
+        .collect();
+    Ok(json!({"connectors": rows, "path": connectors::config_path(&sh.root).display().to_string()}))
+}
+
+/// `connectors.save {name, project, preset, fields?}` — 사람만 부른다.
+pub(crate) fn connectors_save(sh: &Shared, p: ConnectorsSaveParams) -> Result<Value, Error> {
+    use crate::connectors;
+    check_project(&p.project)?;
+    if !sh.root.join("work").join(&p.project).is_dir() {
+        return Err(Error::invalid_params(format!("no project {}", p.project)));
     }
+    let c = connectors::from_preset(&p.preset, &p.name, &p.project, &p.fields())
+        .map_err(|e| Error::invalid_params(format!("{e:#}")))?;
+    let mut list = connectors::load(&sh.root).map_err(connector_io)?;
+    list.retain(|x| x.name != p.name);
+    list.push(c);
+    connectors::save(&sh.root, &list).map_err(connector_io)?;
+    Ok(json!({"saved": p.name}))
+}
+
+/// `connectors.remove {name}` — 사람만 부른다.
+pub(crate) fn connectors_remove(sh: &Shared, p: ConnectorNameParams) -> Result<Value, Error> {
+    use crate::connectors;
+    let mut list = connectors::load(&sh.root).map_err(connector_io)?;
+    list.retain(|x| x.name != p.name);
+    connectors::save(&sh.root, &list).map_err(connector_io)?;
+    Ok(json!({"removed": p.name}))
+}
+
+/// `connectors.test {name}` — 커넥터 서버에 붙어 도구 목록을 받아 본다.
+pub(crate) async fn connectors_test(cx: Cx, p: ConnectorNameParams) -> Result<Value, Error> {
+    use crate::connectors;
+    let list = connectors::load(&cx.sh.root).map_err(connector_io)?;
+    let c = list
+        .iter()
+        .find(|c| c.name == p.name)
+        .ok_or_else(|| Error::invalid_params(format!("no connector {}", p.name)))?;
+    let tools = connectors::test(c)
+        .await
+        .map_err(|e| Error::refused(format!("{e:#}"), Reason::TestFailed))?;
+    Ok(json!({"ok": true, "tools": tools}))
+}
+
+/// `connectors.sync {name?}` — 이름이 없으면 켜진 커넥터 모두.
+pub(crate) async fn connectors_sync(cx: Cx, p: ConnectorsSyncParams) -> Result<Value, Error> {
+    use crate::connectors;
+    let sh = cx.sh;
+    let only = p.name.as_deref();
+    let list = connectors::load(&sh.root).map_err(connector_io)?;
+    let mut out = vec![];
+    for c in list
+        .iter()
+        .filter(|c| only.map(|n| n == c.name).unwrap_or(c.is_enabled()))
+    {
+        let r = crate::intake::sync_connector(sh.clone(), c).await;
+        connectors::record(&c.name, &r);
+        out.push(match r {
+            Ok(n) => json!({"name": c.name, "added": n}),
+            Err(e) => json!({"name": c.name, "error": e.message}),
+        });
+    }
+    Ok(json!({"results": out}))
 }
 
 /// 켜진 커넥터를 주기마다 동기화한다(설정 파일은 매번 다시 읽는다).

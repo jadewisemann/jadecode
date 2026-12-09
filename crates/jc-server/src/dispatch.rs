@@ -6,6 +6,7 @@
 //! - 처리기는 표의 인자 형을 받고 결과 형을 돌려준다(`Rpc::Params`·`Rpc::Result`).
 
 use crate::caller::{Caller, Peer};
+use crate::intake;
 use crate::rpc::{self, error_codes, Error, Method, Request};
 use crate::server::{self, subscription, LiveSub, Shared, MAX_SUBS_PER_CONN};
 use jc_core::proto::body::SecurityRefused;
@@ -287,6 +288,21 @@ macro_rules! handler {
     ($a:tt, PermissionRequest) => { run!($a, PermissionRequest, server::permission_request) };
     ($a:tt, PermissionResolve) => { run!($a, PermissionResolve, server::permission_resolve) };
     ($a:tt, PermissionsPending) => { run!($a, PermissionsPending, server::permissions_pending) };
+    // 수집함
+    ($a:tt, IntakeAdd) => { run!($a, IntakeAdd, intake::add) };
+    ($a:tt, IntakeList) => { blocking!($a, IntakeList, intake::list) };
+    ($a:tt, IntakeGet) => { blocking!($a, IntakeGet, intake::get) };
+    ($a:tt, IntakeTriage) => { run!($a, IntakeTriage, intake::triage) };
+    ($a:tt, IntakeClose) => { run!($a, IntakeClose, intake::close) };
+    ($a:tt, IntakeReply) => { run!($a, IntakeReply, intake::reply) };
+    ($a:tt, IntakeSyncGithub) => { run!($a, IntakeSyncGithub, intake::sync_github) };
+    // 커넥터
+    ($a:tt, ConnectorsList) => { blocking!($a, ConnectorsList, server::connectors_list) };
+    ($a:tt, ConnectorsPresets) => { run!($a, ConnectorsPresets, server::connectors_presets) };
+    ($a:tt, ConnectorsSave) => { blocking!($a, ConnectorsSave, server::connectors_save) };
+    ($a:tt, ConnectorsRemove) => { blocking!($a, ConnectorsRemove, server::connectors_remove) };
+    ($a:tt, ConnectorsSync) => { run!($a, ConnectorsSync, server::connectors_sync) };
+    ($a:tt, ConnectorsTest) => { run!($a, ConnectorsTest, server::connectors_test) };
     // 옮기는 중: 예전 `server.rs`의 큰 `match`가 처리한다.
     (($cn:ident, $id:ident, $p:ident), $v:ident) => {
         server::legacy($cn, Method::$v, $id, $p).await

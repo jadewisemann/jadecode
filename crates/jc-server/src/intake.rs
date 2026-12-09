@@ -12,13 +12,18 @@
 //! 카드에는 원문 전체가 아니라 **짧은 요약(brief)과 완료 조건, 출처 링크**만 넣는다.
 //! 내부 사이클(코드 작업 에이전트)로 넘어가는 맥락을 작게 유지하기 위해서다.
 
-use crate::caller::{Caller, Peer};
+use crate::caller::Caller;
+use crate::dispatch::Cx;
 use crate::rpc::Error;
 use crate::server::{check_project, Shared};
 use jc_core::index;
 use jc_core::proto::body::{CardFromIntake, IntakeClosed, IntakeReceived, IntakeTriaged};
 use jc_core::proto::kind as k;
-use jc_core::proto::params::CardAddParams;
+use jc_core::proto::params::{
+    CardAddParams, IntakeAddParams, IntakeCloseParams, IntakeCloseResult, IntakeIdParams,
+    IntakeListParams, IntakeReplyParams, IntakeReplyResult, IntakeSyncGithubParams,
+    IntakeTriageParams,
+};
 use jc_core::proto::{CardStatus, Reason};
 use jc_core::text::ellipsize;
 pub use jc_core::topic::intake_topic;
@@ -238,13 +243,23 @@ async fn find_bg(sh: &Shared, id: &str) -> Result<IntakeItem, Error> {
     pick(read_items_bg(sh.root.clone(), None).await?, id)
 }
 
+/// 빈 칸 오류(칸은 있지만 공백뿐).
+fn blank(field: &str) -> Error {
+    Error::invalid_params(format!("params.{field} must not be empty"))
+}
+
+/// 선택 글 칸의 앞뒤 공백을 뗀 값(없으면 빈칸).
+fn trimmed(v: &Option<String>) -> String {
+    v.as_deref().unwrap_or("").trim().to_string()
+}
+
 /// `intake.list {project?, state?}`
-pub fn list(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let project = params.get("project").and_then(|v| v.as_str());
+pub fn list(sh: &Shared, p: IntakeListParams) -> Result<Value, Error> {
+    let project = p.project.as_deref();
     if let Some(p) = project {
         check_project(p)?;
     }
-    let state = params.get("state").and_then(|v| v.as_str());
+    let state = p.state.as_deref();
     let items: Vec<IntakeItem> = read_items(&sh.root, project)?
         .into_iter()
         .filter(|i| state.map(|s| i.state == s).unwrap_or(true))
@@ -253,43 +268,40 @@ pub fn list(sh: &Shared, params: &Value) -> Result<Value, Error> {
 }
 
 /// `intake.get {id}` — 원문 포함.
-pub fn get(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let id = params["id"]
-        .as_str()
-        .ok_or_else(|| Error::invalid_params("params.id required"))?;
-    Ok(json!({"item": find(sh, id)?}))
+pub fn get(sh: &Shared, p: IntakeIdParams) -> Result<Value, Error> {
+    Ok(json!({"item": find(sh, &p.id)?}))
 }
 
-/// `intake.add {project, source, title, body?, url?, from?, external_id?}`
+/// `intake.add {project, title, source?, body?, url?, from?, external_id?, connector?, raw_id?}`
 /// 같은 `external_id`가 이미 있으면 새로 넣지 않는다(동기화를 여러 번 해도 안전하다).
 ///
 /// `connector`·`raw_id`(답장할 곳)는 사람만 붙인다. 에이전트가 붙이면 사람이 나중에
 /// `intake.reply`로 에이전트가 고른 곳에 답장하게 된다. 커넥터 동기화는 서버 안에서 붙인다.
-pub async fn add(sh: Arc<Shared>, peer: &Peer, params: &Value) -> Result<Value, Error> {
-    let set = |k: &str| params[k].as_str().is_some_and(|s| !s.trim().is_empty());
-    if (set("connector") || set("raw_id")) && peer.kind().await == Caller::Agent {
+pub(crate) async fn add(cx: Cx, p: IntakeAddParams) -> Result<Value, Error> {
+    let set = |v: &Option<String>| !trimmed(v).is_empty();
+    if (set(&p.connector) || set(&p.raw_id)) && cx.peer.kind().await == Caller::Agent {
         return Err(Error::refused(
             "connector/raw_id (the reply target) can be set only by a human or a connector sync",
             Reason::HumanOnly,
         ));
     }
-    let project = params["project"].as_str().unwrap_or("").trim().to_string();
-    let mut out = add_many(&sh, &project, std::slice::from_ref(params)).await?;
+    let project = p.project.trim().to_string();
+    let mut out = add_many(&cx.sh, &project, std::slice::from_ref(&p)).await?;
     Ok(out.pop().unwrap_or(Value::Null))
 }
 
 /// 한 프로젝트에 항목 여럿을 한 번에 넣는다. 색인은 한 번만 읽고 일지에는 한 묶음으로 쓴다.
-/// 결과는 입력 순서대로 `{id, duplicate: true}` 또는 `{id, seqs}`.
+/// 결과는 입력 순서대로 `{id, duplicate: true}` 또는 `{id, seqs}`. 항목의 `project` 칸은 보지 않는다.
 pub async fn add_many(
     sh: &Arc<Shared>,
     project: &str,
-    params: &[Value],
+    items: &[IntakeAddParams],
 ) -> Result<Vec<Value>, Error> {
-    let s = |p: &Value, k: &str| p[k].as_str().unwrap_or("").trim().to_string();
-    if project.is_empty() || params.iter().any(|p| s(p, "title").is_empty()) {
-        return Err(Error::invalid_params(
-            "params.project and params.title required",
-        ));
+    if project.is_empty() {
+        return Err(blank("project"));
+    }
+    if items.iter().any(|p| p.title.trim().is_empty()) {
+        return Err(blank("title"));
     }
     check_project(project)?;
     if !sh.root.join("work").join(project).is_dir() {
@@ -299,18 +311,18 @@ pub async fn add_many(
     let _g = lock.lock().await;
     // external_id → 이미 있는 항목 id
     let mut seen: HashMap<String, String> = HashMap::new();
-    if params.iter().any(|p| !s(p, "external_id").is_empty()) {
+    if items.iter().any(|p| !trimmed(&p.external_id).is_empty()) {
         for i in read_items_bg(sh.root.clone(), Some(project.to_string())).await? {
             if !i.external_id.is_empty() {
                 seen.insert(i.external_id, i.id);
             }
         }
     }
-    let mut out = Vec::with_capacity(params.len());
+    let mut out = Vec::with_capacity(items.len());
     let mut events = vec![];
     let mut fresh = vec![];
-    for p in params {
-        let external_id = s(p, "external_id");
+    for p in items {
+        let external_id = trimmed(&p.external_id);
         if let Some(id) = seen.get(&external_id).filter(|_| !external_id.is_empty()) {
             out.push(json!({"id": id, "duplicate": true}));
             continue;
@@ -319,22 +331,18 @@ pub async fn add_many(
         if !external_id.is_empty() {
             seen.insert(external_id.clone(), id.clone());
         }
-        let source = match s(p, "source") {
-            x if x.is_empty() => "memo".to_string(),
-            x => x,
-        };
         events.push(NewEvent::typed(
             intake_topic(project),
             &IntakeReceived {
                 id: id.clone(),
-                source,
-                title: s(p, "title"),
-                body: p["body"].as_str().unwrap_or("").to_string(),
-                url: s(p, "url"),
-                from: s(p, "from"),
+                source: p.source().to_string(),
+                title: p.title.trim().to_string(),
+                body: p.body.clone().unwrap_or_default(),
+                url: trimmed(&p.url),
+                from: trimmed(&p.from),
                 external_id,
-                connector: s(p, "connector"),
-                raw_id: s(p, "raw_id"),
+                connector: trimmed(&p.connector),
+                raw_id: trimmed(&p.raw_id),
             },
         ));
         fresh.push(out.len());
@@ -349,12 +357,10 @@ pub async fn add_many(
     Ok(out)
 }
 
-/// `intake.triage {id, decision: "card"|"archive", title?, brief?, done_when?, start?}`
-pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
-    let id = params["id"]
-        .as_str()
-        .ok_or_else(|| Error::invalid_params("params.id required"))?
-        .to_string();
+/// `intake.triage {id, decision: "card"|"archive", title?, brief?, done_when?, note?}`
+pub(crate) async fn triage(cx: Cx, p: IntakeTriageParams) -> Result<Value, Error> {
+    let sh = cx.sh;
+    let id = p.id.clone();
     // 카드 만들기까지 잠근다(동시에 두 번 분류해 카드가 둘 생기지 않게).
     let lock = intake_lock(&sh.root);
     let _g = lock.lock().await;
@@ -365,8 +371,7 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             Reason::State,
         ));
     }
-    let decision = params["decision"].as_str().unwrap_or("card");
-    match decision {
+    match p.decision() {
         "archive" => {
             let seqs = sh
                 .append(vec![NewEvent::typed(
@@ -374,7 +379,7 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
                     &IntakeTriaged {
                         id: id.clone(),
                         decision: "archive".into(),
-                        note: Some(params["note"].as_str().unwrap_or("").to_string()),
+                        note: Some(p.note.clone().unwrap_or_default()),
                         card: None,
                         brief: None,
                     },
@@ -383,17 +388,19 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             Ok(json!({"id": id, "decision": "archive", "seqs": seqs}))
         }
         "card" => {
-            let title = params["title"]
-                .as_str()
+            let title = p
+                .title
+                .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&item.title)
                 .to_string();
-            let brief = params["brief"]
-                .as_str()
+            let brief = p
+                .brief
+                .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| ellipsize(&item.body, 600));
-            let done_when = params["done_when"].as_str().unwrap_or("");
+            let done_when = p.done_when.as_deref().unwrap_or("");
             let body = card_body(&item, &brief, done_when);
             let created = crate::server::card_add(
                 sh.clone(),
@@ -436,37 +443,32 @@ pub async fn triage(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
 }
 
 /// `intake.close {id, note?}` — 회신했거나 더 할 것이 없다.
-pub async fn close(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
-    let id = params["id"]
-        .as_str()
-        .ok_or_else(|| Error::invalid_params("params.id required"))?
-        .to_string();
+pub(crate) async fn close(cx: Cx, p: IntakeCloseParams) -> Result<IntakeCloseResult, Error> {
+    let sh = cx.sh;
     let lock = intake_lock(&sh.root);
     let _g = lock.lock().await;
-    let item = find_bg(&sh, &id).await?;
+    let item = find_bg(&sh, &p.id).await?;
     let seqs = sh
         .append(vec![NewEvent::typed(
             intake_topic(&item.project),
             &IntakeClosed {
-                id: id.clone(),
-                note: params["note"].as_str().unwrap_or("").to_string(),
+                id: p.id.clone(),
+                note: p.note.unwrap_or_default(),
                 reply: None,
                 via: None,
             },
         )])
         .await?;
-    Ok(json!({"id": id, "seqs": seqs}))
+    Ok(IntakeCloseResult { id: p.id, seqs })
 }
 
 /// `intake.reply {id, text}` — 사람이 승인한 답장을 원래 출처로 보내고 항목을 닫는다.
-pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
-    let id = params["id"]
-        .as_str()
-        .ok_or_else(|| Error::invalid_params("params.id required"))?
-        .to_string();
-    let text = params["text"].as_str().unwrap_or("").trim().to_string();
+pub(crate) async fn reply(cx: Cx, p: IntakeReplyParams) -> Result<IntakeReplyResult, Error> {
+    let sh = cx.sh;
+    let id = p.id;
+    let text = p.text.trim().to_string();
     if text.is_empty() {
-        return Err(Error::invalid_params("params.text required"));
+        return Err(blank("text"));
     }
     let lock = intake_lock(&sh.root);
     // 상태 확인과 "보내는 중" 표시는 잠금 안에서 한다. 바깥 호출 동안은 잠그지 않는다.
@@ -523,7 +525,11 @@ pub async fn reply(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
             },
         )])
         .await?;
-    Ok(json!({"id": id, "sent": true, "seqs": seqs}))
+    Ok(IntakeReplyResult {
+        id,
+        sent: true,
+        seqs,
+    })
 }
 
 /// 커넥터 하나를 한 번 동기화한다. 새로 넣은 수를 돌려준다.
@@ -534,25 +540,24 @@ pub async fn sync_connector(
     let fetched = crate::connectors::fetch(c)
         .await
         .map_err(|e| Error::refused(format!("{e:#}"), Reason::FetchFailed))?;
-    let params: Vec<Value> = fetched
+    let items: Vec<IntakeAddParams> = fetched
         .into_iter()
-        .map(|f| {
-            json!({
-                "source": c.name,
-                "title": f.title,
-                "body": f.body,
-                "url": f.url,
-                "from": f.from,
-                "external_id": format!("{}:{}", c.name, f.raw_id),
-                "connector": c.name,
-                "raw_id": f.raw_id,
-            })
+        .map(|f| IntakeAddParams {
+            project: c.project.clone(),
+            title: f.title,
+            source: Some(c.name.clone()),
+            body: Some(f.body),
+            url: Some(f.url),
+            from: Some(f.from),
+            external_id: Some(format!("{}:{}", c.name, f.raw_id)),
+            connector: Some(c.name.clone()),
+            raw_id: Some(f.raw_id),
         })
         .collect();
-    if params.is_empty() {
+    if items.is_empty() {
         return Ok(0);
     }
-    let out = add_many(&sh, &c.project, &params).await?;
+    let out = add_many(&sh, &c.project, &items).await?;
     Ok(out
         .iter()
         .filter(|r| r["duplicate"].as_bool() != Some(true))
@@ -560,19 +565,18 @@ pub async fn sync_connector(
 }
 
 /// `intake.sync_github {project, repo, limit?}` — 열린 이슈를 수집한다(`gh` CLI 사용).
-pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
-    let project = params["project"]
-        .as_str()
-        .ok_or_else(|| Error::invalid_params("params.project required"))?
-        .to_string();
+pub(crate) async fn sync_github(cx: Cx, p: IntakeSyncGithubParams) -> Result<Value, Error> {
+    let sh = cx.sh;
+    let project = p.project.clone();
     // gh를 돌리기 전에 본다.
     check_project(&project)?;
-    let repo = params["repo"]
-        .as_str()
-        .filter(|r| r.contains('/'))
-        .ok_or_else(|| Error::invalid_params("params.repo는 owner/name 형식이어야 한다"))?
-        .to_string();
-    let limit = params["limit"].as_u64().unwrap_or(30).min(200).to_string();
+    if !p.repo.contains('/') {
+        return Err(Error::invalid_params(
+            "params.repo는 owner/name 형식이어야 한다",
+        ));
+    }
+    let repo = p.repo.clone();
+    let limit = p.limit().to_string();
     let out = tokio::process::Command::new("gh")
         .args([
             "issue",
@@ -606,23 +610,25 @@ pub async fn sync_github(sh: Arc<Shared>, params: &Value) -> Result<Value, Error
         ));
     }
     let issues: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    let params: Vec<Value> = issues
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let items: Vec<IntakeAddParams> = issues
         .iter()
-        .map(|i| {
-            json!({
-                "source": "github",
-                "title": format!("#{} {}", i["number"], i["title"].as_str().unwrap_or("")),
-                "body": i["body"].as_str().unwrap_or(""),
-                "url": i["url"].as_str().unwrap_or(""),
-                "from": i["author"]["login"].as_str().unwrap_or(""),
-                "external_id": format!("github:{repo}#{}", i["number"]),
-            })
+        .map(|i| IntakeAddParams {
+            project: project.clone(),
+            title: format!("#{} {}", i["number"], s(&i["title"])),
+            source: Some("github".into()),
+            body: Some(s(&i["body"])),
+            url: Some(s(&i["url"])),
+            from: Some(s(&i["author"]["login"])),
+            external_id: Some(format!("github:{repo}#{}", i["number"])),
+            connector: None,
+            raw_id: None,
         })
         .collect();
-    let added = if params.is_empty() {
+    let added = if items.is_empty() {
         0
     } else {
-        add_many(&sh, &project, &params)
+        add_many(&sh, &project, &items)
             .await?
             .iter()
             .filter(|r| r["duplicate"].as_bool() != Some(true))
