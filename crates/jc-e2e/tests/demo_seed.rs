@@ -36,6 +36,27 @@ fn base() -> &'static Path {
     })
 }
 
+/// `root` 아래 `depth` 단계까지에서 이름이 `prefix`로 시작하는 폴더를 찾는다.
+fn find_dir(root: &Path, prefix: &str, depth: usize) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for d in &dirs {
+        let name = d.file_name().map(|n| n.to_string_lossy().to_string());
+        if name.is_some_and(|n| n.starts_with(prefix)) {
+            return Some(d.clone());
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    dirs.iter().find_map(|d| find_dir(d, prefix, depth - 1))
+}
+
 /// 비었으면 공용 폴더를 지운다(마지막에 끝난 시험이 지운다).
 fn cleanup() {
     let _ = std::fs::remove_dir(base());
@@ -160,6 +181,41 @@ fn seed_writes_producer_shaped_bodies() {
         ],
         "{st}"
     );
+    // Safari 카드 워크트리: 변경사항 탭이 그릴 여러 모양의 파일이 다 있다.
+    let safari = find_dir(&w.root, "safari-", 4).expect("Safari 카드 폴더");
+    let text = jc_client::view_model::collect_diff(&safari, 4000);
+    let d = jc_client::diff::parse(&text);
+    let mut got: Vec<_> = d
+        .files
+        .iter()
+        .map(|f| (f.path().to_string(), f.status, f.binary))
+        .collect();
+    got.sort();
+    use jc_client::diff::FileStatus::*;
+    let mut want = vec![
+        ("README.md".to_string(), Modified, false),
+        ("package-lock.json".to_string(), Modified, false),
+        ("package.json".to_string(), Modified, false),
+        ("public/safari-pinned-tab.png".to_string(), Added, true),
+        ("src/form/validity.ts".to_string(), Renamed, false),
+        ("src/legacy-submit.js".to_string(), Deleted, false),
+        ("src/login.test.ts".to_string(), Added, false),
+        ("src/login.ts".to_string(), Modified, false),
+    ];
+    want.sort();
+    assert_eq!(got, want, "{text}");
+    let renamed = d.files.iter().find(|f| f.status == Renamed).unwrap();
+    assert_eq!(renamed.old_path.as_deref(), Some("src/util.ts"));
+    let login = d.files.iter().find(|f| f.path() == "src/login.ts").unwrap();
+    assert!(login.adds >= 8 && login.dels >= 2, "{login:?}");
+    // 잠금 파일은 기본으로 접힌다.
+    let fold = jc_client::diff::folded_by_default(&d.files);
+    let lock = d
+        .files
+        .iter()
+        .position(|f| f.path() == "package-lock.json")
+        .unwrap();
+    assert!(fold[lock]);
     drop(w);
     let _ = std::fs::remove_dir_all(base().join("demo-app"));
     cleanup();
