@@ -9,7 +9,7 @@
 use crate::event::{now_ms, parse_line_head, parse_line_meta, NewEvent};
 use crate::index::{self, sha, CardRow};
 use crate::proto::body::{self, EventBody, StageStatus};
-use crate::taskmd::{card_state, with_front, CardState};
+use crate::taskmd::{card_state, read_card, with_front, CardState, TASK_MD};
 use crate::topic::{card_topic, journal_for_topic};
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection};
@@ -348,14 +348,7 @@ impl Store {
                         let _ = fs::remove_file(&tmp);
                         st.tmp_files_removed += 1;
                     }
-                    let content = match fs::read_to_string(root.join(c).join("task.md")) {
-                        Ok(x) => x,
-                        Err(e) => {
-                            eprintln!("skip {c}/task.md: {e}");
-                            continue;
-                        }
-                    };
-                    let cs = match card_state(&content) {
+                    let cs = match read_card(root, c) {
                         Ok(x) => x,
                         Err(e) => {
                             eprintln!("skip {c}/task.md: {e}");
@@ -705,7 +698,7 @@ impl Store {
             Option<&crate::taskmd::Front>,
         ) -> Result<Option<(crate::taskmd::Front, String, serde_json::Value)>>,
     {
-        let path = self.root.join(card).join("task.md");
+        let path = self.root.join(card).join(TASK_MD);
         let mut seqs = vec![];
         for _attempt in 0..20 {
             seqs.extend(self.check_card(card, "pre-write")?);
@@ -744,15 +737,14 @@ impl Store {
 
     /// 새로 만든 카드를 색인·known에 등록한다(사건은 만들지 않는다 — card.created가 따로 있다).
     pub fn register_card(&mut self, card: &str) -> Result<()> {
-        let content = fs::read_to_string(self.root.join(card).join("task.md"))?;
-        let cs = card_state(&content)?;
+        let cs = read_card(&self.root, card)?;
         self.known.insert(card.to_string(), cs.clone());
         self.upsert_card(card, &cs)
     }
 
     /// 감시가 알린(또는 쓰기 전에 확인하는) `task.md` 변화 처리. 쓰기 스레드에서만 부른다.
     pub fn check_card(&mut self, card: &str, source: &str) -> Result<Vec<u64>> {
-        let path = self.root.join(card).join("task.md");
+        let path = self.root.join(card).join(TASK_MD);
         let content = match fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]), // 이름 바꾸기 도중
@@ -1139,8 +1131,7 @@ pub fn full_check(root: &Path) -> Result<CheckReport> {
         }
     }
     for c in &layout.cards {
-        let content = fs::read_to_string(root.join(c).join("task.md"))?;
-        let cs = card_state(&content)?;
+        let cs = read_card(root, c)?;
         let row: Option<(String, String, String)> = conn
             .query_row(
                 "SELECT file_hash, stage, status FROM cards WHERE path=?1",
