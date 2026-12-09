@@ -43,6 +43,7 @@ fn bad_topic_fails_whole_batch_without_touching_journal() {
     assert_eq!(stats.tail_lines, 0, "{stats:?}");
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
 }
 
 #[test]
@@ -77,6 +78,7 @@ fn failed_index_commit_rolls_back_journal_lines() {
     drop(s);
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
 }
 
 #[test]
@@ -108,6 +110,7 @@ fn rebuild_after_deleting_a_card_folder_keeps_later_history() {
     let r = full_check(&d).unwrap();
     assert_eq!(r.missing_in_index, 0, "{r:?}");
     assert_eq!(r.extra_in_index, 0, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "{r:?}");
 }
 
 #[test]
@@ -130,7 +133,9 @@ fn corrupt_line_in_unacked_tail_is_moved_to_recovery() {
     );
     assert!(d.join(".jadecode/recovery/corrupt.log").exists());
     drop(s);
-    assert!(full_check(&d).unwrap().ok);
+    let r = full_check(&d).unwrap();
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
 }
 
 #[test]
@@ -212,6 +217,7 @@ fn batch_group_commits_index_only_after_flush() {
     assert_eq!(count(&d), 2);
     let r = full_check(&d).unwrap();
     assert!(r.ok, "{r:?}");
+    assert_eq!(r.unindexed_tail, 0, "색인이 커밋을 잃지 않았다: {r:?}");
     assert!(seqs[0] > 0);
 }
 

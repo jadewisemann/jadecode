@@ -1,6 +1,6 @@
 //! 전수 검사(`full_check`): 쓰는 중인 서버 옆에서도 거짓 경보가 없고, 색인 최고 seq 이하의 진짜 어긋남은 잡는다.
 
-use jc_core::store::{full_check, Fsync};
+use jc_core::store::{acquire_writer_lock, full_check, Fsync};
 use jc_core::testkit::workspace_with_cards;
 use jc_core::NewEvent;
 use std::io::Write;
@@ -51,11 +51,9 @@ fn journal_ahead_of_index_is_in_flight_not_an_error() {
     assert_eq!(r.last_seq, last + 2);
 }
 
-#[test]
-fn unindexed_tail_line_and_partial_write_are_in_flight() {
-    // fsync 뒤 색인 커밋 전에 멈춘 줄 하나와, 쓰는 중인 반쪽 줄.
-    let (tmp, last) = indexed(2);
-    let gp = tmp.path().join("events/global.jsonl");
+/// 색인 끝 뒤에 fsync 뒤 색인 커밋 전에 멈춘 줄 하나와, 쓰는 중인 반쪽 줄을 붙인다.
+fn append_tail(root: &Path, last: u64) {
+    let gp = root.join("events/global.jsonl");
     let next = last + 1;
     append_raw(
         &gp,
@@ -65,10 +63,30 @@ fn unindexed_tail_line_and_partial_write_are_in_flight() {
         .as_bytes(),
     );
     append_raw(&gp, br#"{"seq":999,"ts":1,"topic":"global","ki"#);
+}
+
+#[test]
+fn unindexed_tail_line_and_partial_write_are_in_flight() {
+    let (tmp, last) = indexed(2);
+    // 서버가 쓰기 잠금을 쥐고 있다.
+    let _lock = acquire_writer_lock(tmp.path()).unwrap();
+    append_tail(tmp.path(), last);
     let r = full_check(tmp.path()).unwrap();
     assert!(r.ok, "{r:?}");
+    assert!(r.writer_live, "{r:?}");
     assert_eq!(r.unindexed_tail, 2, "{r:?}");
     assert_eq!(r.last_seq, last);
+}
+
+#[test]
+fn unindexed_tail_without_a_writer_is_an_error() {
+    // 쓰는 쪽이 없는데 색인 끝 뒤에 줄이 있으면 색인이 커밋을 잃었거나 복구 전이다.
+    let (tmp, last) = indexed(2);
+    append_tail(tmp.path(), last);
+    let r = full_check(tmp.path()).unwrap();
+    assert!(!r.ok, "{r:?}");
+    assert!(!r.writer_live, "{r:?}");
+    assert_eq!(r.unindexed_tail, 2, "{r:?}");
 }
 
 #[test]

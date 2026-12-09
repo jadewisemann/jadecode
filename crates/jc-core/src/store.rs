@@ -1056,11 +1056,28 @@ pub struct CheckReport {
     pub line_mismatch: usize,
     pub journal_offset_mismatch: usize,
     pub card_projection_mismatch: usize,
-    /// 색인 끝 뒤에 있는 일지 줄(쓰는 중이거나 다음 시작 때 복구할 꼬리). 오류가 아니다.
+    /// 색인 끝 뒤에 있는 일지 줄(쓰는 중이거나 다음 시작 때 복구할 꼬리).
+    /// 서버가 돌 때만 오류가 아니다(`writer_live`).
     pub unindexed_tail: usize,
-    /// 다시 볼 때마다 바뀌어 맞는지 가리지 못한 카드(쓰는 중). 오류가 아니다.
+    /// 다시 볼 때마다 바뀌어 맞는지 가리지 못한 카드(쓰는 중). 서버가 돌 때만 센다.
     pub cards_in_flight: usize,
+    /// 검사하는 동안 쓰기 잠금을 다른 프로세스가 쥐고 있었다(서버가 돈다).
+    /// 아니면 쓰는 쪽이 없으니 `unindexed_tail`도 오류다(색인이 커밋을 잃었거나 복구 전).
+    pub writer_live: bool,
     pub ok: bool,
+}
+
+/// 쓰기 잠금을 지금 누가 쥐고 있는지 한 번만 본다(기다리지 않는다).
+/// 잡히면 바로 놓는다. 막 뜨는 서버는 잠금을 잠깐 기다리므로 방해하지 않는다.
+fn writer_lock_held(root: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let p = root.join(".jadecode").join("writer.lock");
+    // 잠금 파일이 없으면 쓰는 프로세스가 연 적도 없다.
+    let Ok(f) = OpenOptions::new().read(true).write(true).open(&p) else {
+        return false;
+    };
+    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
 }
 
 /// 일지를 처음부터 따로 읽어 색인과 줄 단위로 대조한다.
@@ -1068,8 +1085,11 @@ pub struct CheckReport {
 /// 서버가 쓰는 중이어도 맞게 본다. 쓰기 순서가 일지 → fsync → 색인이라 일지는 색인보다 늦지 않다.
 /// 그래서 색인을 한 읽기 트랜잭션으로 먼저 찍고(최고 seq = hw), 그 뒤 일지를 읽어
 /// hw 이하만 엄격히 대조한다. 색인 끝(`journals.off`) 뒤의 hw 초과 줄은 `unindexed_tail`로만 센다.
+/// 쓰기 잠금이 검사 처음과 끝에 모두 비어 있으면 쓰는 쪽이 없으니 그 꼬리도 오류로 보고,
+/// 카드도 다시 보지 않는다(예전처럼 엄격하게 본다).
 pub fn full_check(root: &Path) -> Result<CheckReport> {
     let mut r = CheckReport::default();
+    let mut live = writer_lock_held(root);
     let mut conn = index::open_index(root)?;
     // (카드, 마지막으로 본 모습, 그 앞과 달랐는지)
     let mut card_suspects: Vec<(String, Option<CardLook>, bool)> = vec![];
@@ -1137,7 +1157,8 @@ pub fn full_check(root: &Path) -> Result<CheckReport> {
     // 카드 파일 쓰기와 색인의 카드 줄 갱신은 한 번에 일어나지 않는다(바깥 편집은 감시가 조금 늦게 본다).
     // 어긋난 카드만 잠깐씩 기다리며 다시 본다. 마지막 두 번이 똑같이 어긋나면 진짜 어긋남,
     // 그 사이에도 바뀌고 있으면(파일·카드 줄·카드 주제의 최고 seq) 쓰는 중으로만 센다.
-    let waits = [20u64, 50, 100, 200, 400];
+    live = live || writer_lock_held(root);
+    let waits: &[u64] = if live { &[20, 50, 100, 200, 400] } else { &[] };
     for (i, ms) in waits.iter().enumerate() {
         if card_suspects.is_empty() {
             break;
@@ -1161,19 +1182,22 @@ pub fn full_check(root: &Path) -> Result<CheckReport> {
         card_suspects = still;
     }
     for (_, _, moved) in &card_suspects {
-        if *moved {
+        // 쓰는 쪽이 없으면 다시 보지 않았다. 어긋난 카드는 모두 어긋남이다.
+        if live && *moved {
             r.cards_in_flight += 1;
         } else {
             r.card_projection_mismatch += 1;
         }
     }
+    r.writer_live = live || writer_lock_held(root);
     r.ok = r.seq_gaps == 0
         && r.seq_dups == 0
         && r.missing_in_index == 0
         && r.extra_in_index == 0
         && r.line_mismatch == 0
         && r.journal_offset_mismatch == 0
-        && r.card_projection_mismatch == 0;
+        && r.card_projection_mismatch == 0
+        && (r.writer_live || r.unindexed_tail == 0);
     Ok(r)
 }
 
