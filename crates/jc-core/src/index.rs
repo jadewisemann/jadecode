@@ -209,17 +209,26 @@ pub const CHAT_KINDS: &[&str] = &[
 
 /// 카드 대화에서 사람에게 보일 마지막 말(목록 미리보기). 없으면 None.
 /// 종류 목록은 등록부에서 만들고 SQL 매개변수로 넘긴다.
+/// 자동 보고(`auto: true`인 msg.report)는 뺀다. 실시간 반영(`kind::chat_preview`)과 같은 규칙이다.
+/// `json_type`으로 참 값만 본다(`auto: 1`은 자동 보고가 아니다, `as_bool`과 같게).
+/// `auto`가 없으면 `json_type`이 NULL이라 `=` 대신 `IS`로 비교한다(NOT NULL은 줄을 지운다).
 pub fn last_chat_line(conn: &Connection, topic: &str) -> Result<Option<String>> {
-    let kinds = crate::proto::kind::chat_kinds();
+    use crate::proto::kind;
+    let kinds = kind::chat_kinds();
     let marks = (0..kinds.len())
         .map(|i| format!("?{}", i + 2))
         .collect::<Vec<_>>()
         .join(",");
+    let report = kinds.len() + 2;
     let sql = format!(
-        "SELECT line FROM events WHERE topic = ?1 AND kind IN ({marks}) ORDER BY seq DESC LIMIT 1"
+        "SELECT line FROM events WHERE topic = ?1 AND kind IN ({marks})
+           AND NOT (kind = ?{report} AND json_type(line, '$.body.auto') IS 'true')
+         ORDER BY seq DESC LIMIT 1"
     );
     let mut st = conn.prepare_cached(&sql)?;
-    let args = std::iter::once(topic).chain(kinds.iter().copied());
+    let args = std::iter::once(topic)
+        .chain(kinds.iter().copied())
+        .chain(std::iter::once(kind::MSG_REPORT));
     let mut rows = st.query(rusqlite::params_from_iter(args))?;
     Ok(match rows.next()? {
         Some(r) => Some(r.get::<_, String>(0)?),
@@ -428,6 +437,39 @@ mod tests {
         row(3, "msg.ack", "");
         let last = last_chat_line(&c, "card").unwrap().unwrap();
         assert!(last.contains("README를 읽어라"), "{last}");
+        drop(c);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 자동 보고(`auto: true`)는 미리보기에서 뺀다. 실시간 반영과 같은 줄을 보인다.
+    #[test]
+    fn last_chat_line_skips_auto_report() {
+        let root = crate::short_temp_root("jcla");
+        let c = open_index(&root).unwrap();
+        let row = |seq: i64, kind: &str, body: serde_json::Value| {
+            let line = json!({"seq": seq, "kind": kind, "body": body}).to_string();
+            c.execute(
+                "INSERT INTO events(seq,ts,topic,kind,journal,line) VALUES(?1,0,'card',?2,'j',?3)",
+                rusqlite::params![seq, kind, line],
+            )
+            .unwrap();
+        };
+        // auto 칸이 없는 보고는 미리보기가 된다.
+        row(1, "msg.report", json!({"text": "auto 없음"}));
+        let last = last_chat_line(&c, "card").unwrap().unwrap();
+        assert!(last.contains("auto 없음"), "{last}");
+        row(2, "msg.ask", json!({"text": "어느 쪽으로 할까요"}));
+        row(3, "msg.report", json!({"text": "턴 끝", "auto": true}));
+        let last = last_chat_line(&c, "card").unwrap().unwrap();
+        assert!(last.contains("어느 쪽으로 할까요"), "{last}");
+        // 손으로 쓴 보고는 그대로 미리보기가 된다.
+        row(4, "msg.report", json!({"text": "절반 했다", "auto": false}));
+        let last = last_chat_line(&c, "card").unwrap().unwrap();
+        assert!(last.contains("절반 했다"), "{last}");
+        // 참이 아닌 auto 값은 자동 보고가 아니다(실시간 반영의 `as_bool`과 같다).
+        row(5, "msg.report", json!({"text": "숫자 auto", "auto": 1}));
+        let last = last_chat_line(&c, "card").unwrap().unwrap();
+        assert!(last.contains("숫자 auto"), "{last}");
         drop(c);
         let _ = fs::remove_dir_all(&root);
     }
