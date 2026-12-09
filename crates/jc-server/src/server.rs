@@ -1770,7 +1770,8 @@ pub(crate) async fn instances_list(cx: Cx, _: NoParams) -> Result<Value, Error> 
     Ok(v)
 }
 
-/// `instance.start {role, project, card?, bot, model?, id?}`
+/// `instance.start {role?, project, bot?, card?, model?, agent?, id?}` — 워커는 `card`가 꼭 있어야 한다.
+/// `agent`(`claude`·`opencode`·`omp`·`pi`)는 봇이 정한 백엔드를 이번 시작에만 바꾼다.
 pub(crate) async fn instance_start(cx: Cx, p: InstanceStartParams) -> Result<Value, Error> {
     let sh = &cx.sh;
     let (role, bot) = (p.role(), p.bot().to_string());
