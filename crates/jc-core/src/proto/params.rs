@@ -269,7 +269,7 @@ params_struct! {
     }
 
     /// `permission.request {instance, tool_name?, input?, tool_use_id?, card?}`.
-    /// `card`는 두 호출자가 보내지만 서버는 읽지 않는다.
+    /// `card`(MCP·pi가 보낸다)가 있으면 서버가 인스턴스의 카드와 맞춰 본다.
     pub struct PermissionRequestParams {
         instance: String => req "string",
         tool_name: Option<String> => opt "string",

@@ -1878,7 +1878,8 @@ pub(crate) async fn instance_stop(
     })
 }
 
-/// `permission.request {tool_name, input, tool_use_id, instance}`
+/// `permission.request {instance, tool_name?, input?, tool_use_id?, card?}`
+/// `card`가 있으면 인스턴스의 카드와 같아야 한다(다르면 `instance` 거절).
 /// Claude Code의 `--permission-prompt-tool`이 부른다. 응답 계약을 그대로 돌려준다.
 pub(crate) async fn permission_request(cx: Cx, p: PermissionRequestParams) -> Result<Value, Error> {
     let sh = cx.sh;
@@ -1888,6 +1889,19 @@ pub(crate) async fn permission_request(cx: Cx, p: PermissionRequestParams) -> Re
         p.input(),
         p.tool_use_id().to_string(),
     );
+    // 부른 쪽이 말한 카드가 인스턴스의 카드와 다르면 받지 않는다(다른 카드의 요청인 척 못 하게).
+    if let Some(card) = p.card.as_deref().filter(|c| !c.is_empty()) {
+        let info = sh.instances.list().await.into_iter().find(|i| i.id == inst);
+        if let Some(info) = info.filter(|i| i.card.as_deref() != Some(card)) {
+            return Err(Error::refused(
+                format!(
+                    "card {card} is not the card of instance {inst} ({})",
+                    info.card.as_deref().unwrap_or("none")
+                ),
+                Reason::Instance,
+            ));
+        }
+    }
     // AskUserQuestion은 권한 RPC가 곧 질문 RPC다(S2). 질문 메시지로 바꾼다.
     if tool == "AskUserQuestion" {
         return ask_user_question(sh, &inst, &input).await;

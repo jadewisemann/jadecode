@@ -1935,3 +1935,51 @@ async fn events_tail_takes_a_numeric_string_limit() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// `permission.request`의 `card`는 인스턴스의 카드와 같아야 한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_request_card_must_match_the_instance() {
+    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
+        cfg.claude_bin = Some(fake_claude(dir));
+    })
+    .await;
+    let mut ws = connect(&h.socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":cards[0].rel,"id":"w5"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let r = call(
+        &mut ws,
+        2,
+        "permission.request",
+        json!({"instance":"w5","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t1",
+               "card": cards[1].rel}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 4000, "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "instance", "{r}");
+    // 요청 줄은 남지 않는다
+    let tail = call(
+        &mut ws,
+        3,
+        "events.tail",
+        json!({"topics":[jc_core::topic::card_topic(&cards[0].rel), jc_core::topic::card_topic(&cards[1].rel)]}),
+    )
+    .await;
+    assert!(
+        !tail["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "permission.requested"),
+        "{tail}"
+    );
+    let r = call(&mut ws, 4, "instance.stop", json!({"instance":"w5"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
