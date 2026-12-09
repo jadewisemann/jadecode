@@ -1,55 +1,20 @@
 //! 쓰기 스레드 회귀 테스트: 동시 요청이 서로를 덮거나 남의 seq를 받지 않는다.
 
+mod common;
+
+use common::{Opts, TestServer};
 use futures_util::{SinkExt, StreamExt};
-use jc_core::workspace::Workspace;
-use jc_core::NewCard;
-use jc_server::{serve, server::Bind, ServerConfig};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
 type Conn = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
 
-struct Harness {
-    dir: PathBuf,
-    socket: PathBuf,
-    rel: String,
-    client: tokio::task::JoinHandle<()>,
-}
-
-async fn setup(path: &[String]) -> Harness {
-    let dir = jc_core::short_temp_root("jcw");
-    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
-    ws.add_project("p1", None).unwrap();
-    ws.add_card(NewCard {
-        project: "p1".into(),
-        title: "card".into(),
-        path: path.to_vec(),
-        ..Default::default()
-    })
-    .unwrap();
-    let rel = ws.cards().unwrap()[0].rel.clone();
-    drop(ws);
-    let socket = dir.join(".jadecode/s.sock");
-    let cfg = ServerConfig {
-        fsync: jc_core::store::Fsync::Batch,
-        watch: true,
-        debounce: Duration::from_millis(20),
-        mcp_socket: socket.clone(),
-        ..Default::default()
-    };
-    let (root, sock) = (dir.clone(), socket.clone());
-    let client = tokio::spawn(async move {
-        let _ = serve(root, Bind::Unix(sock), cfg, |_b| {}).await;
-    });
-    Harness {
-        dir,
-        socket,
-        rel,
-        client,
-    }
+/// 프로젝트 p1, 카드 하나(`path`).
+async fn setup(path: &[String]) -> TestServer {
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    TestServer::start(Opts::new(&path)).await
 }
 
 async fn connect(socket: &std::path::Path) -> Conn {
@@ -119,21 +84,20 @@ async fn concurrent_advances_do_not_lose_updates() {
     let h = setup(&path).await;
     let mut ws = connect(&h.socket).await;
     let reqs = (0..n as u64)
-        .map(|i| (i + 1, "card.advance", json!({"card": h.rel})))
+        .map(|i| (i + 1, "card.advance", json!({"card": h.cards[0].rel})))
         .collect();
     let rs = call_many(&mut ws, reqs).await;
     for (id, r) in &rs {
         assert!(r.get("result").is_some(), "{id}: {r}");
     }
-    let md = std::fs::read_to_string(h.dir.join(&h.rel).join("task.md")).unwrap();
+    let md = std::fs::read_to_string(h.dir.join(&h.cards[0].rel).join("task.md")).unwrap();
     assert!(md.contains(&format!("stage: s{n}")), "{md}");
-    let evs = card_events(&mut ws, &h.rel, "card.stage_changed").await;
+    let evs = card_events(&mut ws, &h.cards[0].rel, "card.stage_changed").await;
     assert_eq!(evs.len(), n, "{evs:?}");
     for (i, e) in evs.iter().enumerate() {
         assert_eq!(e["body"]["from"], format!("s{i}"), "{e}");
         assert_eq!(e["body"]["to"], format!("s{}", i + 1), "{e}");
     }
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -146,15 +110,15 @@ async fn set_status_does_not_revert_concurrent_advance() {
         reqs.push((
             i + 1,
             "card.set_status",
-            json!({"card": h.rel, "status": "working"}),
+            json!({"card": h.cards[0].rel, "status": "working"}),
         ));
         if i == 10 {
-            reqs.push((100, "card.advance", json!({"card": h.rel})));
+            reqs.push((100, "card.advance", json!({"card": h.cards[0].rel})));
         }
     }
     let rs = call_many(&mut ws, reqs).await;
     assert_eq!(rs[&100]["result"]["stage"], "s1", "{}", rs[&100]);
-    let md = std::fs::read_to_string(h.dir.join(&h.rel).join("task.md")).unwrap();
+    let md = std::fs::read_to_string(h.dir.join(&h.cards[0].rel).join("task.md")).unwrap();
     assert!(md.contains("stage: s1"), "{md}");
     // expect_stage가 틀리면 옮기지 않는다.
     let r = call_many(
@@ -162,12 +126,11 @@ async fn set_status_does_not_revert_concurrent_advance() {
         vec![(
             200,
             "card.advance",
-            json!({"card": h.rel, "expect_stage": "s0"}),
+            json!({"card": h.cards[0].rel, "expect_stage": "s0"}),
         )],
     )
     .await;
     assert_eq!(r[&200]["error"]["data"]["reason"], "stale", "{}", r[&200]);
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -208,39 +171,19 @@ async fn append_replies_carry_only_own_seq_and_bad_request_fails_alone() {
     let text = std::fs::read_to_string(h.dir.join("events/global.jsonl")).unwrap();
     let lines = text.lines().filter(|l| l.contains("\"msg.t\"")).count();
     assert_eq!(lines, 48, "{text}");
-    h.client.abort();
 }
 
 /// 정상 종료: `serve_until`의 종료 신호 → 남은 줄 확정 → clean=1. 다시 열면 기록이 그대로다.
 #[tokio::test(flavor = "multi_thread")]
 async fn graceful_shutdown_marks_index_clean() {
-    let dir = jc_core::short_temp_root("jcq");
-    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
-    ws.add_project("p1", None).unwrap();
-    ws.add_card(NewCard {
-        project: "p1".into(),
-        title: "card".into(),
-        path: vec!["refine".into()],
-        ..Default::default()
-    })
-    .unwrap();
-    let rel = ws.cards().unwrap()[0].rel.clone();
-    drop(ws);
-    let socket = dir.join(".jadecode/s.sock");
-    let cfg = ServerConfig {
-        fsync: jc_core::store::Fsync::BatchGroup,
-        watch: false,
-        mcp_socket: socket.clone(),
-        ..Default::default()
-    };
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let (root, sock) = (dir.clone(), socket.clone());
-    let server = tokio::spawn(async move {
-        jc_server::serve_until(root, Bind::Unix(sock), cfg, |_| {}, async {
-            let _ = stop_rx.await;
-        })
-        .await
-    });
+    let mut h = TestServer::start(
+        Opts::new(&["refine"])
+            .fsync(jc_core::store::Fsync::BatchGroup)
+            .watch(false),
+    )
+    .await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
+    let rel = h.cards[0].rel.clone();
     let mut c = connect(&socket).await;
     let r = call_many(
         &mut c,
@@ -252,12 +195,7 @@ async fn graceful_shutdown_marks_index_clean() {
     )
     .await;
     let seq = r[&1]["result"]["seqs"][0].as_u64().expect("seq");
-    stop_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), server)
-        .await
-        .expect("serve_until did not return")
-        .unwrap()
-        .unwrap();
+    h.stop().await;
     assert!(!socket.exists(), "소켓 파일을 지운다");
     let conn = rusqlite::Connection::open(jc_core::index::index_path(&dir)).unwrap();
     let clean: i64 = conn

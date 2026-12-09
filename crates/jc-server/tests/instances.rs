@@ -1,24 +1,21 @@
 //! 인스턴스·권한·봇 RPC의 서버 쪽 계약(실제 Claude Code는 안 띄운다).
 
+mod common;
+
+use common::{dud_bin, Opts, TestServer};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::workspace::Workspace;
-use jc_core::NewCard;
-use jc_server::{serve, server::Bind, ServerConfig};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
-/// 즉시 종료하는 더미 실행 파일(리눅스·macOS 공통). `/bin/false`는 macOS에 없다.
-fn dud_bin() -> String {
-    if cfg!(target_os = "macos") {
-        "/usr/bin/true".to_string()
-    } else {
-        "/bin/true".to_string()
-    }
+/// 프로젝트 p1(레포 api), 카드 하나(`implement → verify`).
+fn opts() -> Opts {
+    Opts::new(&["implement", "verify"]).repo("api")
 }
 
-async fn setup() -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
+/// 실제 claude 대신 즉시 끝나는 더미를 쓰는 서버. 카드 폴더 이름도 돌려준다.
+async fn setup() -> (TestServer, String) {
     setup_with(|_| dud_bin()).await
 }
 
@@ -50,91 +47,13 @@ done
     script.display().to_string()
 }
 
-/// 워크스페이스(프로젝트 p1, 카드 하나)를 만든다. 카드 폴더 이름을 돌려준다.
-fn init_workspace() -> (PathBuf, String) {
-    // macOS 유닉스 소켓 경로 한도(104) 때문에 짧은 경로를 쓴다.
-    let dir = jc_core::short_temp_root("jci");
-    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
-    ws.add_project("p1", Some("api")).unwrap();
-    let card = ws
-        .add_card(NewCard {
-            project: "p1".into(),
-            title: "probe".into(),
-            path: vec!["implement".into(), "verify".into()],
-            ..Default::default()
-        })
-        .unwrap();
-    let card_dir = card.file_name().unwrap().to_string_lossy().to_string();
-    (dir, card_dir)
-}
-
-fn server_config(socket: &std::path::Path, claude: String) -> ServerConfig {
-    ServerConfig {
-        watch: true,
-        debounce: Duration::from_millis(20),
-        mcp_socket: socket.to_path_buf(),
-        // 실제 claude를 띄우지 않도록 "아무것도 안 하는" 바이너리를 준다.
-        // `/bin/false`는 macOS에 없으므로 이식 가능한 쪽을 쓴다.
-        claude_bin: Some(claude),
-        ..Default::default()
-    }
-}
-
-async fn wait_socket(socket: &std::path::Path) {
-    for _ in 0..300 {
-        if socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
+/// `bin`이 워크스페이스 폴더에 만든 실행 파일을 claude로 쓰는 서버.
 async fn setup_with(
-    bin: impl FnOnce(&std::path::Path) -> String,
-) -> (PathBuf, PathBuf, tokio::task::JoinHandle<()>, String) {
-    let (dir, card_dir) = init_workspace();
-    let socket = dir.join(".jadecode/s.sock");
-    let root = dir.clone();
-    let cfg = server_config(&socket, bin(&dir));
-    let sock = socket.clone();
-    let t = tokio::spawn(async move {
-        let _ = serve(root, Bind::Unix(sock), cfg, |_| {}).await;
-    });
-    wait_socket(&socket).await;
-    (dir, socket, t, card_dir)
-}
-
-/// 정상 종료할 수 있는 서버(재시작 시험용).
-struct Stoppable {
-    stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<anyhow::Result<()>>,
-}
-
-impl Stoppable {
-    async fn start(dir: &std::path::Path) -> Self {
-        let socket = dir.join(".jadecode/s.sock");
-        let cfg = server_config(&socket, dud_bin());
-        let (stop, rx) = tokio::sync::oneshot::channel::<()>();
-        let (root, sock) = (dir.to_path_buf(), socket.clone());
-        let task = tokio::spawn(async move {
-            jc_server::serve_until(root, Bind::Unix(sock), cfg, |_| {}, async {
-                let _ = rx.await;
-            })
-            .await
-        });
-        wait_socket(&socket).await;
-        Self { stop, task }
-    }
-
-    /// 남은 줄을 확정하고 저장소를 닫을 때까지 기다린다.
-    async fn stop(self) {
-        let _ = self.stop.send(());
-        tokio::time::timeout(Duration::from_secs(10), self.task)
-            .await
-            .expect("server did not stop")
-            .unwrap()
-            .unwrap();
-    }
+    bin: impl FnOnce(&std::path::Path) -> String + Send + 'static,
+) -> (TestServer, String) {
+    let h = TestServer::start(opts().claude_bin(bin)).await;
+    let card = h.card_dir(0);
+    (h, card)
 }
 
 async fn connect(
@@ -179,7 +98,8 @@ async fn call(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bots_list_shows_four_default_bots() {
-    let (_d, socket, t, _card) = setup().await;
+    let (h, _card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let r = call(&mut ws, 1, "bots.list", json!({})).await;
     let names: Vec<String> = r["result"]["bots"]
@@ -191,12 +111,12 @@ async fn bots_list_shows_four_default_bots() {
     for n in ["orchestrator", "worker", "reviewer", "researcher"] {
         assert!(names.contains(&n.to_string()), "{names:?}");
     }
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn policy_get_exposes_human_values() {
-    let (_d, socket, t, _card) = setup().await;
+    let (h, _card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let r = call(&mut ws, 1, "policy.get", json!({})).await;
     assert_eq!(r["result"]["policy"]["permission_timeout_min"], 25);
@@ -205,12 +125,12 @@ async fn policy_get_exposes_human_values() {
         .as_array()
         .unwrap();
     assert!(procs.iter().any(|p| p == "merge_protected_branch"));
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn card_add_through_rpc_is_indexed() {
-    let (_d, socket, t, _card) = setup().await;
+    let (h, _card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -245,23 +165,23 @@ async fn card_add_through_rpc_is_indexed() {
         .map(|e| e["kind"].as_str().unwrap().to_string())
         .collect();
     assert!(kinds.contains(&"card.created".to_string()), "{kinds:?}");
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn project_add_is_idempotent_guard() {
-    let (_d, socket, t, _card) = setup().await;
+    let (h, _card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let r = call(&mut ws, 1, "project.add", json!({"name":"New Proj"})).await;
     assert_eq!(r["result"]["slug"], "new-proj");
     let again = call(&mut ws, 2, "project.add", json!({"name":"New Proj"})).await;
     assert_eq!(again["error"]["code"], 4000);
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn instances_list_empty_and_start_reports_error() {
-    let (_d, socket, t, card) = setup().await;
+    let (h, card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let l = call(&mut ws, 1, "instances.list", json!({})).await;
     assert_eq!(l["result"]["instances"].as_array().unwrap().len(), 0);
@@ -283,12 +203,12 @@ async fn instances_list_empty_and_start_reports_error() {
     )
     .await;
     assert_eq!(bad2["error"]["code"], -32602);
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn permission_request_denies_when_no_instance() {
-    let (_d, socket, t, _card) = setup().await;
+    let (h, _card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -299,12 +219,12 @@ async fn permission_request_denies_when_no_instance() {
     .await;
     // 인스턴스를 모르면 deny 계약으로 답한다(도구 오류가 아니라 거부).
     assert_eq!(r["result"]["behavior"], "deny", "{r}");
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn permission_resolve_unknown_seq_is_refused() {
-    let (_d, socket, t, _card) = setup().await;
+    let (h, _card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -314,13 +234,13 @@ async fn permission_resolve_unknown_seq_is_refused() {
     )
     .await;
     assert_eq!(r["error"]["code"], 4000);
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn instance_start_with_dead_claude_fails_cleanly() {
     // claude 바이너리가 더미면 spawn은 되지만 init이 오지 않는다(정상: 이벤트로 남는다).
-    let (_d, socket, t, card) = setup().await;
+    let (h, card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -346,17 +266,16 @@ async fn instance_start_with_dead_claude_fails_cleanly() {
         .map(|e| e["kind"].as_str().unwrap().to_string())
         .collect();
     assert!(kinds.iter().any(|k| k == "instance.started"), "{kinds:?}");
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn many_workspaces_do_not_collide() {
     // 병렬 테스트가 서로 다른 워크스페이스를 써야 한다(잠금 충돌 방지).
-    let a = jc_core::short_temp_root("jcq");
-    let b = jc_core::short_temp_root("jcq");
-    assert_ne!(a, b);
-    let (wa, _) = Workspace::init(&a, "a").unwrap();
-    let (wb, _) = Workspace::init(&b, "b").unwrap();
+    let a = jc_core::testkit::TempRoot::new("jcq");
+    let b = jc_core::testkit::TempRoot::new("jcq");
+    assert_ne!(a.path(), b.path());
+    let (wa, _) = Workspace::init(a.path(), "a").unwrap();
+    let (wb, _) = Workspace::init(b.path(), "b").unwrap();
     // 둘 다 동시에 쓸 수 있어야 한다.
     let mut sa = wa.store().unwrap();
     let mut sb = wb.store().unwrap();
@@ -391,7 +310,8 @@ async fn wait_for_file(p: &std::path::Path, needle: &str, secs: u64) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn orchestrator_is_woken_after_journal_passes_500_events() {
-    let (dir, socket, t, _card) = setup_with(|d| fake_claude(d, "orch", "connected")).await;
+    let (h, _card) = setup_with(|d| fake_claude(d, "orch", "connected")).await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -443,12 +363,12 @@ async fn orchestrator_is_woken_after_journal_passes_500_events() {
     .await;
     assert!(r.get("result").is_some(), "{r}");
     wait_for_file(&log, "wake-me-please", 10).await;
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn instance_start_rejects_path_traversal_names() {
-    let (dir, socket, t, card) = setup().await;
+    let (h, card) = setup().await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     // 봇 폴더 밖(작업 폴더에 심은 bot.toml)을 가리키는 봇 이름
     let evil = dir.join("work/p1/evil");
@@ -481,7 +401,6 @@ async fn instance_start_rejects_path_traversal_names() {
     assert!(!dir.join("outside").exists());
     let l = call(&mut ws, 21, "instances.list", json!({})).await;
     assert_eq!(l["result"]["instances"].as_array().unwrap().len(), 0, "{l}");
-    t.abort();
 }
 
 /// 요청을 한꺼번에 보내고(서버에서 동시에 돈다) 응답을 id 순으로 모은다.
@@ -522,7 +441,8 @@ async fn call_many(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_intake_add_and_triage_do_not_duplicate() {
-    let (_d, socket, t, _card) = setup().await;
+    let (h, _card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     // 같은 external_id를 동시에 넣어도 항목은 하나다
     let adds = call_many(
@@ -585,7 +505,6 @@ async fn concurrent_intake_add_and_triage_do_not_duplicate() {
     assert!(r.get("error").is_none(), "{r}");
     let r = call(&mut ws, 6, "intake.reply", json!({"id": mid, "text":"x"})).await;
     assert_eq!(r["error"]["data"]["reason"], "state", "{r}");
-    t.abort();
 }
 
 /// 이벤트 꼬리에서 `kind`인 마지막 이벤트를 기다린다.
@@ -626,7 +545,8 @@ async fn card_status(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn permission_is_resolved_and_stop_cancels_pending() {
-    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "wk", "connected")).await;
+    let (h, card) = setup_with(|d| fake_claude(d, "wk", "connected")).await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -712,12 +632,12 @@ async fn permission_is_resolved_and_stop_cancels_pending() {
     assert_eq!(d["result"]["behavior"], "deny", "{d}");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(card_status(&mut ws, &path).await, "waiting_human");
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_cancels_pending_permission_and_resumes_work() {
-    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "dk", "connected")).await;
+    let (h, card) = setup_with(|d| fake_claude(d, "dk", "connected")).await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -820,7 +740,6 @@ async fn restart_cancels_pending_permission_and_resumes_work() {
     assert_eq!(d["result"]["behavior"], "allow", "{d}");
     let r = call(&mut ws, 4, "instance.stop", json!({"instance":"w6"})).await;
     assert!(r.get("result").is_some(), "{r}");
-    t.abort();
 }
 
 fn pid_alive(pid: &str) -> bool {
@@ -834,7 +753,8 @@ fn pid_alive(pid: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_missing_restart_kills_old_process_and_rebriefs() {
-    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "mm", "failed")).await;
+    let (h, card) = setup_with(|d| fake_claude(d, "mm", "failed")).await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -862,13 +782,12 @@ async fn mcp_missing_restart_kills_old_process_and_rebriefs() {
     let r = call(&mut ws, 3, "instance.stop", json!({"instance":"w2"})).await;
     assert!(r.get("result").is_some(), "{r}");
     assert!(!pid_alive(&second));
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn instance_that_gives_up_is_removed_and_id_reusable() {
     // 한 번 뜨면 스스로를 지우고 끝나는 실행 파일: 재시작이 실패해 인스턴스 루프가 끝난다.
-    let (dir, socket, t, card) = setup_with(|d| {
+    let (h, card) = setup_with(|d| {
         let p = d.join("gone.sh");
         std::fs::write(&p, "#!/bin/sh\nrm -f \"$0\"\nexit 0\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -876,6 +795,7 @@ async fn instance_that_gives_up_is_removed_and_id_reusable() {
         p.display().to_string()
     })
     .await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     let start = json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w3"});
     let r = call(&mut ws, 1, "instance.start", start.clone()).await;
@@ -897,13 +817,12 @@ async fn instance_that_gives_up_is_removed_and_id_reusable() {
     assert!(r.get("result").is_some(), "{r}");
     let r = call(&mut ws, 4, "instance.stop", json!({"instance":"w3"})).await;
     assert!(r.get("result").is_some(), "{r}");
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_instance_does_not_freeze_the_manager() {
     // 잠깐 살다 죽기를 되풀이하는 실행 파일: 인스턴스 태스크가 재시작 대기에 머문다.
-    let (_dir, socket, t, card) = setup_with(|d| {
+    let (h, card) = setup_with(|d| {
         let p = d.join("flaky.sh");
         std::fs::write(&p, "#!/bin/sh\nsleep 0.2\nexit 0\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -911,6 +830,7 @@ async fn busy_instance_does_not_freeze_the_manager() {
         p.display().to_string()
     })
     .await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -949,12 +869,12 @@ async fn busy_instance_does_not_freeze_the_manager() {
     let r = call(&mut ws, 20, "instance.stop", json!({"instance":"w4"})).await;
     assert!(r.get("result").is_some(), "{r}");
     sender.abort();
-    t.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_spawn_frees_the_id_before_replying() {
-    let (_dir, socket, t, card) = setup_with(|d| d.join("missing-bin").display().to_string()).await;
+    let (h, card) = setup_with(|d| d.join("missing-bin").display().to_string()).await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let start = json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w5"});
     for i in 0..2 {
@@ -965,14 +885,14 @@ async fn failed_spawn_frees_the_id_before_replying() {
         let l = call(&mut ws, 10 + i, "instances.list", json!({})).await;
         assert_eq!(l["result"]["instances"].as_array().unwrap().len(), 0, "{l}");
     }
-    t.abort();
 }
 
 /// 봇이 `from`을 밝혀 보낸 말은 사람 말(`msg.human`)로 남기지 않는다.
 /// 대신 받는 쪽 주제를 돌려줘 MCP 도구가 그 주제(카드 대화)에 한 번 남기게 한다.
 #[tokio::test(flavor = "multi_thread")]
 async fn bot_sends_are_not_journaled_as_human() {
-    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "hm", "connected")).await;
+    let (h, card) = setup_with(|d| fake_claude(d, "hm", "connected")).await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -1045,7 +965,6 @@ async fn bot_sends_are_not_journaled_as_human() {
         .await;
         assert!(r.get("result").is_some(), "{r}");
     }
-    t.abort();
 }
 
 async fn pending_seqs(
@@ -1071,7 +990,8 @@ async fn pending_seqs(
 /// `permissions.pending`은 답이 없는 요청만 돌려준다(답한 것·멈춘 인스턴스의 것은 빠진다).
 #[tokio::test(flavor = "multi_thread")]
 async fn permissions_pending_lists_only_unresolved_requests() {
-    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "pp", "connected")).await;
+    let (h, card) = setup_with(|d| fake_claude(d, "pp", "connected")).await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     assert!(pending_seqs(&mut ws, 1).await.is_empty());
     let r = call(
@@ -1143,7 +1063,6 @@ async fn permissions_pending_lists_only_unresolved_requests() {
         .unwrap();
     assert_eq!(d["result"]["behavior"], "deny", "{d}");
     assert!(pending_seqs(&mut ws, 7).await.is_empty());
-    t.abort();
 }
 
 /// `topic` 아래에서 `kind`이고 `pick`이 맞는 첫 이벤트를 기다린다.
@@ -1181,7 +1100,8 @@ async fn wait_event_where(
 /// `instance.started`는 프로젝트를 적는다. 화면은 이 줄만 보고 살아 있는 인스턴스의 프로젝트를 안다.
 #[tokio::test(flavor = "multi_thread")]
 async fn instance_started_records_project() {
-    let (_d, socket, t, card) = setup().await;
+    let (h, card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let starts = [
         json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w10"}),
@@ -1202,13 +1122,13 @@ async fn instance_started_records_project() {
         .await;
         assert_eq!(ev["body"]["project"], "p1", "{ev}");
     }
-    t.abort();
 }
 
 /// 사람이 답하면 `card.permission_resolved`가 바뀐 카드 상태(`to`)를 적는다.
 #[tokio::test(flavor = "multi_thread")]
 async fn permission_resolved_card_event_records_new_status() {
-    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "pr", "connected")).await;
+    let (h, card) = setup_with(|d| fake_claude(d, "pr", "connected")).await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     let r = call(
         &mut ws,
@@ -1258,16 +1178,16 @@ async fn permission_resolved_card_event_records_new_status() {
     assert_eq!(card_status(&mut ws, &path).await, "blocked");
     let r = call(&mut ws, 3, "instance.stop", json!({"instance":"w11"})).await;
     assert!(r.get("result").is_some(), "{r}");
-    t.abort();
 }
 
 /// 재시작 정리가 사람 대기 카드를 막힘으로 돌릴 때도 `to`를 적는다.
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_sweep_card_event_records_new_status() {
-    let (dir, card) = init_workspace();
+    let mut h = TestServer::init(opts());
+    let (dir, card) = (h.dir.clone(), h.card_dir(0));
     let path = format!("work/p1/{card}");
     let topic = format!("project/p1/card/{card}");
-    let server = Stoppable::start(&dir).await;
+    h.launch().await;
     let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
     // 지난 실행이 남긴 모양: 카드에서 일하던 인스턴스와 답이 없는 요청, 사람 대기 카드.
     let appends = [
@@ -1289,17 +1209,16 @@ async fn restart_sweep_card_event_records_new_status() {
     .await;
     assert!(r.get("result").is_some(), "{r}");
     drop(ws);
-    server.stop().await;
+    h.stop().await;
 
-    let server = Stoppable::start(&dir).await;
+    h.launch().await;
     let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
     let ev = wait_event(&mut ws, &topic, "card.permission_resolved", 10).await;
     assert_eq!(ev["body"]["source"], "restart", "{ev}");
     assert_eq!(ev["body"]["to"], "blocked", "{ev}");
     assert_eq!(card_status(&mut ws, &path).await, "blocked");
     drop(ws);
-    server.stop().await;
-    let _ = std::fs::remove_dir_all(&dir);
+    h.stop().await;
 }
 
 /// 가짜 claude로 오케스트레이터 `id`를 띄우고 브리프를 받아 깨우기 커서가 잡힐 때까지 기다린다.
@@ -1366,7 +1285,8 @@ async fn exactly_digests(
 /// 자동 보고와 진행 보고는 깨우지 않는다.
 #[tokio::test(flavor = "multi_thread")]
 async fn blocked_report_wakes_orchestrator_once() {
-    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "ob", "connected")).await;
+    let (h, card) = setup_with(|d| fake_claude(d, "ob", "connected")).await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     let log = dir.join("ob.log");
     start_orchestrator(&mut ws, &log, "o1").await;
@@ -1393,13 +1313,13 @@ async fn blocked_report_wakes_orchestrator_once() {
     let text = std::fs::read_to_string(&log).unwrap_or(text);
     assert!(!text.contains("auto-blocked"), "{text}");
     assert!(!text.contains("just-progress"), "{text}");
-    t.abort();
 }
 
 /// 자동 보고가 쪽(500)보다 많이 쌓여도 그 뒤 질문 하나로 정확히 한 번 깨운다(다이제스트 이벤트 1건).
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_reports_do_not_crowd_out_a_wake() {
-    let (dir, socket, t, card) = setup_with(|d| fake_claude(d, "oa", "connected")).await;
+    let (h, card) = setup_with(|d| fake_claude(d, "oa", "connected")).await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     let log = dir.join("oa.log");
     start_orchestrator(&mut ws, &log, "o1").await;
@@ -1430,13 +1350,13 @@ async fn auto_reports_do_not_crowd_out_a_wake() {
     let d = exactly_digests(&mut ws, "o1", 1).await;
     assert_eq!(d[0]["body"]["events"], 1, "{d:?}");
     assert_eq!(d[0]["body"]["upto"], r["result"]["seqs"][0], "{d:?}");
-    t.abort();
 }
 
 /// 도구 없이 끝난 턴의 자동 보고는 보낸 인스턴스의 역할을 적는다(오케스트레이터를 워커로 적지 않는다).
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_report_actor_uses_instance_role() {
-    let (dir, socket, t, _card) = setup_with(|d| fake_claude(d, "or", "connected")).await;
+    let (h, _card) = setup_with(|d| fake_claude(d, "or", "connected")).await;
+    let (dir, socket) = (h.dir.clone(), h.socket.clone());
     let mut ws = connect(&socket).await;
     start_orchestrator(&mut ws, &dir.join("or.log"), "o1").await;
     let ev = wait_event_where(
@@ -1449,13 +1369,13 @@ async fn auto_report_actor_uses_instance_role() {
     .await;
     assert_eq!(ev["body"]["auto"], true, "{ev}");
     assert_eq!(ev["body"]["actor"]["role"], "orchestrator", "{ev}");
-    t.abort();
 }
 
 /// `project.add`가 만든 프로젝트면 이름이 64자를 넘어도 `instance.start`가 받는다(slug 규칙 하나).
 #[tokio::test(flavor = "multi_thread")]
 async fn instance_start_accepts_long_project_slug() {
-    let (_d, socket, t, _card) = setup().await;
+    let (h, _card) = setup().await;
+    let socket = h.socket.clone();
     let mut ws = connect(&socket).await;
     let name = "p".repeat(65);
     let r = call(&mut ws, 1, "project.add", json!({"name": name})).await;
@@ -1479,7 +1399,6 @@ async fn instance_start_accepts_long_project_slug() {
     )
     .await;
     assert_eq!(r["error"]["code"], -32602, "{r}");
-    t.abort();
 }
 
 /// 재시작 정리가 남긴 `permission.resolved` 중 이 요청에 대한 것.
@@ -1502,9 +1421,10 @@ async fn restart_answer(
 /// (NOT IN 안의 NULL 하나가 정리 전체를 막았다).
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_sweep_ignores_resolved_without_request_seq() {
-    let (dir, card) = init_workspace();
+    let mut h = TestServer::init(opts());
+    let (dir, card) = (h.dir.clone(), h.card_dir(0));
     let topic = format!("project/p1/card/{card}");
-    let server = Stoppable::start(&dir).await;
+    h.launch().await;
     let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
     let r = call(
         &mut ws,
@@ -1525,16 +1445,15 @@ async fn restart_sweep_ignores_resolved_without_request_seq() {
     .await;
     assert!(r.get("result").is_some(), "{r}");
     drop(ws);
-    server.stop().await;
+    h.stop().await;
 
-    let server = Stoppable::start(&dir).await;
+    h.launch().await;
     let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
     let ev = restart_answer(&mut ws, &topic, seq).await;
     assert_eq!(ev["body"]["decision"], "deny", "{ev}");
     assert!(pending_seqs(&mut ws, 9).await.is_empty());
     drop(ws);
-    server.stop().await;
-    let _ = std::fs::remove_dir_all(&dir);
+    h.stop().await;
 }
 
 /// 문자열로 적힌 `request_seq` 답도 요청을 닫은 것으로 본다. 재시작 정리가 같은 요청에
@@ -1542,9 +1461,10 @@ async fn restart_sweep_ignores_resolved_without_request_seq() {
 /// "N"은 친화성만으로도 닫히지만 "Nx"는 CAST가 있어야 닫힌다.
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_sweep_treats_string_request_seq_as_resolved() {
-    let (dir, card) = init_workspace();
+    let mut h = TestServer::init(opts());
+    let (dir, card) = (h.dir.clone(), h.card_dir(0));
     let topic = format!("project/p1/card/{card}");
-    let server = Stoppable::start(&dir).await;
+    h.launch().await;
     let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
     let mut id = 0;
     for tail in ["", "x"] {
@@ -1572,10 +1492,10 @@ async fn restart_sweep_treats_string_request_seq_as_resolved() {
     }
     assert!(pending_seqs(&mut ws, 10).await.is_empty());
     drop(ws);
-    server.stop().await;
+    h.stop().await;
 
     // 정리는 소켓을 열기 전에 끝나므로 연결된 뒤 꼬리에 없으면 쓰지 않은 것이다.
-    let server = Stoppable::start(&dir).await;
+    h.launch().await;
     let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
     let tail = call(
         &mut ws,
@@ -1597,15 +1517,15 @@ async fn restart_sweep_treats_string_request_seq_as_resolved() {
     );
     assert!(pending_seqs(&mut ws, 12).await.is_empty());
     drop(ws);
-    server.stop().await;
-    let _ = std::fs::remove_dir_all(&dir);
+    h.stop().await;
 }
 
 /// 죽기 직전 일지에만 들어가고 색인에는 아직 없던 요청도 재시작 정리가 닫는다
 /// (복구가 색인을 채운 뒤에 정리한다).
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_sweep_closes_request_written_just_before_a_crash() {
-    let (dir, card) = init_workspace();
+    let mut h = TestServer::init(opts());
+    let (dir, card) = (h.dir.clone(), h.card_dir(0));
     let topic = format!("project/p1/card/{card}");
     let (seq, index_seq) = {
         let (st, _, _) = jc_core::store::Store::open(&dir, jc_core::store::Fsync::Always).unwrap();
@@ -1630,12 +1550,11 @@ async fn restart_sweep_closes_request_written_just_before_a_crash() {
     assert_eq!(meta as u64, index_seq);
     drop(conn);
 
-    let server = Stoppable::start(&dir).await;
+    h.launch().await;
     let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
     let ev = restart_answer(&mut ws, &topic, seq).await;
     assert_eq!(ev["body"]["instance"], "gone", "{ev}");
     assert!(pending_seqs(&mut ws, 9).await.is_empty());
     drop(ws);
-    server.stop().await;
-    let _ = std::fs::remove_dir_all(&dir);
+    h.stop().await;
 }

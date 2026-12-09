@@ -1,98 +1,31 @@
 //! 서버 통합 테스트: 실제 유닉스 소켓 + WebSocket 위에서 JSON-RPC를 부른다.
 
+mod common;
+
+use common::{Opts, TestServer};
 use futures_util::{SinkExt, StreamExt};
-use jc_core::workspace::Workspace;
-use jc_core::NewCard;
-use jc_server::{serve, server::Bind, Caller, ServerConfig};
+use jc_core::workspace::CardEntry;
+use jc_server::{server::Bind, Caller, ServerConfig};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
-struct Harness {
-    dir: PathBuf,
-    ws: Workspace,
-    socket: PathBuf,
-    client: tokio::task::JoinHandle<()>,
-}
-
-async fn setup(path: &[&str]) -> (Harness, Vec<jc_core::workspace::CardEntry>) {
-    setup_with(path, true).await
+/// 프로젝트 p1, 카드 두 장(`path`).
+async fn setup(path: &[&str]) -> (TestServer, Vec<CardEntry>) {
+    setup_opts(Opts::new(path)).await
 }
 
 /// `watch`가 거짓이면 시작한 뒤 디스크에 생긴 카드는 색인에 들어가지 않는다(감시 지연 흉내).
-async fn setup_with(path: &[&str], watch: bool) -> (Harness, Vec<jc_core::workspace::CardEntry>) {
-    setup_cfg(path, watch, |_, _| {}).await
+async fn setup_with(path: &[&str], watch: bool) -> (TestServer, Vec<CardEntry>) {
+    setup_opts(Opts::new(path).watch(watch)).await
 }
 
-/// `tweak`으로 서버 설정을 고친다(가짜 claude, 연결 분류 고정 등).
-async fn setup_cfg(
-    path: &[&str],
-    watch: bool,
-    tweak: impl FnOnce(&std::path::Path, &mut ServerConfig),
-) -> (Harness, Vec<jc_core::workspace::CardEntry>) {
-    // macOS 유닉스 소켓 경로 한도(104) 때문에 짧은 경로를 쓴다.
-    let dir = jc_core::short_temp_root("jcr");
-    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
-    ws.add_project("p1", None).unwrap();
-    let mut cards = vec![];
-    for i in 0..2 {
-        ws.add_card(NewCard {
-            project: "p1".into(),
-            title: format!("card {i}"),
-            path: path.iter().map(|s| s.to_string()).collect(),
-            ..Default::default()
-        })
-        .unwrap();
-    }
-    cards.extend(ws.cards().unwrap());
-    let socket = dir.join(".jadecode/s.sock");
-    let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let ready = tokio::sync::oneshot::channel::<()>();
-    let ready_tx = ready.0;
-    let root = dir.clone();
-    let sock = socket.clone();
-    let mut cfg = ServerConfig {
-        fsync: jc_core::store::Fsync::Batch,
-        watch,
-        debounce: Duration::from_millis(20),
-        mcp_socket: socket.clone(),
-        ..Default::default()
-    };
-    tweak(&dir, &mut cfg);
-    let client = tokio::spawn(async move {
-        let mut ready_tx = Some(ready_tx);
-        let r = serve(root, Bind::Unix(sock), cfg, move |_b| {
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(());
-            }
-        })
-        .await;
-        let _ = r;
-    });
-    // 준비를 기다린다(accept 루프 진입은 리스너 바인딩 뒤).
-    let ready_rx = ready.1;
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        let _ = ready_rx.await;
-    })
-    .await;
-    // 소켓 파일이 보이면 연결 시도 가능
-    for _ in 0..100 {
-        if socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    drop(rx);
-    (
-        Harness {
-            dir,
-            ws,
-            socket,
-            client,
-        },
-        cards,
-    )
+/// 설정을 고쳐 띄운다(가짜 claude, 연결 분류 고정 등). 카드는 두 장이다.
+async fn setup_opts(opts: Opts) -> (TestServer, Vec<CardEntry>) {
+    let h = TestServer::start(opts.cards(2)).await;
+    let cards = h.cards.clone();
+    (h, cards)
 }
 
 type Conn = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
@@ -220,9 +153,8 @@ async fn info_lists_methods() {
     // 짧은 임시 경로를 쓰므로 이름 규칙 대신 "그 워크스페이스"인지만 본다.
     assert_eq!(
         r["result"]["workspace"].as_str().unwrap(),
-        h.ws.root.display().to_string()
+        h.root.display().to_string()
     );
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -247,7 +179,6 @@ async fn cards_list_and_get() {
 
     let miss = call(&mut ws, 3, "card.get", json!({"card": "nope"})).await;
     assert_eq!(miss["error"]["code"], -32602);
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -264,7 +195,7 @@ async fn set_status_writes_file_and_emits_event() {
     .await;
     assert!(!r["result"]["seqs"].as_array().unwrap().is_empty(), "{r}");
     // 파일이 정본
-    let md = std::fs::read_to_string(h.ws.root.join(&cards[0].rel).join("task.md")).unwrap();
+    let md = std::fs::read_to_string(h.root.join(&cards[0].rel).join("task.md")).unwrap();
     assert!(md.contains("status: working"), "{md}");
     // 다시 목록을 보면 반영돼 있다
     let list = call(&mut ws, 2, "cards.list", json!({})).await;
@@ -284,7 +215,6 @@ async fn set_status_writes_file_and_emits_event() {
     )
     .await;
     assert_eq!(bad["error"]["code"], -32602);
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -294,7 +224,7 @@ async fn advance_moves_along_path_then_refuses() {
     let id = &cards[0].state.front.id;
     let a = call(&mut ws, 1, "card.advance", json!({"card": id})).await;
     assert_eq!(a["result"]["stage"], "implement", "{a}");
-    let md = std::fs::read_to_string(h.ws.root.join(&cards[0].rel).join("task.md")).unwrap();
+    let md = std::fs::read_to_string(h.root.join(&cards[0].rel).join("task.md")).unwrap();
     assert!(md.contains("stage: implement"), "{md}");
     let b = call(&mut ws, 2, "card.advance", json!({"card": id})).await;
     assert_eq!(b["error"]["code"], 4000, "{b}");
@@ -318,7 +248,6 @@ async fn advance_moves_along_path_then_refuses() {
     assert_eq!(d["error"]["data"]["reason"], "not_on_path", "{d}");
     let e = call(&mut ws, 5, "card.advance", json!({"card": id})).await;
     assert_eq!(e["result"]["stage"], "implement", "{e}");
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -384,7 +313,6 @@ async fn subscribe_receives_events_after_from_seq() {
     }
     assert_eq!(last["kind"], "msg.report", "{last}");
     assert_eq!(last["body"]["text"], "done");
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -414,7 +342,6 @@ async fn subscription_filter_is_segment_wise() {
     // 0.7초 안에 알림이 오면 안 된다
     let got = tokio::time::timeout(Duration::from_millis(700), next_notification(&mut ws)).await;
     assert!(got.is_err(), "p2 구독이 p1 이벤트를 받았다");
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -444,7 +371,6 @@ async fn tail_returns_recent_events_newest_last() {
     .await;
     let n = t2["result"]["events"].as_array().unwrap().len();
     assert!(n >= 3, "{n}");
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -456,7 +382,7 @@ async fn external_edit_is_seen_by_watcher() {
         .as_u64()
         .unwrap();
     call(&mut ws, 2, "events.subscribe", json!({"from_seq": head})).await;
-    let p = h.ws.root.join(&cards[0].rel).join("task.md");
+    let p = h.root.join(&cards[0].rel).join("task.md");
     let md = std::fs::read_to_string(&p).unwrap();
     std::fs::write(&p, md.replace("## 목표", "## 목표\n\n사람이 쓴 목표")).unwrap();
     let n = next_notification(&mut ws).await;
@@ -467,8 +393,6 @@ async fn external_edit_is_seen_by_watcher() {
     // 색인 투영도 맞다
     let list = call(&mut ws, 3, "cards.list", json!({})).await;
     assert_eq!(list["result"]["cards"].as_array().unwrap().len(), 2);
-    let _ = h.dir;
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -480,7 +404,6 @@ async fn projects_list_counts_cards() {
     assert_eq!(p["slug"], "p1");
     assert_eq!(p["cards"], 2);
     assert_eq!(p["topic"], "project/p1");
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -499,7 +422,6 @@ async fn unknown_method_and_bad_params() {
     )
     .await;
     assert_eq!(r["error"]["code"], -32602);
-    h.client.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -507,8 +429,8 @@ async fn long_socket_path_fails_with_clear_message() {
     // macOS 유닉스 소켓 한도(104)를 넘는 경로는 "알 수 없는 오류"가 아니라
     // 원인이 담긴 오류로 끝나야 한다(사용자가 --socket 을 고칠 수 있게).
     // 워크스페이스만 새로 만들고 서버는 띄우지 않는다(잠금 충돌 방지).
-    let dir = jc_core::short_temp_root("jcl");
-    let (ws, _) = jc_core::Workspace::init(&dir, "t").unwrap();
+    let dir = jc_core::testkit::TempRoot::new("jcl");
+    let (ws, _) = jc_core::Workspace::init(dir.path(), "t").unwrap();
     let workspace = ws.root.clone();
     let long = workspace.join("a".repeat(120)).join("x.sock");
     let cfg = ServerConfig {
@@ -659,8 +581,6 @@ for line in sys.stdin:
     )
     .await;
     assert!(r.get("error").is_none(), "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -668,7 +588,7 @@ async fn project_with_repo_path_gives_cards_a_worktree() {
     let (h, _cards) = setup(&["implement"]).await;
     let mut ws = connect(&h.socket).await;
     // 사람 컴퓨터의 레포를 흉내 낸다.
-    let src = h.ws.root.join("src-app");
+    let src = h.root.join("src-app");
     std::fs::create_dir_all(&src).unwrap();
     let git = |args: &[&str]| {
         let st = std::process::Command::new("git")
@@ -692,7 +612,7 @@ async fn project_with_repo_path_gives_cards_a_worktree() {
         &mut ws,
         1,
         "project.add",
-        json!({"name": "nope", "repo_path": h.ws.root.join("missing").display().to_string()}),
+        json!({"name": "nope", "repo_path": h.root.join("missing").display().to_string()}),
     )
     .await;
     assert!(bad["error"].is_object(), "{bad}");
@@ -705,7 +625,7 @@ async fn project_with_repo_path_gives_cards_a_worktree() {
     )
     .await;
     assert_eq!(p["result"]["slug"], "web", "{p}");
-    let toml = std::fs::read_to_string(h.ws.root.join("work/web/project.toml")).unwrap();
+    let toml = std::fs::read_to_string(h.root.join("work/web/project.toml")).unwrap();
     assert!(toml.contains("name = \"src-app\""), "{toml}");
 
     let c = call(
@@ -716,44 +636,24 @@ async fn project_with_repo_path_gives_cards_a_worktree() {
     )
     .await;
     let rel = c["result"]["path"].as_str().unwrap().to_string();
-    let md = std::fs::read_to_string(h.ws.root.join(&rel).join("task.md")).unwrap();
+    let md = std::fs::read_to_string(h.root.join(&rel).join("task.md")).unwrap();
     assert!(md.contains("repo: src-app"), "{md}");
 
-    let opened = jc_server::worktree::ensure_card(&h.ws.root, &rel);
+    let opened = jc_server::worktree::ensure_card(&h.root, &rel);
     assert_eq!(opened.len(), 1);
     let wt = opened[0].1.clone().unwrap();
     assert!(wt.join("README").exists());
-    h.client.abort();
 }
 
 /// TCP는 토큰이 있어야 붙고, 브라우저(`Origin`)는 토큰이 있어도 막힌다.
 #[tokio::test(flavor = "multi_thread")]
 async fn tcp_requires_token_and_refuses_browser_origin() {
-    let dir = jc_core::short_temp_root("jct");
-    let (ws, _) = Workspace::init(&dir, "t").unwrap();
-    let root = ws.root.clone();
-    let cfg = ServerConfig {
-        watch: false,
-        ..Default::default()
+    let h = TestServer::start(Opts::new(&[]).cards(0).watch(false).tcp()).await;
+    let root = h.root.clone();
+    let jc_rpc::Endpoint::Tcp { addr, token } = h.endpoint() else {
+        panic!("not tcp: {}", h.endpoint());
     };
-    let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
-    let mut tx = Some(tx);
-    let r2 = root.clone();
-    let server = tokio::spawn(async move {
-        let _ = serve(r2, Bind::Tcp("127.0.0.1".into(), 0), cfg, move |b| {
-            if let Some(tx) = tx.take() {
-                let _ = tx.send(b.endpoint());
-            }
-        })
-        .await;
-    });
-    let ep = tokio::time::timeout(Duration::from_secs(10), rx)
-        .await
-        .unwrap()
-        .unwrap();
-    let addr = ep["addr"].as_str().unwrap().to_string();
-    let token = ep["token"].as_str().unwrap().to_string();
-    assert!(token.len() >= 32, "{ep}");
+    assert!(token.len() >= 32, "token too short: {}", token.len());
 
     // server.json에 토큰이 있고 주인만 읽는다.
     let sj = root.join(".jadecode/server.json");
@@ -808,7 +708,6 @@ async fn tcp_requires_token_and_refuses_browser_origin() {
     assert!(tcp_connect(&addr, &format!("/?token={token}"), &[])
         .await
         .is_some());
-    server.abort();
 }
 
 async fn tcp_connect(
@@ -893,7 +792,6 @@ async fn path_like_names_are_rejected() {
     )
     .await;
     assert!(ok["result"]["path"].is_string(), "{ok}");
-    h.client.abort();
 }
 
 async fn stat_subs(ws: &mut Conn, id: u64) -> u64 {
@@ -939,7 +837,6 @@ async fn abrupt_disconnect_releases_subscriptions() {
     }
     let r = call(&mut b, 100, "events.subscribe", json!({"topics": ["x"]})).await;
     assert_eq!(r["error"]["code"], 4000, "{r}");
-    h.client.abort();
 }
 
 /// 서버가 뜬 뒤 만든 프로젝트의 카드도 `task.md` 감시를 받는다.
@@ -969,12 +866,11 @@ async fn watcher_covers_projects_created_after_start() {
         json!({"from_seq": head, "topics": [jc_core::topic::card_topic(&rel)]}),
     )
     .await;
-    let f = h.ws.root.join(&rel).join("task.md");
+    let f = h.root.join(&rel).join("task.md");
     let md = std::fs::read_to_string(&f).unwrap();
     std::fs::write(&f, md.replace("## 목표", "## 목표\n\n나중에 쓴 목표")).unwrap();
     let n = next_notification(&mut ws).await;
     assert_eq!(n["params"]["event"]["kind"], "card.file_changed", "{n}");
-    h.client.abort();
 }
 
 /// 새 카드는 경로·폴더 이름·ULID 앞부분으로 찾는다(색인 경로).
@@ -1017,7 +913,6 @@ async fn card_lookup_by_path_dir_and_id_prefix() {
     )
     .await;
     assert!(bad["error"].is_object(), "{bad}");
-    h.client.abort();
 }
 
 /// 아직 색인에 없는 카드(감시 지연)도 폴더 이름·ULID 앞부분 찾기에 들어간다.
@@ -1034,7 +929,7 @@ async fn card_lookup_sees_cards_not_yet_indexed() {
     assert!(g["result"]["indexed"].is_object(), "{g}");
 
     // 같은 폴더 이름, 같은 ULID 앞 20자를 가진 카드를 디스크에만 만든다.
-    let md = std::fs::read_to_string(h.ws.root.join(&rel0).join("task.md")).unwrap();
+    let md = std::fs::read_to_string(h.root.join(&rel0).join("task.md")).unwrap();
     let tail = if id0.ends_with("ZZZZZZ") {
         "YYYYYY"
     } else {
@@ -1042,17 +937,17 @@ async fn card_lookup_sees_cards_not_yet_indexed() {
     };
     let twin_id = format!("{}{tail}", &id0[..20]);
     let twin = format!("work/p2/{dir0}");
-    std::fs::create_dir_all(h.ws.root.join(&twin)).unwrap();
+    std::fs::create_dir_all(h.root.join(&twin)).unwrap();
     std::fs::write(
-        h.ws.root.join(&twin).join("task.md"),
+        h.root.join(&twin).join("task.md"),
         md.replace(&id0, &twin_id),
     )
     .unwrap();
     let fresh = "work/p2/fresh-card";
-    std::fs::create_dir_all(h.ws.root.join(fresh)).unwrap();
+    std::fs::create_dir_all(h.root.join(fresh)).unwrap();
     let fresh_id = jc_core::ulid::new_id();
     std::fs::write(
-        h.ws.root.join(fresh).join("task.md"),
+        h.root.join(fresh).join("task.md"),
         md.replace(&id0, &fresh_id),
     )
     .unwrap();
@@ -1072,8 +967,6 @@ async fn card_lookup_sees_cards_not_yet_indexed() {
     assert_eq!(r["result"]["path"], fresh, "{r}");
     let r = call(&mut ws, 23, "card.get", json!({"card": &fresh_id[..22]})).await;
     assert_eq!(r["result"]["path"], fresh, "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 너무 큰 사건 본문은 일지에 넣지 않는다.
@@ -1114,40 +1007,23 @@ async fn oversized_event_body_is_rejected() {
         let r = call(&mut ws, 10 + i as u64, m, json!({})).await;
         assert!(r["result"].is_object(), "{m}: {r}");
     }
-    h.client.abort();
 }
 
 /// 서버가 꺼진 동안 고친 카드의 `card.reconciled`는 BatchGroup에서도 시작 직후
 /// 첫 쓰기 명령 없이 `events.tail`로 보여야 한다(head 아래 색인에 다 있다).
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_reconcile_is_indexed_before_head_batch_group() {
-    let dir = jc_core::short_temp_root("jcz");
-    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
-    ws.add_project("p1", None).unwrap();
-    ws.add_card(NewCard {
-        project: "p1".into(),
-        title: "card".into(),
-        path: vec!["refine".into()],
-        ..Default::default()
-    })
-    .unwrap();
-    let rel = ws.cards().unwrap()[0].rel.clone();
-    drop(ws);
-    let p = dir.join(&rel).join("task.md");
+    let mut h = TestServer::init(
+        Opts::new(&["refine"])
+            .fsync(jc_core::store::Fsync::BatchGroup)
+            .watch(false),
+    );
+    let rel = h.cards[0].rel.clone();
+    let p = h.dir.join(&rel).join("task.md");
     let md = std::fs::read_to_string(&p).unwrap();
     std::fs::write(&p, md.replace("## 목표", "## 목표\n\n꺼진 동안 고침")).unwrap();
-
-    let socket = dir.join(".jadecode/s.sock");
-    let cfg = ServerConfig {
-        fsync: jc_core::store::Fsync::BatchGroup,
-        watch: false,
-        mcp_socket: socket.clone(),
-        ..Default::default()
-    };
-    let (root, sock) = (dir.clone(), socket.clone());
-    let client = tokio::spawn(async move {
-        let _ = serve(root, Bind::Unix(sock), cfg, |_| {}).await;
-    });
+    h.launch().await;
+    let socket = h.socket.clone();
     let mut c = connect(&socket).await;
     let head = call(&mut c, 1, "events.head", json!({})).await["result"]["seq"]
         .as_u64()
@@ -1157,7 +1033,6 @@ async fn startup_reconcile_is_indexed_before_head_batch_group() {
     assert!(evs.iter().any(|e| e["kind"] == "card.reconciled"), "{t}");
     let max = evs.iter().filter_map(|e| e["seq"].as_u64()).max().unwrap();
     assert_eq!(max, head, "head는 색인에 있는 seq여야 한다");
-    client.abort();
 }
 
 /// 프로젝트의 레포 이름도 경로 한 칸이어야 한다(잘못 적히면 모든 카드가 워크트리를 못 연다).
@@ -1176,12 +1051,12 @@ async fn project_add_rejects_path_like_repo_names() {
         .await;
         assert_eq!(r["error"]["code"], -32602, "{repo}: {r}");
         assert!(
-            !h.ws.root.join("work").join(&name).exists(),
+            !h.root.join("work").join(&name).exists(),
             "{repo}: 거절하면 폴더도 남기지 않는다"
         );
     }
     // 레포 폴더 이름에서 얻은 이름도 같은 검사를 받는다.
-    let src = h.ws.root.join("-app");
+    let src = h.root.join("-app");
     std::fs::create_dir_all(&src).unwrap();
     let st = std::process::Command::new("git")
         .arg("init")
@@ -1198,7 +1073,7 @@ async fn project_add_rejects_path_like_repo_names() {
     )
     .await;
     assert_eq!(r["error"]["code"], -32602, "{r}");
-    assert!(!h.ws.root.join("work/dash").exists());
+    assert!(!h.root.join("work/dash").exists());
     let ok = call(
         &mut ws,
         11,
@@ -1207,10 +1082,8 @@ async fn project_add_rejects_path_like_repo_names() {
     )
     .await;
     assert_eq!(ok["result"]["slug"], "good", "{ok}");
-    let toml = std::fs::read_to_string(h.ws.root.join("work/good/project.toml")).unwrap();
+    let toml = std::fs::read_to_string(h.root.join("work/good/project.toml")).unwrap();
     assert!(toml.contains("name = \"app\""), "{toml}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 서버가 만드는 줄의 본문 모양(정해진 모양으로 바꾼 뒤에도 예전 칸 그대로).
@@ -1305,8 +1178,6 @@ async fn server_written_bodies_keep_their_shape() {
         cc["body"]["path"],
         json!(["refine", "implement", "verify", "pr", "report"])
     );
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 거절 이유(`data.reason`) 문자열은 계약이다. 클라이언트·스크립트·pi 확장이 이 값을 본다.
@@ -1402,11 +1273,11 @@ async fn refusal_reasons_are_unchanged() {
     )
     .await;
     got.push(("no_connector", r));
-    std::fs::write(h.ws.root.join("policy/stages.toml"), "[stage.refine\n").unwrap();
+    std::fs::write(h.root.join("policy/stages.toml"), "[stage.refine\n").unwrap();
     let r = call(&mut ws, next(), "card.advance", json!({"card": b})).await;
     got.push(("exit_config", r));
     std::fs::write(
-        h.ws.root.join("policy/stages.toml"),
+        h.root.join("policy/stages.toml"),
         "[stage.refine]\nexit = [ { human = true } ]\n",
     )
     .unwrap();
@@ -1426,8 +1297,6 @@ async fn refusal_reasons_are_unchanged() {
         );
         assert_eq!(reason.as_str(), *want);
     }
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 가짜 claude: init을 내고 stdin 줄마다 `<dir>/fake.log`에 적고 result를 낸다.
@@ -1454,10 +1323,11 @@ done
 /// (에이전트가 `jadecode instance send`를 부르면 `from`이 없어 예전에는 사람 말로 남았다.)
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_instance_send_never_writes_msg_human() {
-    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
-        cfg.claude_bin = Some(fake_claude(dir));
-        cfg.peer_override = Some(Caller::Agent);
-    })
+    let (h, cards) = setup_opts(
+        Opts::new(&["implement"])
+            .claude_bin(fake_claude)
+            .peer_override(Some(Caller::Agent)),
+    )
     .await;
     let mut ws = connect(&h.socket).await;
     let rel = cards[0].rel.clone();
@@ -1514,8 +1384,6 @@ async fn agent_instance_send_never_writes_msg_human() {
     assert!(!kinds.contains(&"msg.instruction"), "{kinds:?}");
     let r = call(&mut ws, 501, "instance.stop", json!({"instance":"w9"})).await;
     assert!(r.get("result").is_some(), "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 카드의 브랜치·기준은 git 인자가 된다: NUL·줄바꿈·앞 `-`는 카드를 만들 때 거절한다.
@@ -1548,18 +1416,14 @@ async fn card_add_rejects_bad_git_refs() {
     )
     .await;
     assert!(ok["result"]["path"].is_string(), "{ok}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 에이전트는 수집 항목에 답장할 곳(`connector`·`raw_id`)을 붙일 수 없다.
 /// 붙이게 두면 사람이 `intake.reply`로 에이전트가 고른 곳에 답장하게 된다.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_intake_add_cannot_set_reply_target() {
-    let (h, _cards) = setup_cfg(&["implement"], true, |_, cfg| {
-        cfg.peer_override = Some(Caller::Agent);
-    })
-    .await;
+    let (h, _cards) =
+        setup_opts(Opts::new(&["implement"]).peer_override(Some(Caller::Agent))).await;
     let mut ws = connect(&h.socket).await;
     for (i, extra) in [
         json!({"connector": "slack"}),
@@ -1590,8 +1454,6 @@ async fn agent_intake_add_cannot_set_reply_target() {
     let items = l["result"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 1, "{l}");
     assert_eq!(items[0]["connector"], "");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 프로젝트 이름은 slug 규칙을 따른다. 손으로 만든 `work/my.proj` 폴더가 있어도 받지 않는다
@@ -1600,7 +1462,7 @@ async fn agent_intake_add_cannot_set_reply_target() {
 async fn project_names_follow_the_slug_rule() {
     let (h, _cards) = setup(&["implement"]).await;
     let mut ws = connect(&h.socket).await;
-    std::fs::create_dir_all(h.ws.root.join("work/my.proj")).unwrap();
+    std::fs::create_dir_all(h.root.join("work/my.proj")).unwrap();
     let calls = [
         ("card.add", json!({"project": "my.proj", "title": "x"})),
         ("cards.list", json!({"project": "my.proj"})),
@@ -1626,7 +1488,7 @@ async fn project_names_follow_the_slug_rule() {
     let long = "a".repeat(129);
     let r = call(&mut ws, 21, "project.add", json!({"name": long})).await;
     assert_eq!(r["error"]["code"], -32602, "{r}");
-    assert!(!h.ws.root.join("work").join(&long).exists());
+    assert!(!h.root.join("work").join(&long).exists());
     let ok = "b".repeat(128);
     let r = call(&mut ws, 22, "project.add", json!({"name": ok})).await;
     assert_eq!(r["result"]["slug"], ok.as_str(), "{r}");
@@ -1642,8 +1504,6 @@ async fn project_names_follow_the_slug_rule() {
     )
     .await;
     assert!(r["result"]["path"].is_string(), "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 카드를 못 찾음과 여럿이 맞음은 둘 다 -32602지만 이유로 가른다(클라이언트가 다시 물을지 정한다).
@@ -1673,8 +1533,6 @@ async fn card_lookup_failures_carry_reasons() {
             .contains("2 cards match"),
         "{r}"
     );
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 정책이 이미 허용한 요청(`mode: auto_allow`)은 대기 목록에 없다.
@@ -1700,8 +1558,6 @@ async fn permissions_pending_skips_policy_allowed_requests() {
         .map(|e| e["seq"].as_u64().unwrap())
         .collect();
     assert_eq!(seqs, [ask_seq], "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// `permission.resolve`는 `allow`·`request_seq`를 꼭 받는다. 예전에는 빠진·문자열 `allow`를
@@ -1736,8 +1592,6 @@ async fn permission_resolve_needs_allow_and_request_seq() {
     .await;
     assert_eq!(r["error"]["code"], 4000, "{r}");
     assert_eq!(r["error"]["data"]["reason"], "permission", "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 주제 없는 `events.append`는 인자 오류(-32602)다. 예전에는 쓰기까지 가서 -32603이 났다.
@@ -1760,8 +1614,6 @@ async fn events_append_needs_a_topic() {
     assert_eq!(r["error"]["code"], -32602, "{r}");
     let r = call(&mut ws, 10, "events.append", json!({"topic": "global"})).await;
     assert!(r["result"]["seq"].is_u64(), "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// `repos`의 항목이 객체가 아니거나 `repo`가 없으면 -32602다. 예전에는 조용히 빼고 카드를 만들었다.
@@ -1792,8 +1644,6 @@ async fn card_add_refuses_malformed_repos() {
     // 아무 카드도 생기지 않았다
     let l = call(&mut ws, 20, "cards.list", json!({"project": "p1"})).await;
     assert_eq!(l["result"]["cards"].as_array().unwrap().len(), 2, "{l}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 날 줄을 보내고 다음 응답 하나를 받는다(알림은 건너뛴다).
@@ -1841,8 +1691,6 @@ async fn malformed_requests_get_invalid_request_with_their_id() {
     // 연결은 그대로 쓸 수 있다
     let r = call(&mut ws, 50, "events.head", json!({})).await;
     assert!(r["result"]["seq"].is_u64(), "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// `jadecode rpc-stream`처럼 한 연결에 줄을 몰아 보내도(모두 `"jsonrpc":"2.0"`) 줄마다 답한다.
@@ -1872,17 +1720,12 @@ async fn rpc_stream_style_batch_still_works() {
         }
     }
     assert_eq!(ok, (1..=n).collect());
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 같은 id로 두 번 시작하면 `exists` 거절이다. 예전에는 -32603(서버 내부 오류)이었다.
 #[tokio::test(flavor = "multi_thread")]
 async fn instance_start_twice_is_an_exists_refusal() {
-    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
-        cfg.claude_bin = Some(fake_claude(dir));
-    })
-    .await;
+    let (h, cards) = setup_opts(Opts::new(&["implement"]).claude_bin(fake_claude)).await;
     let mut ws = connect(&h.socket).await;
     let p = json!({"role":"worker","project":"p1","bot":"worker","card":cards[0].rel,"id":"w7"});
     let r = call(&mut ws, 1, "instance.start", p.clone()).await;
@@ -1892,8 +1735,6 @@ async fn instance_start_twice_is_an_exists_refusal() {
     assert_eq!(r["error"]["data"]["reason"], "exists", "{r}");
     let r = call(&mut ws, 3, "instance.stop", json!({"instance":"w7"})).await;
     assert!(r.get("result").is_some(), "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 정수 칸은 숫자 문자열도 받는다(MCP가 모델이 준 인자를 그대로 넘긴다). `"30"`은 30개다.
@@ -1933,17 +1774,12 @@ async fn events_tail_takes_a_numeric_string_limit() {
         .as_str()
         .unwrap()
         .starts_with("params.limit: "));
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// `permission.request`의 `card`는 인스턴스의 카드와 같아야 한다.
 #[tokio::test(flavor = "multi_thread")]
 async fn permission_request_card_must_match_the_instance() {
-    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
-        cfg.claude_bin = Some(fake_claude(dir));
-    })
-    .await;
+    let (h, cards) = setup_opts(Opts::new(&["implement"]).claude_bin(fake_claude)).await;
     let mut ws = connect(&h.socket).await;
     let r = call(
         &mut ws,
@@ -1981,8 +1817,6 @@ async fn permission_request_card_must_match_the_instance() {
     );
     let r = call(&mut ws, 4, "instance.stop", json!({"instance":"w5"})).await;
     assert!(r.get("result").is_some(), "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 에이전트 자식 흉내. 가짜 claude가 `RUN_AGENT_CHILD`가 든 줄을 받으면 이 시험 실행 파일을
@@ -2052,7 +1886,13 @@ async fn send_until_accepted(ws: &mut Conn, id: u64, inst: &str, text: &str) {
 }
 
 /// 인스턴스 `inst`의 자식 프로세스가 `calls`(`[[메서드, 인자], ...]`)를 부르고 답을 돌려준다.
-async fn agent_calls(h: &Harness, ws: &mut Conn, id: u64, inst: &str, calls: Value) -> Vec<Value> {
+async fn agent_calls(
+    h: &TestServer,
+    ws: &mut Conn,
+    id: u64,
+    inst: &str,
+    calls: Value,
+) -> Vec<Value> {
     let resp = h.dir.join("resp.json");
     let _ = std::fs::remove_file(&resp);
     let req = json!({"socket": h.socket.display().to_string(), "calls": calls});
@@ -2078,10 +1918,7 @@ async fn events_on(ws: &mut Conn, id: u64, topic: &str) -> Vec<Value> {
 /// 완료 보고는 카드를 `waiting_human`으로 옮긴다.
 #[tokio::test(flavor = "multi_thread")]
 async fn msg_post_from_an_agent_child_is_stamped_by_the_server() {
-    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
-        cfg.claude_bin = Some(fake_claude_with_child(dir));
-    })
-    .await;
+    let (h, cards) = setup_opts(Opts::new(&["implement"]).claude_bin(fake_claude_with_child)).await;
     let mut ws = connect(&h.socket).await;
     let rel = cards[0].rel.clone();
     let r = call(
@@ -2136,18 +1973,13 @@ async fn msg_post_from_an_agent_child_is_stamped_by_the_server() {
     assert_eq!(row["status"], "waiting_human", "{row}");
     let r = call(&mut ws, 302, "instance.stop", json!({"instance":"w1"})).await;
     assert!(r.get("result").is_some(), "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// `msg.post` 지시는 받는 워커에게 전해지고 받는 쪽 카드 주제에 남는다.
 /// 끝난 인스턴스에 보내면 `instance`로 거절한다.
 #[tokio::test(flavor = "multi_thread")]
 async fn msg_post_instruction_lands_on_the_target_card_topic() {
-    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
-        cfg.claude_bin = Some(fake_claude_with_child(dir));
-    })
-    .await;
+    let (h, cards) = setup_opts(Opts::new(&["implement"]).claude_bin(fake_claude_with_child)).await;
     let mut ws = connect(&h.socket).await;
     for (i, (id, c)) in [("w1", &cards[0]), ("w2", &cards[1])].iter().enumerate() {
         let r = call(
@@ -2198,8 +2030,6 @@ async fn msg_post_instruction_lands_on_the_target_card_topic() {
     assert_eq!(n, 1, "실패한 지시는 남지 않는다");
     let r = call(&mut ws, 701, "instance.stop", json!({"instance":"w1"})).await;
     assert!(r.get("result").is_some(), "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 인스턴스가 아닌 연결(사람, 서버가 띄우지 않은 프로세스)의 `msg.post`는 거절한다.
@@ -2219,8 +2049,6 @@ async fn msg_post_from_a_non_instance_is_refused() {
     // 모양이 틀린 말은 인자 오류다
     let r = call(&mut ws, 2, "msg.post", json!({"msg": {"kind": "shout"}})).await;
     assert_eq!(r["error"]["code"], -32602, "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 에이전트는 자기 인스턴스의 프로젝트 수집함만 보고 고친다. 다른 프로젝트 항목의
@@ -2228,10 +2056,7 @@ async fn msg_post_from_a_non_instance_is_refused() {
 /// (예전에는 모든 프로젝트에서 id로 찾아, p1 워커가 p2 항목을 카드로 만들거나 닫을 수 있었다.)
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_intake_is_scoped_to_its_instance_project() {
-    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
-        cfg.claude_bin = Some(fake_claude_with_child(dir));
-    })
-    .await;
+    let (h, cards) = setup_opts(Opts::new(&["implement"]).claude_bin(fake_claude_with_child)).await;
     let mut ws = connect(&h.socket).await;
     let r = call(&mut ws, 1, "project.add", json!({"name": "p2"})).await;
     assert!(r.get("result").is_some(), "{r}");
@@ -2280,8 +2105,6 @@ async fn agent_intake_is_scoped_to_its_instance_project() {
     assert_eq!(r["result"]["item"]["state"], "new", "{r}");
     let r = call(&mut ws, 301, "instance.stop", json!({"instance":"w1"})).await;
     assert!(r.get("result").is_some(), "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
 }
 
 /// 정해진 종류인데 모양이 어긋난 본문은 그대로 넣되 `server.stats`의 `malformed_bodies`로 센다.
@@ -2318,6 +2141,51 @@ async fn stats_count_malformed_bodies() {
     assert!(r.get("result").is_some(), "{r}");
     let r = call(&mut ws, 21, "server.stats", json!({})).await;
     assert_eq!(r["result"]["malformed_bodies"], 2, "{r}");
-    h.client.abort();
-    let _ = std::fs::remove_dir_all(&h.dir);
+}
+
+/// 시험 서버를 버리면 임시 워크스페이스 폴더도 사라진다. 떠 있든, 멈췄든, 띄우지 않았든,
+/// 인스턴스가 돌고 있든 같다(예전에는 rpc·writer·instances 시험이 /tmp에 폴더를 남겼다).
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_test_server_leaves_no_workspace_dir() {
+    let running = TestServer::start(Opts::new(&["refine"])).await;
+    let mut ws = connect(&running.socket).await;
+    let r = call(
+        &mut ws,
+        1,
+        "events.append",
+        json!({"topic": "global", "kind": "msg.note", "body": {}}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let mut stopped = TestServer::start(Opts::new(&["refine"])).await;
+    stopped.stop().await;
+    let idle = TestServer::init(Opts::new(&["refine"]));
+    let (busy, cards) = setup_opts(Opts::new(&["implement"]).claude_bin(fake_claude)).await;
+    let mut bw = connect(&busy.socket).await;
+    let r = call(
+        &mut bw,
+        1,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":cards[0].rel,"id":"w1"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    send_until_accepted(&mut bw, 2, "w1", "hello").await;
+    let log = busy.dir.join("fake.log");
+    let t0 = std::time::Instant::now();
+    while !log.exists() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "instance never ran");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let dirs = [
+        running.dir.clone(),
+        stopped.dir.clone(),
+        idle.dir.clone(),
+        busy.dir.clone(),
+    ];
+    assert!(dirs.iter().all(|d| d.is_dir()), "{dirs:?}");
+    drop((running, stopped, idle, busy));
+    for d in &dirs {
+        assert!(!d.exists(), "{} was left behind", d.display());
+    }
 }
