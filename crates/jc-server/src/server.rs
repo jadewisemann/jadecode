@@ -162,18 +162,9 @@ impl Default for ServerConfig {
     }
 }
 
-/// `jadecode-mcp`를 찾는다: 환경변수 → 실행 파일 옆 → PATH.
+/// `jadecode-mcp`를 찾는다: `JADECODE_MCP` → 실행 파일 옆 → PATH(`jc_driver::sys::sibling_bin`).
 fn default_mcp_bin() -> PathBuf {
-    if let Some(p) = std::env::var_os("JADECODE_MCP") {
-        return PathBuf::from(p);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let sib = exe.with_file_name("jadecode-mcp");
-        if sib.exists() {
-            return sib;
-        }
-    }
-    PathBuf::from("jadecode-mcp")
+    PathBuf::from(jc_driver::sys::sibling_bin("JADECODE_MCP", "jadecode-mcp"))
 }
 
 /// seq 응답을 받을 쪽.
@@ -713,11 +704,7 @@ where
         .clone()
         .or_else(|| std::env::var("JADECODE_CLAUDE").ok())
         .unwrap_or_else(|| "claude".to_string());
-    let mcp_bin = config
-        .mcp_bin
-        .clone()
-        .or_else(|| std::env::var("JADECODE_MCP").ok().map(PathBuf::from))
-        .unwrap_or_else(default_mcp_bin);
+    let mcp_bin = config.mcp_bin.clone().unwrap_or_else(default_mcp_bin);
     let instances = crate::instances::InstanceManager::spawn(
         root.clone(),
         cmd_tx.clone(),
