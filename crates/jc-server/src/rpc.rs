@@ -17,6 +17,32 @@ pub struct Request {
     pub params: Value,
 }
 
+/// 받은 줄 하나를 요청으로 읽는다. 안 되면 돌려줄 id와 오류를 준다.
+/// - JSON이 아니다: `PARSE`(-32700), id는 null(읽지 못했으므로).
+/// - JSON이지만 요청 모양이 아니다(객체가 아님, `jsonrpc`가 "2.0"이 아님, `method` 문자열이 없음):
+///   `INVALID_REQUEST`(-32600), id는 보낸 그대로.
+pub fn parse_request(text: &str) -> Result<Request, (Value, Error)> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|e| (Value::Null, Error::new(error_codes::PARSE, e.to_string())))?;
+    let id = v.get("id").cloned().unwrap_or(Value::Null);
+    let bad = |m: &str| (id.clone(), Error::new(error_codes::INVALID_REQUEST, m));
+    let Value::Object(mut o) = v else {
+        return Err(bad("request must be a JSON object"));
+    };
+    if o.get("jsonrpc").and_then(|j| j.as_str()) != Some("2.0") {
+        return Err(bad("jsonrpc must be \"2.0\""));
+    }
+    let Some(Value::String(method)) = o.remove("method") else {
+        return Err(bad("method required"));
+    };
+    Ok(Request {
+        jsonrpc: "2.0".into(),
+        id,
+        method,
+        params: o.remove("params").unwrap_or(Value::Null),
+    })
+}
+
 pub fn ok(id: &Value, result: Value) -> String {
     json!({"jsonrpc":"2.0","id":id,"result":result}).to_string()
 }
@@ -68,6 +94,35 @@ mod tests {
             assert_eq!(Method::parse(n).map(|m| m.name()), Some(*n));
         }
         assert!(Method::parse("nope").is_none());
+    }
+
+    #[test]
+    fn request_shape_is_checked() {
+        let r = parse_request(r#"{"jsonrpc":"2.0","id":3,"method":"events.head"}"#).unwrap();
+        assert_eq!(
+            (r.id, r.method.as_str(), r.params),
+            (json!(3), "events.head", Value::Null)
+        );
+        let (id, e) = parse_request("{nope").unwrap_err();
+        assert_eq!((id, e.code), (Value::Null, error_codes::PARSE));
+        for (text, want) in [
+            (r#"{"jsonrpc":"2.0","id":7}"#, json!(7)),
+            (r#"{"jsonrpc":"2.0","id":"a","method":5}"#, json!("a")),
+            (r#"{"id":8,"method":"events.head"}"#, json!(8)),
+            (
+                r#"{"jsonrpc":"1.0","id":9,"method":"events.head"}"#,
+                json!(9),
+            ),
+            (
+                r#"[{"jsonrpc":"2.0","id":1,"method":"events.head"}]"#,
+                Value::Null,
+            ),
+            ("3", Value::Null),
+        ] {
+            let (id, e) = parse_request(text).unwrap_err();
+            assert_eq!(e.code, error_codes::INVALID_REQUEST, "{text}");
+            assert_eq!(id, want, "{text}");
+        }
     }
 
     #[test]

@@ -1776,3 +1776,83 @@ async fn card_add_refuses_malformed_repos() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 날 줄을 보내고 다음 응답 하나를 받는다(알림은 건너뛴다).
+async fn send_raw(ws: &mut Conn, text: &str) -> Value {
+    ws.send(Message::text(text.to_string())).await.unwrap();
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(15), ws.next())
+            .await
+            .expect("timeout")
+            .expect("closed")
+            .unwrap();
+        if let Message::Text(t) = msg {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v.get("method").is_none() {
+                return v;
+            }
+        }
+    }
+}
+
+/// JSON이지만 요청 모양이 아니면 -32600에 보낸 id를 그대로 싣는다.
+/// 예전에는 -32700(PARSE)에 id null이었고 `jsonrpc`는 보지 않았다.
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_requests_get_invalid_request_with_their_id() {
+    let (h, _cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    for (text, id) in [
+        (r#"{"jsonrpc":"2.0","id":41,"params":{}}"#, json!(41)),
+        (r#"{"jsonrpc":"2.0","id":"x","method":7}"#, json!("x")),
+        (r#"{"id":43,"method":"events.head"}"#, json!(43)),
+        (
+            r#"{"jsonrpc":"1.0","id":44,"method":"events.head"}"#,
+            json!(44),
+        ),
+        ("[1,2]", Value::Null),
+    ] {
+        let r = send_raw(&mut ws, text).await;
+        assert_eq!(r["error"]["code"], -32600, "{text}: {r}");
+        assert_eq!(r["id"], id, "{text}: {r}");
+        assert_eq!(r["jsonrpc"], "2.0", "{r}");
+    }
+    let r = send_raw(&mut ws, "{not json").await;
+    assert_eq!(r["error"]["code"], -32700, "{r}");
+    assert_eq!(r["id"], Value::Null, "{r}");
+    // 연결은 그대로 쓸 수 있다
+    let r = call(&mut ws, 50, "events.head", json!({})).await;
+    assert!(r["result"]["seq"].is_u64(), "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
+
+/// `jadecode rpc-stream`처럼 한 연결에 줄을 몰아 보내도(모두 `"jsonrpc":"2.0"`) 줄마다 답한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_stream_style_batch_still_works() {
+    let (h, cards) = setup(&["implement"]).await;
+    let mut ws = connect(&h.socket).await;
+    let card = cards[0].rel.clone();
+    let n = 20u64;
+    for i in 1..=n {
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":{i},"method":"card.append_event","params":{{"card":"{card}","kind":"msg.note","body":{{"round":1,"i":{i}}}}}}}"#
+        );
+        ws.send(Message::text(line)).await.unwrap();
+    }
+    let mut ok = std::collections::BTreeSet::new();
+    while (ok.len() as u64) < n {
+        let msg = tokio::time::timeout(Duration::from_secs(15), ws.next())
+            .await
+            .expect("timeout")
+            .expect("closed")
+            .unwrap();
+        if let Message::Text(t) = msg {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            assert!(v.get("error").is_none(), "{v}");
+            ok.insert(v["id"].as_u64().unwrap());
+        }
+    }
+    assert_eq!(ok, (1..=n).collect());
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}

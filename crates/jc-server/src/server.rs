@@ -1151,15 +1151,10 @@ where
             continue;
         };
         let t: String = t.to_string();
-        let req: Request = match serde_json::from_str(&t) {
+        let req: Request = match rpc::parse_request(&t) {
             Ok(r) => r,
-            Err(e) => {
-                let _ = out_tx
-                    .send(rpc::err(
-                        &Value::Null,
-                        Error::new(error_codes::PARSE, e.to_string()),
-                    ))
-                    .await;
+            Err((id, e)) => {
+                let _ = out_tx.send(rpc::err(&id, e)).await;
                 continue;
             }
         };
