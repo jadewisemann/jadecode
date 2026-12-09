@@ -235,12 +235,23 @@ fn pick(items: Vec<IntakeItem>, id: &str) -> Result<IntakeItem, Error> {
         .ok_or_else(|| Error::invalid_params(format!("no intake item {id}")))
 }
 
-fn find(sh: &Shared, id: &str) -> Result<IntakeItem, Error> {
-    pick(read_items(&sh.root, None)?, id)
-}
-
-async fn find_bg(sh: &Shared, id: &str) -> Result<IntakeItem, Error> {
-    pick(read_items_bg(sh.root.clone(), None).await?, id)
+/// 항목을 찾는다. 에이전트는 자기 인스턴스의 프로젝트에서만 찾는다(다른 프로젝트 항목은 `not_found`).
+/// 사람은 모든 프로젝트에서 찾는다. 인스턴스로 이어지지 않는 에이전트 연결은 `instance`로 거절한다.
+async fn find_for(cx: &Cx, id: &str) -> Result<IntakeItem, Error> {
+    if cx.peer.kind().await != Caller::Agent {
+        return pick(read_items_bg(cx.sh.root.clone(), None).await?, id);
+    }
+    let project = crate::server::calling_instance(cx).await?.project;
+    pick(
+        read_items_bg(cx.sh.root.clone(), Some(project.clone())).await?,
+        id,
+    )
+    .map_err(|_| {
+        Error::refused(
+            format!("no intake item {id} in project {project}"),
+            Reason::NotFound,
+        )
+    })
 }
 
 /// 빈 칸 오류(칸은 있지만 공백뿐).
@@ -268,8 +279,8 @@ pub fn list(sh: &Shared, p: IntakeListParams) -> Result<Value, Error> {
 }
 
 /// `intake.get {id}` — 원문 포함.
-pub fn get(sh: &Shared, p: IntakeIdParams) -> Result<Value, Error> {
-    Ok(json!({"item": find(sh, &p.id)?}))
+pub(crate) async fn get(cx: Cx, p: IntakeIdParams) -> Result<Value, Error> {
+    Ok(json!({"item": find_for(&cx, &p.id).await?}))
 }
 
 /// `intake.add {project, title, source?, body?, url?, from?, external_id?, connector?, raw_id?}`
@@ -359,12 +370,12 @@ pub async fn add_many(
 
 /// `intake.triage {id, decision: "card"|"archive", title?, brief?, done_when?, note?}`
 pub(crate) async fn triage(cx: Cx, p: IntakeTriageParams) -> Result<Value, Error> {
-    let sh = cx.sh;
     let id = p.id.clone();
     // 카드 만들기까지 잠근다(동시에 두 번 분류해 카드가 둘 생기지 않게).
-    let lock = intake_lock(&sh.root);
+    let lock = intake_lock(&cx.sh.root);
     let _g = lock.lock().await;
-    let item = find_bg(&sh, &id).await?;
+    let item = find_for(&cx, &id).await?;
+    let sh = cx.sh;
     if item.state != "new" {
         return Err(Error::refused(
             format!("intake {id} is already {}", item.state),
@@ -444,10 +455,10 @@ pub(crate) async fn triage(cx: Cx, p: IntakeTriageParams) -> Result<Value, Error
 
 /// `intake.close {id, note?}` — 회신했거나 더 할 것이 없다.
 pub(crate) async fn close(cx: Cx, p: IntakeCloseParams) -> Result<IntakeCloseResult, Error> {
-    let sh = cx.sh;
-    let lock = intake_lock(&sh.root);
+    let lock = intake_lock(&cx.sh.root);
     let _g = lock.lock().await;
-    let item = find_bg(&sh, &p.id).await?;
+    let item = find_for(&cx, &p.id).await?;
+    let sh = cx.sh;
     let seqs = sh
         .append(vec![NewEvent::typed(
             intake_topic(&item.project),
@@ -474,7 +485,7 @@ pub(crate) async fn reply(cx: Cx, p: IntakeReplyParams) -> Result<IntakeReplyRes
     // 상태 확인과 "보내는 중" 표시는 잠금 안에서 한다. 바깥 호출 동안은 잠그지 않는다.
     let (item, _sending) = {
         let _g = lock.lock().await;
-        let item = find_bg(&sh, &id).await?;
+        let item = pick(read_items_bg(sh.root.clone(), None).await?, &id)?;
         if item.state != "reply_pending" && item.state != "carded" {
             return Err(Error::refused(
                 format!("intake {id} is {}; 회신할 수 없다", item.state),

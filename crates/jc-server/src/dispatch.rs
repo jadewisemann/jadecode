@@ -301,7 +301,7 @@ macro_rules! handler {
     // 수집함
     ($a:tt, IntakeAdd) => { run!($a, IntakeAdd, intake::add) };
     ($a:tt, IntakeList) => { blocking!($a, IntakeList, intake::list) };
-    ($a:tt, IntakeGet) => { blocking!($a, IntakeGet, intake::get) };
+    ($a:tt, IntakeGet) => { run!($a, IntakeGet, intake::get) };
     ($a:tt, IntakeTriage) => { run!($a, IntakeTriage, intake::triage) };
     ($a:tt, IntakeClose) => { run!($a, IntakeClose, intake::close) };
     ($a:tt, IntakeReply) => { run!($a, IntakeReply, intake::reply) };

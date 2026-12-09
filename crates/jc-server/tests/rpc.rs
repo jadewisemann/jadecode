@@ -2222,3 +2222,64 @@ async fn msg_post_from_a_non_instance_is_refused() {
     h.client.abort();
     let _ = std::fs::remove_dir_all(&h.dir);
 }
+
+/// 에이전트는 자기 인스턴스의 프로젝트 수집함만 보고 고친다. 다른 프로젝트 항목의
+/// `intake.get`·`intake.triage`·`intake.close`는 `not_found`로 거절하고 항목은 그대로다.
+/// (예전에는 모든 프로젝트에서 id로 찾아, p1 워커가 p2 항목을 카드로 만들거나 닫을 수 있었다.)
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_intake_is_scoped_to_its_instance_project() {
+    let (h, cards) = setup_cfg(&["implement"], true, |dir, cfg| {
+        cfg.claude_bin = Some(fake_claude_with_child(dir));
+    })
+    .await;
+    let mut ws = connect(&h.socket).await;
+    let r = call(&mut ws, 1, "project.add", json!({"name": "p2"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let mut ids = vec![];
+    for (i, project) in ["p1", "p2"].iter().enumerate() {
+        let r = call(
+            &mut ws,
+            2 + i as u64,
+            "intake.add",
+            json!({"project": project, "title": format!("{project} 일")}),
+        )
+        .await;
+        ids.push(r["result"]["id"].as_str().unwrap().to_string());
+    }
+    let (mine, other) = (ids[0].clone(), ids[1].clone());
+    let r = call(
+        &mut ws,
+        10,
+        "instance.start",
+        json!({"role":"worker","project":"p1","bot":"worker","card":cards[0].rel,"id":"w1"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let out = agent_calls(
+        &h,
+        &mut ws,
+        100,
+        "w1",
+        json!([
+            ["intake.get", {"id": other}],
+            ["intake.triage", {"id": other, "decision": "card"}],
+            ["intake.close", {"id": other}],
+            ["intake.get", {"id": mine}],
+            ["intake.triage", {"id": mine, "decision": "archive"}],
+        ]),
+    )
+    .await;
+    for r in &out[..3] {
+        assert_eq!(r["error"]["code"], 4000, "{r}");
+        assert_eq!(r["error"]["data"]["reason"], "not_found", "{r}");
+    }
+    assert_eq!(out[3]["result"]["item"]["id"], mine.as_str(), "{}", out[3]);
+    assert_eq!(out[4]["result"]["decision"], "archive", "{}", out[4]);
+    // 다른 프로젝트 항목은 그대로 새 항목이다(사람은 모든 프로젝트에서 찾는다)
+    let r = call(&mut ws, 300, "intake.get", json!({"id": other})).await;
+    assert_eq!(r["result"]["item"]["state"], "new", "{r}");
+    let r = call(&mut ws, 301, "instance.stop", json!({"instance":"w1"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    h.client.abort();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
