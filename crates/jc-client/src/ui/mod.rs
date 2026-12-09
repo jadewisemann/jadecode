@@ -13,6 +13,7 @@
 
 mod board_view;
 mod chat;
+mod diff_view;
 pub mod input;
 mod overlay;
 mod pages;
@@ -25,7 +26,8 @@ use crate::board::{
     EventRow, IntakeItem, PresetInfo,
 };
 use crate::format;
-use crate::view_model::{self as vm, Attention, DiffKind, InboxItem, MdBlock};
+use crate::view_model::{self as vm, Attention, InboxItem, MdBlock};
+use diff_view::{ParsedDiff, ReviewState};
 use gpui::prelude::*;
 use gpui::{
     actions, div, px, relative, rgb, rgba, size, AnyElement, App, Application, Bounds, ClickEvent,
@@ -273,7 +275,7 @@ enum Outcome {
     },
     Diff {
         card: String,
-        text: String,
+        diff: Box<ParsedDiff>,
     },
     ProjectAdded(String),
     CardAdded(String),
@@ -332,24 +334,6 @@ impl ChatCache {
     }
 }
 
-/// 읽어 둔 변경사항. 받을 때 한 번만 나눈다(프레임마다 4000줄을 다시 나누지 않게).
-struct ParsedDiff {
-    lines: Vec<(DiffKind, SharedString)>,
-    /// (파일, 더한 줄, 뺀 줄)
-    stat: (usize, usize, usize),
-}
-
-impl ParsedDiff {
-    fn new(text: &str) -> Self {
-        let lines = vm::diff_lines(text);
-        let stat = vm::diff_stat(&lines);
-        Self {
-            lines: lines.into_iter().map(|(k, l)| (k, l.into())).collect(),
-            stat,
-        }
-    }
-}
-
 /// 구독 스레드와 화면이 나누는 상태.
 struct Live {
     snap: Mutex<Arc<BoardSnapshot>>,
@@ -394,6 +378,15 @@ pub struct Workspace {
     hist_lru: vm::RecentKeys,
     card_lru: vm::RecentKeys,
     diffs: HashMap<String, Rc<ParsedDiff>>,
+    /// 변경사항 탭의 접기·코멘트 상태(카드별).
+    review: HashMap<String, ReviewState>,
+    /// 줄 코멘트 입력칸.
+    review_input: Entity<TextInput>,
+    diff_scroll: ScrollHandle,
+    /// 굴려 보일 파일 상자 순번과 남은 프레임 수.
+    diff_scroll_to: Option<(usize, u8)>,
+    /// 창 너비(카드 패널 너비를 정한다).
+    win_w: f32,
     agents: Vec<AgentInfo>,
     bots: Vec<BotInfo>,
     intake: Vec<IntakeItem>,
@@ -1156,7 +1149,11 @@ fn run_local(ws: Option<&std::path::Path>, a: Action) -> Outcome {
                 );
             };
             let text = vm::collect_diff(&ws.join(&card), 4000);
-            Outcome::Diff { card, text }
+            // 나누기와 칠하기도 여기(동작 스레드)에서 한다.
+            Outcome::Diff {
+                card,
+                diff: Box::new(ParsedDiff::new(&text)),
+            }
         }
         Action::CheckUpdate(manual) => match latest_release_tag() {
             Ok(tag) => Outcome::Update {
@@ -1465,6 +1462,11 @@ impl Workspace {
         let conn_token = cx.new(|cx| TextInput::new(cx, "봇 토큰 (xoxb-…)").secret());
         let conn_team = cx.new(|cx| TextInput::new(cx, "워크스페이스 ID (T…)"));
         let conn_channel = cx.new(|cx| TextInput::new(cx, "채널 ID (C…)"));
+        let review_input = cx.new(|cx| {
+            TextInput::new(cx, "이 줄에 대한 코멘트")
+                .multiline(4)
+                .bare()
+        });
 
         let mut subs = vec![];
         {
@@ -1587,6 +1589,18 @@ impl Workspace {
                 cx,
             );
             watch(
+                &review_input,
+                |this, ev, window, cx| match ev {
+                    InputEvent::Submitted(t) => this.add_comment(t.clone(), cx),
+                    InputEvent::Cancelled => {
+                        this.cancel_comment(cx);
+                        window.focus(&this.focus);
+                    }
+                    _ => {}
+                },
+                cx,
+            );
+            watch(
                 &reply_input,
                 |this, ev, window, cx| match ev {
                     InputEvent::Submitted(t) if !t.trim().is_empty() => {
@@ -1683,6 +1697,11 @@ impl Workspace {
             hist_lru: Default::default(),
             card_lru: Default::default(),
             diffs: HashMap::new(),
+            review: HashMap::new(),
+            review_input,
+            diff_scroll: ScrollHandle::new(),
+            diff_scroll_to: None,
+            win_w: 1440.,
             agents: vec![],
             bots: vec![],
             agent_choice: None,
@@ -1855,9 +1874,9 @@ impl Workspace {
                     // 받는 사이에 온 실시간 이벤트를 바로 잇는다.
                     self.sync_histories();
                 }
-                Outcome::Diff { card, text } => {
+                Outcome::Diff { card, diff } => {
                     self.card_lru.touch(&card);
-                    self.diffs.insert(card, Rc::new(ParsedDiff::new(&text)));
+                    self.diffs.insert(card, Rc::from(diff));
                     self.evict_cards();
                 }
                 Outcome::ProjectAdded(slug) => {
@@ -3033,7 +3052,7 @@ impl Workspace {
             wait(2500).await;
             // 이름은 그대로 둔다(문서·잘라 내기 표가 이름으로 찾는다). 새 화면은 번호를 이어 붙이고,
             // 창을 줄이는 15번은 늘 마지막에 찍는다.
-            const STEPS: [&str; 17] = [
+            const STEPS: [&str; 18] = [
                 "01-orchestrator",
                 "02-quick-ask",
                 "03-inbox",
@@ -3050,6 +3069,7 @@ impl Workspace {
                 "14-new-project",
                 "16-card-gate",
                 "17-inbox-gate",
+                "18-card-review",
                 "15-narrow",
             ];
             // 수집함에 데모 항목을 넣는다.
@@ -3112,12 +3132,15 @@ impl Workspace {
                             4 => {
                                 if let Some(p) = first.clone() {
                                     this.card_tab = CardTab::Thread;
-                                    this.open_card(p, cx);
+                                    this.open_card(p.clone(), cx);
+                                    // 다음 장면(변경사항)에서 바로 파일로 굴릴 수 있게 미리 읽는다.
+                                    this.send(Action::LoadDiff(p));
                                 }
                             }
                             5 => {
                                 this.card_tab = CardTab::Changes;
                                 if let Some(p) = first {
+                                    this.shot_review(&p);
                                     this.send(Action::LoadDiff(p));
                                 }
                             }
@@ -3167,6 +3190,15 @@ impl Workspace {
                                 {
                                     this.inbox_sel = n;
                                     this.inbox_scroll.scroll_to_item(n);
+                                }
+                            }
+                            16 => {
+                                // 변경사항: 맨 위 파일들과 줄 코멘트를 쓰는 칸.
+                                this.go(Nav::Board, window, cx);
+                                if let Some(p) = first {
+                                    this.card_tab = CardTab::Changes;
+                                    this.open_card(p.clone(), cx);
+                                    this.shot_compose(&p, window, cx);
                                 }
                             }
                             _ => {
@@ -3243,6 +3275,8 @@ impl Render for Workspace {
             window.set_window_title(&title);
             self.last_title = title;
         }
+        self.win_w = f32::from(window.viewport_size().width);
+        self.apply_diff_scroll(window);
         // 대화가 길어지면 맨 아래로.
         if let Some(card) = &self.selected_card {
             let len = self.card_events(card).len();

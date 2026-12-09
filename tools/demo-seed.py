@@ -102,6 +102,102 @@ exit = [
 """
 
 
+def write(root, rel, text):
+    path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    mode = "wb" if isinstance(text, bytes) else "w"
+    with open(path, mode) as f:
+        f.write(text)
+
+
+# 데모 레포의 첫 커밋.
+BASE_FILES = {
+    "README.md": "# demo-app\n\n로그인과 결제 화면 예제.\n",
+    "package.json": '{\n  "name": "demo-app",\n  "version": "1.4.2",\n  "scripts": {\n'
+                    '    "test": "vitest run"\n  }\n}\n',
+    "package-lock.json": '{\n  "name": "demo-app",\n  "version": "1.4.2",\n  "lockfileVersion": 3,\n'
+                         '  "requires": true\n}\n',
+    "src/login.ts": """import { track } from "./analytics";
+import { isEmail } from "./util";
+
+export interface LoginForm {
+  email: HTMLInputElement;
+  password: HTMLInputElement;
+}
+
+export function canSubmit(form: HTMLFormElement) {
+  return form.checkValidity();
+}
+
+export async function submit(form: HTMLFormElement, fields: LoginForm) {
+  if (!canSubmit(form)) {
+    return false;
+  }
+  if (!isEmail(fields.email.value)) {
+    fields.email.focus();
+    return false;
+  }
+  track("login_submit");
+  const res = await fetch("/api/login", { method: "POST", body: new FormData(form) });
+  return res.ok;
+}
+""",
+    "src/util.ts": """// 폼 입력 검사 도우미.
+export function isEmail(v: string) {
+  return /^[^@\\s]+@[^@\\s]+$/.test(v);
+}
+
+export function isBlank(v: string) {
+  return v.trim().length === 0;
+}
+
+export function minLength(v: string, n: number) {
+  return v.length >= n;
+}
+""",
+    "src/legacy-submit.js": """// 예전 제출 처리. login.ts로 옮겼다.
+export function legacySubmit(form) {
+  form.submit();
+}
+""",
+}
+
+
+def safari_changes(wt):
+    """Safari 카드 워크트리의 변경사항: 수정·새 파일·이름 바꿈·삭제·바이너리·생성 파일이 섞인 diff."""
+    write(wt, "src/login.ts", BASE_FILES["src/login.ts"]
+          .replace('from "./util"', 'from "./form/validity"')
+          .replace("export function canSubmit(form: HTMLFormElement) {\n",
+                   "// Safari는 :invalid 계산이 늦다. 첫 제출에서만 다시 확인한다.\n"
+                   "let firstSubmit = true;\n\n"
+                   "export function canSubmit(form: HTMLFormElement) {\n"
+                   "  if (firstSubmit) {\n    firstSubmit = false;\n    form.reportValidity();\n  }\n")
+          .replace('track("login_submit");', 'track("login_submit", { safari: isSafari() });')
+          + "\nfunction isSafari() {\n"
+            "  return /^((?!chrome|android).)*safari/i.test(navigator.userAgent);\n}\n")
+    os.makedirs(os.path.join(wt, "src", "form"), exist_ok=True)
+    git(wt, "mv", "src/util.ts", "src/form/validity.ts")
+    write(wt, "src/form/validity.ts", BASE_FILES["src/util.ts"].replace(".test(v);", ".test(v.trim());"))
+    git(wt, "rm", "-q", "src/legacy-submit.js")
+    write(wt, "README.md", BASE_FILES["README.md"]
+          + "\n## 지원 브라우저\n\n- Safari 16 이상 (15는 폴리필 필요)\n- Chrome·Edge 최신 두 판\n")
+    for rel in ("package.json", "package-lock.json"):
+        write(wt, rel, BASE_FILES[rel].replace("1.4.2", "1.4.3"))
+    write(wt, "src/login.test.ts", """import { describe, expect, it, vi } from "vitest";
+import { canSubmit } from "./login";
+
+describe("canSubmit", () => {
+  it("첫 제출에서 reportValidity를 부른다", () => {
+    const form = { reportValidity: vi.fn(), checkValidity: () => true };
+    expect(canSubmit(form as unknown as HTMLFormElement)).toBe(true);
+    expect(form.reportValidity).toHaveBeenCalledTimes(1);
+  });
+});
+""")
+    # 바이너리 새 파일(PNG 머리 + 0 바이트).
+    write(wt, "public/safari-pinned-tab.png", b"\x89PNG\r\n\x1a\n" + bytes(64))
+
+
 def gate_card(src):
     """단계 종료 조건이 걸린 카드: 검증 단계에서 사람 승인을 기다린다.
 
@@ -149,10 +245,8 @@ def main():
     src = os.path.join(os.path.dirname(os.path.abspath(ws)), "demo-app")
     os.makedirs(os.path.join(src, "src"), exist_ok=True)
     git(src, "init", "-q", "-b", "main")
-    with open(os.path.join(src, "src", "login.ts"), "w") as f:
-        f.write("export function canSubmit(form: HTMLFormElement) {\n  return form.checkValidity();\n}\n")
-    with open(os.path.join(src, "README.md"), "w") as f:
-        f.write("# demo-app\n")
+    for rel, text in BASE_FILES.items():
+        write(src, rel, text)
     git(src, "add", ".")
     git(src, "commit", "-qm", "init")
 
@@ -202,12 +296,7 @@ def main():
         # 워크트리와 변경사항
         wt = os.path.join(ws, first, "demo-app")
         git(src, "worktree", "add", "-q", "-b", "jc/" + parts[2], wt)
-        with open(os.path.join(wt, "src", "login.ts"), "w") as f:
-            f.write("export function canSubmit(form: HTMLFormElement) {\n"
-                    "  // Safari는 :invalid 계산이 늦다. 제출 직전에 다시 확인한다.\n"
-                    "  form.reportValidity();\n  return form.checkValidity();\n}\n")
-        with open(os.path.join(wt, "src", "login.test.ts"), "w") as f:
-            f.write("test('safari submit', () => {});\n")
+        safari_changes(wt)
         me = {"instance": "w-01kq7", "role": "worker", "bot": "worker", "card": first}
         rv = {"instance": "w-01kr2", "role": "worker", "bot": "reviewer", "card": first}
         npm = {"instance": me["instance"], "tool": "Bash", "tool_use_id": "toolu_demo_1",

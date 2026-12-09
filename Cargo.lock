@@ -2950,6 +2950,7 @@ name = "jc-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "jc-client",
  "jc-core",
  "jc-driver",
  "jc-mcp",
