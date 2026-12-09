@@ -1487,10 +1487,10 @@ impl Workspace {
         let project_repo = cx.new(|cx| TextInput::new(cx, "코드 레포 폴더 · 예: ~/code/myapp"));
         let card_title = cx.new(|cx| TextInput::new(cx, "무엇을 할까요?"));
         let card_body =
-            cx.new(|cx| TextInput::new(cx, "자세한 설명 (선택) · Shift-Enter 줄바꿈").multiline(6));
+            cx.new(|cx| TextInput::new(cx, "자세한 설명 (선택) · ⇧Enter 줄바꿈").multiline(6));
         let memo_input = cx.new(|cx| TextInput::new(cx, "메모로 일 추가 · Enter"));
         let reply_input = cx.new(|cx| {
-            TextInput::new(cx, "회신 내용 · Enter 보내기 · Shift-Enter 줄바꿈")
+            TextInput::new(cx, "회신 내용 · Enter 보내기 · ⇧Enter 줄바꿈")
                 .multiline(8)
                 .bare()
         });

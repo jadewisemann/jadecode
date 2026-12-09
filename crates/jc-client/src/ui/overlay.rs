@@ -75,7 +75,7 @@ impl Workspace {
                 run: PaletteRun::Settings(SettingsTab::Connectors),
             },
             PaletteItem {
-                label: "설정 · 에이전트와 봇".into(),
+                label: "설정 · 에이전트·봇".into(),
                 hint: "설정".into(),
                 run: PaletteRun::Settings(SettingsTab::Agents),
             },

@@ -711,7 +711,7 @@ impl Workspace {
             .flex_col()
             .gap(px(8.))
             .child(txt(FS_SUB, FAINT).child(match it {
-                InboxItem::Permission(_) => "거절하며 다르게 하라고 말하기",
+                InboxItem::Permission(_) => "거절하고 다른 방법 알려 주기",
                 InboxItem::Question(_) => "직접 답하기",
                 InboxItem::Gate(_) => "봇에게 말하기 · 승인을 누르면 승인 메모로 남깁니다",
             }))

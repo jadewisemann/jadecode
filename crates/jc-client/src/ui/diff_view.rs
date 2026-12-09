@@ -965,7 +965,7 @@ impl Workspace {
                     .flex_row()
                     .items_center()
                     .gap(px(6.))
-                    .child(txt(11.5, FAINT).child("Enter 추가 · Shift-Enter 줄바꿈 · Esc 취소"))
+                    .child(txt(11.5, FAINT).child("Enter 추가 · ⇧Enter 줄바꿈 · Esc 취소"))
                     .child(div().flex_1())
                     .child(btn_sm("comment-cancel", "취소", Btn::Ghost).on_click(
                         cx.listener(|this, _: &ClickEvent, _w, cx| this.cancel_comment(cx)),
