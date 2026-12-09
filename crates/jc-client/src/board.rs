@@ -536,36 +536,38 @@ pub struct ConnectorInfo {
     pub status: Option<(bool, String)>,
 }
 
+/// 서버 주소(유닉스 소켓 또는 TCP + 토큰). 바깥 크레이트가 `Connection`을 만들 때 쓴다.
+pub use jc_rpc::Endpoint;
+
 /// 서버 연결 설정.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
-    pub socket: PathBuf,
+    pub endpoint: Endpoint,
 }
 
 impl Connection {
-    /// 워크스페이스에서 소켓 경로를 찾는다(`JADECODE_SOCKET` 우선).
+    /// 워크스페이스의 서버를 찾는다(`Endpoint::discover`: `JADECODE_SOCKET` →
+    /// `server.json`의 소켓 또는 TCP + 토큰 → 기본 소켓, 긴 경로는 해시한 짧은 경로).
+    /// 워크스페이스를 안 주면 현재 폴더에서 위로 찾는다.
     pub fn discover(workspace: Option<&Path>) -> Result<Self> {
-        if let Ok(p) = std::env::var("JADECODE_SOCKET") {
-            return Ok(Self {
-                socket: PathBuf::from(p),
-            });
-        }
-        let ws = match workspace {
+        let root = match workspace {
             Some(w) => w.to_path_buf(),
-            None => find_workspace(&std::env::current_dir()?)?,
-        };
-        // 서버가 남긴 실제 소켓 경로를 먼저 본다(--socket 으로 바꿨을 수 있다).
-        if let Ok(t) = std::fs::read_to_string(ws.join(".jadecode/server.json")) {
-            if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                if let Some(p) = v["socket"].as_str().filter(|s| !s.is_empty()) {
-                    return Ok(Self {
-                        socket: PathBuf::from(p),
-                    });
+            None => {
+                let cwd = std::env::current_dir()?;
+                match find_workspace(&cwd) {
+                    Ok(w) => w,
+                    // 워크스페이스 밖이어도 소켓을 바로 정했으면 그것을 쓴다.
+                    Err(_)
+                        if std::env::var_os(jc_rpc::SOCKET_ENV).is_some_and(|v| !v.is_empty()) =>
+                    {
+                        cwd
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-        }
+        };
         Ok(Self {
-            socket: ws.join(".jadecode/jadecode.sock"),
+            endpoint: Endpoint::discover(&root),
         })
     }
 
@@ -579,8 +581,7 @@ impl Connection {
 
     /// RPC만 하는 연결(스냅숏·구독 없음). 동작 스레드가 쓴다.
     pub async fn open_rpc(&self) -> Result<Board> {
-        let ep = jc_rpc::Endpoint::Unix(self.socket.clone());
-        let client = jc_rpc::Client::connect(&ep).await?;
+        let client = jc_rpc::Client::connect(&self.endpoint).await?;
         Ok(Board {
             conn: self.clone(),
             snapshot: BoardSnapshot::default(),
@@ -623,7 +624,7 @@ impl Board {
     pub fn new_for_bench() -> Self {
         Self {
             conn: Connection {
-                socket: std::path::PathBuf::new(),
+                endpoint: Endpoint::Unix(PathBuf::new()),
             },
             snapshot: BoardSnapshot::default(),
             client: None,
@@ -1762,7 +1763,12 @@ mod tests {
                     "code":4000,"message":"exit conditions unmet: tests",
                     "data":{"reason":"exit_unmet"}}})]
             });
-            let mut b = Connection { socket: sock }.open_rpc().await.unwrap();
+            let mut b = Connection {
+                endpoint: Endpoint::Unix(sock),
+            }
+            .open_rpc()
+            .await
+            .unwrap();
             let e = b.advance("work/p/c1").await.unwrap_err();
             let text = format!("{e:#}");
             assert!(text.contains("(exit_unmet)"), "{text}");
@@ -1787,7 +1793,12 @@ mod tests {
                         "result":{"path":"work/p/c1","status":"working","seqs":[8]}}),
                 ]
             });
-            let mut b = Connection { socket: sock }.open_rpc().await.unwrap();
+            let mut b = Connection {
+                endpoint: Endpoint::Unix(sock),
+            }
+            .open_rpc()
+            .await
+            .unwrap();
             b.set_status("work/p/c1", "working").await.unwrap();
             let rows = b.poll().await.expect("쌓인 알림");
             assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![7]);
@@ -1815,7 +1826,9 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
             });
-            let conn = Connection { socket: sock };
+            let conn = Connection {
+                endpoint: Endpoint::Unix(sock),
+            };
             let mut b = conn.open_rpc().await.unwrap();
             b.timeout = Some(jc_rpc::Timeout::Total(std::time::Duration::from_millis(
                 300,
@@ -1828,6 +1841,59 @@ mod tests {
             assert!(t0.elapsed() < std::time::Duration::from_secs(2));
             assert!(!b.is_connected(), "늦은 연결은 버려 다시 열게 한다");
         });
+    }
+
+    /// 바깥에서 소켓을 정해 두었으면 찾기 시험은 뜻이 없다.
+    fn socket_env_set() -> bool {
+        std::env::var_os(jc_rpc::SOCKET_ENV).is_some_and(|v| !v.is_empty())
+    }
+
+    /// 경로가 길어 `<ws>/.jadecode/jadecode.sock`을 못 쓰는 워크스페이스는 서버가 해시한 짧은
+    /// 소켓에 묶인다. 클라이언트도 그 소켓을 찾아야 한다(예전엔 긴 경로를 그대로 썼다).
+    #[test]
+    fn discover_long_workspace_finds_hashed_socket() {
+        if socket_env_set() {
+            return;
+        }
+        let tmp = jc_core::testkit::TempRoot::new("jcw");
+        let ws = tmp.path().join("a".repeat(60)).join("b".repeat(60));
+        jc_core::Workspace::init(&ws, "long").unwrap();
+        let inside = ws.join(".jadecode/jadecode.sock");
+        assert!(inside.as_os_str().len() > 100);
+        let hashed = jc_core::workspace::default_socket(&ws);
+        assert_ne!(hashed, inside, "긴 경로는 해시한 소켓을 쓴다");
+        let _ = std::fs::remove_file(&hashed);
+        let listener = std::os::unix::net::UnixListener::bind(&hashed).unwrap();
+        let c = Connection::discover(Some(&ws)).unwrap();
+        assert_eq!(c.endpoint, Endpoint::Unix(hashed.clone()));
+        assert!(jc_rpc::probe_alive(&c.endpoint));
+        drop(listener);
+        let _ = std::fs::remove_file(&hashed);
+    }
+
+    /// TCP로 뜬 서버는 `server.json`에 주소와 토큰만 남긴다(`socket`은 빈 글자).
+    #[test]
+    fn discover_reads_tcp_endpoint_from_server_json() {
+        if socket_env_set() {
+            return;
+        }
+        let tmp = jc_core::testkit::TempRoot::new("jcw");
+        std::fs::create_dir_all(tmp.path().join(".jadecode")).unwrap();
+        std::fs::write(
+            tmp.path().join(jc_rpc::SERVER_JSON),
+            json!({"pid": 1, "socket": "", "endpoint":
+                {"transport": "tcp", "addr": "127.0.0.1:4100", "token": "tok"}})
+            .to_string(),
+        )
+        .unwrap();
+        let c = Connection::discover(Some(tmp.path())).unwrap();
+        assert_eq!(
+            c.endpoint,
+            Endpoint::Tcp {
+                addr: "127.0.0.1:4100".into(),
+                token: "tok".into()
+            }
+        );
     }
 
     #[test]

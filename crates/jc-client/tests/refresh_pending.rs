@@ -21,9 +21,7 @@ fn old_pending_permission_survives_refresh() {
         let card = rpc.add_card(&slug, "로그인", None).await.unwrap();
         let topic = jc_core::topic::card_topic(&card);
         // 앱은 이벤트를 직접 쓰지 않는다: 시험은 같은 RPC 클라이언트로 쓴다.
-        let mut raw = jc_rpc::Client::connect(&jc_rpc::Endpoint::Unix(b.conn.socket.clone()))
-            .await
-            .unwrap();
+        let mut raw = jc_rpc::Client::connect(&b.conn.endpoint).await.unwrap();
         let append = |topic: &str, kind: &str, body: serde_json::Value| EventsAppendParams {
             topic: topic.into(),
             kind: Some(kind.into()),

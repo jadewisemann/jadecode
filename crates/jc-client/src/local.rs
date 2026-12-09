@@ -9,13 +9,15 @@
 //! 1. `JADECODE_SOCKET`이 있고 붙으면 그 서버를 쓴다.
 //! 2. 워크스페이스를 정한다: 인자 → `JADECODE_WORKSPACE` → 현재 폴더에서 위로 → `~/jc/work`.
 //!    `~/jc/work`가 없으면 만든다.
-//! 3. 워크스페이스의 서버(`server.json`의 소켓 또는 기본 소켓)에 붙으면 그 서버를 쓴다.
-//! 4. 안 붙으면 백그라운드 스레드에서 `jc_server::serve`를 돌리고, 준비되면 그 소켓을 돌려준다.
+//! 3. 워크스페이스의 서버(`Endpoint::discover`: `server.json`의 소켓 또는 TCP + 토큰, 없으면
+//!    기본 소켓)에 붙으면 그 서버를 쓴다.
+//! 4. 안 붙으면 백그라운드 스레드에서 `jc_server::serve`를 돌리고(기본 소켓), 준비되면 그 소켓을 돌려준다.
 //!
 //! `JADECODE_NO_EMBED=1`이면 4번을 하지 않고 연결 오류를 낸다(외부 서버만 쓰고 싶을 때).
 
-use crate::board::{find_workspace, Connection};
+use crate::board::{find_workspace, Connection, Endpoint};
 use anyhow::{anyhow, Context, Result};
+use jc_rpc::probe_alive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -56,7 +58,11 @@ impl Backend {
         if alive.load(Ordering::SeqCst) {
             return Ok(false);
         }
-        spawn_embedded(ws, self.conn.socket.clone(), alive.clone())?;
+        // 로컬 백엔드는 늘 유닉스 소켓이다.
+        let Endpoint::Unix(socket) = &self.conn.endpoint else {
+            return Ok(false);
+        };
+        spawn_embedded(ws, socket.clone(), alive.clone())?;
         Ok(true)
     }
 
@@ -90,11 +96,6 @@ pub fn stop_all_instances(conn: &Connection, within: Duration) -> Result<usize> 
         .await
         .map_err(|_| anyhow!("인스턴스를 멈추는 데 시간이 너무 걸렸다"))?
     })
-}
-
-/// 소켓에 실제로 붙는지(파일만 남은 죽은 소켓을 거른다).
-pub fn socket_alive(p: &Path) -> bool {
-    p.exists() && std::os::unix::net::UnixStream::connect(p).is_ok()
 }
 
 /// 기본 워크스페이스 위치: `~/jc/work`.
@@ -141,19 +142,21 @@ pub fn resolve_workspace(arg: Option<&Path>) -> Result<PathBuf> {
 
 /// 떠 있는 서버에 붙거나, 없으면 로컬 백엔드를 띄운다.
 pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
-    if let Some(p) = std::env::var_os("JADECODE_SOCKET").map(PathBuf::from) {
-        if socket_alive(&p) {
+    // 소켓을 바로 정했고 붙으면 워크스페이스를 찾지도 만들지도 않는다.
+    if let Some(p) = std::env::var_os(jc_rpc::SOCKET_ENV).filter(|p| !p.is_empty()) {
+        let ep = Endpoint::Unix(PathBuf::from(p));
+        if probe_alive(&ep) {
             return Ok(Backend {
                 kind: BackendKind::External,
                 workspace: None,
-                conn: Connection { socket: p },
+                conn: Connection { endpoint: ep },
                 alive: None,
             });
         }
     }
     let ws = resolve_workspace(workspace)?;
     let found = Connection::discover(Some(&ws))?;
-    if socket_alive(&found.socket) {
+    if probe_alive(&found.endpoint) {
         return Ok(Backend {
             kind: BackendKind::External,
             workspace: Some(ws),
@@ -161,27 +164,20 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
             alive: None,
         });
     }
-    let fallback = jc_core::workspace::default_socket(&ws);
-    if fallback != found.socket && socket_alive(&fallback) {
-        return Ok(Backend {
-            kind: BackendKind::External,
-            workspace: Some(ws),
-            conn: Connection { socket: fallback },
-            alive: None,
-        });
-    }
     if std::env::var("JADECODE_NO_EMBED").ok().as_deref() == Some("1") {
         anyhow::bail!(
             "서버에 붙을 수 없다: {} (JADECODE_NO_EMBED=1 이라 로컬 백엔드를 띄우지 않았다)",
-            found.socket.display()
+            found.endpoint
         );
     }
     let alive = Arc::new(AtomicBool::new(false));
-    let socket = spawn_embedded(&ws, fallback, alive.clone())?;
+    let socket = spawn_embedded(&ws, jc_core::workspace::default_socket(&ws), alive.clone())?;
     Ok(Backend {
         kind: BackendKind::Embedded,
         workspace: Some(ws),
-        conn: Connection { socket },
+        conn: Connection {
+            endpoint: Endpoint::Unix(socket),
+        },
         alive: Some(alive),
     })
 }

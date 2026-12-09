@@ -449,7 +449,7 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             .workspace
             .as_ref()
             .map(|w| tilde(&w.display().to_string()))
-            .unwrap_or_else(|| backend.conn.socket.display().to_string())
+            .unwrap_or_else(|| backend.conn.endpoint.to_string())
     );
     let conn = backend.conn.clone();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -461,7 +461,7 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
 
     let (tx, rx) = mpsc::channel::<Action>();
     let (res_tx, res_rx) = mpsc::channel::<Outcome>();
-    spawn_action_thread(conn.socket.clone(), rx, res_tx);
+    spawn_action_thread(conn.clone(), rx, res_tx);
 
     let live = Arc::new(Live {
         snap: Mutex::new(Arc::new(board.snapshot().clone())),
@@ -693,7 +693,7 @@ fn tilde(p: &str) -> String {
 }
 
 fn spawn_action_thread(
-    socket: std::path::PathBuf,
+    conn: crate::board::Connection,
     rx: mpsc::Receiver<Action>,
     out: mpsc::Sender<Outcome>,
 ) {
@@ -720,11 +720,8 @@ fn spawn_action_thread(
                 }
                 // 연결이 끊겼으면 다시 연다.
                 if board.as_ref().map(|b| !b.is_connected()).unwrap_or(true) {
-                    let c = crate::board::Connection {
-                        socket: socket.clone(),
-                    };
                     // RPC만 쓴다: 구독하면 알림이 계속 밀려와 서버 일만 늘린다.
-                    board = match rt.block_on(c.open_rpc()) {
+                    board = match rt.block_on(conn.open_rpc()) {
                         Ok(b) => Some(b),
                         Err(e) => {
                             let _ = out
