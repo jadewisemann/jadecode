@@ -460,3 +460,85 @@ async fn polling_backs_off_while_gh_fails() {
         t0.elapsed()
     );
 }
+
+/// 워크트리가 카드 브랜치가 아닌 곳(기준 main, 엉뚱한 브랜치)에 있으면 아무것도 올리지 않는다.
+/// 에이전트가 `git checkout --ignore-other-worktrees main`으로 기준 브랜치에 직접 올리는 길을 막는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_card_branch_is_pushed() {
+    let mut h = setup().await;
+    let card_branch = h.branch();
+    let main_before = git(&h.remote, &["rev-parse", "refs/heads/main"]);
+    let heads = |h: &H| {
+        git(
+            &h.remote,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        )
+    };
+    let heads_before = heads(&h);
+
+    // 기준 브랜치 위에서 커밋했다.
+    git(
+        &h.wt,
+        &["checkout", "-q", "--ignore-other-worktrees", "main"],
+    );
+    h.commit("on-main.txt");
+    let r = h.open(json!({})).await;
+    assert_eq!(reason(&r), "state", "{r}");
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(msg.contains(&card_branch) && msg.contains("main"), "{msg}");
+
+    // 엉뚱한 브랜치.
+    git(&h.wt, &["checkout", "-q", "-b", "other"]);
+    h.commit("other.txt");
+    let r = h.open(json!({})).await;
+    assert_eq!(reason(&r), "state", "{r}");
+
+    // 원격은 그대로이고 gh는 PR을 찾지도 만들지도 않았다.
+    assert_eq!(
+        git(&h.remote, &["rev-parse", "refs/heads/main"]),
+        main_before
+    );
+    assert_eq!(heads(&h), heads_before);
+    assert!(h.gh_log().is_empty(), "{:?}", h.gh_log());
+    assert!(h.card_events("card.pr_opened").await.is_empty());
+
+    // 카드 브랜치로 돌아오면 연다. 올라가는 것은 카드 브랜치뿐이다.
+    git(&h.wt, &["checkout", "-q", &card_branch]);
+    h.commit("a.txt");
+    let r = h.open(json!({})).await;
+    assert_eq!(r["result"]["pr"]["branch"], card_branch.as_str(), "{r}");
+    assert_eq!(
+        git(&h.remote, &["rev-parse", "refs/heads/main"]),
+        main_before
+    );
+    assert!(!heads(&h).contains("refs/heads/other"));
+}
+
+/// 카드 앞머리가 브랜치를 기준과 같게 적었으면 거절한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn card_branch_equal_to_base_is_refused() {
+    let mut h = setup().await;
+    let task = h.srv.root.join(&h.card).join("task.md");
+    let t = std::fs::read_to_string(&task).unwrap();
+    assert!(t.contains("branch: ''"), "{t}");
+    std::fs::write(&task, t.replacen("branch: ''", "branch: main", 1)).unwrap();
+    git(
+        &h.wt,
+        &["checkout", "-q", "--ignore-other-worktrees", "main"],
+    );
+    h.commit("x.txt");
+    let main_before = git(&h.remote, &["rev-parse", "refs/heads/main"]);
+    let r = h.open(json!({})).await;
+    assert_eq!(reason(&r), "state", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("기준 브랜치와 같다"),
+        "{r}"
+    );
+    assert_eq!(
+        git(&h.remote, &["rev-parse", "refs/heads/main"]),
+        main_before
+    );
+}

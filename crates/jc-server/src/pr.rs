@@ -449,10 +449,11 @@ async fn base_branch(
     ))
 }
 
-/// 기준보다 앞선 커밋 수. 원격 기준이 없으면 한 번 받아 오고, 그래도 없으면 로컬 기준을 본다.
+/// 카드 브랜치가 기준보다 앞선 커밋 수. 원격 기준이 없으면 한 번 받아 오고, 그래도 없으면 로컬 기준을 본다.
 async fn commits_ahead(
     wt: &Path,
     base: &str,
+    branch: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<u64, Error> {
     let remote = format!("refs/remotes/origin/{base}");
@@ -471,7 +472,11 @@ async fn commits_ahead(
     };
     let o = git(
         wt,
-        &["rev-list", "--count", &format!("{base_ref}..HEAD")],
+        &[
+            "rev-list",
+            "--count",
+            &format!("{base_ref}..refs/heads/{branch}"),
+        ],
         env,
         GIT_TIMEOUT,
     )
@@ -523,10 +528,26 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
     let front = cs.front;
     let (repo, wt) = pick_worktree(&sh.root, &rel, &front.repos, p.repo.as_deref())?;
     let env = env();
-    let branch = current_branch(&wt, &env).await?;
+    // 카드에 정해진 브랜치만 올린다. 워크트리가 다른 브랜치(기준 포함) 위에 있으면 거절한다.
+    let branch = crate::worktree::branch_for(&rel, &repo.branch);
+    jc_core::names::check_git_ref("branch", &branch)
+        .map_err(|e| Error::refused(e.to_string(), Reason::State))?;
+    let on = current_branch(&wt, &env).await?;
+    if on != branch {
+        return Err(Error::refused(
+            format!("워크트리가 카드 브랜치 {branch}가 아니라 {on} 위에 있다(git switch {branch} 뒤 다시 연다)"),
+            Reason::State,
+        ));
+    }
     let base = base_branch(&wt, &repo.base, &env).await?;
     jc_core::names::check_git_ref("base", &base)
         .map_err(|e| Error::invalid_params(e.to_string()))?;
+    if base == branch {
+        return Err(Error::refused(
+            format!("카드 브랜치 {branch}가 기준 브랜치와 같다"),
+            Reason::State,
+        ));
+    }
     let topic = card_topic(&rel);
 
     // 이미 열린 PR: 새로 열지 않고 돌려준다(기록이 없거나 다른 번호면 남긴다).
@@ -551,7 +572,7 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
         return finish(&sh, &rel, seqs, true).await;
     }
 
-    let ahead = commits_ahead(&wt, &base, &env).await?;
+    let ahead = commits_ahead(&wt, &base, &branch, &env).await?;
     if ahead == 0 {
         let dirty = git(&wt, &["status", "--porcelain"], &env, GIT_TIMEOUT)
             .await
@@ -569,9 +590,11 @@ pub(crate) async fn open(cx: Cx, p: CardPrOpenParams) -> Result<CardPrResult, Er
         ));
     }
 
+    // HEAD가 아니라 이름을 정한 refspec으로 올린다(올리는 곳은 늘 카드 브랜치다).
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
     let push = git(
         &wt,
-        &["push", "--quiet", "-u", "origin", &branch],
+        &["push", "--quiet", "-u", "origin", &refspec],
         &env,
         PUSH_TIMEOUT,
     )
