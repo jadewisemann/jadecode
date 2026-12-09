@@ -918,9 +918,11 @@ fn card_next_online(c: &BlockingClient, card: &CardEntry) -> Result<CardStageRes
     )
 }
 
-/// RPC 대기 한도. `env`는 `JADECODE_RPC_TIMEOUT` 값(초, 0이면 끝없이). 없으면 30초.
-fn rpc_timeout(_method: &str, env: Option<&str>) -> Timeout {
-    Timeout::parse(env).unwrap_or(Timeout::Total(Timeout::DEFAULT))
+/// RPC 대기 한도. `env`는 `JADECODE_RPC_TIMEOUT` 값(초, 0이면 끝없이).
+/// 분명히 정했으면 그 값이 늘 이긴다(pi가 호출마다 정한다). 없을 때만 메서드 표를 따른다
+/// (`permission.request`는 사람 답을 기다려 1560초, 바깥 서비스는 300초, 나머지 30초).
+fn rpc_timeout(method: &str, env: Option<&str>) -> Timeout {
+    Timeout::for_method_with(env, method)
 }
 
 /// `rpc <method> [json]`: 응답 프레임 글자 그대로와 종료 코드(오류 응답이면 1).
@@ -1636,6 +1638,26 @@ mod tests {
                 token: "t".into()
             }
         );
+    }
+
+    /// 환경 변수가 없으면 권한 요청은 사람 대기 한도(1560초)를 쓴다. 예전에는 30초에 끊겼다.
+    /// 정해 두면 그 값이 이긴다(기다리지 않고 한도 값만 본다).
+    #[test]
+    fn rpc_timeout_follows_method_unless_env_set() {
+        let secs = |n| Timeout::Total(Duration::from_secs(n));
+        assert_eq!(rpc_timeout("permission.request", None), secs(1560));
+        assert_eq!(
+            rpc_timeout("permission.request", None),
+            secs(jc_core::proto::Wait::HUMAN_SECS)
+        );
+        assert_eq!(rpc_timeout("events.head", None), secs(30));
+        assert_eq!(rpc_timeout("connectors.sync", None), secs(300));
+        assert_eq!(rpc_timeout("permission.request", Some("1")), secs(1));
+        assert_eq!(
+            rpc_timeout("permission.request", Some("0")),
+            Timeout::Infinite
+        );
+        assert_eq!(rpc_timeout("events.head", Some("7")), secs(7));
     }
 
     /// 한 연결로 줄마다 보내고, 응답 id는 줄의 id로 돌려놓는다.
