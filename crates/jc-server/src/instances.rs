@@ -751,11 +751,22 @@ impl Manager {
         let mgr = self.self_tx.clone();
         tokio::spawn(async move {
             let id = spec.id.clone();
-            if let Some(driver) = launch(&spec, cfg, hooks, &info, &store_cmd, reply).await {
-                run_instance(spec, driver, rx, info.clone(), store_cmd, root).await;
-            }
-            if let Some(tx) = mgr.upgrade() {
-                let _ = tx.send(ManagerMsg::Exited { instance: id, info }).await;
+            let exited = |info| async {
+                if let Some(tx) = mgr.upgrade() {
+                    let _ = tx.send(ManagerMsg::Exited { instance: id, info }).await;
+                }
+            };
+            match launch(&spec, cfg, hooks, &info, &store_cmd).await {
+                Ok(driver) => {
+                    let _ = reply.send(Ok(info.lock().unwrap().clone()));
+                    run_instance(spec, driver, rx, info.clone(), store_cmd, root).await;
+                    exited(info).await;
+                }
+                Err(e) => {
+                    // 자리를 먼저 비우고 답한다(같은 id로 바로 다시 시작할 수 있게).
+                    exited(info).await;
+                    let _ = reply.send(Err(e));
+                }
             }
         });
     }
@@ -1103,22 +1114,15 @@ fn set_info(info: &Mutex<InstanceInfo>, f: impl FnOnce(&mut InstanceInfo)) {
     f(&mut info.lock().unwrap());
 }
 
-/// 프로세스를 띄우고 `instance.started`를 남긴 뒤 시작 요청에 답한다. 실패하면 답에 오류를 싣는다.
+/// 프로세스를 띄우고 `instance.started`를 남긴다.
 async fn launch(
     spec: &InstanceSpec,
     cfg: DriverConfig,
     hooks: SpawnHooks,
     info: &Mutex<InstanceInfo>,
     store_cmd: &mpsc::Sender<crate::server::Cmd>,
-    reply: oneshot::Sender<Result<InstanceInfo>>,
-) -> Option<AgentDriver> {
-    let driver = match AgentDriver::spawn(cfg, hooks).await {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = reply.send(Err(e));
-            return None;
-        }
-    };
+) -> Result<AgentDriver> {
+    let driver = AgentDriver::spawn(cfg, hooks).await?;
     let pid = driver.pid();
     set_info(info, |i| i.pid = pid);
     let r = append_events(
@@ -1145,11 +1149,9 @@ async fn launch(
     if let Err(e) = r {
         let _ = driver.terminate().await;
         kill_group(pid);
-        let _ = reply.send(Err(e));
-        return None;
+        return Err(e);
     }
-    let _ = reply.send(Ok(info.lock().unwrap().clone()));
-    Some(driver)
+    Ok(driver)
 }
 
 /// 인스턴스에 턴을 넣고 받아들였는지 기다린다.

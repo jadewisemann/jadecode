@@ -795,3 +795,19 @@ async fn busy_instance_does_not_freeze_the_manager() {
     sender.abort();
     t.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_spawn_frees_the_id_before_replying() {
+    let (_dir, socket, t, card) = setup_with(|d| d.join("missing-bin").display().to_string()).await;
+    let mut ws = connect(&socket).await;
+    let start = json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w5"});
+    for i in 0..2 {
+        let r = call(&mut ws, 1 + i, "instance.start", start.clone()).await;
+        let msg = r["error"]["message"].as_str().unwrap_or("").to_string();
+        assert!(!msg.contains("instance exists"), "{r}");
+        assert!(r.get("error").is_some(), "{r}");
+        let l = call(&mut ws, 10 + i, "instances.list", json!({})).await;
+        assert_eq!(l["result"]["instances"].as_array().unwrap().len(), 0, "{l}");
+    }
+    t.abort();
+}
