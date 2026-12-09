@@ -10,7 +10,9 @@ pub mod error;
 pub mod timeout;
 
 pub use blocking::BlockingClient;
-pub use client::{call, call_frame, call_frame_within, call_typed, result_of, Client};
+pub use client::{
+    call, call_frame, call_frame_within, call_typed, result_of, Client, FrameSink, FrameStream,
+};
 pub use endpoint::{probe_alive, Endpoint, SERVER_JSON, SOCKET_ENV};
 pub use error::ClientError;
 pub use jc_core::proto::error::error_text;
