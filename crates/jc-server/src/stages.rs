@@ -6,6 +6,7 @@
 //! ```toml
 //! [stage.verify]                     # 모든 프로젝트
 //! exit = [ { command = "cargo test", timeout_sec = 600 } ]
+//! env = ["DATABASE_URL"]             # 명령에 더 넘길 서버 환경변수(선택)
 //! [stage.pr]
 //! exit = [ { human = true } ]
 //! [project.api.stage.implement]      # 프로젝트 api에서는 stage.implement 대신 이것
@@ -14,7 +15,8 @@
 //!
 //! 조건 종류:
 //! - `command`: 카드 작업 폴더(첫 레포 워크트리, 없으면 카드 폴더)에서 `sh -c`로 돌려 종료 코드 0이면 통과.
-//!   환경은 도구 환경(화이트리스트·빌드 도구·프록시·`LC_*`)만 넘긴다. API 키·부모 세션 변수는 없고 stdin은 비어 있다.
+//!   환경은 도구 환경(화이트리스트·빌드 도구·프록시·`LC_*`)과 그 단계의 `env` 목록만 넘긴다.
+//!   API 키는 `env`에 적지 않으면 없고, 부모 세션 변수(`CLAUDECODE*`)는 적을 수 없다. stdin은 비어 있다.
 //! - `report`: 지금 단계에 들어온 뒤 카드 주제에 그 상태의 보고(`done`이면 `msg.report_done`)가 있으면 통과.
 //! - `review`: 지금 단계에 들어온 뒤 그 이름의 봇으로 띄운 인스턴스가 `msg.report_done`을 남겼으면 통과.
 //! - `human`: 지금 단계에 들어온 뒤 그 단계의 `card.approved`가 있으면 통과. `card.approved`는
@@ -47,9 +49,18 @@ pub fn is_reserved(kind: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cond {
-    Command { command: String, timeout_sec: u64 },
-    Report { status: String },
-    Review { bot: String },
+    /// `env`: 단계의 `env` 목록(서버 환경에서 더 넘길 변수 이름).
+    Command {
+        command: String,
+        timeout_sec: u64,
+        env: Vec<String>,
+    },
+    Report {
+        status: String,
+    },
+    Review {
+        bot: String,
+    },
     Human,
 }
 
@@ -69,6 +80,7 @@ impl Cond {
             Cond::Command {
                 command,
                 timeout_sec,
+                ..
             } => json!({"kind": "command", "command": command, "timeout_sec": timeout_sec}),
             Cond::Report { status } => json!({"kind": "report", "report": status}),
             Cond::Review { bot } => json!({"kind": "review", "review": bot}),
@@ -100,15 +112,19 @@ pub fn load(root: &Path, project: &str, stage: &str) -> Result<Vec<Cond>, String
 /// 프로젝트 항목의 `exit = []`는 "이 프로젝트에서는 조건 없음"이다.
 pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String> {
     let t: toml::Table = text.parse().map_err(|e| format!("{STAGES_FILE}: {e}"))?;
-    let exit_of = |v: Option<&toml::Value>| -> Option<toml::Value> {
-        v?.get("stage")?.get(stage)?.get("exit").cloned()
+    // `exit`이 있는 단계 항목. `env`도 같은 항목에서 읽는다.
+    let entry_of = |v: Option<&toml::Value>| -> Option<toml::Value> {
+        let e = v?.get("stage")?.get(stage)?;
+        e.get("exit").is_some().then(|| e.clone())
     };
-    let exit = exit_of(t.get("project").and_then(|p| p.get(project)))
-        .or_else(|| exit_of(Some(&toml::Value::Table(t.clone()))));
-    let Some(exit) = exit else {
+    let entry = entry_of(t.get("project").and_then(|p| p.get(project)))
+        .or_else(|| entry_of(Some(&toml::Value::Table(t.clone()))));
+    let Some(entry) = entry else {
         return Ok(vec![]);
     };
+    let exit = &entry["exit"];
     let bad = |what: String| format!("{STAGES_FILE}: stage {stage}: {what}");
+    let env = parse_env(entry.get("env")).map_err(bad)?;
     let items = exit
         .as_array()
         .ok_or_else(|| bad("exit must be an array of tables".into()))?;
@@ -133,6 +149,7 @@ pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String
             out.push(Cond::Command {
                 command: command.to_string(),
                 timeout_sec,
+                env: env.clone(),
             });
         } else if let Some(r) = tb.get("report") {
             let status = r
@@ -161,6 +178,28 @@ pub fn parse(text: &str, project: &str, stage: &str) -> Result<Vec<Cond>, String
                 "unknown exit condition {it} (command|report|review|human)"
             )));
         }
+    }
+    Ok(out)
+}
+
+/// 단계의 `env` 목록: 변수 이름 배열. 부모 세션 변수는 넘길 수 없다.
+fn parse_env(v: Option<&toml::Value>) -> Result<Vec<String>, String> {
+    let Some(v) = v else {
+        return Ok(vec![]);
+    };
+    let items = v
+        .as_array()
+        .ok_or_else(|| "env must be an array of variable names".to_string())?;
+    let mut out = vec![];
+    for it in items {
+        let name = it
+            .as_str()
+            .filter(|n| !n.is_empty() && !n.contains('=') && !n.contains('\0'))
+            .ok_or_else(|| format!("env item must be a variable name: {it}"))?;
+        if sys::SESSION_ENV.contains(&name) {
+            return Err(format!("env cannot pass the session variable {name}"));
+        }
+        out.push(name.to_string());
     }
     Ok(out)
 }
@@ -276,14 +315,26 @@ pub fn check_event(
     })
 }
 
-/// 단계 명령 환경: 도구 환경([`sys::tool_env`]). 서버의 인증 변수·부모 세션 변수는 넘기지 않는다.
-pub fn command_env<I, K, V>(parent: I) -> BTreeMap<String, String>
+/// 단계 명령 환경: 도구 환경([`sys::tool_env`]) + 부모 변수 중 `pass`(단계의 `env` 목록)에 있는 것.
+/// 서버의 인증 변수는 `pass`에 없으면 넘기지 않고, 부모 세션 변수는 늘 뺀다.
+pub fn command_env<I, K, V>(parent: I, pass: &[String]) -> BTreeMap<String, String>
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<OsStr>,
     V: AsRef<OsStr>,
 {
-    sys::tool_env(parent, &BTreeMap::new())
+    let parent: Vec<(K, V)> = parent.into_iter().collect();
+    let extra: BTreeMap<String, String> = parent
+        .iter()
+        .filter_map(|(k, v)| {
+            let k = k.as_ref().to_str()?;
+            if !pass.iter().any(|p| p == k) || sys::SESSION_ENV.contains(&k) {
+                return None;
+            }
+            Some((k.to_string(), v.as_ref().to_str()?.to_string()))
+        })
+        .collect();
+    sys::tool_env(parent, &extra)
 }
 
 /// 명령 조건 하나를 `env`만 둔 환경에서 돌린다. stdin은 비운다. 시간을 넘기면 프로세스 그룹째 죽인다.
@@ -296,6 +347,7 @@ pub async fn run_command(
     let mut base = Cond::Command {
         command: command.to_string(),
         timeout_sec,
+        env: vec![],
     }
     .fields();
     let mut cmd = tokio::process::Command::from(sys::isolated_command(
@@ -383,13 +435,14 @@ pub async fn evaluate(
     .await
     .map_err(|e| e.to_string())??;
     let dir = work_dir(root, card_rel);
-    let env = command_env(sys::parent_env());
     for (i, cond) in conds.iter().enumerate() {
         if let Cond::Command {
             command,
             timeout_sec,
+            env,
         } = cond
         {
+            let env = command_env(sys::parent_env(), env);
             out[i] = Some(run_command(command, &dir, *timeout_sec, &env).await);
         }
     }
@@ -476,7 +529,8 @@ exit = []
             parse(SAMPLE, "x", "verify").unwrap(),
             vec![Cond::Command {
                 command: "cargo test".into(),
-                timeout_sec: 30
+                timeout_sec: 30,
+                env: vec![]
             }]
         );
         assert_eq!(parse(SAMPLE, "x", "pr").unwrap(), vec![Cond::Human]);
@@ -514,7 +568,8 @@ exit = []
             c,
             vec![Cond::Command {
                 command: "true".into(),
-                timeout_sec: DEFAULT_TIMEOUT_SEC
+                timeout_sec: DEFAULT_TIMEOUT_SEC,
+                env: vec![]
             }]
         );
         assert!(parse("[stage.a]\nexit = [{ human = false }]", "p", "a")
@@ -529,6 +584,10 @@ exit = []
             "[stage.a]\nexit = [{ human = \"yes\" }]",
             "[stage.a]\nexit = \"x\"",
             "[stage.a]\nexit = [1]",
+            "[stage.a]\nexit = []\nenv = \"X\"",
+            "[stage.a]\nexit = []\nenv = [1]",
+            "[stage.a]\nexit = []\nenv = [\"A=B\"]",
+            "[stage.a]\nexit = []\nenv = [\"CLAUDECODE\"]",
             "not toml [",
         ] {
             assert!(parse(bad, "p", "a").is_err(), "{bad}");
@@ -569,7 +628,7 @@ exit = []
     #[tokio::test]
     async fn command_exit_code_output_and_timeout() {
         let d = std::env::temp_dir();
-        let env = command_env(sys::parent_env());
+        let env = command_env(sys::parent_env(), &[]);
         let ok = run_command("echo hi; echo err >&2", &d, 10, &env).await;
         assert_eq!(ok["ok"], true, "{ok}");
         assert_eq!(ok["exit_code"], 0);
@@ -593,7 +652,7 @@ exit = []
     #[tokio::test]
     async fn command_env_keeps_toolchain_and_drops_keys() {
         let d = std::env::temp_dir();
-        let env = command_env(fake_parent(&[]));
+        let env = command_env(fake_parent(&[]), &[]);
         let r = run_command("printenv CARGO_HOME", &d, 10, &env).await;
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["output"].as_str().unwrap().trim(), "/opt/cargo-x");
@@ -605,11 +664,52 @@ exit = []
         }
     }
 
+    #[test]
+    fn parse_env_pass_list_follows_the_chosen_entry() {
+        let text = r#"
+[stage.verify]
+exit = [ { command = "make check" } ]
+env = ["MY_TOKEN"]
+[project.api.stage.verify]
+exit = [ { command = "make check" } ]
+"#;
+        let env_of = |p: &str| match &parse(text, p, "verify").unwrap()[0] {
+            Cond::Command { env, .. } => env.clone(),
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(env_of("x"), vec!["MY_TOKEN".to_string()]);
+        // 프로젝트 항목이 전역 항목을 대신하므로 `env`도 그 항목의 것이다
+        assert!(env_of("api").is_empty());
+    }
+
+    /// 단계의 `env` 목록에 적은 변수는 넘어간다. 적어도 부모 세션 변수는 넘기지 않는다.
+    #[tokio::test]
+    async fn stage_env_passes_listed_variables() {
+        let d = std::env::temp_dir();
+        let conds = parse(
+            "[stage.s]\nexit = [ { command = \"printenv MY_TOKEN\" } ]\nenv = [\"MY_TOKEN\"]",
+            "p",
+            "s",
+        )
+        .unwrap();
+        let Cond::Command { command, env, .. } = &conds[0] else {
+            panic!("{conds:?}");
+        };
+        let parent = fake_parent(&[("MY_TOKEN", "t-123"), ("OTHER_TOKEN", "o")]);
+        let env = command_env(parent.clone(), env);
+        let r = run_command(command, &d, 10, &env).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["output"].as_str().unwrap().trim(), "t-123");
+        assert!(!env.contains_key("OTHER_TOKEN"));
+        let env = command_env(parent, &["CLAUDECODE".to_string()]);
+        assert!(!env.contains_key("CLAUDECODE"));
+    }
+
     /// stdin을 읽는 명령도 멈추지 않는다(stdin은 비어 있다).
     #[tokio::test]
     async fn command_reading_stdin_finishes() {
         let d = std::env::temp_dir();
-        let env = command_env(fake_parent(&[]));
+        let env = command_env(fake_parent(&[]), &[]);
         let t0 = std::time::Instant::now();
         let r = run_command("cat; read x; echo done", &d, 5, &env).await;
         assert_eq!(r["ok"], true, "{r}");
