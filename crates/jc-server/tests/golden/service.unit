@@ -1,5 +1,6 @@
 [Unit]
 Description=jadecode server (/home/me/jc/acme)
+ConditionPathExists=/home/me/jc/acme/jadecode.toml
 
 [Service]
 Type=simple

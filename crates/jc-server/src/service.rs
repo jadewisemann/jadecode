@@ -184,6 +184,11 @@ impl Spec {
         self.root.join(LOG_FILE)
     }
 
+    /// 워크스페이스 표식(`jadecode.toml`). 이것이 없으면 서비스를 다시 띄우지 않는다.
+    pub fn marker(&self) -> PathBuf {
+        self.root.join("jadecode.toml")
+    }
+
     /// 유닛이 돌리는 명령.
     pub fn argv(&self) -> Vec<String> {
         vec![
@@ -208,6 +213,7 @@ impl Spec {
 }
 
 /// launchd LaunchAgent. 로그인하면 뜨고(RunAtLoad), 끝나면 다시 띄운다(KeepAlive).
+/// 다시 띄우는 것은 `jadecode.toml`이 있는 동안만이다(`PathState`: 워크스페이스를 지우거나 옮기면 멈춘다).
 /// 내릴 때 launchd는 SIGTERM을 보내고 `ExitTimeOut`초 뒤에야 SIGKILL을 보낸다.
 pub fn plist_text(s: &Spec) -> String {
     let mut o = String::new();
@@ -237,7 +243,12 @@ pub fn plist_text(s: &Spec) -> String {
     }
     o.push_str("\t</dict>\n");
     o.push_str("\t<key>RunAtLoad</key>\n\t<true/>\n");
-    o.push_str("\t<key>KeepAlive</key>\n\t<true/>\n");
+    o.push_str("\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>PathState</key>\n\t\t<dict>\n");
+    o.push_str(&format!(
+        "\t\t\t<key>{}</key>\n\t\t\t<true/>\n",
+        xml_escape(&s.marker().display().to_string())
+    ));
+    o.push_str("\t\t</dict>\n\t</dict>\n");
     o.push_str(&format!(
         "\t<key>ThrottleInterval</key>\n\t<integer>{RESTART_SEC}</integer>\n"
     ));
@@ -253,12 +264,17 @@ pub fn plist_text(s: &Spec) -> String {
 
 /// systemd 사용자 유닛. 죽으면 다시 띄우고, 멈출 때는 서버에만 SIGTERM을 보낸다(`KillMode=mixed`:
 /// 서버가 에이전트 프로세스 그룹을 스스로 거둔다). SIGTERM으로 끝난 종료 코드 143은 정상으로 본다.
+/// `jadecode.toml`이 없으면 띄우지 않는다(`ConditionPathExists`: 워크스페이스를 지우면 다시 띄우기를 멈춘다).
 pub fn systemd_text(s: &Spec) -> String {
     let mut o = String::new();
     o.push_str("[Unit]\n");
     o.push_str(&format!(
         "Description=jadecode server ({})\n",
         systemd_plain(&s.root.display().to_string())
+    ));
+    o.push_str(&format!(
+        "ConditionPathExists={}\n",
+        systemd_plain(&s.marker().display().to_string())
     ));
     o.push_str("\n[Service]\nType=simple\n");
     let exec: Vec<String> = s.argv().iter().map(|a| systemd_quote(a)).collect();

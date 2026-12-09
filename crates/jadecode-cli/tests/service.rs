@@ -144,7 +144,13 @@ fn launchd_install_writes_plist_and_bootstraps() {
         text.contains(&format!("\t\t<string>{}</string>\n", exe())),
         "{text}"
     );
-    assert!(text.contains("<key>KeepAlive</key>\n\t<true/>"));
+    // 워크스페이스(jadecode.toml)가 있는 동안만 다시 띄운다.
+    assert!(
+        text.contains(&format!(
+            "<key>KeepAlive</key>\n\t<dict>\n\t\t<key>PathState</key>\n\t\t<dict>\n\t\t\t<key>{ws}/jadecode.toml</key>\n\t\t\t<true/>"
+        )),
+        "{text}"
+    );
     assert!(text.contains(&format!("<string>{ws}/.jadecode/logs/server.log</string>")));
 
     let (ok, out, _) = e.run("launchd", &["service", "uninstall", "--root", &ws]);
