@@ -209,6 +209,7 @@ impl InstanceManager {
             socket,
             wake_cursor: HashMap::new(),
             wake_inflight: Default::default(),
+            wake_conn: None,
             self_tx: tx.downgrade(),
             shutting_down: false,
             started: jc_core::event::now_ms(),
@@ -437,6 +438,10 @@ struct Manager {
     wake_cursor: HashMap<String, u64>,
     /// 다이제스트를 넣는 중인 오케스트레이터(답이 올 때까지 다음 것을 넣지 않는다).
     wake_inflight: std::collections::HashSet<String>,
+    /// 깨우기 읽기에 다시 쓰는 읽기 전용 색인 연결. 읽을 때마다 열지 않는다.
+    /// 블로킹 읽기 동안은 빼서 넘기고 돌려받는다(관리자 루프만 쓰니 잠금이 필요 없다).
+    /// 읽기가 실패하면 버리고 다음에 새로 연다. 색인은 서버가 뜰 때만 다시 만들어지니 파일이 바뀌지 않는다.
+    wake_conn: Option<rusqlite::Connection>,
     /// 인스턴스 태스크가 끝났음을 알릴 때 쓴다(약한 참조: 채널 수명을 늘리지 않는다).
     self_tx: mpsc::WeakSender<ManagerMsg>,
     /// 종료 중이면 새 인스턴스를 띄우지 않는다.
@@ -794,9 +799,7 @@ impl Manager {
         // 들어온 일을 영영 받지 못한다(e2e orchestrator_loop·intake_triage가 잡았다).
         if spec.role == Role::Orchestrator {
             // MAX(seq) 한 번이라 관리자 루프를 거의 막지 않는다.
-            let head = read_wake_rows(&self.root, u64::MAX, 0)
-                .map(|p| p.head)
-                .unwrap_or(0);
+            let head = self.wake_head();
             self.wake_cursor.insert(spec.id.clone(), head);
         }
         let (tx, rx) = mpsc::channel::<InstMsg>(128);
@@ -952,14 +955,21 @@ impl Manager {
             .min()
             .unwrap_or(u64::MAX);
         let root = self.root.clone();
-        let Some(page) =
-            tokio::task::spawn_blocking(move || read_wake_rows(&root, from, WAKE_PAGE))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-        else {
+        let conn = self.wake_conn.take();
+        let Some((conn, page)) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let conn = match conn {
+                Some(c) => c,
+                None => index::open_index_ro(&root)?,
+            };
+            let page = read_wake_rows(&conn, from, WAKE_PAGE)?;
+            Ok((conn, page))
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok()) else {
             return;
         };
+        self.wake_conn = Some(conn);
 
         for inst in orchestrators {
             if self.wake_inflight.contains(&inst.id) {
@@ -1003,6 +1013,22 @@ impl Manager {
                     .await;
             });
         }
+    }
+
+    /// 지금 색인 head. 깨우기 연결을 같이 쓴다(없으면 열어 둔다).
+    fn wake_head(&mut self) -> u64 {
+        let conn = match self.wake_conn.take() {
+            Some(c) => Some(c),
+            None => index::open_index_ro(&self.root).ok(),
+        };
+        let head = conn
+            .as_ref()
+            .and_then(|c| read_wake_rows(c, u64::MAX, 0).ok())
+            .map(|p| p.head);
+        if head.is_some() {
+            self.wake_conn = conn;
+        }
+        head.unwrap_or(0)
     }
 
     fn wake_keys_settle(&mut self, id: &str, seq: u64) {
@@ -1049,8 +1075,8 @@ struct WakePage {
 }
 
 /// `from` 뒤의 깨우는 이벤트만 seq 순으로 읽는다.
-fn read_wake_rows(root: &Path, from: u64, limit: usize) -> Result<WakePage> {
-    let conn = index::open_index_ro(root)?;
+/// 트랜잭션을 열어 두지 않으니 같은 연결로 다시 읽어도 그새 커밋된 행이 보인다.
+fn read_wake_rows(conn: &rusqlite::Connection, from: u64, limit: usize) -> Result<WakePage> {
     let head: i64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
     let head = head.max(0) as u64;
     if from >= head {
@@ -1068,7 +1094,7 @@ fn read_wake_rows(root: &Path, from: u64, limit: usize) -> Result<WakePage> {
     let sql = format!(
         "SELECT seq, topic, kind, line FROM events WHERE seq > ?1 AND seq <= ?2 AND kind IN ({kinds}) ORDER BY seq LIMIT ?3"
     );
-    let mut st = conn.prepare(&sql)?;
+    let mut st = conn.prepare_cached(&sql)?;
     let rows: Vec<(u64, String, String, String)> = st
         .query_map(
             rusqlite::params![from as i64, head as i64, limit as i64],
@@ -2160,6 +2186,24 @@ mod tests {
         }
         t.await.unwrap();
         assert_eq!(kinds, ["instance.output", "instance.turn_end"]);
+    }
+
+    #[test]
+    fn cached_wake_connection_sees_later_commits() {
+        let dir = jc_core::short_temp_root("jcw");
+        let (ws, _) = jc_core::workspace::Workspace::init(&dir, "t").unwrap();
+        let mut store = ws.store_with(jc_core::store::Fsync::Always).unwrap();
+        let ask = |n: u64| NewEvent::new("project/p1", "msg.ask", json!({ "n": n }));
+        store.append(vec![ask(1)]).unwrap();
+        let conn = index::open_index_ro(&dir).unwrap();
+        let p1 = read_wake_rows(&conn, 0, WAKE_PAGE).unwrap();
+        assert_eq!(p1.rows.len(), 1);
+        // 같은 연결로 다시 읽어도 그새 커밋된 행과 head가 보인다(옛 스냅숏에 묶이지 않는다).
+        store.append(vec![ask(2), ask(3)]).unwrap();
+        let p2 = read_wake_rows(&conn, p1.upto, WAKE_PAGE).unwrap();
+        assert_eq!(p2.rows.len(), 2);
+        assert_eq!(p2.head, store.last_seq());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
