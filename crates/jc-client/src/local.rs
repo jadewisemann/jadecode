@@ -14,6 +14,9 @@
 //! 4. 안 붙으면 백그라운드 스레드에서 `jc_server::serve`를 돌리고(기본 소켓), 준비되면 그 소켓을 돌려준다.
 //!
 //! `JADECODE_NO_EMBED=1`이면 4번을 하지 않고 연결 오류를 낸다(외부 서버만 쓰고 싶을 때).
+//!
+//! 3번에서 붙은 서버(서비스든 직접 띄운 서버든)는 앱을 닫아도 멈추지 않는다. 앱이 정상 종료·인스턴스
+//! 멈춤을 하는 것은 4번의 로컬 백엔드뿐이다. 설정 화면의 서비스 설치·제거는 `jc_server::service`를 부른다.
 
 use crate::board::{Connection, Endpoint};
 use anyhow::{anyhow, Context, Result};
@@ -24,52 +27,127 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// 어떤 백엔드에 붙었는가.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
+    /// launchd·systemd 서비스로 상주하는 서버(`server.json`에 `service`가 있다).
+    Service,
     /// 이미 떠 있던 서버(`jadecode server` 등).
     External,
     /// 이 프로세스 안에서 띄운 로컬 백엔드.
     Embedded,
 }
 
+impl BackendKind {
+    /// 사이드바에 보일 짧은 이름.
+    pub fn short(self) -> &'static str {
+        match self {
+            BackendKind::Service => "서비스",
+            BackendKind::External => "서버",
+            BackendKind::Embedded => "로컬 백엔드",
+        }
+    }
+}
+
+/// 백엔드를 어떻게 정할지. 떠 있는 서버가 있으면 늘 그 서버에 붙고(앱을 닫아도 멈추지 않는다),
+/// 없을 때만 로컬 백엔드를 띄운다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    Attach(BackendKind),
+    Embed,
+    /// `JADECODE_NO_EMBED=1`이라 띄우지 않는다.
+    Refuse,
+}
+
+/// `alive`: 찾은 서버에 실제로 붙는가. `server_json`: 그 워크스페이스의 `server.json`.
+pub fn pick(alive: bool, server_json: Option<&serde_json::Value>, no_embed: bool) -> Pick {
+    if alive {
+        return Pick::Attach(kind_of(server_json));
+    }
+    if no_embed {
+        Pick::Refuse
+    } else {
+        Pick::Embed
+    }
+}
+
+/// 떠 있는 서버의 종류: 서비스 유닛이 띄웠으면 `server.json`에 그 이름이 있다.
+pub fn kind_of(server_json: Option<&serde_json::Value>) -> BackendKind {
+    let service = server_json
+        .and_then(|v| v["service"].as_str())
+        .is_some_and(|s| !s.is_empty());
+    if service {
+        BackendKind::Service
+    } else {
+        BackendKind::External
+    }
+}
+
+/// 워크스페이스의 `server.json`(없거나 깨졌으면 None).
+pub fn read_server_json(ws: &Path) -> Option<serde_json::Value> {
+    let t = std::fs::read_to_string(ws.join(jc_rpc::SERVER_JSON)).ok()?;
+    serde_json::from_str(&t).ok()
+}
+
+fn no_embed() -> bool {
+    std::env::var("JADECODE_NO_EMBED").ok().as_deref() == Some("1")
+}
+
 #[derive(Debug, Clone)]
 pub struct Backend {
+    /// 앱을 열 때 붙은 백엔드. 지금 무엇에 붙어 있는지는 `current`.
     pub kind: BackendKind,
     pub workspace: Option<PathBuf>,
     pub conn: Connection,
-    /// 로컬 백엔드가 아직 도는가(외부 서버면 None).
-    pub alive: Option<Arc<AtomicBool>>,
+    /// 이 프로세스의 로컬 백엔드가 지금 도는가.
+    pub alive: Arc<AtomicBool>,
+    /// 끊겼을 때 로컬 백엔드를 (다시) 띄워도 되는가. 처음 로컬 백엔드로 시작했으면 켜져 있다.
+    /// 서비스로 넘기면 끄고(서비스와 쓰기 잠금을 다투지 않게), 서비스를 내리면 켠다.
+    pub embed: Arc<AtomicBool>,
 }
 
 impl Backend {
     /// 화면에 보일 짧은 설명.
     pub fn label(&self) -> String {
         match self.kind {
+            BackendKind::Service => "서비스 연결".to_string(),
             BackendKind::External => "서버 연결".to_string(),
             BackendKind::Embedded => "로컬 백엔드".to_string(),
         }
     }
 
-    /// 로컬 백엔드가 끝나 있으면 같은 소켓으로 다시 띄운다. 다시 띄웠으면 true.
+    /// 지금 무엇에 붙어 있나: 이 프로세스의 로컬 백엔드가 돌면 그것, 아니면 `server.json`으로 가린다.
+    pub fn current(&self) -> BackendKind {
+        if self.alive.load(Ordering::SeqCst) {
+            return BackendKind::Embedded;
+        }
+        match &self.workspace {
+            Some(ws) => kind_of(read_server_json(ws).as_ref()),
+            None => BackendKind::External,
+        }
+    }
+
+    /// 로컬 백엔드를 띄워도 되는데 끝나 있으면 같은 소켓으로 다시 띄운다. 다시 띄웠으면 true.
+    /// 서비스·바깥 서버는 되살리지 않는다(잠시 재시작하는 동안 쓰기 잠금을 가로채지 않게).
     pub fn revive(&self) -> Result<bool> {
-        let (Some(alive), Some(ws)) = (&self.alive, &self.workspace) else {
+        let Some(ws) = &self.workspace else {
             return Ok(false);
         };
-        if alive.load(Ordering::SeqCst) {
+        if !self.embed.load(Ordering::SeqCst) || self.alive.load(Ordering::SeqCst) {
             return Ok(false);
         }
         // 로컬 백엔드는 늘 유닉스 소켓이다.
         let Endpoint::Unix(socket) = &self.conn.endpoint else {
             return Ok(false);
         };
-        spawn_embedded(ws, socket.clone(), alive.clone())?;
+        spawn_embedded(ws, socket.clone(), self.alive.clone())?;
         Ok(true)
     }
 
     /// 로컬 백엔드면 떠 있는 인스턴스를 모두 멈춘다(앱을 닫을 때).
     /// 앱과 함께 백엔드가 사라지면 에이전트 프로세스를 거둘 쪽이 없다.
+    /// 서비스·바깥 서버는 건드리지 않는다(앱을 닫아도 워커가 계속 돈다).
     pub fn stop_instances(&self, within: Duration) -> Result<usize> {
-        if self.kind != BackendKind::Embedded {
+        if !self.alive.load(Ordering::SeqCst) {
             return Ok(0);
         }
         stop_all_instances(&self.conn, within)
@@ -142,6 +220,7 @@ pub fn resolve_workspace(arg: Option<&Path>) -> Result<PathBuf> {
 
 /// 떠 있는 서버에 붙거나, 없으면 로컬 백엔드를 띄운다.
 pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
+    let off = || Arc::new(AtomicBool::new(false));
     // 소켓을 바로 정했고 붙으면 워크스페이스를 찾지도 만들지도 않는다.
     if let Some(p) = std::env::var_os(jc_rpc::SOCKET_ENV).filter(|p| !p.is_empty()) {
         let ep = Endpoint::Unix(PathBuf::from(p));
@@ -150,36 +229,131 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
                 kind: BackendKind::External,
                 workspace: None,
                 conn: Connection { endpoint: ep },
-                alive: None,
+                alive: off(),
+                embed: off(),
             });
         }
     }
     let ws = resolve_workspace(workspace)?;
     let found = Connection::discover(Some(&ws))?;
-    if probe_alive(&found.endpoint) {
-        return Ok(Backend {
-            kind: BackendKind::External,
+    let info = read_server_json(&ws);
+    match pick(probe_alive(&found.endpoint), info.as_ref(), no_embed()) {
+        Pick::Attach(kind) => Ok(Backend {
+            kind,
             workspace: Some(ws),
             conn: found,
-            alive: None,
-        });
-    }
-    if std::env::var("JADECODE_NO_EMBED").ok().as_deref() == Some("1") {
-        anyhow::bail!(
+            alive: off(),
+            embed: off(),
+        }),
+        Pick::Refuse => anyhow::bail!(
             "서버에 붙을 수 없다: {} (JADECODE_NO_EMBED=1 이라 로컬 백엔드를 띄우지 않았다)",
             found.endpoint
+        ),
+        Pick::Embed => {
+            let alive = off();
+            let socket =
+                spawn_embedded(&ws, jc_core::workspace::default_socket(&ws), alive.clone())?;
+            Ok(Backend {
+                kind: BackendKind::Embedded,
+                workspace: Some(ws),
+                conn: Connection {
+                    endpoint: Endpoint::Unix(socket),
+                },
+                alive,
+                embed: Arc::new(AtomicBool::new(true)),
+            })
+        }
+    }
+}
+
+// ---------- 상주 서비스(설정 화면) ----------
+
+/// 설정 화면에 보일 백엔드·서비스 상태.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceView {
+    /// 지금 붙어 있는 백엔드.
+    pub current: BackendKind,
+    /// `launchd`·`systemd`.
+    pub platform: &'static str,
+    pub id: String,
+    pub unit: PathBuf,
+    pub log: PathBuf,
+    pub status: jc_server::service::Status,
+}
+
+/// 서비스 유닛이 돌릴 `jadecode` CLI(절대 경로). 앱 번들·설치 폴더에서 함께 깔린 것을 찾는다.
+pub fn service_exe() -> Result<PathBuf> {
+    let p = PathBuf::from(jadecode_cli());
+    if !p.is_absolute() || !p.is_file() {
+        anyhow::bail!(
+            "jadecode CLI를 찾지 못했다({}). 앱과 함께 설치됐는지 확인하라",
+            p.display()
         );
     }
-    let alive = Arc::new(AtomicBool::new(false));
-    let socket = spawn_embedded(&ws, jc_core::workspace::default_socket(&ws), alive.clone())?;
-    Ok(Backend {
-        kind: BackendKind::Embedded,
-        workspace: Some(ws),
-        conn: Connection {
-            endpoint: Endpoint::Unix(socket),
-        },
-        alive: Some(alive),
+    Ok(std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+fn service_spec(b: &Backend) -> Result<jc_server::service::Spec> {
+    let ws = b
+        .workspace
+        .as_ref()
+        .context("워크스페이스를 몰라 서비스를 정할 수 없다(JADECODE_SOCKET으로 붙었다)")?;
+    // 유닛에 넣을 PATH: 로그인 셸 PATH와 흔한 설치 위치(서비스 관리자의 PATH는 짧다).
+    augment_path();
+    jc_server::service::Spec::from_env(ws, &service_exe()?)
+}
+
+/// 지금 상태를 읽는다(읽기만 한다).
+pub fn service_view(
+    b: &Backend,
+    runner: &mut dyn jc_server::service::Runner,
+) -> Result<ServiceView> {
+    let current = b.current();
+    let spec = service_spec(b)?;
+    Ok(ServiceView {
+        current,
+        platform: spec.platform.as_str(),
+        id: spec.id.clone(),
+        unit: spec.unit_path(),
+        log: spec.log_path(),
+        status: jc_server::service::status(&spec, runner),
     })
+}
+
+/// 서비스로 설치한다(`jadecode service install`과 같은 코드). 로컬 백엔드로 돌던 중이면
+/// 먼저 정상 종료해 쓰기 잠금을 넘긴다. 같은 소켓이라 구독은 서비스에 다시 붙는다.
+/// 설치에 실패하면 로컬 백엔드를 다시 띄울 수 있게 둔다.
+pub fn install_service(
+    b: &Backend,
+    runner: &mut dyn jc_server::service::Runner,
+) -> Result<jc_server::service::Installed> {
+    let spec = service_spec(b)?;
+    jc_server::service::check(&spec)?;
+    let was_embedded = b.alive.load(Ordering::SeqCst);
+    if was_embedded {
+        b.embed.store(false, Ordering::SeqCst);
+        stop_embedded(Duration::from_secs(25));
+    }
+    match jc_server::service::install(&spec, runner) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            if was_embedded {
+                b.embed.store(true, Ordering::SeqCst);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 서비스를 내린다. 서비스가 이 앱의 백엔드였으면 다시 붙을 때 로컬 백엔드를 띄운다.
+pub fn uninstall_service(b: &Backend, runner: &mut dyn jc_server::service::Runner) -> Result<bool> {
+    let spec = service_spec(b)?;
+    let was_service = b.current() == BackendKind::Service;
+    let had = jc_server::service::uninstall(&spec, runner)?;
+    if (was_service || b.kind == BackendKind::Embedded) && !no_embed() {
+        b.embed.store(true, Ordering::SeqCst);
+    }
+    Ok(had)
 }
 
 /// 로컬 백엔드 정상 종료 신호와, 끝났음을 알리는 받는 쪽.
@@ -270,7 +444,13 @@ fn spawn_embedded(ws: &Path, socket: PathBuf, alive: Arc<AtomicBool>) -> Result<
 /// Finder·Dock에서 연 macOS 앱은 PATH가 `/usr/bin:/bin:/usr/sbin:/sbin`뿐이라
 /// `claude`·`opencode` 같은 에이전트를 못 찾는다. 로그인 셸의 PATH와 흔한 설치 위치를 붙인다.
 /// 스레드를 띄우기 전에 부른다.
-fn augment_path() {
+pub(crate) fn augment_path() {
+    // 로그인 셸을 부르므로(최대 3초) 한 번만 한다.
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(augment_path_once);
+}
+
+fn augment_path_once() {
     let cur = std::env::var("PATH").unwrap_or_default();
     let mut parts: Vec<String> = cur
         .split(':')
@@ -359,6 +539,31 @@ pub fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<u32> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    /// 떠 있는 서버가 있으면 늘 붙는다(서비스인지는 server.json으로 가린다). 없을 때만 띄운다.
+    #[test]
+    fn pick_attaches_before_embedding() {
+        let svc = serde_json::json!({"pid": 7, "socket": "/s", "service": "jadecode-a-0123"});
+        let manual = serde_json::json!({"pid": 7, "socket": "/s"});
+        let blank = serde_json::json!({"pid": 7, "service": ""});
+        assert_eq!(
+            pick(true, Some(&svc), false),
+            Pick::Attach(BackendKind::Service)
+        );
+        assert_eq!(
+            pick(true, Some(&manual), true),
+            Pick::Attach(BackendKind::External)
+        );
+        assert_eq!(
+            pick(true, Some(&blank), false),
+            Pick::Attach(BackendKind::External)
+        );
+        // JADECODE_SOCKET 등으로 server.json 없이 붙은 서버.
+        assert_eq!(pick(true, None, false), Pick::Attach(BackendKind::External));
+        // 죽은 서버가 남긴 server.json은 보지 않는다.
+        assert_eq!(pick(false, Some(&svc), false), Pick::Embed);
+        assert_eq!(pick(false, None, true), Pick::Refuse);
+    }
 
     /// 업데이트는 드라이버처럼 `JADECODE_BIN`을 따른다(예전엔 실행 파일 옆만 봤다).
     #[test]
