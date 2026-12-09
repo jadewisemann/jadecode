@@ -20,12 +20,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-}
+use jc_core::cli_args::flag;
+
+/// jadecode-mcp에 `initialize`로 알리는 MCP 판. 실제 claude가 보내는 값과 같게 둔다.
+const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// stdout 한 줄(stream-json). 서버가 줄 단위로 읽으므로 바로 비운다.
 fn emit(v: Value) {
@@ -74,7 +72,7 @@ impl Mcp {
         };
         m.request(
             "initialize",
-            json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"jc-fake-agent","version":"0"}}),
+            json!({"protocolVersion":MCP_PROTOCOL_VERSION,"capabilities":{},"clientInfo":{"name":"jc-fake-agent","version":"0"}}),
         )?;
         m.write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
         Ok(m)
@@ -508,15 +506,15 @@ fn main() -> Result<()> {
         println!("0.0.0 (jc-fake-agent)");
         return Ok(());
     }
-    let script_path = arg(&args, "--script").context("--script")?;
+    let script_path = flag(&args, "--script").context("--script")?;
     let script: Value = serde_json::from_str(&std::fs::read_to_string(&script_path)?)?;
-    let mcp_config = PathBuf::from(arg(&args, "--mcp-config").context("--mcp-config")?);
+    let mcp_config = PathBuf::from(flag(&args, "--mcp-config").context("--mcp-config")?);
     let state_dir = mcp_config.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let settings = arg(&args, "--settings")
+    let settings = flag(&args, "--settings")
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(json!({}));
-    let model = arg(&args, "--model").unwrap_or_else(|| "fake".into());
+    let model = flag(&args, "--model").unwrap_or_else(|| "fake".into());
     let mcp_v: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_config)?)?;
     let mcp_args: Vec<String> = mcp_v["mcpServers"]["jadecode"]["args"]
         .as_array()
@@ -526,13 +524,13 @@ fn main() -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
-    let role = arg(&mcp_args, "--role").unwrap_or_else(|| "worker".into());
+    let role = flag(&mcp_args, "--role").unwrap_or_else(|| "worker".into());
     let bot = model
         .strip_prefix("fake:")
         .map(String::from)
         .unwrap_or_else(|| role.clone());
-    let session_id = arg(&args, "--resume")
-        .or_else(|| arg(&args, "--session-id"))
+    let session_id = flag(&args, "--resume")
+        .or_else(|| flag(&args, "--session-id"))
         .unwrap_or_default();
     let cwd = std::env::current_dir()?;
     let rules = script["bots"][&bot]
@@ -546,12 +544,12 @@ fn main() -> Result<()> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let mut builtins = BTreeMap::new();
-    for (k, flag) in [
+    for (k, name) in [
         ("card", "--card"),
         ("project", "--project"),
         ("instance", "--instance"),
     ] {
-        builtins.insert(k.to_string(), arg(&mcp_args, flag).unwrap_or_default());
+        builtins.insert(k.to_string(), flag(&mcp_args, name).unwrap_or_default());
     }
     builtins.insert("cwd".into(), cwd.display().to_string());
     builtins.insert("bot".into(), bot.clone());
