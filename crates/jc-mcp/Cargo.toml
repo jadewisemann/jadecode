@@ -12,6 +12,7 @@ tokio.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
 jc-core.workspace = true
+jc-rpc.workspace = true
 
 [[bin]]
 name = "jadecode-mcp"

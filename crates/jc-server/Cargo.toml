@@ -17,3 +17,6 @@ futures-util.workspace = true
 jc-core.workspace = true
 jc-driver.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+jc-rpc.workspace = true

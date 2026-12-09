@@ -16,6 +16,9 @@ toml.workspace = true
 libc.workspace = true
 jc-mcp.workspace = true
 jc-core.workspace = true
+jc-rpc.workspace = true
+# 세션 환경 변수 이름(`sys::SESSION_ENV`).
+jc-driver.workspace = true
 
 [[bin]]
 name = "jc-fake-agent"
