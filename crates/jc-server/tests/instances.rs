@@ -1301,3 +1301,97 @@ async fn restart_sweep_card_event_records_new_status() {
     server.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 재시작 정리가 남긴 `permission.resolved` 중 이 요청에 대한 것.
+async fn restart_answer(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    topic: &str,
+    seq: u64,
+) -> Value {
+    wait_event_where(
+        ws,
+        topic,
+        "permission.resolved",
+        |e| e["body"]["request_seq"] == seq && e["body"]["source"] == "restart",
+        10,
+    )
+    .await
+}
+
+/// `request_seq` 없는 `permission.resolved` 한 줄이 있어도 재시작 정리는 답 없는 요청을 닫는다
+/// (NOT IN 안의 NULL 하나가 정리 전체를 막았다).
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_sweep_ignores_resolved_without_request_seq() {
+    let (dir, card) = init_workspace();
+    let topic = format!("project/p1/card/{card}");
+    let server = Stoppable::start(&dir).await;
+    let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
+    let r = call(
+        &mut ws,
+        1,
+        "events.append",
+        json!({"topic": topic, "kind":"permission.requested",
+               "body":{"instance":"gone","tool":"Bash","tool_use_id":"t","input":{},"mode":"ask_human"}}),
+    )
+    .await;
+    let seq = r["result"]["seqs"][0].as_u64().expect("seq");
+    let r = call(
+        &mut ws,
+        2,
+        "events.append",
+        json!({"topic": topic, "kind":"permission.resolved",
+               "body":{"instance":"x","tool":"Bash","decision":"deny","source":"human"}}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    drop(ws);
+    server.stop().await;
+
+    let server = Stoppable::start(&dir).await;
+    let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
+    let ev = restart_answer(&mut ws, &topic, seq).await;
+    assert_eq!(ev["body"]["decision"], "deny", "{ev}");
+    assert!(pending_seqs(&mut ws, 9).await.is_empty());
+    drop(ws);
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 죽기 직전 일지에만 들어가고 색인에는 아직 없던 요청도 재시작 정리가 닫는다
+/// (복구가 색인을 채운 뒤에 정리한다).
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_sweep_closes_request_written_just_before_a_crash() {
+    let (dir, card) = init_workspace();
+    let topic = format!("project/p1/card/{card}");
+    let (seq, index_seq) = {
+        let (st, _, _) = jc_core::store::Store::open(&dir, jc_core::store::Fsync::Always).unwrap();
+        (st.last_seq() + 1, st.last_seq())
+    };
+    // 일지 쓰기·fsync는 끝났고 색인 커밋 전에 죽은 모양: 일지가 색인 last_seq보다 앞선다.
+    let line = json!({"seq": seq, "ts": 1, "topic": topic, "kind": "permission.requested",
+        "body": {"instance":"gone","tool":"Bash","tool_use_id":"t","input":{},"mode":"ask_human"}});
+    let journal = dir.join(jc_core::topic::journal_for_topic(&topic).unwrap());
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    use std::io::Write;
+    writeln!(f, "{line}").unwrap();
+    drop(f);
+    let conn = rusqlite::Connection::open(jc_core::index::index_path(&dir)).unwrap();
+    let meta: i64 = conn
+        .query_row("SELECT v FROM meta WHERE k='last_seq'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(meta as u64, index_seq);
+    drop(conn);
+
+    let server = Stoppable::start(&dir).await;
+    let mut ws = connect(&dir.join(".jadecode/s.sock")).await;
+    let ev = restart_answer(&mut ws, &topic, seq).await;
+    assert_eq!(ev["body"]["instance"], "gone", "{ev}");
+    assert!(pending_seqs(&mut ws, 9).await.is_empty());
+    drop(ws);
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

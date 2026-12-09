@@ -2103,26 +2103,21 @@ pub(crate) async fn sweep_orphans(
     let (perms, insts) =
         tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, Vec<Value>)> {
             let conn = index::open_index_ro(&r)?;
-            let rows = |sql: &str| -> Result<Vec<Value>> {
-                let mut st = conn.prepare(sql)?;
-                let v = st
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .filter_map(|x| x.ok())
-                    .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
-                    .collect();
-                Ok(v)
-            };
-            let perms = rows(
-                "SELECT line FROM events WHERE kind='permission.requested' AND seq NOT IN \
-             (SELECT CAST(json_extract(line,'$.body.request_seq') AS INTEGER) FROM events \
-              WHERE kind='permission.resolved') ORDER BY seq",
+            // 답이 없는 요청은 색인 질의 하나로 본다(request_seq 없는 답 줄이 섞여도 막히지 않는다).
+            let perms = index::pending_permissions(&conn)?;
+            let mut st = conn.prepare(
+                "SELECT line FROM events WHERE kind=?1 AND \
+                 json_extract(line,'$.body.instance') NOT IN \
+                 (SELECT json_extract(line,'$.body.instance') FROM events WHERE kind=?2 \
+                  AND json_extract(line,'$.body.instance') IS NOT NULL) ORDER BY seq",
             )?;
-            let insts = rows(
-                "SELECT line FROM events WHERE kind='instance.started' AND \
-             json_extract(line,'$.body.instance') NOT IN \
-             (SELECT json_extract(line,'$.body.instance') FROM events WHERE kind='instance.exited' \
-              AND json_extract(line,'$.body.instance') IS NOT NULL) ORDER BY seq",
-            )?;
+            let insts = st
+                .query_map([k::INSTANCE_STARTED, k::INSTANCE_EXITED], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .filter_map(|x| x.ok())
+                .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+                .collect();
             Ok((perms, insts))
         })
         .await??;
