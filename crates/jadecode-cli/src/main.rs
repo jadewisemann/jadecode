@@ -353,21 +353,7 @@ fn main() -> Result<()> {
                 // 자기 자신을 다시 불러 서버를 백그라운드로 띄운다(앱이 죽어도 서버는 남는다).
                 let exe = std::env::current_exe()?;
                 println!("서버 시작: {}", sock.display());
-                let mut cmd = std::process::Command::new(&exe);
-                cmd.arg("server").arg("--socket").arg(&sock);
-                cmd.env("JADECODE_WORKSPACE", &ws.root);
-                // 부모의 Claude 세션 변수를 물려주지 않는다(인스턴스 격리와 같은 이유).
-                for k in [
-                    "CLAUDECODE",
-                    "CLAUDE_CODE_SESSION_ID",
-                    "CLAUDE_CODE_MESSAGING_SOCKET",
-                ] {
-                    cmd.env_remove(k);
-                }
-                cmd.stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                let child = cmd.spawn()?;
+                let child = server_command(&exe, &sock, &ws.root).spawn()?;
                 println!("서버 pid: {}", child.id());
                 // 소켓이 생길 때까지 잠깐 기다린다(앱이 바로 붙을 수 있게).
                 for _ in 0..150 {
@@ -792,6 +778,19 @@ fn rpc_args(args: &[String]) -> Result<(String, Value)> {
         bail!("{USAGE}: 남는 인자 {:?}", &pos[2..]);
     }
     Ok((method.to_string(), params))
+}
+
+/// `run`이 백그라운드로 띄우는 서버 명령. 입출력은 닫는다.
+fn server_command(exe: &Path, sock: &Path, root: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("server").arg("--socket").arg(sock);
+    cmd.env("JADECODE_WORKSPACE", root);
+    // 부모의 Claude 세션 변수를 물려주지 않는다(인스턴스 격리와 같은 목록).
+    jc_driver::sys::scrub_session_env(&mut cmd);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd
 }
 
 /// `card.add` 인자(예전과 같은 칸).
@@ -1699,6 +1698,37 @@ mod tests {
         let e = card_next_online(&cl, &stale).unwrap_err().to_string();
         assert_eq!(e, "4000: card is at implement (expected verify) (stale)");
         assert_eq!(fake.seen()[1]["params"]["expect_stage"], "verify");
+    }
+
+    /// `run`이 띄우는 서버는 드라이버와 같은 세션 변수 목록을 지운다.
+    #[test]
+    fn run_server_command_scrubs_session_env() {
+        let cmd = server_command(
+            Path::new("/bin/jadecode"),
+            Path::new("/s.sock"),
+            Path::new("/ws"),
+        );
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|v| v.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        for k in jc_driver::sys::SESSION_ENV {
+            assert!(
+                envs.contains(&(k.to_string(), None)),
+                "{k} 를 지운다: {envs:?}"
+            );
+        }
+        assert!(envs.contains(&("JADECODE_WORKSPACE".into(), Some("/ws".into()))));
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, ["server", "--socket", "/s.sock"]);
     }
 
     /// 한 연결로 줄마다 보내고, 응답 id는 줄의 id로 돌려놓는다.
