@@ -818,6 +818,58 @@ mod tests {
         );
     }
 
+    /// 서버 메서드에 그대로 넘기는 도구의 인자 칸은 그 메서드의 인자 칸(`FIELDS`)에 있다.
+    /// 형도 맞고, 서버가 꼭 받아야 하는 칸은 도구가 필수로 받거나 스스로 채운다.
+    #[test]
+    fn one_to_one_tool_schemas_match_param_fields() {
+        // (도구, 메서드, 도구가 핸들에서 채우는 칸)
+        let table: [(&str, Method, &[&str]); 5] = [
+            ("card_add", Method::CardAdd, &[]),
+            ("card_advance", Method::CardAdvance, &[]),
+            ("intake_triage", Method::IntakeTriage, &[]),
+            (
+                "instance_start",
+                Method::InstanceStart,
+                &["role", "project"],
+            ),
+            ("read_card", Method::CardGet, &["card"]),
+        ];
+        let w = worker();
+        let o = orchestrator(PathBuf::from("/nonexistent"));
+        let tools: Vec<Value> = w.list().into_iter().chain(o.list()).collect();
+        // JSON 스키마 형을 `ParamSpec::ty` 이름으로.
+        let ty_of = |p: &Value| match (p["type"].as_str(), p["items"]["type"].as_str()) {
+            (Some("array"), Some("string")) => "string[]".to_string(),
+            (Some(t), _) => t.to_string(),
+            _ => "any".to_string(),
+        };
+        for (name, method, filled) in table {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let schema = &tool["inputSchema"];
+            let fields = method.params_spec();
+            for (prop, p) in schema["properties"].as_object().unwrap() {
+                let Some(f) = fields.iter().find(|f| f.name == prop) else {
+                    panic!("{name}.{prop}: {} 인자에 없다", method.name());
+                };
+                let ty = ty_of(p);
+                let ok = f.ty == ty || f.ty == "any" || (f.ty == "array" && ty == "string[]");
+                assert!(ok, "{name}.{prop}: 스키마 {ty}, 인자 {}", f.ty);
+            }
+            let required: Vec<&str> = schema["required"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            for f in fields.iter().filter(|f| f.required) {
+                assert!(
+                    required.contains(&f.name) || filled.contains(&f.name),
+                    "{name}: {} 필수 칸 {}을 받지 않는다",
+                    method.name(),
+                    f.name
+                );
+            }
+        }
+    }
+
     /// 주제 없이 읽으면 내 프로젝트 주제를 묻는다(다른 프로젝트 이벤트까지 읽지 않게).
     #[test]
     fn read_event_defaults_to_the_project_topic() {
