@@ -7,7 +7,7 @@
 use crate::syntax::{self, Lang, Span};
 
 /// 파일이 어떻게 바뀌었나.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FileStatus {
     Added,
     Deleted,
@@ -604,6 +604,19 @@ pub fn clip_line(s: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// 화면에 그릴 줄 글: 너무 긴 줄은 자르고 탭은 공백 네 칸으로 편다.
+pub fn display_line(s: &str) -> String {
+    clip_line(s, MAX_LINE_CHARS).replace('\t', "    ")
+}
+
+/// 파일 목록을 diff 옆에 둘 최소 패널 너비. 좁으면 위에 쌓는다.
+pub const FILE_LIST_BESIDE_MIN: f32 = 700.;
+
+/// 변경사항 탭을 열면 카드 패널을 넓힌다. 보드 칸 너비 → 패널 너비.
+pub fn review_panel_width(avail: f32) -> f32 {
+    (avail * 0.64).clamp(440., 940.).min(avail.max(0.))
+}
+
 /// 경로를 (폴더 앞부분 `src/ui/`, 파일 이름)으로 나눈다. 목록에서 폴더를 흐리게 그린다.
 pub fn split_dir(path: &str) -> (&str, &str) {
     match path.rfind('/') {
@@ -630,7 +643,7 @@ pub fn highlight(file: &FileDiff) -> Vec<Vec<Vec<Span>>> {
             h.lines
                 .iter()
                 .map(|l| {
-                    let t = clip_line(&l.text, MAX_LINE_CHARS);
+                    let t = display_line(&l.text);
                     match l.kind {
                         LineKind::Context => {
                             let s = syntax::tokens(lang, &t, &mut new);
@@ -1131,6 +1144,25 @@ diff --git a/a.go b/a.go
         assert_eq!(clip_line("가나다라", 2), "가나…");
         assert_eq!(split_dir("src/ui/a.rs"), ("src/ui/", "a.rs"));
         assert_eq!(split_dir("a.rs"), ("", "a.rs"));
+        assert_eq!(display_line("\tx"), "    x");
+        assert_eq!(
+            display_line(&"y".repeat(MAX_LINE_CHARS + 5))
+                .chars()
+                .count(),
+            MAX_LINE_CHARS + 1
+        );
+    }
+
+    #[test]
+    fn panel_widens_for_review() {
+        // 1440 창에서 사이드바(232)를 뺀 보드 칸
+        let w = review_panel_width(1208.);
+        assert!(w > FILE_LIST_BESIDE_MIN && w < 1208. - 300., "{w}");
+        assert_eq!(review_panel_width(3000.), 940.);
+        // 좁은 창에서는 기본 패널 너비, 그보다 좁으면 칸 전체
+        assert_eq!(review_panel_width(600.), 440.);
+        assert_eq!(review_panel_width(400.), 400.);
+        assert!(review_panel_width(792.) < FILE_LIST_BESIDE_MIN);
     }
 
     #[test]

@@ -1296,54 +1296,6 @@ pub fn strip_inline(s: &str) -> String {
     s.replace("**", "").replace("__", "")
 }
 
-/// diff 줄 종류.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiffKind {
-    File,
-    Hunk,
-    Add,
-    Del,
-    Context,
-    Meta,
-}
-
-pub fn diff_lines(text: &str) -> Vec<(DiffKind, String)> {
-    text.lines()
-        .map(|l| {
-            let k = if l.starts_with("diff --git") || l.starts_with("## ") {
-                DiffKind::File
-            } else if l.starts_with("@@") {
-                DiffKind::Hunk
-            } else if l.starts_with("+++") || l.starts_with("---") || l.starts_with("index ") {
-                DiffKind::Meta
-            } else if l.starts_with('+') {
-                DiffKind::Add
-            } else if l.starts_with('-') {
-                DiffKind::Del
-            } else if l.starts_with("new file")
-                || l.starts_with("deleted file")
-                || l.starts_with("?? ")
-            {
-                DiffKind::Meta
-            } else {
-                DiffKind::Context
-            };
-            (k, l.to_string())
-        })
-        .collect()
-}
-
-/// diff 요약: 바뀐 파일 수·더한 줄·뺀 줄.
-pub fn diff_stat(lines: &[(DiffKind, String)]) -> (usize, usize, usize) {
-    let files = lines
-        .iter()
-        .filter(|(k, l)| *k == DiffKind::File && l.starts_with("diff --git"))
-        .count();
-    let add = lines.iter().filter(|(k, _)| *k == DiffKind::Add).count();
-    let del = lines.iter().filter(|(k, _)| *k == DiffKind::Del).count();
-    (files, add, del)
-}
-
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git")
         .arg("-C")
@@ -1362,12 +1314,27 @@ const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 /// 한 명령에서 읽을 최대 바이트(아주 긴 줄 대비).
 const DIFF_MAX_BYTES: usize = 8 << 20;
 
+/// 내용을 보일 새 파일(추적하지 않는 파일) 수 상한.
+const UNTRACKED_MAX_FILES: usize = 30;
+/// 내용을 보일 새 파일 하나의 최대 크기.
+const UNTRACKED_MAX_BYTES: u64 = 256 << 10;
+
 /// 명령 출력을 줄 수 상한까지만 읽는다. 넘거나 기한이 지나면 자식을 죽인다.
 /// 돌려주는 값은 (출력, 잘렸는가). 실행 실패·0 아닌 종료면 None.
 pub fn read_lines_limited(
+    cmd: std::process::Command,
+    max_lines: usize,
+    deadline: std::time::Instant,
+) -> Option<(String, bool)> {
+    read_lines_codes(cmd, max_lines, deadline, &[0])
+}
+
+/// `read_lines_limited`와 같고, 성공으로 볼 종료 코드를 고른다(`git diff --no-index`는 다르면 1).
+fn read_lines_codes(
     mut cmd: std::process::Command,
     max_lines: usize,
     deadline: std::time::Instant,
+    ok_codes: &[i32],
 ) -> Option<(String, bool)> {
     use std::io::BufRead;
     use std::process::Stdio;
@@ -1415,7 +1382,7 @@ pub fn read_lines_limited(
         let _ = child.kill();
     }
     let status = child.wait().ok()?;
-    if !more && !status.success() {
+    if !more && !status.code().is_some_and(|c| ok_codes.contains(&c)) {
         return None;
     }
     Some((out, more))
@@ -1443,36 +1410,75 @@ fn collect_diff_until(card_dir: &Path, max_lines: usize, deadline: std::time::In
             }
         }
     }
-    let git_l = |dir: &Path, args: &[&str]| {
+    // 사용자 설정(접두어 없음·경로 이스케이프·외부 diff)과 상관없이 같은 모양으로 읽는다.
+    const DIFF_OPTS: [&str; 6] = [
+        "--no-color",
+        "--no-ext-diff",
+        "-M",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--",
+    ];
+    let git_l = |dir: &Path, args: &[&str], ok: &[i32]| {
         let mut c = std::process::Command::new("git");
-        c.arg("-C").arg(dir).args(args);
-        read_lines_limited(c, max_lines, deadline)
+        c.arg("-C")
+            .arg(dir)
+            .args(["-c", "core.quotepath=false"])
+            .args(args);
+        read_lines_codes(c, max_lines, deadline, ok)
     };
     let mut out = String::new();
     let mut cut = false;
     let mut push_repo = |label: &str, dir: &Path, scope: Option<&str>| {
-        let mut args_status = vec!["status", "--porcelain"];
-        let mut args_diff = vec!["diff", "HEAD", "--no-color"];
+        let mut args_new = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+        let mut args_diff = vec!["diff", "HEAD"];
+        args_diff.extend(DIFF_OPTS);
         if let Some(s) = scope {
-            args_status.extend(["--", s]);
-            args_diff.extend(["--", s]);
+            args_new.extend(["--", s]);
+            args_diff.push(s);
         }
-        let (status, c1) = git_l(dir, &args_status).unwrap_or_default();
-        let (diff, c2) = git_l(dir, &args_diff)
-            .or_else(|| git_l(dir, &["diff", "--no-color"]))
+        let (untracked, c1) = git_l(dir, &args_new, &[0]).unwrap_or_default();
+        let (diff, c2) = git_l(dir, &args_diff, &[0])
+            .or_else(|| {
+                // 첫 커밋 전에는 HEAD가 없다.
+                let mut a = vec!["diff"];
+                a.extend(DIFF_OPTS);
+                a.extend(scope);
+                git_l(dir, &a, &[0])
+            })
             .unwrap_or_default();
         cut |= c1 || c2;
-        if status.trim().is_empty() && diff.trim().is_empty() {
+        let untracked: Vec<&str> = untracked.split('\0').filter(|p| !p.is_empty()).collect();
+        if untracked.is_empty() && diff.trim().is_empty() {
             return;
         }
         out.push_str(&format!("## {label}\n"));
-        for l in status.lines().filter(|l| l.starts_with("??")) {
-            out.push_str(l);
-            out.push('\n');
-        }
         out.push_str(&diff);
         if !out.ends_with('\n') {
             out.push('\n');
+        }
+        // 새 파일은 내용까지 보인다(작으면). 나머지는 `?? 경로` 한 줄만.
+        for (i, p) in untracked.iter().enumerate() {
+            let small =
+                std::fs::metadata(dir.join(p)).is_ok_and(|m| m.len() <= UNTRACKED_MAX_BYTES);
+            let body = (i < UNTRACKED_MAX_FILES && small && !cut)
+                .then(|| {
+                    let mut a = vec!["diff", "--no-index"];
+                    a.extend(DIFF_OPTS);
+                    a.extend(["/dev/null", p]);
+                    git_l(dir, &a, &[0, 1])
+                })
+                .flatten();
+            match body {
+                Some((d, c)) if !d.is_empty() => {
+                    cut |= c;
+                    out.push_str(&d);
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                _ => out.push_str(&format!("?? {p}\n")),
+            }
         }
     };
     for r in &repos {
@@ -2696,14 +2702,6 @@ mod tests {
     }
 
     #[test]
-    fn diff_classifies_lines() {
-        let d = "## repo\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n ctx\n";
-        let l = diff_lines(d);
-        assert_eq!(diff_stat(&l), (1, 1, 1));
-        assert_eq!(l[4].0, DiffKind::Hunk);
-    }
-
-    #[test]
     fn collect_diff_in_card_repo() {
         let tmp = jc_core::testkit::TempRoot::new("jcvd");
         let root = tmp.path();
@@ -2731,10 +2729,18 @@ mod tests {
             ]);
             std::fs::write(repo.join("a.txt"), "two\n").unwrap();
             std::fs::write(repo.join("b.txt"), "new\n").unwrap();
+            std::fs::write(repo.join("big.txt"), "x\n".repeat(200 << 10)).unwrap();
             let d = collect_diff(root, 1000);
             assert!(d.contains("## repo"), "{d}");
             assert!(d.contains("+two"), "{d}");
-            assert!(d.contains("?? b.txt"), "{d}");
+            // 작은 새 파일은 내용까지, 큰 새 파일은 이름만.
+            assert!(d.contains("new file mode"), "{d}");
+            assert!(d.contains("+new"), "{d}");
+            assert!(d.contains("?? big.txt"), "{d}");
+            let p = crate::diff::parse(&d);
+            let paths: Vec<_> = p.files.iter().map(|f| f.path()).collect();
+            assert_eq!(paths, ["a.txt", "b.txt", "big.txt"]);
+            assert!(p.files[2].untracked);
         }
     }
 

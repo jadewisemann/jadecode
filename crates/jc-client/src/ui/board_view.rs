@@ -369,7 +369,7 @@ impl Workspace {
                         parts::slide_in(
                             div()
                                 .flex_none()
-                                .w(px(440.))
+                                .w(px(self.side_width()))
                                 .h_full()
                                 .bg(rgb(PANEL))
                                 .border_l_1()
@@ -1531,134 +1531,6 @@ impl Workspace {
                         cx.notify();
                     })),
             )
-    }
-
-    fn diff_body(&self, card: &str, cx: &mut Context<Self>) -> AnyElement {
-        let Some(diff) = self.diffs.get(card).cloned() else {
-            return parts::empty("변경사항을 읽는 중입니다", "").into_any_element();
-        };
-        let lines = &diff.lines;
-        let (files, add, del) = diff.stat;
-        let c = card.to_string();
-        let c2 = card.to_string();
-        let bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.))
-            .px(px(20.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .text_size(px(12.))
-            .text_color(rgb(MUTED))
-            .child(format!("파일 {files}개"))
-            .child(div().text_color(rgb(GREEN)).child(format!("+{add}")))
-            .child(div().text_color(rgb(RED)).child(format!("−{del}")))
-            .child(div().flex_1())
-            .child(
-                btn_sm("diff-term", "터미널", Btn::Ghost).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _w, _cx| {
-                        this.send(Action::OpenFolder {
-                            card: Some(c2.clone()),
-                            terminal: true,
-                        })
-                    },
-                )),
-            )
-            .child(
-                btn_sm("diff-refresh", "새로고침", Btn::Ghost).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _w, _cx| this.send(Action::LoadDiff(c.clone())),
-                )),
-            );
-        if lines.is_empty() {
-            return div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .child(bar)
-                .child(parts::empty(
-                    "바뀐 것이 없습니다",
-                    "카드 작업 공간(git 워크트리)에서 바뀐 파일이 여기에 보입니다.",
-                ))
-                .into_any_element();
-        }
-        let mut body = div()
-            .id("diff")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .px(px(12.))
-            .py(px(10.))
-            .overflow_y_scroll()
-            .font_family(MONO)
-            .text_size(px(12.));
-        let mut file_box: Option<Div> = None;
-        for (k, l) in lines.iter().cloned() {
-            if k == DiffKind::File {
-                if let Some(f) = file_box.take() {
-                    body = body.child(f);
-                }
-                file_box = Some(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .mb(px(10.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(rgb(LINE))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .px(px(12.))
-                                .py(px(6.))
-                                .bg(rgb(SURF))
-                                .border_b_1()
-                                .border_color(rgb(LINE))
-                                .text_color(rgb(TEXT))
-                                .font_weight(W_MEDIUM)
-                                .child(l),
-                        ),
-                );
-                continue;
-            }
-            let (fg, bg) = match k {
-                DiffKind::Hunk => (MUTED, alpha(ACCENT, 0.06)),
-                DiffKind::Add => (0x9be6c0, alpha(GREEN, 0.10)),
-                DiffKind::Del => (0xffadae, alpha(RED, 0.10)),
-                DiffKind::Meta => (FAINT, alpha(BG, 0.0)),
-                _ => (MUTED, alpha(BG, 0.0)),
-            };
-            let line = div()
-                .px(px(12.))
-                .py(px(1.))
-                .bg(rgba(bg))
-                .text_color(rgb(fg))
-                .whitespace_nowrap()
-                .child(if l.is_empty() {
-                    SharedString::from(" ")
-                } else {
-                    l
-                });
-            match file_box.as_mut() {
-                Some(f) => {
-                    let taken = std::mem::replace(f, div());
-                    *f = taken.child(line);
-                }
-                None => body = body.child(line),
-            }
-        }
-        if let Some(f) = file_box.take() {
-            body = body.child(f);
-        }
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(bar)
-            .child(body)
-            .into_any_element()
     }
 
     // ---------- 첫 실행 ----------

@@ -54,6 +54,23 @@ pub const HUMAN_BUBBLE: u32 = 0x262046;
 
 pub const MONO: &str = "Menlo";
 
+// ---------- 변경사항(diff)과 구문 강조 ----------
+
+/// 더한 줄·지운 줄 바탕과 줄 번호 칸 바탕(조금 진하게).
+pub const DIFF_ADD_BG: u32 = alpha(GREEN, 0.09);
+pub const DIFF_DEL_BG: u32 = alpha(RED, 0.09);
+pub const DIFF_ADD_GUTTER: u32 = alpha(GREEN, 0.17);
+pub const DIFF_DEL_GUTTER: u32 = alpha(RED, 0.17);
+/// 코드 기본 글자.
+pub const CODE: u32 = 0xd5d9df;
+pub const SYN_KEYWORD: u32 = 0xc3a6ff;
+pub const SYN_STR: u32 = 0xe6c27f;
+pub const SYN_COMMENT: u32 = 0x8b919b;
+pub const SYN_NUM: u32 = 0xf2a47c;
+pub const SYN_TYPE: u32 = 0x68d4c9;
+pub const SYN_FUNC: u32 = 0x86b6ff;
+pub const SYN_KEY: u32 = 0x8fcaf2;
+
 /// `0xRRGGBB` 색에 투명도(0~1)를 붙여 `rgba()`에 넘길 값으로 만든다.
 pub const fn alpha(color: u32, a: f32) -> u32 {
     let a = if a < 0. {
@@ -223,6 +240,38 @@ mod contrast_tests {
             }
         }
         assert!(ratio(ON_ACCENT, ACCENT) >= 4.5);
+    }
+
+    #[test]
+    fn code_colors_are_readable_on_diff_lines() {
+        // 코드 글자는 파일 면(SURF)과 더한·지운 줄 바탕 위에서 4.5:1, 주석은 3:1.
+        let code = [
+            ("CODE", CODE),
+            ("SYN_KEYWORD", SYN_KEYWORD),
+            ("SYN_STR", SYN_STR),
+            ("SYN_NUM", SYN_NUM),
+            ("SYN_TYPE", SYN_TYPE),
+            ("SYN_FUNC", SYN_FUNC),
+            ("SYN_KEY", SYN_KEY),
+        ];
+        let bgs = [
+            ("SURF", SURF),
+            ("ADD", over(DIFF_ADD_BG, SURF)),
+            ("DEL", over(DIFF_DEL_BG, SURF)),
+        ];
+        for (bn, b) in bgs {
+            for (tn, t) in code {
+                let r = ratio(t, b);
+                assert!(r >= 4.5, "{tn} on {bn}: {r:.2}");
+            }
+            let r = ratio(SYN_COMMENT, b);
+            assert!(r >= 3.0, "SYN_COMMENT on {bn}: {r:.2}");
+            // 줄 번호(FAINT)는 진한 번호 칸 위에서도 3:1.
+            for g in [DIFF_ADD_GUTTER, DIFF_DEL_GUTTER] {
+                let r = ratio(FAINT, over(g, SURF));
+                assert!(r >= 3.0, "FAINT on gutter: {r:.2}");
+            }
+        }
     }
 
     #[test]
