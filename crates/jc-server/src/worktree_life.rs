@@ -30,6 +30,7 @@
 //!   커밋하지 않은 변경·추적하지 않는 파일이 없음) 브랜치의 커밋이 다른 브랜치나 원격에 있을 때만 지운다.
 //!   아니면 남기고 `card.worktree_preserved {reason}`을 쓴다. 브랜치는 지우지 않는다.
 //!   공유 경로 자리에 링크가 아닌 진짜 파일·폴더가 있으면 git이 무시하더라도 더러운 것으로 본다.
+//!   워커가 살아 있어 남긴 카드(`running`)는 그 카드의 마지막 인스턴스가 끝날 때 다시 정리한다.
 
 use crate::rpc::Error;
 use crate::server::Shared;
@@ -854,40 +855,56 @@ fn decide(
 }
 
 /// 카드가 `done`이 되면(`card.status_changed`, 파일을 고쳐 `card.reconciled`) 설정이 `on_done`일 때
-/// 워크트리를 정리한다. head 알림을 따라가며 새 이벤트만 본다.
-pub fn spawn_done_watch(sh: Arc<Shared>) {
+/// 워크트리를 정리한다. 워커가 살아 있어 남긴(`running`) `done` 카드는 그 카드의 인스턴스가 끝날 때
+/// (`instance.exited`) 다시 정리한다. head 알림을 따라가며 새 이벤트만 본다.
+pub fn spawn_done_watch(sh: Arc<Shared>, from: u64) {
     tokio::spawn(async move {
         let mut head = sh.head.clone();
-        let mut cursor = *head.borrow_and_update();
+        let mut cursor = from;
         loop {
+            let to = *head.borrow_and_update();
+            if to > cursor {
+                done_step(&sh, cursor, to).await;
+                cursor = to;
+            }
             if head.changed().await.is_err() {
                 return;
-            }
-            let to = *head.borrow_and_update();
-            let (root, from) = (sh.root.clone(), cursor);
-            let done = tokio::task::spawn_blocking(move || done_cards(&root, from, to))
-                .await
-                .unwrap_or_default();
-            cursor = to;
-            for rel in done {
-                let project = jc_core::topic::project_of_rel(&rel).to_string();
-                match load_config(&sh.root, &project) {
-                    Ok(c) if c.cleanup == Cleanup::OnDone => {}
-                    Ok(_) => continue,
-                    Err(e) => {
-                        eprintln!("jadecode: {rel} 워크트리 정리를 건너뛴다: {e}");
-                        continue;
-                    }
-                }
-                if let Err(e) = cleanup_card(&sh, &rel, false, CleanupTrigger::Done).await {
-                    eprintln!("jadecode: {rel} 워크트리 정리 실패: {e:?}");
-                }
             }
         }
     });
 }
 
-/// `(from, to]` 사이에 `done`이 된 카드들(순서대로, 겹치지 않게).
+/// `(from, to]`의 새 이벤트로 정리할 카드를 찾아 정리한다.
+async fn done_step(sh: &Arc<Shared>, from: u64, to: u64) {
+    let root = sh.root.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let mut cards = done_cards(&root, from, to);
+        for c in retry_cards(&root, from, to) {
+            if !cards.contains(&c) {
+                cards.push(c);
+            }
+        }
+        cards
+    })
+    .await
+    .unwrap_or_default();
+    for rel in done {
+        let project = jc_core::topic::project_of_rel(&rel).to_string();
+        match load_config(&sh.root, &project) {
+            Ok(c) if c.cleanup == Cleanup::OnDone => {}
+            Ok(_) => continue,
+            Err(e) => {
+                eprintln!("jadecode: {rel} 워크트리 정리를 건너뛴다: {e}");
+                continue;
+            }
+        }
+        if let Err(e) = cleanup_card(sh, &rel, false, CleanupTrigger::Done).await {
+            eprintln!("jadecode: {rel} 워크트리 정리 실패: {e:?}");
+        }
+    }
+}
+
+/// `(from, to]` 사이에 `done`이 된 카드들(순서대로, 겹치지 않게). 이미 `done`인 카드를 고친 것은 뺀다.
 fn done_cards(root: &Path, from: u64, to: u64) -> Vec<String> {
     let Ok(conn) = jc_core::index::open_index_ro(root) else {
         return vec![];
@@ -895,8 +912,10 @@ fn done_cards(root: &Path, from: u64, to: u64) -> Vec<String> {
     let done = CardStatus::Done.as_str();
     let Ok(mut st) = conn.prepare(
         "SELECT topic FROM events WHERE seq > ?1 AND seq <= ?2
-           AND ((kind = ?3 AND json_extract(line, '$.body.to') = ?5)
-             OR (kind = ?4 AND json_extract(line, '$.body.now.status') = ?5))
+           AND ((kind = ?3 AND json_extract(line, '$.body.to') = ?5
+                 AND IFNULL(json_extract(line, '$.body.from'), '') != ?5)
+             OR (kind = ?4 AND json_extract(line, '$.body.now.status') = ?5
+                 AND IFNULL(json_extract(line, '$.body.prev.status'), '') != ?5))
          ORDER BY seq",
     ) else {
         return vec![];
@@ -911,8 +930,12 @@ fn done_cards(root: &Path, from: u64, to: u64) -> Vec<String> {
         ],
         |r| r.get::<_, String>(0),
     );
+    topics_to_cards(rows.into_iter().flatten().flatten())
+}
+
+fn topics_to_cards(topics: impl Iterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    for t in rows.into_iter().flatten().flatten() {
+    for t in topics {
         if let Some(rel) = jc_core::topic::card_rel_from_topic(&t) {
             if !out.contains(&rel) {
                 out.push(rel);
@@ -920,6 +943,54 @@ fn done_cards(root: &Path, from: u64, to: u64) -> Vec<String> {
         }
     }
     out
+}
+
+/// `(from, to]` 사이에 인스턴스가 끝난(`instance.exited`, 다시 띄우지 않는 종료) 카드 중 지금 `done`이고
+/// 마지막 정리 결과가 `running`으로 남긴 것인 카드들.
+fn retry_cards(root: &Path, from: u64, to: u64) -> Vec<String> {
+    let Ok(conn) = jc_core::index::open_index_ro(root) else {
+        return vec![];
+    };
+    let Ok(mut st) = conn.prepare(
+        "SELECT topic FROM events WHERE seq > ?1 AND seq <= ?2 AND kind = ?3
+           AND json_extract(line, '$.body.reason') != 'process_end'
+         ORDER BY seq",
+    ) else {
+        return vec![];
+    };
+    let rows = st.query_map(
+        rusqlite::params![from as i64, to as i64, k::INSTANCE_EXITED],
+        |r| r.get::<_, String>(0),
+    );
+    let cards = topics_to_cards(rows.into_iter().flatten().flatten());
+    cards
+        .into_iter()
+        .filter(|rel| {
+            let status: Option<String> = conn
+                .query_row("SELECT status FROM cards WHERE path = ?1", [rel], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .unwrap_or(None);
+            if status.as_deref() != Some(CardStatus::Done.as_str()) {
+                return false;
+            }
+            let last: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT json_extract(line, '$.body.reason') FROM events
+                     WHERE topic = ?1 AND kind IN (?2, ?3) ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![
+                        card_topic(rel),
+                        k::CARD_WORKTREE_PRESERVED,
+                        k::CARD_WORKTREE_REMOVED
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            last.flatten().as_deref() == Some(KeepReason::Running.as_str())
+        })
+        .collect()
 }
 
 #[cfg(test)]

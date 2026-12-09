@@ -44,12 +44,14 @@ async fn setup(config: &str) -> H {
 }
 
 async fn setup_as(config: &str, peer: Option<Caller>) -> H {
-    let opts = Opts::new(&["implement", "verify"]).peer_override(peer);
+    let opts = Opts::new(&["implement", "verify"])
+        .peer_override(peer)
+        .watch(false);
     setup_with(config, opts).await
 }
 
 async fn setup_with(config: &str, opts: Opts) -> H {
-    let mut srv = TestServer::init(opts.repo("app").cards(0).watch(false).stages(Some(config)));
+    let mut srv = TestServer::init(opts.repo("app").cards(0).stages(Some(config)));
     let src = srv.root.join("repository/app");
     std::fs::create_dir_all(&src).unwrap();
     git(&src, &["init", "-q", "-b", "main"]);
@@ -586,7 +588,9 @@ done
 async fn running_worker_keeps_its_worktree_even_with_force() {
     let mut h = setup_with(
         "[worktree]\ncleanup = \"on_done\"\n",
-        Opts::new(&["implement", "verify"]).claude_bin(live_claude),
+        Opts::new(&["implement", "verify"])
+            .watch(false)
+            .claude_bin(live_claude),
     )
     .await;
     let card = h.card("busy").await;
@@ -607,6 +611,95 @@ async fn running_worker_keeps_its_worktree_even_with_force() {
     let r = h.cleanup(&card, None).await;
     assert_eq!(r["result"]["results"][0]["removed"], true, "{r}");
     assert!(!wt.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn done_card_with_a_live_worker_is_cleaned_when_the_worker_stops() {
+    let mut h = setup_with(
+        "[worktree]\ncleanup = \"on_done\"\n",
+        Opts::new(&["implement", "verify"])
+            .watch(false)
+            .claude_bin(live_claude),
+    )
+    .await;
+    let card = h.card("idle worker").await;
+    let r = h.start(&card).await;
+    let id = r["result"]["instance"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{r}"))
+        .to_string();
+    let wt = h.srv.root.join(&card).join("app");
+    // 워커가 한가하게 떠 있는 채로 카드가 끝난다: 지우지 않고 running으로 남긴다.
+    let r =
+        h.ws.call("card.set_status", json!({"card": card, "status": "done"}))
+            .await;
+    assert!(r["result"].is_object(), "{r}");
+    let ev = h.wait(&card, "card.worktree_preserved").await;
+    assert_eq!(ev["body"]["reason"], "running", "{ev}");
+    assert_eq!(ev["body"]["trigger"], "done");
+    assert!(wt.exists());
+    // 워커를 멈추면 다시 정리해 지운다.
+    let r = h.ws.call("instance.stop", json!({"instance": id})).await;
+    assert!(r["result"].is_object(), "{r}");
+    let ev = h.wait(&card, "card.worktree_removed").await;
+    assert_eq!(ev["body"]["trigger"], "done");
+    assert_eq!(ev["body"]["forced"], false);
+    eventually("worktree removed", || !wt.exists()).await;
+    assert_eq!(h.events(&card, "card.worktree_preserved").await.len(), 1);
+}
+
+/// `task.md`의 `status:` 줄을 바꾼다(서버가 꺼진 동안 사람이 고친 것).
+fn set_status_in_file(md: &Path, status: &str) {
+    let text = std::fs::read_to_string(md).unwrap();
+    let out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("status:") {
+                let indent = &l[..l.len() - l.trim_start().len()];
+                format!("{indent}status: {status}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    std::fs::write(md, out.join("\n") + "\n").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_edits_clean_new_done_cards_but_not_old_ones() {
+    let mut h = setup("[worktree]\ncleanup = \"on_done\"\n").await;
+    // 이미 done인 카드(일이 남아 한 번 남겼다).
+    let old = h.card("old done").await;
+    let wt_old = h.open(&old);
+    std::fs::write(wt_old.join("wip.txt"), "wip").unwrap();
+    let r =
+        h.ws.call("card.set_status", json!({"card": old, "status": "done"}))
+            .await;
+    assert!(r["result"].is_object(), "{r}");
+    let ev = h.wait(&old, "card.worktree_preserved").await;
+    assert_eq!(ev["body"]["reason"], "dirty");
+    // 아직 끝나지 않은 카드(깨끗한 워크트리).
+    let fresh = h.card("fresh").await;
+    let wt_fresh = h.open(&fresh);
+
+    // 서버가 꺼진 동안 사람이 끝난 카드의 본문을 고치고, 다른 카드를 done으로 바꾼다.
+    h.srv.stop().await;
+    let md = h.srv.root.join(&old).join("task.md");
+    let text = std::fs::read_to_string(&md).unwrap();
+    std::fs::write(&md, text.replace("## 목표", "## 목표\n\n끝난 뒤 고침")).unwrap();
+    set_status_in_file(&h.srv.root.join(&fresh).join("task.md"), "done");
+    h.srv.launch().await;
+    h.ws = h.srv.client().await;
+
+    // 복구가 남긴 card.reconciled로 새로 끝난 카드는 정리한다.
+    let ev = h.wait(&fresh, "card.worktree_removed").await;
+    assert_eq!(ev["body"]["trigger"], "done");
+    eventually("fresh worktree removed", || !wt_fresh.exists()).await;
+    // 이미 done이던 카드는 다시 정리하지 않는다.
+    assert_eq!(h.events(&old, "card.reconciled").await.len(), 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.events(&old, "card.worktree_preserved").await.len(), 1);
+    assert!(wt_old.join("wip.txt").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

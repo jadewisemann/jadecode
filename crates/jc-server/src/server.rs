@@ -655,6 +655,8 @@ where
     eprintln!("recovery: {}", serde_json::to_string(&stats)?);
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(4096);
     let (head_tx, head_rx) = watch::channel(st.last_seq());
+    // 정리 감시는 복구가 남길 `card.reconciled`와 시작 정리(`instance.exited`)부터 본다.
+    let before_reconcile = st.last_seq();
     if !reconcile.is_empty() {
         st.append(reconcile)?;
         // BatchGroup이면 아직 fsync·색인 커밋 전이다. 확정한 뒤에만 head를 올린다.
@@ -736,7 +738,7 @@ where
         spawn_connector_loop(shared.clone());
     }
     // 카드가 끝나면 워크트리를 정리한다(`[worktree] cleanup = "on_done"`일 때만).
-    crate::worktree_life::spawn_done_watch(shared.clone());
+    crate::worktree_life::spawn_done_watch(shared.clone(), before_reconcile);
 
     // 종료는 이 한 곳에서만 한다. 외부 요청(`shutdown`)이면 정리한 뒤 돌아오고,
     // Ctrl-C·SIGTERM이면 정리한 뒤 신호의 기본 동작처럼 프로세스를 끝낸다(앱에 묻힌 서버도 같다).
