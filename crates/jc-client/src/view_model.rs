@@ -3,7 +3,7 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
-use jc_core::proto::body::{CardStatusChanged, PermissionResolved};
+use jc_core::proto::body::{CardStatusChanged, InstanceTurnError, PermissionResolved};
 use jc_core::proto::{kind, CardStatus, InstanceState, Role, DEFAULT_PATH};
 use jc_core::text::ellipsize;
 use std::collections::HashSet;
@@ -545,10 +545,16 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             };
             (Bubble::System, String::new(), t, tone)
         }
+        // 실패 내용은 `text`에 있다.
         kind::INSTANCE_TURN_ERROR => (
             Bubble::System,
             String::new(),
-            format!("턴 오류: {}", txt("error")),
+            format!(
+                "턴 오류: {}",
+                e.body_as::<InstanceTurnError>()
+                    .and_then(|t| t.text)
+                    .unwrap_or_default()
+            ),
             "err",
         ),
         kind::INSTANCE_STARTED => (
@@ -2040,6 +2046,26 @@ mod tests {
         assert_eq!(project_of_topic("instance/i1"), None);
         assert_eq!(short("  가  나다라 ", 3), "가 나…");
         assert_eq!(default_brief("", " 제목 "), "제목");
+    }
+
+    /// 실패한 턴은 그 내용(`text`)을 보인다.
+    #[test]
+    fn turn_error_shows_its_text() {
+        let e = ev(
+            3,
+            "project/a/card/1",
+            "instance.turn_error",
+            json!({"instance":"w-1","turn":2,"text":"rate limited"}),
+        );
+        let it = thread_item(&e);
+        assert_eq!(it.text, "턴 오류: rate limited");
+        assert_eq!(it.tone, "err");
+        // 채팅에서도 그 봇의 턴 끝 줄로 보인다.
+        let rows = chat_rows(&[e], &Default::default());
+        assert!(
+            matches!(&rows[0], ChatRow::System { text, .. } if text == "턴 오류: rate limited"),
+            "{rows:?}"
+        );
     }
 
     /// 권한 결정은 `decision`에 있다. 허용이 거절로 보이면 안 된다.
