@@ -8,7 +8,7 @@
 //! - 참·거짓 칸은 엄격하다(`"true"` 문자열은 오류).
 //! - 모양이 열린 결과는 `Value`다.
 
-use super::body::{CardPrOpened, CardPrStatus, PrChecks};
+use super::body::{CardPrOpened, CardPrStatus, PrChecks, RemoteFrom};
 use super::status::{default_path, PrState, ReportStatus, Role, DEFAULT_PATH};
 use crate::taskmd::RepoRef;
 use serde::{Deserialize, Serialize};
@@ -221,6 +221,8 @@ params_struct! {
     pub struct CardApproveParams {
         card: String => req "string",
         note: Option<String> => opt "string",
+        /// 원격 접속에서 한 일이면 그 기기(사람 연결만, 기록용).
+        remote: Option<RemoteFrom> => opt "object",
     }
 
     /// `card.worktree_cleanup {card, force?}` — `force`는 사람만(커밋하지 않은 작업도 지운다).
@@ -245,6 +247,8 @@ params_struct! {
         depends_on: Option<Vec<String>> => opt "string[]",
         parent: Option<String> => opt "string",
         body: Option<String> => opt "string",
+        /// 원격 접속에서 만든 카드면 그 기기(사람 연결만, 기록용).
+        remote: Option<RemoteFrom> => opt "object",
     }
 
     /// `project.add {name, repo_path?, repo?}`
@@ -270,6 +274,8 @@ params_struct! {
         instance: String => req "string",
         text: String => req "string",
         from: Option<String> => opt "string",
+        /// 원격 접속에서 보낸 말이면 그 기기(사람 연결만, `msg.human`에 남는다).
+        remote: Option<RemoteFrom> => opt "object",
     }
 
     /// `instance.stop {instance}`
@@ -292,6 +298,8 @@ params_struct! {
         request_seq: u64 => req_int "integer",
         allow: bool => req "boolean",
         message: Option<String> => opt "string",
+        /// 원격 접속에서 답했으면 그 기기(기록용).
+        remote: Option<RemoteFrom> => opt "object",
     }
 
     /// `intake.add {project, title, source?, body?, url?, from?, external_id?, connector?, raw_id?}`
@@ -654,6 +662,60 @@ pub struct WorktreeCleanupRow {
     /// 남긴 까닭의 자세한 칸(새로 더함, 빈 칸은 쓰지 않는다).
     #[serde(flatten)]
     pub facts: super::body::KeepFacts,
+}
+
+/// 확인 요청 한 줄의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxKind {
+    /// 규칙 밖 권한 요청(`permission.requested`).
+    Permission,
+    /// 답을 기다리는 질문·제안·오류·올림.
+    Question,
+    /// 사람 승인을 기다리는 단계(`card.exit_checked`).
+    Gate,
+}
+
+/// `inbox.list`의 한 줄: 사람을 기다리는 일. 규칙은 `jc_core::inbox`와 `permissions.pending`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxEntry {
+    pub kind: InboxKind,
+    /// 그 일의 이벤트 seq(권한 요청은 `request_seq`).
+    pub seq: u64,
+    pub ts: u64,
+    pub topic: String,
+    /// 프로젝트(주제에서 읽는다, 없으면 빈 글).
+    pub project: String,
+    /// 카드 경로(`work/p/c`)와 제목.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_title: Option<String>,
+    /// 물은 인스턴스와 그 봇.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
+    /// 한 줄 제목(도구 이름, 질문, 단계 이동 `verify → pr`).
+    pub title: String,
+    /// 자세한 글(명령·경로, 제안 내용). 길면 줄인다.
+    #[serde(default)]
+    pub detail: String,
+    /// 질문에 딸린 고를 답.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// 단계 승인: 지금 단계와 넘어갈 단계.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+/// `inbox.list` → `{items, head_seq}`. 권한 요청, 단계 승인, 질문 순(각각 오래된 것부터).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxListResult {
+    pub items: Vec<InboxEntry>,
+    pub head_seq: u64,
 }
 
 /// `card.worktree_cleanup` → `{path, results}`

@@ -153,6 +153,9 @@ fn old_label(kind: &str) -> Option<&'static str> {
 /// 예전 jc-server stages.rs `RESERVED_KINDS`.
 const OLD_RESERVED: &[&str] = &["card.approved", "card.exit_checked", "security.refused"];
 
+/// 원격 접속(C4)에서 더한 종류. 게이트웨이가 워크스페이스를 만들 때 첫 줄로 쓴다. RPC로는 누구도 못 넣는다.
+const REMOTE_KINDS: &[&str] = &["workspace.created"];
+
 /// 예전 jc-server caller.rs `HUMAN_ONLY`.
 const OLD_HUMAN_ONLY: &[&str] = &[
     "permission.resolve",
@@ -252,8 +255,8 @@ fn known_kinds_are_frozen() {
     assert_eq!(KNOWN_V1.len(), 51);
     assert_eq!(
         kind::ALL.len(),
-        50,
-        "실행 중에 쓰는 종류는 50개(v1 45개 + PR 2개 + 워크트리 3개)"
+        51,
+        "실행 중에 쓰는 종류는 51개(v1 45개 + PR 2개 + 워크트리 3개 + 원격 1개)"
     );
     let all = names(kind::ALL);
     assert_eq!(set(all.iter().copied()).len(), all.len(), "이름이 겹친다");
@@ -263,6 +266,7 @@ fn known_kinds_are_frozen() {
     let mut want = set(KNOWN_V1.iter().copied());
     want.extend(ADDED_AFTER_V1.iter().copied());
     want.extend(ADDED_KINDS.iter().copied());
+    want.extend(REMOTE_KINDS.iter().copied());
     assert_eq!(union, want);
     for k in ADDED_KINDS {
         let s = kind::spec(k).unwrap();
@@ -416,7 +420,7 @@ fn writer_tiers() {
             Writer::Agent
         } else if s.name == "card.note" {
             Writer::Free
-        } else if OLD_RESERVED.contains(&s.name) {
+        } else if OLD_RESERVED.contains(&s.name) || REMOTE_KINDS.contains(&s.name) {
             Writer::ServerOnly
         } else {
             Writer::Server
@@ -428,10 +432,9 @@ fn writer_tiers() {
     assert_eq!(kind::writer("msg.note"), Writer::Agent, "모르는 종류");
     assert_eq!(kind::writer("anything.else"), Writer::Agent);
     assert_eq!(kind::writer("msg.human"), Writer::Server);
-    assert_eq!(
-        set(kind::server_only().iter().copied()),
-        set(OLD_RESERVED.iter().copied())
-    );
+    let mut reserved = set(OLD_RESERVED.iter().copied());
+    reserved.extend(REMOTE_KINDS.iter().copied());
+    assert_eq!(set(kind::server_only().iter().copied()), reserved);
 }
 
 #[test]
@@ -459,7 +462,7 @@ fn every_registered_kind_has_a_body_except_free_ones() {
 #[test]
 fn method_names_are_frozen_in_order() {
     // 예전 39개는 그대로, 새 메서드는 끝에만 붙는다.
-    assert_eq!(Method::ALL.len(), 43);
+    assert_eq!(Method::ALL.len(), 44);
     let names = method::names();
     assert_eq!(&names[..OLD_METHOD_NAMES.len()], OLD_METHOD_NAMES);
     assert_eq!(
@@ -468,7 +471,8 @@ fn method_names_are_frozen_in_order() {
             "msg.post",
             "card.pr_open",
             "card.pr_status",
-            "card.worktree_cleanup"
+            "card.worktree_cleanup",
+            "inbox.list"
         ]
     );
     for m in Method::ALL {
@@ -488,7 +492,7 @@ fn for_each_method_visits_every_method() {
         };
     }
     let rows: Vec<(Method, &str, &str, &str)> = jc_core::for_each_method!(collect);
-    assert_eq!(rows.len(), 43);
+    assert_eq!(rows.len(), 44);
     for (i, (m, n, p, _r)) in rows.iter().enumerate() {
         assert_eq!(Method::ALL[i], *m);
         assert_eq!(m.name(), *n);

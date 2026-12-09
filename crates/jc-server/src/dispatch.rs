@@ -282,7 +282,7 @@ macro_rules! handler {
     ($a:tt, CardApprove) => { run!($a, CardApprove, server::card_approve) };
     ($a:tt, CardExitStatus) => { blocking!($a, CardExitStatus, server::card_exit_status) };
     ($a:tt, CardAppendEvent) => { run!($a, CardAppendEvent, server::card_append) };
-    ($a:tt, CardAdd) => { run!($a, CardAdd, |cx: Cx, p| server::card_add(cx.sh, p)) };
+    ($a:tt, CardAdd) => { run!($a, CardAdd, server::card_add_rpc) };
     // 프로젝트
     ($a:tt, ProjectAdd) => { run!($a, ProjectAdd, server::project_add) };
     ($a:tt, ProjectsList) => { blocking!($a, ProjectsList, server::projects_list) };
@@ -319,6 +319,8 @@ macro_rules! handler {
     ($a:tt, CardPrStatus) => { run!($a, CardPrStatus, crate::pr::status) };
     // 워크트리
     ($a:tt, CardWorktreeCleanup) => { run!($a, CardWorktreeCleanup, server::card_worktree_cleanup) };
+    // 확인 요청
+    ($a:tt, InboxList) => { run!($a, InboxList, crate::inbox::list) };
 }
 
 /// 메서드 표를 펼쳐 `match Method`를 만든다(`_` 갈래 없음).

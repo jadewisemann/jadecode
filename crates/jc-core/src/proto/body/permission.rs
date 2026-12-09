@@ -39,6 +39,9 @@ pub struct PermissionResolved {
     pub request_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// 원격 승인 페이지에서 답했으면 그 기기(새로 더한 칸).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<super::RemoteFrom>,
 }
 
 super::event_body! {

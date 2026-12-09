@@ -78,6 +78,7 @@ async fn info_lists_methods() {
         "card.pr_open",
         "card.pr_status",
         "card.worktree_cleanup",
+        "inbox.list",
     ];
     assert_eq!(r["result"]["methods"], json!(want.as_slice()), "{r}");
     assert_eq!(r["result"]["name"], "jadecode");

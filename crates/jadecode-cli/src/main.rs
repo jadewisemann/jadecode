@@ -242,6 +242,7 @@ fn main() -> Result<()> {
                             &CardApproveParams {
                                 card: c.rel.clone(),
                                 note: Some(note),
+                                remote: None,
                             },
                         )?;
                         serde_json::to_value(r)?
@@ -641,6 +642,7 @@ fn main() -> Result<()> {
                             instance: inst.clone(),
                             text,
                             from: None,
+                            remote: None,
                         },
                     )?;
                     println!("{}", serde_json::to_value(out)?);
@@ -708,6 +710,7 @@ fn main() -> Result<()> {
                             request_seq: seq,
                             allow,
                             message: Some(msg),
+                            remote: None,
                         },
                     )?;
                     println!("{}", serde_json::to_value(out)?);
@@ -853,6 +856,7 @@ fn card_add_params(c: &NewCard) -> CardAddParams {
         depends_on: Some(c.depends_on.clone()),
         parent: c.parent.clone(),
         body: None,
+        remote: None,
     }
 }
 

@@ -877,6 +877,7 @@ impl Board {
                     .map(str::trim)
                     .filter(|n| !n.is_empty())
                     .map(String::from),
+                remote: None,
             })
             .await?;
         Ok(r.stage)
@@ -941,6 +942,7 @@ impl Board {
             instance: instance.into(),
             text: text.into(),
             from: None,
+            remote: None,
         })
         .await?;
         Ok(())
@@ -1283,6 +1285,7 @@ impl Board {
             request_seq: seq,
             allow,
             message: Some(message.into()),
+            remote: None,
         })
         .await?;
         Ok(())

@@ -1280,3 +1280,84 @@ async fn restart_sweep_closes_request_written_just_before_a_crash() {
     drop(ws);
     h.stop().await;
 }
+
+/// `inbox.list`는 답을 기다리는 권한 요청을 모아 주고, 원격 표시는 답 기록에 남는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn inbox_list_shows_pending_permission_and_remote_marker_is_kept() {
+    let (h, card) = setup_with(|d| fake_claude(d, "ib", "connected")).await;
+    let dir = h.dir.clone();
+    let mut ws = h.client().await;
+    let r = ws.call("inbox.list", json!({})).await;
+    assert_eq!(r["result"]["items"], json!([]), "{r}");
+    let r = ws
+        .call(
+            "instance.start",
+            json!({"role":"worker","project":"p1","bot":"worker","card":card,"id":"w9"}),
+        )
+        .await;
+    assert!(r.get("result").is_some(), "{r}");
+    wait_for_file(&dir.join("ib.log"), "[jadecode]", 10).await;
+    let s = h.endpoint();
+    let asked = tokio::spawn(async move {
+        let mut c = Client::connect(s).await;
+        c.call(
+            "permission.request",
+            json!({"instance":"w9","tool_name":"Bash","input":{"command":"ls -la"},"tool_use_id":"u1"}),
+        )
+        .await
+    });
+    let t0 = std::time::Instant::now();
+    let item = loop {
+        let r = ws.call("inbox.list", json!({})).await;
+        if let Some(i) = r["result"]["items"].as_array().and_then(|a| a.first()) {
+            break i.clone();
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "no inbox item: {r}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(item["kind"], "permission", "{item}");
+    assert_eq!(item["title"], "Bash");
+    assert_eq!(item["detail"], "ls -la");
+    assert_eq!(item["project"], "p1");
+    assert_eq!(item["bot"], "worker");
+    assert!(
+        item["card"].as_str().unwrap().starts_with("work/p1/"),
+        "{item}"
+    );
+    let seq = item["seq"].as_u64().unwrap();
+    let r = ws
+        .call(
+            "permission.resolve",
+            json!({"request_seq": seq, "allow": true, "remote": {"device":"d1","name":"폰"}}),
+        )
+        .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let d = tokio::time::timeout(Duration::from_secs(10), asked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d["result"]["behavior"], "allow", "{d}");
+    let t0 = std::time::Instant::now();
+    loop {
+        let tail = ws
+            .call("events.tail", json!({"topics":["project/p1/"],"limit":50}))
+            .await;
+        let found = tail["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "permission.resolved")
+            .cloned();
+        if let Some(e) = found {
+            assert_eq!(e["body"]["remote"]["device"], "d1", "{e}");
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "no resolved: {tail}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r = ws.call("inbox.list", json!({})).await;
+    assert_eq!(r["result"]["items"], json!([]), "{r}");
+}

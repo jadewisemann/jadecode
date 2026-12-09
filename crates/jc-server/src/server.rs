@@ -1740,6 +1740,8 @@ async fn exit_gate(
 /// 사람만 부를 수 있다(에이전트 연결은 handle_ws에서 거절된다).
 pub(crate) async fn card_approve(cx: Cx, p: CardApproveParams) -> Result<CardStageResult, Error> {
     let sh = &cx.sh;
+    // 사람만 부르는 메서드라 `remote`(기록용 표시)는 사람 연결이 적은 것이다.
+    let remote = p.remote.clone();
     let rel = resolve_card(sh, &p.card)?;
     let front = read_front(sh, &rel)?;
     let note = p.note().to_string();
@@ -1750,6 +1752,7 @@ pub(crate) async fn card_approve(cx: Cx, p: CardApproveParams) -> Result<CardSta
                 stage: front.stage.clone(),
                 note,
                 source: Source::Human,
+                remote,
             },
         )])
         .await?;
@@ -1982,6 +1985,7 @@ pub(crate) async fn instance_send(
     let InstanceSendParams {
         instance: inst,
         text,
+        remote,
         ..
     } = p;
     sh.instances
@@ -2008,6 +2012,7 @@ pub(crate) async fn instance_send(
                     instance: inst.clone(),
                     text: text.clone(),
                     from: "human".into(),
+                    remote,
                 },
             )])
             .await;
@@ -2212,7 +2217,7 @@ pub(crate) async fn permission_resolve(
 ) -> Result<PermissionResolveResult, Error> {
     cx.sh
         .instances
-        .resolve_permission(p.request_seq, p.allow, p.message())
+        .resolve_permission(p.request_seq, p.allow, p.message(), p.remote.clone())
         .await
         .map_err(|e| Error::refused(e.to_string(), Reason::Permission))?;
     Ok(PermissionResolveResult {
@@ -2354,6 +2359,25 @@ pub(crate) fn policy_get(sh: &Shared, _: NoParams) -> Result<Value, Error> {
 /// `repos`의 항목이 `{repo, branch?, base?}` 모양이 아니면 -32602다(조용히 빼지 않는다).
 /// 수집함 분류(`intake.triage`)도 이 길로 카드를 만든다.
 pub(crate) async fn card_add(sh: Arc<Shared>, p: CardAddParams) -> Result<CardAddResult, Error> {
+    card_add_as(sh, p, Caller::Agent).await
+}
+
+/// `card.add`를 부른 쪽에 맞춰: 원격 접속 표시(`remote`)는 사람 연결이 적었을 때만 남긴다.
+pub(crate) async fn card_add_rpc(cx: Cx, p: CardAddParams) -> Result<CardAddResult, Error> {
+    let who = if p.remote.is_some() {
+        cx.peer.kind().await
+    } else {
+        Caller::Agent
+    };
+    card_add_as(cx.sh, p, who).await
+}
+
+async fn card_add_as(
+    sh: Arc<Shared>,
+    p: CardAddParams,
+    who: Caller,
+) -> Result<CardAddResult, Error> {
+    let remote = p.remote.clone().filter(|_| who == Caller::Human);
     let path = p.path();
     let CardAddParams {
         project,
@@ -2431,6 +2455,7 @@ pub(crate) async fn card_add(sh: Arc<Shared>, p: CardAddParams) -> Result<CardAd
                     card: rel.clone(),
                     id: id.clone(),
                     title: front.title.clone(),
+                    remote,
                 },
             ),
         ])

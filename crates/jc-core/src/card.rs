@@ -144,6 +144,7 @@ impl Workspace {
                 card: rel.clone(),
                 id,
                 title: front.title,
+                remote: None,
             },
         )])?;
         Ok(self.root.join(&rel))

@@ -204,6 +204,9 @@ kinds! {
     // ---- project.* · security.* ----
     PROJECT_CREATED = "project.created" => server();
     SECURITY_REFUSED = "security.refused" => server_only();
+    // ---- workspace.* ----
+    /// 원격 접속 게이트웨이가 워크스페이스를 만들었다(주제 `global`, 첫 줄). RPC로는 누구도 못 넣는다.
+    WORKSPACE_CREATED = "workspace.created" => server_only();
 }
 
 /// `events.append`에 종류가 없을 때 쓰는 기본 종류(점 없음, 자유 모양).

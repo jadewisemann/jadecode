@@ -1,7 +1,7 @@
 //! RPC 메서드 표. 이름·인자 형·결과 형·성질(사람만, 기다림)을 한 곳에 둔다.
 //!
 //! 순서는 예전 `Method::names()`(핵심 26개 뒤에 수집함·커넥터 13개)와 같고 새 메서드는 끝에 붙인다
-//! (`msg.post`, `card.pr_open`, `card.pr_status`, `card.worktree_cleanup`).
+//! (`msg.post`, `card.pr_open`, `card.pr_status`, `card.worktree_cleanup`, `inbox.list`).
 //! `server.info`가 이 순서로 메서드를 알려 준다.
 
 use super::params::*;
@@ -86,6 +86,8 @@ macro_rules! __jc_method_table {
             (CardPrOpen, "card.pr_open", $crate::proto::params::CardPrOpenParams, $crate::proto::params::CardPrResult; human = false, wait = Long),
             (CardPrStatus, "card.pr_status", $crate::proto::params::CardRefParams, $crate::proto::params::CardPrResult; human = false, wait = Long),
             (CardWorktreeCleanup, "card.worktree_cleanup", $crate::proto::params::CardWorktreeCleanupParams, $crate::proto::params::CardWorktreeCleanupResult; human = false, wait = Default),
+            // 사람을 기다리는 일 목록(권한·질문·단계 승인). 원격 접속 게이트웨이가 부른다.
+            (InboxList, "inbox.list", $crate::proto::params::NoParams, $crate::proto::params::InboxListResult; human = false, wait = Default),
         }
     };
 }

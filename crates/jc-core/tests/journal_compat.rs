@@ -177,6 +177,7 @@ fn card_created_and_added_core_and_server() {
             card: rel.into(),
             id: id.into(),
             title: title.into(),
+            remote: None,
         },
         serde_json::json!({"card":rel,"id":id,"title":title}),
     );
@@ -267,6 +268,7 @@ fn server_card_producers() {
             stage: stage.into(),
             note: note.clone(),
             source: Source::Human,
+            remote: None,
         },
         json!({"stage": stage, "note": note, "source": "human"}),
     );
@@ -332,6 +334,7 @@ fn server_messages() {
             instance: inst.into(),
             text: text.into(),
             from: "human".into(),
+            remote: None,
         },
         json!({"instance": inst, "text": text, "from": "human"}),
     );
@@ -629,6 +632,7 @@ fn permission_producers() {
             source: Source::Policy,
             request_seq: seq,
             message: None,
+            remote: None,
         },
         json!({"instance":instance,"tool":tool,"decision":"allow","source":"policy","request_seq":seq}),
     );
@@ -655,6 +659,7 @@ fn permission_producers() {
                 source,
                 request_seq: seq,
                 message: Some(message.clone()),
+                remote: None,
             },
             json!({"instance":instance,"tool":tool,"decision": if allow {"allow"} else {"deny"},
                     "source": if stopped || restarted {"instance"} else if timed_out {"timeout"} else {"human"},
@@ -673,6 +678,7 @@ fn permission_producers() {
             source: Source::Restart,
             request_seq: seq,
             message: Some("서버가 다시 시작되어 요청한 인스턴스가 없다".into()),
+            remote: None,
         },
         json!({"instance": b["instance"], "tool": b["tool"], "decision": "deny",
                "source": "restart", "request_seq": p["seq"],
@@ -1055,6 +1061,74 @@ fn pi_tool_bodies() {
     }
 }
 
+/// 원격 접속에서 한 일의 표시(`remote`)는 새로 더한 칸이다. 없으면 예전 줄과 바이트가 같고(위의 시험들),
+/// 있으면 본문 끝 칸 하나로 붙는다. 예전 읽는 쪽은 모르는 칸을 무시한다.
+#[test]
+fn remote_marker_is_additive() {
+    let dev = || {
+        Some(RemoteFrom {
+            device: "d-1".into(),
+            name: "폰".into(),
+        })
+    };
+    let r = json!({"device": "d-1", "name": "폰"});
+    same(
+        &PermissionResolved {
+            instance: "w1".into(),
+            tool: "Bash".into(),
+            decision: Decision::Allow,
+            source: Source::Human,
+            request_seq: 7,
+            message: Some("ok".into()),
+            remote: dev(),
+        },
+        json!({"instance":"w1","tool":"Bash","decision":"allow","source":"human",
+               "request_seq":7,"message":"ok","remote":r}),
+    );
+    same(
+        &CardApproved {
+            stage: "verify".into(),
+            note: String::new(),
+            source: Source::Human,
+            remote: dev(),
+        },
+        json!({"stage":"verify","note":"","source":"human","remote":r}),
+    );
+    same(
+        &MsgHuman {
+            instance: "w1".into(),
+            text: "네".into(),
+            from: "human".into(),
+            remote: dev(),
+        },
+        json!({"instance":"w1","text":"네","from":"human","remote":r}),
+    );
+    same(
+        &CardAdded {
+            card: "work/p/c".into(),
+            id: "01X".into(),
+            title: "t".into(),
+            remote: dev(),
+        },
+        json!({"card":"work/p/c","id":"01X","title":"t","remote":r}),
+    );
+    same(
+        &WorkspaceCreated {
+            name: "api".into(),
+            path: "/home/me/jadecode/api".into(),
+            clone: Some("https://example.com/a.git".into()),
+            git_init: None,
+            remote: dev(),
+        },
+        json!({"name":"api","path":"/home/me/jadecode/api",
+               "clone":"https://example.com/a.git","remote":r}),
+    );
+    // 예전 줄(칸 없음)을 읽으면 `remote`는 없다.
+    let old: MsgHuman =
+        serde_json::from_value(json!({"instance":"w1","text":"x","from":"human"})).unwrap();
+    assert_eq!(old.remote, None);
+}
+
 #[test]
 fn typed_events_round_trip_through_journal_line() {
     // NewEvent::typed → 일지 줄 → Event → body_as / decode
@@ -1062,6 +1136,7 @@ fn typed_events_round_trip_through_journal_line() {
         instance: "w-1".into(),
         text: "안녕".into(),
         from: "human".into(),
+        remote: None,
     };
     let ne = NewEvent::typed("project/p1/card/c1", &typed);
     let line = json!({"seq": 1, "ts": 2, "topic": ne.topic, "kind": ne.kind, "body": ne.body});
@@ -1118,6 +1193,8 @@ fn decode_corpus_v1() {
         jc_core::proto::kind::CARD_WORKTREE_SETUP,
         jc_core::proto::kind::CARD_WORKTREE_REMOVED,
         jc_core::proto::kind::CARD_WORKTREE_PRESERVED,
+        // 원격 접속(`remote_marker_is_additive`가 모양을 고정한다).
+        jc_core::proto::kind::WORKSPACE_CREATED,
     ];
     for k in jc_core::proto::kind::ALL {
         if added.contains(&k.name) {
