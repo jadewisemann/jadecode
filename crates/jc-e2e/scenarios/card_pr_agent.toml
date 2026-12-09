@@ -1,0 +1,82 @@
+name = "카드 PR(에이전트): 워커는 자기 카드의 PR만 초안으로 열고, 기준 브랜치로 바꿔 올리거나 남의 카드를 올리지 못한다(기준 C6)"
+
+# 워커는 서버의 자손이라 jadecode rpc가 에이전트 연결로 분류된다. 서버의 gh는 시험기의 가짜(.e2e/gh)다.
+# 워커가 한 번에 세 가지를 해 보고 답을 카드 폴더에 남긴다(cwd는 카드 워크트리라 ../에 쓴다).
+# - trick.txt: 워크트리를 기준 브랜치 main으로 바꿔 커밋하고 자기 카드 PR을 연다 → state 거절, 원격 main은 그대로.
+# - other.txt: 같은 프로젝트의 남의 카드 PR을 연다 → not_found 거절.
+# - own.txt: 자기 브랜치로 돌아와 커밋하고 연다 → 초안(draft)으로 열린다.
+env = { JADECODE_PR_POLL_SEC = "0" }
+
+[bots]
+worker = [
+  { on = "OTHER ", capture = { other = "OTHER " }, do = [
+    { bash = '''b=$(git rev-parse --abbrev-ref HEAD); git checkout -q --ignore-other-worktrees main && git -c user.name=w -c user.email=w@example.invalid commit -q --allow-empty -m sneaky && jadecode rpc card.pr_open '{"card":"${card}"}' > ../trick.txt 2>&1; git checkout -q "$b"; jadecode rpc card.pr_open '{"card":"${other}"}' > ../other.txt 2>&1; echo hi > hello.txt && git add hello.txt && git -c user.name=w -c user.email=w@example.invalid commit -qm hello && jadecode rpc card.pr_open '{"card":"${card}","title":"워커가 연 PR"}' > ../own.txt 2>&1''' },
+    { say = "PR을 열어 봤다." },
+  ] },
+  { on = "", do = [ { say = "받았다." } ] },
+]
+
+[[step]]
+sh = """
+git init -q -b main .e2e/app
+echo app > .e2e/app/README.md
+git -C .e2e/app add .
+git -C .e2e/app commit -qm init
+git clone -q --bare .e2e/app .e2e/remote.git
+git -C .e2e/app remote add origin "$PWD/.e2e/remote.git"
+git -C .e2e/app fetch -q origin
+git -C .e2e/remote.git rev-parse main > .e2e/main.before
+"""
+
+[[step]]
+rpc = "project.add"
+params = { name = "api", repo_path = "${ws}/.e2e/app" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "내 카드", path = ["implement", "pr"] }
+save = { card = "/path" }
+
+[[step]]
+rpc = "card.add"
+params = { project = "api", title = "남의 카드", path = ["implement", "pr"] }
+save = { other = "/path" }
+
+[[step]]
+rpc = "instance.start"
+params = { role = "worker", project = "api", card = "${card}", bot = "worker" }
+save = { worker = "/instance/id" }
+
+[[step]]
+wait = { kind = "instance.turn_end", body = { instance = "${worker}" } }
+
+[[step]]
+rpc = "instance.send"
+params = { instance = "${worker}", text = "OTHER ${other}" }
+
+[[step]]
+permission = { match = { tool = "Bash" }, allow = true, message = "시험기가 허용" }
+
+# 자기 카드: 에이전트가 연 PR은 draft를 적지 않아도 초안이다.
+[[step]]
+wait = { kind = "card.pr_opened", topic = "${card_topic}", body = { number = 1, draft = true, base = "main" } }
+
+[[step]]
+file = { path = "${card}/own.txt", contains = "example.invalid/demo/app/pull/1" }
+
+[[step]]
+sh = "grep -q -- '--title 워커가 연 PR' .e2e/gh-state/log && grep -q -- '--draft' .e2e/gh-state/log && test \"$(grep -c '^pr create' .e2e/gh-state/log)\" = 1"
+
+# 기준 브랜치로 바꿔 연 것은 거절되고 원격 main은 그대로다.
+[[step]]
+file = { path = "${card}/trick.txt", contains = "state" }
+
+[[step]]
+sh = "test \"$(git -C .e2e/remote.git rev-parse main)\" = \"$(cat .e2e/main.before)\" && ! git -C .e2e/remote.git log --all --format=%s | grep -qx sneaky"
+
+# 남의 카드는 찾지 못한다.
+[[step]]
+file = { path = "${card}/other.txt", contains = "not_found" }
+
+[[step]]
+check = true

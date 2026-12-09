@@ -15,7 +15,7 @@ use crate::server::Shared;
 use jc_core::proto::body::{CardPrOpened, CardPrStatus, MsgReportDone, PrChecks};
 use jc_core::proto::kind as k;
 use jc_core::proto::params::{CardPrOpenParams, CardPrResult, CardRefParams, PrInfo};
-use jc_core::proto::{PrState, Reason};
+use jc_core::proto::{PrState, Reason, Role};
 use jc_core::taskmd::{read_card, RepoRef};
 use jc_core::topic::card_topic;
 use jc_core::NewEvent;
@@ -329,20 +329,35 @@ fn last_done(root: &Path, rel: &str) -> Option<String> {
 
 // ---------- 카드 · 워크트리 ----------
 
-/// 에이전트 연결은 자기 인스턴스의 프로젝트 카드만 다룬다(수집함과 같은 범위). 사람은 막지 않는다.
+/// 에이전트 연결이 다룰 수 있는 카드인가. 워커는 자기 카드만, 오케스트레이터는 자기 프로젝트 카드만.
+pub(crate) fn agent_may(
+    role: Role,
+    project: &str,
+    card: Option<&str>,
+    rel: &str,
+) -> Result<(), Error> {
+    match role {
+        Role::Worker if card != Some(rel) => Err(Error::invalid_params(format!(
+            "worker can only use the PR of its own card ({}), not {rel}",
+            card.unwrap_or("none")
+        ))
+        .with_reason(Reason::NotFound)),
+        _ if jc_core::topic::project_of_rel(rel) != project => Err(Error::invalid_params(format!(
+            "card {rel} is not in your project {project}"
+        ))
+        .with_reason(Reason::NotFound)),
+        _ => Ok(()),
+    }
+}
+
+/// 사람은 막지 않는다. 에이전트면 살아 있는 인스턴스여야 하고 [`agent_may`]를 따른다.
 /// 에이전트면 `true`(PR은 늘 초안으로 연다).
 async fn check_scope(cx: &Cx, rel: &str) -> Result<bool, Error> {
     if cx.peer.kind().await != Caller::Agent {
         return Ok(false);
     }
     let me = crate::server::calling_instance(cx).await?;
-    if jc_core::topic::project_of_rel(rel) != me.project {
-        return Err(Error::invalid_params(format!(
-            "card {rel} is not in your project {}",
-            me.project
-        ))
-        .with_reason(Reason::NotFound));
-    }
+    agent_may(me.role, &me.project, me.card.as_deref(), rel)?;
     Ok(true)
 }
 
@@ -919,6 +934,25 @@ mod tests {
         assert!(b.contains("버그 고치기") && !b.contains("한 일"), "{b}");
         let b = default_body(jc_core::taskmd::DEFAULT_BODY, Some("  "), "t", "i");
         assert_eq!(b, "---\njadecode 카드: t (`i`)\n");
+    }
+
+    #[test]
+    fn agent_scope_is_own_card_for_workers_and_project_for_orchestrators() {
+        let a = "work/p1/01A";
+        let b = "work/p1/01B";
+        let other = "work/p2/01C";
+        let reason = |r: Result<(), Error>| r.unwrap_err().to_string();
+        assert!(agent_may(Role::Worker, "p1", Some(a), a).is_ok());
+        // 같은 프로젝트라도 남의 카드는 안 된다.
+        assert!(reason(agent_may(Role::Worker, "p1", Some(a), b)).contains("own card"));
+        assert!(
+            agent_may(Role::Worker, "p1", None, a).is_err(),
+            "카드 없는 워커"
+        );
+        assert!(agent_may(Role::Worker, "p2", Some(other), a).is_err());
+        assert!(agent_may(Role::Orchestrator, "p1", None, b).is_ok());
+        assert!(reason(agent_may(Role::Orchestrator, "p1", None, other))
+            .contains("not in your project"));
     }
 
     #[test]

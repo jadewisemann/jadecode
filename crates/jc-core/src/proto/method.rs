@@ -81,7 +81,7 @@ macro_rules! __jc_method_table {
             (ConnectorsSync, "connectors.sync", $crate::proto::params::ConnectorsSyncParams, $crate::__serde_json::Value; human = false, wait = Long),
             (ConnectorsTest, "connectors.test", $crate::proto::params::ConnectorNameParams, $crate::__serde_json::Value; human = false, wait = Long),
             (MsgPost, "msg.post", $crate::proto::params::MsgPostParams, $crate::proto::params::MsgPostResult; human = false, wait = Default),
-            // 에이전트도 부를 수 있다(PR 단계의 워커). 에이전트 연결은 자기 프로젝트 카드만, 늘 초안으로 연다.
+            // 에이전트도 부를 수 있다(일을 끝낸 워커). 워커는 자기 카드만, 오케스트레이터는 자기 프로젝트 카드만, 늘 초안으로 연다.
             (CardPrOpen, "card.pr_open", $crate::proto::params::CardPrOpenParams, $crate::proto::params::CardPrResult; human = false, wait = Long),
             (CardPrStatus, "card.pr_status", $crate::proto::params::CardRefParams, $crate::proto::params::CardPrResult; human = false, wait = Long),
         }
