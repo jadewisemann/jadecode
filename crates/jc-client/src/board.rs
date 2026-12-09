@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use jc_core::proto::body::{self as proto_body, Decoded, EventBody};
+use jc_core::proto::body::{self as proto_body, Decoded, EventBody, InstanceStarted};
 use jc_core::proto::{kind, CardStatus, InstanceState, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -275,21 +275,32 @@ impl BoardSnapshot {
                 }
             }
             kind::INSTANCE_STARTED => {
-                let id = ev.body["instance"].as_str().unwrap_or("").to_string();
-                if id.is_empty() || self.instances.iter().any(|i| i.id == id) {
+                let Some(b) = ev.body_as::<InstanceStarted>() else {
+                    return;
+                };
+                if b.instance.is_empty() || self.instances.iter().any(|i| i.id == b.instance) {
                     return;
                 }
+                // 예전 줄에는 `project`가 없다: 카드 경로, 없으면(오케스트레이터) 주제에서 읽는다.
+                let project = b
+                    .project
+                    .filter(|p| !p.is_empty())
+                    .or_else(|| {
+                        b.card
+                            .as_deref()
+                            .map(|c| jc_core::topic::project_of_rel(c).to_string())
+                            .filter(|p| !p.is_empty())
+                    })
+                    .or_else(|| crate::view_model::project_of_topic(&ev.topic))
+                    .unwrap_or_default();
                 self.instances.push(Instance {
-                    id,
-                    role: ev.body["role"]
-                        .as_str()
-                        .unwrap_or(Role::Worker.as_str())
-                        .into(),
-                    agent: ev.body["agent"].as_str().unwrap_or("claude").into(),
+                    id: b.instance,
+                    role: b.role.as_str().into(),
+                    agent: b.agent,
                     state: InstanceState::Starting.as_str().into(),
-                    bot: ev.body["bot"].as_str().unwrap_or("").into(),
-                    card: ev.body["card"].as_str().map(String::from),
-                    project: ev.body["project"].as_str().unwrap_or("").into(),
+                    bot: b.bot,
+                    card: b.card,
+                    project,
                     turns: 0,
                 });
             }
@@ -1321,11 +1332,60 @@ mod tests {
         assert!(s.card_by_path("work/api/a").is_some());
     }
 
+    /// 서버가 쓰는 `instance.started` 본문. `project`는 새로 더한 칸이다(예전 줄에는 없다).
+    fn started(id: &str, role: &str, card: Option<&str>, project: Option<&str>) -> Value {
+        let mut b = json!({"instance":id,"role":role,"bot":role,"bot_model":null,
+            "session_id":"s","pid":1,"agent":"omp","protocol":"acp","cwd":"/w",
+            "card":card,"policy":null});
+        if let Some(p) = project {
+            b["project"] = json!(p);
+        }
+        b
+    }
+
+    /// 실시간 `instance.started`가 프로젝트를 채운다. 예전 줄은 카드 경로나 주제에서 읽는다.
+    #[test]
+    fn started_instances_know_their_project() {
+        let mut b = board();
+        b.apply(&ev(
+            1,
+            "project/api",
+            "instance.started",
+            started("o-1", "orchestrator", None, Some("api")),
+        ));
+        b.apply(&ev(
+            2,
+            "project/web/card/c1",
+            "instance.started",
+            started("w-1", "worker", Some("work/web/c1"), None),
+        ));
+        b.apply(&ev(
+            3,
+            "project/docs",
+            "instance.started",
+            started("o-2", "orchestrator", None, None),
+        ));
+        let p = |id: &str| {
+            b.snapshot
+                .instances
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| (i.project.clone(), i.is_orchestrator()))
+        };
+        assert_eq!(p("o-1"), Some(("api".into(), true)));
+        assert_eq!(p("w-1"), Some(("web".into(), false)));
+        assert_eq!(p("o-2"), Some(("docs".into(), true)));
+    }
+
     #[test]
     fn instances_track_state() {
         let mut b = board();
-        b.apply(&ev(1, "instance/i1", "instance.started",
-            json!({"instance":"i1","role":"worker","agent":"omp","bot":"worker","card":"work/api/c1","project":"api"})));
+        b.apply(&ev(
+            1,
+            "project/api/card/c1",
+            "instance.started",
+            started("i1", "worker", Some("work/api/c1"), Some("api")),
+        ));
         assert_eq!(b.snapshot.instances[0].agent, "omp");
         assert_eq!(b.snapshot.instances[0].state, "starting");
         assert!(b.snapshot.instances[0].is_active());
