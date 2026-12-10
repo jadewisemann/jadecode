@@ -1,0 +1,189 @@
+//! 연결 범위: TCP는 Act까지, 관리자 메서드는 거절, Origin·토큰 검사, 경로 가리기, 위조 막기.
+
+use futures_util::{SinkExt, StreamExt};
+use jc_core::workspace::Workspace;
+use jc_server::{serve, server::Bind, ServerConfig};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// 워크스페이스를 만들고 TCP(+ 관리용 Unix 소켓)로 띄운다. 주소를 돌려준다.
+async fn start(token: Option<&str>) -> (std::net::SocketAddr, std::path::PathBuf) {
+    let dir = jc_core::short_temp_root("jca");
+    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
+    ws.add_project("p1", None).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let cfg = ServerConfig {
+        tcp_token: token.map(String::from),
+        also_unix: Some(dir.join(".jadecode/s.sock")),
+        ..Default::default()
+    };
+    let root = dir.clone();
+    tokio::spawn(async move {
+        let mut tx = Some(tx);
+        let _ = serve(root, Bind::Tcp("127.0.0.1".into(), 0), cfg, move |b| {
+            if let (Some(tx), jc_server::server::Bound::Tcp { addr, .. }) = (tx.take(), b) {
+                let _ = tx.send(*addr);
+            }
+        })
+        .await;
+    });
+    let addr = tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    (addr, dir)
+}
+
+async fn connect(addr: std::net::SocketAddr, headers: &[(&str, &str)]) -> Result<Ws, String> {
+    let mut req = format!("ws://{addr}/jadecode")
+        .into_client_request()
+        .unwrap();
+    for (k, v) in headers {
+        req.headers_mut().insert(
+            tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            v.parse().unwrap(),
+        );
+    }
+    tokio_tungstenite::connect_async(req)
+        .await
+        .map(|(ws, _)| ws)
+        .map_err(|e| e.to_string())
+}
+
+async fn call(ws: &mut Ws, method: &str, params: Value) -> Value {
+    ws.send(Message::text(
+        json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Text(t) = m {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v.get("id").is_some() {
+                return v;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn tcp_gets_act_not_admin() {
+    let (addr, _dir) = start(None).await;
+    let mut ws = connect(addr, &[]).await.unwrap();
+    let info = call(&mut ws, "server.info", json!({})).await;
+    assert_eq!(info["result"]["scope"], "act");
+    // 워크스페이스 절대 경로는 가려진다.
+    assert_eq!(info["result"]["workspace"], ".");
+    let r = call(&mut ws, "projects.list", json!({})).await;
+    assert!(r["result"].is_object(), "{r}");
+    for (m, p) in [
+        ("connectors.list", json!({})),
+        ("connectors.save", json!({"name":"x","preset":"custom"})),
+        (
+            "events.append",
+            json!({"topic":"project/p1","kind":"msg.human","body":{}}),
+        ),
+        ("project.add", json!({"name":"p2","repo_path":"/etc"})),
+        ("card.append_event", json!({"card":"x","kind":"msg.note"})),
+    ] {
+        let r = call(&mut ws, m, p).await;
+        assert_eq!(r["error"]["code"], 4003, "{m}: {r}");
+    }
+}
+
+#[tokio::test]
+async fn origin_is_refused() {
+    let (addr, _dir) = start(None).await;
+    let e = connect(addr, &[("origin", "http://evil.example")])
+        .await
+        .unwrap_err();
+    assert!(e.contains("403"), "{e}");
+}
+
+#[tokio::test]
+async fn token_is_checked() {
+    let (addr, _dir) = start(Some("s3cret")).await;
+    let e = connect(addr, &[]).await.unwrap_err();
+    assert!(e.contains("401"), "{e}");
+    let e = connect(addr, &[("authorization", "Bearer nope")])
+        .await
+        .unwrap_err();
+    assert!(e.contains("401"), "{e}");
+    let mut ws = connect(addr, &[("authorization", "Bearer s3cret")])
+        .await
+        .unwrap();
+    let info = call(&mut ws, "server.info", json!({})).await;
+    assert_eq!(info["result"]["scope"], "act");
+}
+
+#[tokio::test]
+async fn non_loopback_without_token_fails() {
+    let dir = jc_core::short_temp_root("jcb");
+    Workspace::init(&dir, "test").unwrap();
+    let r = serve(
+        dir,
+        Bind::Tcp("0.0.0.0".into(), 0),
+        ServerConfig::default(),
+        |_| {},
+    )
+    .await;
+    assert!(r.unwrap_err().to_string().contains("토큰"));
+}
+
+#[tokio::test]
+async fn bot_name_cannot_escape() {
+    let (addr, _dir) = start(None).await;
+    let mut ws = connect(addr, &[]).await.unwrap();
+    let r = call(
+        &mut ws,
+        "instance.start",
+        json!({"role":"orchestrator","project":"p1","bot":"../../tmp"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(r["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no such bot"));
+}
+
+#[tokio::test]
+async fn admin_unix_cannot_forge_server_kinds() {
+    let (_addr, dir) = start(None).await;
+    let sock = dir.join(".jadecode/s.sock");
+    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/jadecode", stream)
+        .await
+        .unwrap();
+    let send = |m: &str, p: Value| {
+        Message::text(json!({"jsonrpc":"2.0","id":1,"method":m,"params":p}).to_string())
+    };
+    ws.send(send(
+        "events.append",
+        json!({"topic":"project/p1","kind":"permission.resolved","body":{}}),
+    ))
+    .await
+    .unwrap();
+    let Some(Ok(Message::Text(t))) = ws.next().await else {
+        panic!()
+    };
+    let v: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+    ws.send(send("server.info", json!({}))).await.unwrap();
+    let Some(Ok(Message::Text(t))) = ws.next().await else {
+        panic!()
+    };
+    let v: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(v["result"]["scope"], "admin");
+    assert!(v["result"]["workspace"].as_str().unwrap().starts_with('/'));
+}

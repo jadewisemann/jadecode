@@ -1,6 +1,7 @@
 //! 서버 본체: 쓰기 스레드, WebSocket JSON-RPC 연결, 일지 구독, `task.md` 감시.
 
-use crate::rpc::{self, error_codes, Error, Method, Request};
+use crate::access::{self, Handshake};
+use crate::rpc::{self, error_codes, Error, Method, Request, Scope};
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use jc_core::index::{self, CardRow};
@@ -94,6 +95,10 @@ pub struct ServerConfig {
     pub wake_interval: Duration,
     /// 백엔드별 실행 파일 경로(`jadecode.toml`의 `[agents]`).
     pub bins: std::collections::BTreeMap<String, String>,
+    /// TCP 연결이 내야 하는 토큰(`Authorization: Bearer`). 루프백이 아닌 TCP 바인드에는 필수.
+    pub tcp_token: Option<String>,
+    /// TCP로 열 때 함께 여는 Unix 소켓(관리자·MCP용). 지정이 없으면 MCP 소켓을 따로 줘야 한다.
+    pub also_unix: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -107,6 +112,8 @@ impl Default for ServerConfig {
             claude_bin: None,
             wake_interval: Duration::from_millis(300),
             bins: Default::default(),
+            tcp_token: None,
+            also_unix: None,
         }
     }
 }
@@ -379,7 +386,17 @@ where
         start_watcher(root.clone(), cmd_tx.clone(), config.debounce)?;
     }
 
+    if let Bind::Tcp(host, _) = &bind {
+        if !access::is_loopback_host(host) && config.tcp_token.is_none() {
+            bail!("루프백이 아닌 TCP 주소({host})에는 토큰이 필요하다(ServerConfig.tcp_token)");
+        }
+    }
     let bound = bind.listen().await?;
+    // TCP와 함께 여는 Unix 소켓(관리자·MCP 연결용).
+    let extra_unix = match (&bound, &config.also_unix) {
+        (Bound::Tcp { .. }, Some(p)) => Some(Bind::Unix(p.clone()).listen().await?),
+        _ => None,
+    };
     on_ready(&bound);
     eprintln!(
         "jadecode server listening on {} pid={} ready_ms={}",
@@ -397,9 +414,10 @@ where
 
     // MCP 소켓은 인스턴스가 붙을 곳이다. 지정이 없으면 연 소켓을 그대로 쓴다(Unix일 때).
     let socket_for_mcp = if config.mcp_socket.as_os_str().is_empty() {
-        match &bound {
-            Bound::Unix { path, .. } => path.clone(),
-            Bound::Tcp { .. } => PathBuf::new(),
+        match (&bound, &extra_unix) {
+            (Bound::Unix { path, .. }, _) => path.clone(),
+            (Bound::Tcp { .. }, Some(Bound::Unix { path, .. })) => path.clone(),
+            (Bound::Tcp { .. }, _) => PathBuf::new(),
         }
     } else {
         config.mcp_socket.clone()
@@ -436,36 +454,82 @@ where
         spawn_connector_loop(shared.clone());
     }
 
+    if let Some(Bound::Unix { listener, .. }) = extra_unix {
+        let sh = shared.clone();
+        tokio::spawn(async move {
+            if let Err(e) = accept_unix(sh, listener).await {
+                eprintln!("unix listener end: {e}");
+            }
+        });
+    }
     match bound {
-        Bound::Tcp { listener, .. } => loop {
-            let (sock, _) = listener.accept().await?;
-            let _ = sock.set_nodelay(true);
-            let sh = shared.clone();
-            tokio::spawn(async move {
-                match tokio_tungstenite::accept_async(sock).await {
-                    Ok(ws) => {
-                        if let Err(e) = handle_ws(sh, ws).await {
-                            eprintln!("conn end: {e}");
-                        }
+        Bound::Tcp { listener, .. } => accept_tcp(shared, listener, config.tcp_token).await,
+        Bound::Unix { listener, .. } => accept_unix(shared, listener).await,
+    }
+}
+
+/// Unix 소켓(0600, 같은 사용자)은 모든 범위를 갖는다.
+async fn accept_unix(shared: Arc<Shared>, listener: tokio::net::UnixListener) -> Result<()> {
+    loop {
+        let (sock, _) = listener.accept().await?;
+        let sh = shared.clone();
+        tokio::spawn(async move {
+            match tokio_tungstenite::accept_async(sock).await {
+                Ok(ws) => {
+                    if let Err(e) = handle_ws(sh, ws, Scope::Admin).await {
+                        eprintln!("conn end: {e}");
                     }
-                    Err(e) => eprintln!("handshake: {e}"),
                 }
-            });
-        },
-        Bound::Unix { listener, .. } => loop {
-            let (sock, _) = listener.accept().await?;
-            let sh = shared.clone();
-            tokio::spawn(async move {
-                match tokio_tungstenite::accept_async(sock).await {
-                    Ok(ws) => {
-                        if let Err(e) = handle_ws(sh, ws).await {
-                            eprintln!("conn end: {e}");
-                        }
+                Err(e) => eprintln!("handshake: {e}"),
+            }
+        });
+    }
+}
+
+/// TCP는 손잡기에서 Origin·토큰을 보고, 통과하면 `Act`까지만 갖는다.
+// 손잡기 콜백의 오류 타입은 tungstenite가 정한다.
+#[allow(clippy::result_large_err)]
+async fn accept_tcp(
+    shared: Arc<Shared>,
+    listener: tokio::net::TcpListener,
+    token: Option<String>,
+) -> Result<()> {
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    loop {
+        let (sock, _) = listener.accept().await?;
+        let _ = sock.set_nodelay(true);
+        let sh = shared.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            let mut scope = Scope::Read;
+            let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                let h = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok());
+                match access::check_tcp_handshake(h("origin"), h("authorization"), token.as_deref())
+                {
+                    Handshake::Ok(s) => {
+                        scope = s;
+                        Ok(resp)
                     }
-                    Err(e) => eprintln!("handshake: {e}"),
+                    Handshake::Reject(code, why) => {
+                        let mut r = ErrorResponse::new(Some(why.to_string()));
+                        *r.status_mut() =
+                            tokio_tungstenite::tungstenite::http::StatusCode::from_u16(code)
+                                .unwrap_or(
+                                    tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN,
+                                );
+                        Err(r)
+                    }
                 }
-            });
-        },
+            };
+            match tokio_tungstenite::accept_hdr_async(sock, check).await {
+                Ok(ws) => {
+                    if let Err(e) = handle_ws(sh, ws, scope).await {
+                        eprintln!("conn end: {e}");
+                    }
+                }
+                Err(e) => eprintln!("handshake: {e}"),
+            }
+        });
     }
 }
 
@@ -546,15 +610,25 @@ pub async fn serve_unix(root: PathBuf, socket: PathBuf, config: ServerConfig) ->
     serve(root, Bind::Unix(socket), config, |_| {}).await
 }
 
-async fn handle_ws<S>(sh: Arc<Shared>, ws: tokio_tungstenite::WebSocketStream<S>) -> Result<()>
+async fn handle_ws<S>(
+    sh: Arc<Shared>,
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    scope: Scope,
+) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut stream) = ws.split();
     // 연결당 보내기 줄 하나. 작게 묶어 느린 클라이언트가 서버 메모리를 키우지 않게 한다(TCP 역압).
     let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
+    // 관리자가 아닌 연결에는 서버 머신의 절대 경로를 가려 보낸다.
+    let redact_root = (scope < Scope::Admin).then(|| sh.root.clone());
     let sender = tokio::spawn(async move {
         while let Some(s) = out_rx.recv().await {
+            let s = match &redact_root {
+                Some(root) => access::redact_line(s, root),
+                None => s,
+            };
             if sink.send(Message::text(s)).await.is_err() {
                 break;
             }
@@ -596,6 +670,23 @@ where
                 .await;
             continue;
         };
+        if method.scope() > scope {
+            let _ = out_tx
+                .send(rpc::err(
+                    &req.id,
+                    Error::new(
+                        error_codes::FORBIDDEN,
+                        format!(
+                            "{} needs scope {}, this connection has {}",
+                            req.method,
+                            method.scope().name(),
+                            scope.name()
+                        ),
+                    ),
+                ))
+                .await;
+            continue;
+        }
         let id = req.id.clone();
         let params = req.params.clone();
         let sh2 = sh.clone();
@@ -640,6 +731,17 @@ where
                 let topic = params["topic"].as_str().unwrap_or("").to_string();
                 let kind = params["kind"].as_str().unwrap_or("msg").to_string();
                 let body = params.get("body").cloned().unwrap_or(Value::Null);
+                if access::server_owned_kind(&kind) {
+                    let _ = out
+                        .send(rpc::err(
+                            &id,
+                            Error::invalid_params(format!(
+                                "kind {kind} is written by the server only"
+                            )),
+                        ))
+                        .await;
+                    continue;
+                }
                 tokio::spawn(async move {
                     let resp = match append(sh2, vec![NewEvent::new(topic, kind, body)]).await {
                         Ok(seqs) => rpc::ok(&id, json!({"seqs": seqs, "seq": seqs.last()})),
@@ -672,6 +774,7 @@ where
                             "version": jc_core::version::VERSION,
                             "methods": Method::names(),
                             "workspace": sh.root.display().to_string(),
+                            "scope": scope.name(),
                             "transport": "websocket+jsonrpc2",
                         }),
                     ))
@@ -1061,10 +1164,13 @@ async fn card_append(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         .and_then(|v| v.as_str())
         .unwrap_or("card.note")
         .to_string();
-    if !kind.starts_with("card.") && !kind.starts_with("msg.") && !kind.starts_with("instance.") {
-        return Err(Error::invalid_params(
-            "kind must start with card./msg./instance.",
-        ));
+    if !kind.starts_with("card.") && !kind.starts_with("msg.") {
+        return Err(Error::invalid_params("kind must start with card./msg."));
+    }
+    if access::server_owned_kind(&kind) {
+        return Err(Error::invalid_params(format!(
+            "kind {kind} is written by the server only"
+        )));
     }
     let body = params.get("body").cloned().unwrap_or(Value::Null);
     let seqs = append(
@@ -1278,6 +1384,9 @@ async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error>
         .and_then(|v| v.as_str())
         .unwrap_or("worker")
         .to_string();
+    if !access::valid_bot_name(&bot) || !sh.root.join("bots").join(&bot).is_dir() {
+        return Err(Error::invalid_params(format!("no such bot: {bot}")));
+    }
     let card = match role {
         crate::instances::Role::Worker => Some(resolve_card(&sh, &require_str(params, "card")?)?),
         crate::instances::Role::Orchestrator => None,

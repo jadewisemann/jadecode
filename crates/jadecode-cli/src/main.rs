@@ -8,7 +8,7 @@
 //! jadecode card show <card>
 //! jadecode card status <card> <status>
 //! jadecode card next <card>
-//! jadecode server [--socket <path>] [--port <p>] [--fsync batch] [--no-watch]
+//! jadecode server [--socket <path>] [--port <p> [--host <h>] [--token <t>]] [--fsync batch] [--no-watch]
 //! jadecode tail [--topics a,b] [--limit 20]
 //! jadecode check
 //! ```
@@ -34,7 +34,9 @@ fn usage() -> &'static str {
   card show <card>                       카드 하나(파일 그대로)
   card status <card> <status>            상태 칸 쓰기
   card next <card>                       다음 단계로
-  server [--socket <p>] [--port <p>]     서버 띄우기(기본 .jadecode/jadecode.sock)
+  server [--socket <p>] [--port <p> [--host <h>] [--token <t>]]
+                                        서버 띄우기(기본 .jadecode/jadecode.sock). TCP는 Act 범위까지,
+                                        루프백이 아니면 토큰 필수(JADECODE_TOKEN)
   tail [--topics a,b] [--limit n]        최근 이벤트
   check                                  일지·색인 전수 검사
   rpc <method> [json]                    서버에 JSON-RPC 한 번
@@ -471,9 +473,22 @@ fn main() -> Result<()> {
             };
             if let Some(port) = flag_value(&args, "--port") {
                 let port: u16 = port.parse()?;
+                // TCP 연결은 Act 범위까지만 갖는다. 관리자·MCP 연결은 함께 여는 Unix 소켓으로 붙는다.
+                let host = flag_value(&args, "--host").unwrap_or_else(|| "127.0.0.1".into());
+                let config = jc_server::ServerConfig {
+                    tcp_token: flag_value(&args, "--token")
+                        .or_else(|| std::env::var("JADECODE_TOKEN").ok())
+                        .filter(|t| !t.is_empty()),
+                    also_unix: Some(
+                        flag_value(&args, "--socket")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| default_socket(&ws.root)),
+                    ),
+                    ..config
+                };
                 rt().block_on(jc_server::serve(
                     ws.root.clone(),
-                    jc_server::server::Bind::Tcp("127.0.0.1".into(), port),
+                    jc_server::server::Bind::Tcp(host, port),
                     config,
                     |b| println!("{}", b.endpoint()),
                 ))

@@ -271,6 +271,8 @@ JSON-RPC 2.0 over WebSocket은 그대로다(`questions.md:69-70`). 항목 끝의
 
 **보안 구멍** [지금, 0600이 아닌 리스너를 열기 전 필수]
 
+> **반영(2026-12-10)**: `crates/jc-server/src/access.rs` + `rpc.rs` `Method::scope`. Unix 소켓은 `admin`, TCP는 손잡기에서 Origin이 있으면 403, 토큰(`ServerConfig.tcp_token`, CLI `--token`·`JADECODE_TOKEN`)이 틀리면 401, 통과하면 `act`까지다. 범위 밖 메서드는 오류 4003. 루프백이 아닌 TCP 주소는 토큰 없이 뜨지 않는다. TCP로 열면 관리·MCP용 Unix 소켓을 함께 연다(`also_unix`, 멀티 바인드 첫걸음). `admin`이 아닌 연결로 나가는 모든 줄에서 서버 머신 절대 경로를 가린다(워크스페이스 안은 상대 경로, 밖의 경로 칸은 마지막 이름). 서버 소유 종류는 `events.append`·`card.append_event`에서 누구에게서도 거부하고, `instance.start`의 봇 이름은 `[a-z0-9_-]+`이면서 `bots/<이름>`이 있어야 한다. 시험은 `crates/jc-server/tests/access.rs`.
+
 | 구멍 | 위치 | 고침 |
 |---|---|---|
 | `custom` 커넥터로 임의 명령 실행 | `crates/jc-server/src/connectors.rs:247-270, 454-457`, 10초 고리 `server.rs:1713-1772` | `connectors.*`는 `admin`. 루프백 TCP는 Origin 거부 |

@@ -30,6 +30,31 @@ pub mod error_codes {
     pub const INTERNAL: i64 = -32603;
     /// 서버가 거절함(정책·상태). `data.reason`에 이유.
     pub const REFUSED: i64 = 4000;
+    /// 이 연결의 범위로는 부를 수 없는 메서드.
+    pub const FORBIDDEN: i64 = 4003;
+}
+
+/// 연결이 가진 권한 범위. 위 단계는 아래 단계를 모두 포함한다.
+///
+/// - `Read`: 보기만(목록, 이력, 구독).
+/// - `Act`: 사람이 하는 일(말 걸기, 승인, 카드 옮기기, 수집함 처리).
+/// - `Admin`: 서버 머신을 건드리는 일(커넥터, 프로젝트 레포 경로, 이벤트 직접 쓰기, 정책).
+///   Unix 소켓(0600, 같은 사용자)만 갖는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    Read,
+    Act,
+    Admin,
+}
+
+impl Scope {
+    pub fn name(self) -> &'static str {
+        match self {
+            Scope::Read => "read",
+            Scope::Act => "act",
+            Scope::Admin => "admin",
+        }
+    }
 }
 
 impl Error {
@@ -144,6 +169,41 @@ impl Method {
         })
     }
 
+    /// 이 메서드를 부르는 데 필요한 범위.
+    pub fn scope(&self) -> Scope {
+        match self {
+            Method::ServerInfo
+            | Method::EventsSubscribe
+            | Method::EventsHead
+            | Method::EventsTail
+            | Method::CardsList
+            | Method::CardGet
+            | Method::ProjectsList
+            | Method::InstancesList
+            | Method::BotsList
+            | Method::AgentsList => Scope::Read,
+            Method::CardSetStatus
+            | Method::CardAdvance
+            | Method::CardAdd
+            | Method::InstanceStart
+            | Method::InstanceSend
+            | Method::InstanceStop
+            | Method::PermissionResolve => Scope::Act,
+            Method::ServerStats
+            | Method::EventsAppend
+            | Method::CardAppendEvent
+            | Method::ProjectAdd
+            | Method::PermissionRequest
+            | Method::PolicyGet => Scope::Admin,
+            Method::Ext(name) => match *name {
+                "intake.list" | "intake.get" => Scope::Read,
+                "intake.add" | "intake.triage" | "intake.close" | "intake.reply" => Scope::Act,
+                // 커넥터(`custom`은 임의 명령을 돌린다)와 GitHub 동기화.
+                _ => Scope::Admin,
+            },
+        }
+    }
+
     pub fn names() -> Vec<&'static str> {
         let mut v: Vec<&'static str> = vec![
             "server.info",
@@ -185,5 +245,18 @@ mod tests {
             assert!(Method::parse(n).is_some(), "{n}");
         }
         assert!(Method::parse("nope").is_none());
+    }
+
+    #[test]
+    fn scopes() {
+        let sc = |n: &str| Method::parse(n).unwrap().scope();
+        assert_eq!(sc("cards.list"), Scope::Read);
+        assert_eq!(sc("permission.resolve"), Scope::Act);
+        assert_eq!(sc("connectors.save"), Scope::Admin);
+        assert_eq!(sc("connectors.list"), Scope::Admin);
+        assert_eq!(sc("events.append"), Scope::Admin);
+        assert_eq!(sc("project.add"), Scope::Admin);
+        assert_eq!(sc("intake.reply"), Scope::Act);
+        assert!(Scope::Admin > Scope::Act && Scope::Act > Scope::Read);
     }
 }
