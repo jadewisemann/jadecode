@@ -482,7 +482,7 @@ fn no_projects_turns_card_into_project() {
 #[test]
 fn new_project_from_welcome() {
     let mut t = boot(empty());
-    t.ui.press("label:새 프로젝트").unwrap();
+    t.ui.press("id:welcome-new-project").unwrap();
     t.ui.wait_for("id:np-name").unwrap();
     assert!(t.ui.shows("Enter 다음 칸 · Esc 닫기"));
     t.ui.type_text("id:np-name", "shop").unwrap();

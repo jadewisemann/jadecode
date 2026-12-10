@@ -95,7 +95,7 @@ fn two_projects() -> BoardSnapshot {
 fn selected(app: &App, label: &str) -> bool {
     app.ui
         .screen()
-        .selected(&format!("label:{label}"))
+        .selected(&format!("id:sidebar >> label:{label}"))
         .unwrap_or_else(|e| panic!("{label}: {e}"))
 }
 
@@ -257,7 +257,9 @@ fn picking_a_project_shows_its_board() {
     assert!(!selected(&app, "배포"));
     // 오케스트레이터 화면에서는 화면을 옮기지 않고 그 프로젝트와 이야기한다.
     press(&mut app, "오케스트레이터");
-    press(&mut app, "결제");
+    // 오케스트레이터 화면에도 프로젝트 전환 단추가 있으므로 사이드바 것을 누른다.
+    app.ui.press("id:sidebar >> label:결제").unwrap();
+    app.ui.settle();
     assert!(selected(&app, "오케스트레이터"));
     assert!(selected(&app, "결제"));
     assert!(loads(&app.sent(), "orch/p1"));

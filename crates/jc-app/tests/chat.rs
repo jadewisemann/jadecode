@@ -364,7 +364,7 @@ fn project_switch_and_stop() {
     );
     app.ui.wait_for("오케스트레이터를 쉬게 했습니다").unwrap();
     // 프로젝트 전환: 그 프로젝트의 대화를 읽고 첫 화면을 보인다.
-    app.ui.press("label:환불").unwrap();
+    app.ui.press("id:orch-projects >> label:환불").unwrap();
     app.ui.wait_for("무엇을 맡길까요?").unwrap();
     let sent = app.sent();
     assert!(

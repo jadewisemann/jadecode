@@ -215,10 +215,10 @@ fn update_check_and_install() {
         },
     );
     app.ui.wait_for("새 판 v9.9.9").unwrap();
-    app.ui.press("label:업데이트 설치").unwrap();
-    app.ui.wait_for("label:설치하는 중…").unwrap();
+    app.ui.press("id:version >> label:업데이트 설치").unwrap();
+    app.ui.wait_for("id:version >> label:설치하는 중…").unwrap();
     // 설치하는 동안 다시 눌러도 한 번만 보낸다.
-    app.ui.press("label:설치하는 중…").unwrap();
+    app.ui.press("id:version >> label:설치하는 중…").unwrap();
     let sent = app.sent();
     assert_eq!(
         sent.iter()
@@ -245,15 +245,15 @@ fn update_error_lets_you_retry() {
             manual: false,
         },
     );
-    app.ui.press("label:업데이트 설치").unwrap();
-    app.ui.wait_for("label:설치하는 중…").unwrap();
+    app.ui.press("id:version >> label:업데이트 설치").unwrap();
+    app.ui.wait_for("id:version >> label:설치하는 중…").unwrap();
     feed(
         &mut app,
         Outcome::Error("업데이트 실패: 내려받지 못했습니다".into()),
     );
-    app.ui.wait_for("label:업데이트 설치").unwrap();
+    app.ui.wait_for("id:version >> label:업데이트 설치").unwrap();
     let _ = app.sent();
-    app.ui.press("label:업데이트 설치").unwrap();
+    app.ui.press("id:version >> label:업데이트 설치").unwrap();
     let sent = app.sent();
     assert!(
         sent.iter().any(|a| matches!(a, Action::RunUpdate)),

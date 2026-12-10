@@ -191,7 +191,7 @@ fn head(s: AppState, project: String) -> View {
                 })
             }));
         }
-        seg_row.into_element()
+        seg_row.test_id("orch-projects").into_element()
     });
     let stop = dynamic(
         move || match orch.with(|o| o.as_ref().map(|o| o.id.clone())) {

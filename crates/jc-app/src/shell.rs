@@ -109,13 +109,6 @@ impl AppState {
         }
     }
 
-    /// "업데이트 설치"(한 번만 보낸다).
-    pub fn run_update(&self) {
-        if !self.updating.get_untracked() {
-            self.updating.set(true);
-            self.send(Action::RunUpdate);
-        }
-    }
 }
 
 // ---------- 작은 부품 ----------
@@ -258,6 +251,7 @@ fn tip(t: impl Into<SharedString>) -> View {
 
 fn sidebar() -> impl IntoElement {
     view()
+        .test_id("sidebar")
         .flex_none()
         .flex_col()
         .w(px(SIDEBAR_W))

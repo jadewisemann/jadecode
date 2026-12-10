@@ -124,7 +124,7 @@ fn only_waiting_filters_cards() {
 fn new_card_button_opens_modal() {
     let mut app = open_board(board());
     app.ui.press("label:+ 카드").unwrap();
-    app.ui.wait_for("(모달 준비 중)").unwrap();
+    app.ui.wait_for("바로 워커 붙이기").unwrap();
 }
 
 #[test]

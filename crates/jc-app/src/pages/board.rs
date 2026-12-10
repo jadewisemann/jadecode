@@ -6,7 +6,7 @@
 //! 받은 줄 안 좌표와, 끌기를 시작할 때 잰 줄의 화면 좌표(`measure`)로 구한다.
 
 use crate::parts::*;
-use crate::state::{AppState, Modal, Side, now_ms, project_label, st};
+use crate::state::{AppState, Modal, Side, now_ms, st};
 use jc_client_core::board::{BoardSnapshot, Card, IntakeItem};
 use jc_client_core::controller::Action;
 use jc_client_core::format;
@@ -448,7 +448,6 @@ fn head(b: Board) -> View {
                 ),
         )
         .child(view().flex_1())
-        .child(project_filter(s))
         .child(
             view()
                 .flex_none()
@@ -504,37 +503,6 @@ fn head(b: Board) -> View {
                 ),
         )
         .child(btn_sm("+ 카드", Btn::Secondary).on_press(move || s.open_modal(Modal::NewCard)))
-}
-
-/// 프로젝트 고르기: 모든 프로젝트 · 각 프로젝트. 프로젝트가 둘 이상일 때만 보인다.
-/// (GPUI는 사이드바의 프로젝트 목록이 이 일을 했다.)
-fn project_filter(s: AppState) -> impl IntoElement {
-    let projects = computed(move || {
-        s.snap.with(|x| {
-            x.projects
-                .iter()
-                .map(|p| (p.slug.clone(), project_label(x, &p.slug)))
-                .collect::<Vec<_>>()
-        })
-    });
-    dynamic(move || {
-        let list = projects.get();
-        if list.len() < 2 {
-            return view().into_element();
-        }
-        let mut row = seg().child(
-            seg_item("모든 프로젝트", move || s.project.get().is_none())
-                .on_press(move || s.set_project(None)),
-        );
-        for (slug, label) in list {
-            let (a, b) = (slug.clone(), slug);
-            row = row.child(
-                seg_item(label, move || s.project.get().as_deref() == Some(&a))
-                    .on_press(move || s.set_project(Some(b.clone()))),
-            );
-        }
-        row.into_element()
-    })
 }
 
 /// 오른쪽 칸: 카드 패널 또는 들어온 일. 열릴 때마다 옆에서 밀려 들어온다.
@@ -620,7 +588,13 @@ fn stage_column(b: Board, stage: String) -> View {
     };
     let (st_over, st_from, st_layout, st_gone) =
         (stage.clone(), stage.clone(), stage.clone(), stage.clone());
-    cleanup(move || dnd.cols.update(|v| v.retain(|(x, ..)| x != &st_gone)));
+    // 보드 화면 전체가 내려갈 때는 `dnd`의 주인이 먼저 사라질 수 있다(그때는 지울 것도 없다).
+    cleanup(move || {
+        if let Some(mut v) = dnd.cols.try_get() {
+            v.retain(|(x, ..)| x != &st_gone);
+            dnd.cols.try_set(v);
+        }
+    });
     view()
         .flex_none()
         .flex_col()
