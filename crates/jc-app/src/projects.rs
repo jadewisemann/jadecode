@@ -249,7 +249,7 @@ pub fn context_dialog(s: AppState) -> View {
             .gap(sp(SP_2))
             .h(px(24.))
             .child(icon(Icon::Folder, 14., FAINT))
-            .child(txt(FS_SUB, MUTED, n).font_family(MONO_FAMILY).truncate())
+            .child(txt(FS_SUB, MUTED, n).code(FS_SUB).truncate())
             .into_element(),
     });
     let editor = input_box(
@@ -268,7 +268,7 @@ pub fn context_dialog(s: AppState) -> View {
             })
             .placeholder("# 제목\n\n명세·조사 결과·규칙을 적습니다. 봇이 일하기 전에 읽습니다."),
     )
-    .font_family(MONO_FAMILY)
+    .mono()
     .min_h(px(if compact { 200. } else { 300. }))
     .max_h(px(if compact { 280. } else { 420. }));
     let edit_col = view()
@@ -352,11 +352,7 @@ fn file_row(s: AppState, f: ReadSignal<ContextFile>, pick: Rc<dyn Fn(Option<Stri
             .text_color(rgb(TEXT))
             .truncate(),
     )
-    .child(
-        txt(FS_MICRO, FAINT, name)
-            .font_family(MONO_FAMILY)
-            .truncate(),
-    )
+    .child(txt(FS_MICRO, FAINT, name).code(FS_MICRO).truncate())
 }
 
 // =====================================================================

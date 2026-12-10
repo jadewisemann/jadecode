@@ -303,7 +303,7 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>, top: u64) -> View {
     let mut what = view().flex_col().pt(sp(SP_2)).child(
         rtxt(FS_BODY + 1., TEXT, title)
             .font_weight(W_SEMI)
-            .line_height(px(21.))
+            .line_height(lh(21.))
             .number_of_lines(2u32),
     );
     let actions = match it {
@@ -316,11 +316,7 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>, top: u64) -> View {
                     .bg(rgb(BG))
                     .border_1()
                     .border_color(rgb(LINE))
-                    .child(
-                        txt(FS_SM, BODY, body)
-                            .font_family(MONO_FAMILY)
-                            .selectable(true),
-                    ),
+                    .child(txt(FS_SM, BODY, body).code(FS_SM).selectable(true)),
             );
             view()
                 .flex_row()
@@ -524,7 +520,7 @@ fn context(ib: Inbox) -> View {
                         .child(
                             txt(15., TEXT, c.title)
                                 .font_weight(W_BOLD)
-                                .line_height(px(21.)),
+                                .line_height(lh(21.)),
                         )
                         .child(stage_path(&c.stages, &c.stage))
                         .into_element(),
@@ -726,7 +722,7 @@ fn answer_box(ib: Inbox) -> View {
         // 다섯 줄까지 늘고 그 뒤로는 칸 안에서 넘긴다.
         .max_h(px(5. * 20.))
         .text_size(fs(FS_SM))
-        .line_height(px(20.))
+        .line_height(lh(20.))
         .text_color(rgb(TEXT))
         .placeholder_color(rgb(FAINT))
         .caret_color(rgb(ACCENT));

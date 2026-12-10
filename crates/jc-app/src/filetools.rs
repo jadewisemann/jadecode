@@ -325,7 +325,7 @@ fn editor_block() -> View {
             .child(
                 field("editor-cmd", value, el, ime)
                     .placeholder(ft::DEFAULT_EDITOR)
-                    .font_family(MONO_FAMILY)
+                    .mono()
                     .on_change(move |t: &str| {
                         value.set(t.to_string());
                         EDITOR_CMD.with(|c| *c.borrow_mut() = Some(t.trim().to_string()));
@@ -597,7 +597,7 @@ fn preview_of(s: AppState, card: String, path: String) -> View {
         .border_color(rgb(LINE))
         .child(
             txt(FS_XS, MUTED, path.clone())
-                .font_family(MONO_FAMILY)
+                .code(FS_XS)
                 .truncate()
                 .flex_1()
                 .min_w(px(0.)),
@@ -637,8 +637,8 @@ fn body_view(b: FileBody) -> View {
             .to_string())),
         "text" => view().p(sp(SP_4)).test_id("file-text").child(
             txt(FS_SM, BODY, b.text.clone().unwrap_or_default())
-                .font_family(MONO_FAMILY)
-                .line_height(px(19.))
+                .code(FS_SM)
+                .line_height(clh(19.))
                 .selectable(true),
         ),
         "image" => match b.data_uri() {
@@ -1477,11 +1477,7 @@ fn memory_pickers(
         .gap(px(10.))
         .child(view().flex_row().flex_wrap().child(bot_row))
         .child(file_row)
-        .child(
-            rtxt(FS_XS, FAINT, move || dir.get())
-                .font_family(MONO_FAMILY)
-                .truncate(),
-        )
+        .child(rtxt(FS_XS, FAINT, move || dir.get()).code(FS_XS).truncate())
 }
 
 fn memory_editor(s: AppState, bot: String, file: String) -> View {
@@ -1521,7 +1517,7 @@ fn memory_editor(s: AppState, bot: String, file: String) -> View {
                 field("memory-text", draft, el, ime)
                     .multiline(true)
                     .min_h(px(220.))
-                    .font_family(MONO_FAMILY)
+                    .mono()
                     .placeholder("- 배운 것을 한 줄씩 적습니다"),
             )
             .child(

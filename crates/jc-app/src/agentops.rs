@@ -873,7 +873,7 @@ fn run_row(s: AppState, path: String) -> View {
                             format!("준비 스크립트가 실패했습니다\n{}", tail.join("\n"))
                         })
                     })
-                    .font_family(MONO_FAMILY),
+                    .code(FS_XS),
                 )
             },
         ))
@@ -927,10 +927,7 @@ fn log_box(s: AppState, path: String, running: Memo<bool>) -> View {
                 .child(view().flex_col().p(sp(SP_2)).child(each(
                     move || lines.get(),
                     |l: &(u64, String)| l.0,
-                    move |l, _| {
-                        txt(FS_XS, MUTED, l.with_untracked(|l| l.1.clone()))
-                            .font_family(MONO_FAMILY)
-                    },
+                    move |l, _| txt(FS_XS, MUTED, l.with_untracked(|l| l.1.clone())).code(FS_XS),
                 ))),
         )
 }
@@ -1162,7 +1159,7 @@ fn profile_form(s: AppState, f: ProfileForm) -> View {
             "추가 인자",
             field("profile-args", f.args, e4, ime)
                 .placeholder("예: --permission-mode plan")
-                .font_family(MONO_FAMILY),
+                .mono(),
         ))
         .child(labeled(
             "환경 변수 (한 줄에 KEY=값)",
@@ -1170,7 +1167,7 @@ fn profile_form(s: AppState, f: ProfileForm) -> View {
                 .multiline(true)
                 .min_h(px(56.))
                 .placeholder("값을 비우면 원래 값을 둡니다")
-                .font_family(MONO_FAMILY),
+                .mono(),
         ))
         .child(
             view()
@@ -1312,7 +1309,7 @@ fn deny_tile(s: AppState, admin: bool) -> View {
     let input = field("deny-list", text, el, ime)
         .multiline(true)
         .min_h(px(120.))
-        .font_family(MONO_FAMILY);
+        .mono();
     t = t.child(if admin {
         input
     } else {
@@ -1416,7 +1413,7 @@ fn scripts_form(s: AppState, project: String, admin: bool) -> View {
             .multiline(true)
             .min_h(px(64.))
             .placeholder(ph)
-            .font_family(MONO_FAMILY);
+            .mono();
         if admin { i } else { i.disabled(|| true) }
     };
     let mut t = tile()

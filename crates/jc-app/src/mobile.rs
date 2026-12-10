@@ -537,7 +537,7 @@ fn group(label: &'static str, field: impl IntoElement) -> View {
 
 /// 읽는 설명 글(한국어가 빽빽하지 않게 줄 간격을 둔다).
 fn para(color: u32, t: impl Into<SharedString>) -> Text {
-    txt(FS_SM, color, t).line_height(px(20.))
+    txt(FS_SM, color, t).line_height(lh(20.))
 }
 
 /// 오류 상자: 옅은 빨강 면에 경고 아이콘과 글. 떠오르며 나타난다.
@@ -555,7 +555,7 @@ fn error_box(e: String) -> View {
         .child(view().pt(px(1.)).child(icon(Icon::Warning, 16., RED)))
         .child(
             txt(FS_SM, TEXT, e)
-                .line_height(px(19.))
+                .line_height(lh(19.))
                 .selectable(true)
                 .flex_1()
                 .min_w(px(0.)),

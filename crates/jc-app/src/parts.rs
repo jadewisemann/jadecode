@@ -12,6 +12,10 @@
 //!   스타일 전환(`transition*`)은 nsh가 스스로 끄지 않으므로 [`Eased`]의 메서드(시간이
 //!   [`motion_ms`])로 단다. `animate_layout`도 마찬가지라 [`animate_list_change`] 같은 이 파일의
 //!   함수로만 부른다.
+//! - 외형의 "움직임"(시스템 따름 · 줄이기 · 끄기)이 기기 설정보다 앞선다. 그래서 움직임을 줄이는지는
+//!   nsh의 `reduce_motion` 대신 이 파일의 [`reduce_motion`]으로 묻는다(화면 파일은
+//!   `use crate::parts::reduce_motion;`으로 따로 가져온다). 움직임 모양(`MotionSpec`)은 이 파일의
+//!   함수로만 만든다: 줄이기면 밀림·커짐을 빼고 흐려짐만 남기고, 끄기면 시간이 0이다.
 //! - 스타일 전환과 한 번만 도는 등장은 **계속 살아 있는 노드**에서만 뜻이 있다. 목록은
 //!   `each(items, key, row)`로 그린다(행 함수는 새 키에서만 돌므로 [`rise_in`]이 진짜 새 줄에서만
 //!   돈다). `dynamic(..)`은 매번 모든 줄을 새로 만들어 움직임을 다시 돌리거나 끊는다.
@@ -19,7 +23,7 @@
 //!   줄 같은 곳). 보드가 갱신될 때마다 다시 떠오른다. 그 자리가 상태 변화 때문에 *새로 생길 때만*
 //!   `entering`을 쓰고, 그 밖에는 effect에서 이전 값과 비교해 `play()`한다([`count_badge`]처럼).
 
-use jc_client_core::look;
+use jc_client_core::look::{self, MotionPref};
 pub use jc_client_core::theme::*;
 use jc_client_core::view_model as vm;
 use nsh_core::prelude::*;
@@ -93,6 +97,44 @@ pub fn rad(v: f32) -> Points {
     px(look::radius_px(v))
 }
 
+/// 코드 글자 크기(고정폭 글의 글자 크기 토큰이나 px)에 글자 크기·코드 글자 크기 설정을 곱한 길이.
+pub fn cfs(v: f32) -> Points {
+    px(look::code_px(v))
+}
+
+/// 정해 둔 줄 높이(px)에 글자 크기·줄 간격 설정을 곱한 길이. `line_height(px(..))` 대신 쓴다.
+pub fn lh(v: f32) -> Points {
+    px(look::line_px(v))
+}
+
+/// 코드 글의 정해 둔 줄 높이(px)에 코드 글자 크기·줄 간격 설정을 곱한 길이.
+pub fn clh(v: f32) -> Points {
+    px(look::code_line_px(v))
+}
+
+/// 지금 코드 글꼴 목록(기본이면 `MONO_FAMILY` 그대로).
+pub fn mono_family() -> SharedString {
+    match look::current().mono.family() {
+        std::borrow::Cow::Borrowed(s) => SharedString::from(s),
+        std::borrow::Cow::Owned(s) => SharedString::from(s),
+    }
+}
+
+/// 고정폭(코드) 글을 다는 메서드. `.font_family(MONO_FAMILY)` 대신 쓴다: 외형의 코드 글꼴을 따른다.
+pub trait Code: Styled + Sized {
+    /// 코드 글꼴로(글자 크기는 그대로. 입력칸처럼 크기를 따로 정한 것).
+    fn mono(self) -> Self {
+        self.font_family(mono_family())
+    }
+
+    /// 코드 글꼴과 코드 글자 크기(`size`는 글자 크기 토큰이나 px. `txt`의 크기를 덮는다).
+    fn code(self, size: f32) -> Self {
+        self.font_family(mono_family()).text_size(cfs(size))
+    }
+}
+
+impl<T: Styled> Code for T {}
+
 /// 크기·색을 정한 글. 크기는 글자 크기 설정을 따른다.
 pub fn txt(size: f32, color: u32, s: impl Into<SharedString>) -> Text {
     text(s.into()).text_size(fs(size)).text_color(rgb(color))
@@ -129,9 +171,28 @@ pub fn layout_ease_out() -> LayoutCurve {
     LayoutCurve::bezier(0.22, 1.0, 0.36, 1.0)
 }
 
-/// 스타일 전환 시간: 움직임 줄이기를 켰으면 0(바로 바뀜), 아니면 `ms`.
+/// 움직임을 줄이는가: 외형의 "움직임"이 줄이기·끄기이거나, 시스템 따름이고 기기가 줄이라고 할 때.
+/// 이때 돌기·숨 쉬기·레이아웃 미끄러짐·등장 움직임을 쓰지 않는다.
+pub fn reduce_motion() -> bool {
+    match look::current().motion {
+        MotionPref::System => nsh_core::prelude::reduce_motion(),
+        MotionPref::Reduce | MotionPref::Off => true,
+    }
+}
+
+/// 스타일 전환 시간: 끄기면 0(바로 바뀜). 시스템 따름·줄이기는 기기가 움직임 줄이기를 켰으면 0이다.
+/// 줄이기는 기기 설정이 꺼져 있으면 색·투명도가 바뀌는 짧은 전환을 남긴다.
 pub fn motion_ms(ms: u64) -> f32 {
-    if reduce_motion() { 0. } else { ms as f32 }
+    match look::current().motion {
+        MotionPref::Off => 0.,
+        MotionPref::System | MotionPref::Reduce => {
+            if nsh_core::prelude::reduce_motion() {
+                0.
+            } else {
+                ms as f32
+            }
+        }
+    }
 }
 
 /// 스타일 전환을 다는 메서드(모든 `Styled`에 붙는다). 움직임 줄이기를 따른다.
@@ -165,32 +226,69 @@ impl<T: Styled> Eased for T {}
 // 움직임: 모양(MotionSpec). `motion().entering(x)`나 `m.play(x)`에 넘긴다.
 // =====================================================================
 
-fn spec(ms: u64, easing: Easing) -> MotionSpec {
-    MotionSpec::new(KeyframeTiming::new(ms as f32).easing(easing))
+/// `ms` 동안 `easing`으로 도는 한 번.
+pub fn timing(ms: u64, easing: Easing) -> KeyframeTiming {
+    KeyframeTiming::new(ms as f32).easing(easing)
+}
+
+/// 움직임 모양을 만든다. 외형의 "움직임"을 따른다: 줄이기면 투명도 말고는 빼고(밀림·커짐·흔듦 없이
+/// 흐려짐만), 끄기면 시간 0으로 곧장 끝 모습이 된다.
+pub fn shape(t: KeyframeTiming, tracks: &[(MotionChannel, &[f32])]) -> MotionSpec {
+    let pref = look::current().motion;
+    let mut m = MotionSpec::new(if pref == MotionPref::Off {
+        KeyframeTiming::new(0.)
+    } else {
+        t
+    });
+    let mut any = false;
+    for &(ch, values) in tracks {
+        match pref {
+            MotionPref::Off => {
+                let end = values.last().copied().unwrap_or(ch.identity());
+                m = m.values(ch, [end, end]);
+            }
+            MotionPref::Reduce if ch != MotionChannel::Opacity => continue,
+            _ => m = m.values(ch, values.iter().copied()),
+        }
+        any = true;
+    }
+    if !any {
+        // 남은 것이 없으면 아무것도 바꾸지 않는 한 줄(투명도 1은 그대로).
+        m = m.values(MotionChannel::Opacity, [1., 1.]);
+    }
+    m
 }
 
 /// 새로 나타나는 것: 6px 아래에서 떠오르며 보인다(목록 새 줄, 알림 상자, 오류 상자). 180ms.
 pub fn rise_in() -> MotionSpec {
-    spec(MS_ENTER, EASE_OUT)
-        .values(MotionChannel::Opacity, [0., 1.])
-        .values(MotionChannel::TranslateY, [6., 0.])
+    shape(
+        timing(MS_ENTER, EASE_OUT),
+        &[
+            (MotionChannel::Opacity, &[0., 1.]),
+            (MotionChannel::TranslateY, &[6., 0.]),
+        ],
+    )
 }
 
 /// 틀은 그대로이고 내용만 바뀔 때: 4px 아래에서 살짝 떠오르며 보인다(탭 내용, 화면 전환, 바뀐 알약). 160ms.
 pub fn fade_in() -> MotionSpec {
-    spec(MS_STATE, EASE_OUT)
-        .values(MotionChannel::Opacity, [0., 1.])
-        .values(MotionChannel::TranslateY, [4., 0.])
+    shape(
+        timing(MS_STATE, EASE_OUT),
+        &[
+            (MotionChannel::Opacity, &[0., 1.]),
+            (MotionChannel::TranslateY, &[4., 0.]),
+        ],
+    )
 }
 
 /// 투명도만 `ms` 동안 0→1(모달 뒤 막).
 pub fn opacity_in(ms: u64) -> MotionSpec {
-    spec(ms, EASE_OUT).values(MotionChannel::Opacity, [0., 1.])
+    shape(timing(ms, EASE_OUT), &[(MotionChannel::Opacity, &[0., 1.])])
 }
 
 /// 투명도만 `ms` 동안 1→0([`presence`]의 사라짐, 막).
 pub fn opacity_out(ms: u64) -> MotionSpec {
-    spec(ms, EASE_IN).values(MotionChannel::Opacity, [1., 0.])
+    shape(timing(ms, EASE_IN), &[(MotionChannel::Opacity, &[1., 0.])])
 }
 
 /// 사라짐: 투명도 1→0, `MS_EXIT`(140ms) ease-in.
@@ -200,76 +298,105 @@ pub fn fade_out() -> MotionSpec {
 
 /// 줄을 치울 때: 왼쪽으로 8px 밀리며 사라진다. `spawn(async move { m.play(slide_away()).await; act() })`.
 pub fn slide_away() -> MotionSpec {
-    spec(MS_EXIT, EASE_IN)
-        .values(MotionChannel::Opacity, [1., 0.])
-        .values(MotionChannel::TranslateX, [0., -8.])
+    shape(
+        timing(MS_EXIT, EASE_IN),
+        &[
+            (MotionChannel::Opacity, &[1., 0.]),
+            (MotionChannel::TranslateX, &[0., -8.]),
+        ],
+    )
 }
 
 /// 대화상자·알림·메뉴가 뜰 때: 6px 위에서 98% 크기로 내려앉는다. 180ms.
 pub fn pop_in() -> MotionSpec {
-    spec(MS_ENTER, EASE_OUT)
-        .values(MotionChannel::Opacity, [0., 1.])
-        .values(MotionChannel::Scale, [0.98, 1.])
-        .values(MotionChannel::TranslateY, [-6., 0.])
+    shape(
+        timing(MS_ENTER, EASE_OUT),
+        &[
+            (MotionChannel::Opacity, &[0., 1.]),
+            (MotionChannel::Scale, &[0.98, 1.]),
+            (MotionChannel::TranslateY, &[-6., 0.]),
+        ],
+    )
 }
 
 /// 대화상자·알림·메뉴가 닫힐 때: 98%로 줄며 사라진다. 120ms.
 pub fn pop_out() -> MotionSpec {
-    spec(MS_FAST, EASE_IN)
-        .values(MotionChannel::Opacity, [1., 0.])
-        .values(MotionChannel::Scale, [1., 0.98])
+    shape(
+        timing(MS_FAST, EASE_IN),
+        &[
+            (MotionChannel::Opacity, &[1., 0.]),
+            (MotionChannel::Scale, &[1., 0.98]),
+        ],
+    )
 }
 
 /// 옆에서 밀려 들어오는 패널(`from`px 떨어진 곳에서, 오른쪽 패널은 24, 휴대폰 서랍은 -280). 200ms.
 pub fn slide_in_x(from: f32) -> MotionSpec {
-    spec(MS_PANEL, EASE_OUT)
-        .values(MotionChannel::Opacity, [0., 1.])
-        .values(MotionChannel::TranslateX, [from, 0.])
+    shape(
+        timing(MS_PANEL, EASE_OUT),
+        &[
+            (MotionChannel::Opacity, &[0., 1.]),
+            (MotionChannel::TranslateX, &[from, 0.]),
+        ],
+    )
 }
 
 /// 옆으로 밀려 나가는 패널(`to`px만큼). `MS_EXIT` ease-in.
 pub fn slide_out_x(to: f32) -> MotionSpec {
-    spec(MS_EXIT, EASE_IN)
-        .values(MotionChannel::Opacity, [1., 0.])
-        .values(MotionChannel::TranslateX, [0., to])
+    shape(
+        timing(MS_EXIT, EASE_IN),
+        &[
+            (MotionChannel::Opacity, &[1., 0.]),
+            (MotionChannel::TranslateX, &[0., to]),
+        ],
+    )
 }
 
 /// 수가 늘었을 때 배지가 한 번 살짝 커졌다 돌아온다. 180ms.
 pub fn bump() -> MotionSpec {
-    spec(MS_ENTER, Easing::EaseOut).values(MotionChannel::Scale, [1., 1.12, 1.])
+    shape(
+        timing(MS_ENTER, Easing::EaseOut),
+        &[(MotionChannel::Scale, &[1., 1.12, 1.])],
+    )
 }
 
 /// 잘못된 입력으로 보내려 할 때 좌우로 짧게 흔든다. 220ms.
 pub fn nudge() -> MotionSpec {
-    MotionSpec::new(KeyframeTiming::new(220.).easing(Easing::EaseOut))
-        .values(MotionChannel::TranslateX, [0., -4., 4., -2., 0.])
+    shape(
+        KeyframeTiming::new(220.).easing(Easing::EaseOut),
+        &[(MotionChannel::TranslateX, &[0., -4., 4., -2., 0.])],
+    )
 }
 
 /// 같은 자리의 그림이 바뀔 때(아바타 표정, 상태 점): 살짝 작고 흐린 데서 제자리로. 160ms.
 pub fn swap_in() -> MotionSpec {
-    spec(MS_STATE, EASE_OUT)
-        .values(MotionChannel::Opacity, [0.6, 1.])
-        .values(MotionChannel::Scale, [0.94, 1.])
+    shape(
+        timing(MS_STATE, EASE_OUT),
+        &[
+            (MotionChannel::Opacity, &[0.6, 1.]),
+            (MotionChannel::Scale, &[0.94, 1.]),
+        ],
+    )
 }
 
 /// `delay_ms` 기다렸다가 160ms에 걸쳐 보인다(빨리 끝나는 로딩이 번쩍이지 않게).
 pub fn delayed_fade(delay_ms: f32) -> MotionSpec {
-    MotionSpec::new(
-        KeyframeTiming::new(MS_STATE as f32)
-            .easing(EASE_OUT)
-            .delay(delay_ms),
+    shape(
+        timing(MS_STATE, EASE_OUT).delay(delay_ms),
+        &[(MotionChannel::Opacity, &[0., 1.])],
     )
-    .values(MotionChannel::Opacity, [0., 1.])
 }
 
-/// 숨 쉬기 한 바퀴(투명도 1→0.4→1, 1600ms, 끝없이). 움직임 줄이기에서는 1에 멈춘다.
+/// 숨 쉬기 한 바퀴(투명도 1→0.4→1, 1600ms, 끝없이). 움직임 줄이기에서는 1에 멈춘다
+/// (부르는 쪽이 [`reduce_motion`]이면 틀지 않는다. 끄기면 시간 0의 한 번으로 바뀐다).
 pub fn breathe() -> MotionSpec {
-    MotionSpec::new(
-        KeyframeTiming::new(MS_BREATHE as f32)
-            .easing(EASE_IN_OUT)
-            .infinite(),
-    )
-    .values(MotionChannel::Opacity, [1., 0.4, 1.])
+    let t = KeyframeTiming::new(MS_BREATHE as f32).easing(EASE_IN_OUT);
+    let t = if look::current().motion == MotionPref::Off {
+        t
+    } else {
+        t.infinite()
+    };
+    shape(t, &[(MotionChannel::Opacity, &[1., 0.4, 1.])])
 }
 
 /// [`rise_in`]으로 나타나는 `Motion`(`.bind_motion(&rising())`).

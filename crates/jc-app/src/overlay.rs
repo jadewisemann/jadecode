@@ -8,6 +8,7 @@
 //! 움직임: 막은 모달이 하나라도 열려 있는 동안 떠 있다(모달끼리 넘어갈 때는 그대로). 대화상자는
 //! 열릴 때마다 위에서 살짝 내려앉고([`pop_in`]), 닫힐 때는 막과 함께 흐려진 **뒤에** 내린다([`linger`]).
 
+use crate::parts::reduce_motion;
 use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, CardTab, Modal, Nav, SettingsTab, Toast, project_label, st};
@@ -605,7 +606,7 @@ fn quick_ask(s: AppState, d: Drafts) -> impl IntoElement {
                 .min_w(px(0.))
                 .max_h(px(6. * 27.))
                 .text_size(fs(17.))
-                .line_height(px(27.))
+                .line_height(lh(27.))
                 .text_color(rgb(TEXT))
                 .placeholder_color(rgb(FAINT))
                 .caret_color(rgb(ACCENT)),
@@ -969,7 +970,7 @@ fn new_project(s: AppState, d: Drafts) -> impl IntoElement {
                                 FAINT,
                                 "카드마다 이 레포의 git 워크트리(브랜치 jc/<카드>)를 열어 워커가 거기서 일합니다.",
                             )
-                            .line_height(px(17.)),
+                            .line_height(lh(17.)),
                         ),
                 ),
         )

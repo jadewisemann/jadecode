@@ -77,7 +77,7 @@ fn install_row() -> View {
         .test_id("welcome-install")
         .child(
             txt(FS_SM, TEXT, INSTALL_CMD)
-                .font_family(MONO_FAMILY)
+                .code(FS_SM)
                 .selectable(true)
                 .flex_1()
                 .min_w(px(0.))

@@ -15,6 +15,7 @@
 //! - 오른쪽 칸은 열릴 때 옆에서 밀려 들어오고, 열린 채 내용만 바뀌면 내용만 갈아 끼운다. 열고 닫을
 //!   때 [`animate_panel_change`]로 칸반 폭이 함께 움직이고, 닫힐 때 패널이 흐려진다.
 
+use crate::parts::reduce_motion;
 use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, Modal, Side, now_ms, st};
@@ -1208,7 +1209,7 @@ fn card_tile(b: Board, card: ReadSignal<Card>) -> View {
             .text_size(fs(FS_UI))
             .font_weight(W_MEDIUM)
             .text_color(rgb(TEXT))
-            .line_height(px(19.)),
+            .line_height(lh(19.)),
     )
     .child(when(
         move || card.with(|c| c.last.is_some()),
@@ -1226,7 +1227,7 @@ fn card_tile(b: Board, card: ReadSignal<Card>) -> View {
             })
             .text_size(fs(FS_SUB))
             .text_color(rgb(MUTED))
-            .line_height(px(18.))
+            .line_height(lh(18.))
             .number_of_lines(2)
         },
     ))
@@ -1322,7 +1323,7 @@ fn intake_column(b: Board, incoming: bool) -> View {
                 })
                 .px(sp(SP_2))
                 .py(sp(SP_3))
-                .line_height(px(19.))
+                .line_height(lh(19.))
             },
         ))
         .child(each(
@@ -1443,7 +1444,7 @@ fn intake_tile(b: Board, it: ReadSignal<IntakeItem>, incoming: bool) -> View {
             .text_size(fs(FS_UI))
             .font_weight(W_MEDIUM)
             .text_color(rgb(TEXT))
-            .line_height(px(19.))
+            .line_height(lh(19.))
             .number_of_lines(2),
     );
     if incoming {

@@ -1,10 +1,13 @@
-//! 외형: 테마(색 묶음), 강조색, 촘촘함, 글자 크기, 모서리.
+//! 외형: 테마(색 묶음), 강조색, 촘촘함, 글자 크기, 모서리, 글꼴, 줄 간격, 움직임.
 //!
 //! - 색: [`crate::theme`]의 색 상수는 값이 제이드(기본) 테마의 색이고, 화면은 그 값을 *토큰*으로
 //!   쓴다. 그리기 직전에 [`map`]이 토큰 값을 지금 테마의 값으로 바꾼다(모르는 색은 그대로).
 //!   투명도를 붙인 `0xRRGGBBAA`는 [`map_rgba`]가 색 부분만 바꾼다.
 //! - 크기: 글자(`FS_*`)는 [`text_px`], 간격(`SP_*`)은 [`space_px`], 높이(`H_*`)는 [`height_px`],
-//!   모서리(`R_*`)는 [`radius_px`]가 비율을 곱한다. 기본값이면 값이 그대로다.
+//!   모서리(`R_*`)는 [`radius_px`]가 비율을 곱한다. 고정폭(코드) 글은 [`code_px`], 정해 둔 줄 높이는
+//!   [`line_px`]·[`code_line_px`]. 기본값이면 값이 그대로다.
+//! - 글꼴: 화면 글꼴([`UiFont`])은 셸 바깥 틀에 걸어 모든 글이 물려받고, 코드 글꼴([`MonoFont`])은
+//!   고정폭 글마다 건다. 시스템 기본·기본이면 예전처럼 글꼴을 정하지 않거나 [`MONO_FAMILY`]를 쓴다.
 //! - 지금 외형은 스레드마다 하나다([`apply`]로 바꾼다). nsh는 화면을 엔진 스레드 하나에서 만들고,
 //!   시험은 앱마다 엔진 스레드가 따로라 서로 섞이지 않는다.
 //!
@@ -641,28 +644,32 @@ impl Accent {
     }
 }
 
-/// 간격·높이(편안 / 촘촘).
+/// 간격·높이(촘촘 / 편안 / 넓게).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Density {
+    Compact,
     #[default]
     Comfortable,
-    Compact,
+    /// 간격과 단추를 넉넉하게(손가락으로 누르기 편하다).
+    Spacious,
 }
 
 impl Density {
-    pub const ALL: [Density; 2] = [Density::Comfortable, Density::Compact];
+    pub const ALL: [Density; 3] = [Density::Compact, Density::Comfortable, Density::Spacious];
 
     pub fn key(self) -> &'static str {
         match self {
-            Density::Comfortable => "comfortable",
             Density::Compact => "compact",
+            Density::Comfortable => "comfortable",
+            Density::Spacious => "spacious",
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            Density::Comfortable => "편안",
             Density::Compact => "촘촘",
+            Density::Comfortable => "편안",
+            Density::Spacious => "넓게",
         }
     }
 
@@ -671,7 +678,7 @@ impl Density {
     }
 }
 
-/// 글자 크기.
+/// 글자 크기의 이름 붙은 단계. 값은 [`Look::text_pct`]의 백분율이고, 그 사이 값(5% 단위)도 고를 수 있다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextSize {
     Small,
@@ -702,6 +709,36 @@ impl TextSize {
     pub fn from_key(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|t| t.key() == s)
     }
+
+    /// 이 단계의 글자 크기(%). 예전의 작게(0.92배)는 가장 가까운 90%로 옮겼다.
+    pub fn pct(self) -> u8 {
+        match self {
+            TextSize::Small => 90,
+            TextSize::Normal => 100,
+            TextSize::Large => 110,
+        }
+    }
+
+    /// 백분율이 이름 붙은 단계와 같으면 그 단계.
+    pub fn from_pct(pct: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.pct() == pct)
+    }
+}
+
+/// 글자 크기(%)의 범위와 한 칸.
+pub const TEXT_MIN: u8 = 85;
+pub const TEXT_MAX: u8 = 130;
+/// 코드 글자 크기(%, 글자 크기에 한 번 더 곱한다)의 범위.
+pub const CODE_MIN: u8 = 80;
+pub const CODE_MAX: u8 = 130;
+/// 크기를 한 번에 바꾸는 칸(%).
+pub const PCT_STEP: u8 = 5;
+
+/// `pct`를 `min..=max` 안의 5% 단위로 맞춘다.
+pub fn snap_pct(pct: i32, min: u8, max: u8) -> u8 {
+    let step = PCT_STEP as i32;
+    let p = ((pct as f32 / step as f32).round() as i32) * step;
+    p.clamp(min as i32, max as i32) as u8
 }
 
 /// 모서리 모양.
@@ -737,6 +774,362 @@ impl Corners {
     }
 }
 
+/// 줄 간격(좁게 / 보통 / 넓게). 보통은 글꼴이 정한 줄 높이 그대로다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Leading {
+    Tight,
+    #[default]
+    Normal,
+    Relaxed,
+}
+
+impl Leading {
+    pub const ALL: [Leading; 3] = [Leading::Tight, Leading::Normal, Leading::Relaxed];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Leading::Tight => "tight",
+            Leading::Normal => "normal",
+            Leading::Relaxed => "relaxed",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Leading::Tight => "좁게",
+            Leading::Normal => "보통",
+            Leading::Relaxed => "넓게",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == s)
+    }
+
+    /// 줄 높이를 정해 둔 글(`line_height(px(..))`)에 곱하는 비율.
+    pub fn scale(self) -> f32 {
+        match self {
+            Leading::Tight => 0.9,
+            Leading::Normal => 1.0,
+            Leading::Relaxed => 1.15,
+        }
+    }
+
+    /// 줄 높이를 정하지 않은 글이 셸에서 물려받는 줄 높이(글자 크기의 배수). 보통은 `None`(글꼴 그대로).
+    pub fn multiple(self) -> Option<f32> {
+        match self {
+            Leading::Tight => Some(1.2),
+            Leading::Normal => None,
+            Leading::Relaxed => Some(1.55),
+        }
+    }
+}
+
+/// 움직임(시스템 따름 / 줄이기 / 끄기).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MotionPref {
+    /// 기기의 "동작 줄이기" 설정을 따른다(예전 그대로).
+    #[default]
+    System,
+    /// 밀리고 커지는 움직임을 없애고 짧게 흐려지는 것과 색 바뀜만 남긴다.
+    Reduce,
+    /// 모든 움직임과 전환을 끈다.
+    Off,
+}
+
+impl MotionPref {
+    pub const ALL: [MotionPref; 3] = [MotionPref::System, MotionPref::Reduce, MotionPref::Off];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            MotionPref::System => "system",
+            MotionPref::Reduce => "reduce",
+            MotionPref::Off => "off",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MotionPref::System => "시스템 따름",
+            MotionPref::Reduce => "줄이기",
+            MotionPref::Off => "끄기",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == s)
+    }
+}
+
+// =====================================================================
+// 글꼴
+// =====================================================================
+
+/// 직접 적은 글꼴 이름(CSS처럼 쉼표로 여럿을 적을 수 있다). 외형 한 벌([`Look`])을 `Copy`로 가볍게
+/// 넘기려고 이름을 한 번만 붙잡아 둔다(같은 이름은 다시 붙잡지 않는다. 적은 이름 수만큼만 남는다).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FontName(&'static str);
+
+impl FontName {
+    /// 가장 긴 이름(글자 수).
+    pub const MAX_CHARS: usize = 120;
+
+    /// 앞뒤 빈칸을 지우고, 쓸 수 없는 글자(`[]{}<>;\`·제어 문자)를 버린 이름. 비면 `None`.
+    pub fn new(s: &str) -> Option<FontName> {
+        let clean: String = s
+            .chars()
+            .filter(|c| {
+                !c.is_control() && !matches!(c, '[' | ']' | '{' | '}' | '<' | '>' | ';' | '\\')
+            })
+            .take(Self::MAX_CHARS)
+            .collect();
+        // 쉼표로 나눈 이름마다 앞뒤 빈칸을 지우고 빈 이름은 버린다.
+        let parts: Vec<&str> = clean
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !p.chars().all(|c| c == '"' || c == '\''))
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let name = parts.join(", ");
+        static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = names.iter().find(|n| **n == name) {
+            return Some(FontName(n));
+        }
+        let leaked: &'static str = Box::leak(name.into_boxed_str());
+        names.push(leaked);
+        Some(FontName(leaked))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for FontName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FontName({:?})", self.0)
+    }
+}
+
+/// 앱에 들어 있는 글꼴(어느 기기에서나 같다). 고를 때만 등록한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Bundled {
+    /// Pretendard(가변 굵기, SIL OFL 1.1).
+    Pretendard,
+    /// JetBrains Mono(가변 굵기, SIL OFL 1.1).
+    JetBrainsMono,
+}
+
+/// 화면 글꼴. 시스템 기본이면 글꼴을 정하지 않는다(예전 그대로).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UiFont {
+    #[default]
+    System,
+    Pretendard,
+    NotoSansKr,
+    AppleSdGothic,
+    NanumGothic,
+    IbmPlexSansKr,
+    /// 직접 적은 이름.
+    Custom(FontName),
+}
+
+/// 화면 글꼴 목록의 끝(없으면 시스템 글꼴).
+const UI_FALLBACK: &str = "system-ui";
+
+impl UiFont {
+    /// 고를 수 있는 글꼴(직접 입력 빼고).
+    pub const LIST: [UiFont; 6] = [
+        UiFont::System,
+        UiFont::Pretendard,
+        UiFont::NotoSansKr,
+        UiFont::AppleSdGothic,
+        UiFont::NanumGothic,
+        UiFont::IbmPlexSansKr,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            UiFont::System => "system",
+            UiFont::Pretendard => "pretendard",
+            UiFont::NotoSansKr => "noto-sans-kr",
+            UiFont::AppleSdGothic => "apple-sd-gothic",
+            UiFont::NanumGothic => "nanum-gothic",
+            UiFont::IbmPlexSansKr => "ibm-plex-sans-kr",
+            UiFont::Custom(_) => "custom",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            UiFont::System => "시스템 기본",
+            UiFont::Pretendard => "Pretendard",
+            UiFont::NotoSansKr => "Noto Sans KR",
+            UiFont::AppleSdGothic => "Apple SD 산돌고딕 Neo",
+            UiFont::NanumGothic => "나눔고딕",
+            UiFont::IbmPlexSansKr => "IBM Plex Sans KR",
+            UiFont::Custom(n) => n.as_str(),
+        }
+    }
+
+    /// 한 줄 설명(외형 탭).
+    pub fn note(self) -> &'static str {
+        match self {
+            UiFont::System => "기기가 정한 글꼴",
+            UiFont::Pretendard => "앱에 들어 있음 · 어느 기기에서나 같다",
+            UiFont::NotoSansKr => "Linux·Android에 흔하다",
+            UiFont::AppleSdGothic => "macOS·iOS 기본 한글 글꼴",
+            UiFont::NanumGothic => "설치해서 쓰는 한글 글꼴",
+            UiFont::IbmPlexSansKr => "설치해서 쓰는 한글 글꼴",
+            UiFont::Custom(_) => "직접 적은 이름",
+        }
+    }
+
+    /// 셸에 거는 글꼴 목록(CSS처럼 앞에서부터 찾는다). 시스템 기본이면 `None`(정하지 않는다).
+    pub fn family(self) -> Option<String> {
+        let head = match self {
+            UiFont::System => return None,
+            UiFont::Pretendard => "\"Pretendard Variable\", Pretendard",
+            UiFont::NotoSansKr => "\"Noto Sans KR\", \"Noto Sans CJK KR\"",
+            UiFont::AppleSdGothic => "\"Apple SD Gothic Neo\"",
+            UiFont::NanumGothic => "NanumGothic, \"Nanum Gothic\", 나눔고딕",
+            UiFont::IbmPlexSansKr => "\"IBM Plex Sans KR\"",
+            UiFont::Custom(n) => n.as_str(),
+        };
+        Some(format!("{head}, {UI_FALLBACK}"))
+    }
+
+    /// 앱에 들어 있는 글꼴이면 그 글꼴.
+    pub fn bundled(self) -> Option<Bundled> {
+        matches!(self, UiFont::Pretendard).then_some(Bundled::Pretendard)
+    }
+
+    /// 설정 파일에 두는 값(`custom:<이름>`도).
+    pub fn to_pref(self) -> String {
+        match self {
+            UiFont::Custom(n) => format!("custom:{}", n.as_str()),
+            f => f.key().to_string(),
+        }
+    }
+
+    /// [`Self::to_pref`]의 값을 읽는다. 모르는 값은 `None`.
+    pub fn from_pref(s: &str) -> Option<Self> {
+        if let Some(n) = s.strip_prefix("custom:") {
+            return FontName::new(n).map(UiFont::Custom);
+        }
+        Self::LIST.into_iter().find(|f| f.key() == s)
+    }
+}
+
+/// 코드 글꼴(diff·로그·경로·명령처럼 고정폭으로 쓰는 글). 기본은 예전 그대로 [`MONO_FAMILY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MonoFont {
+    #[default]
+    Default,
+    JetBrainsMono,
+    D2Coding,
+    SfMono,
+    FiraCode,
+    NotoSansMono,
+    /// 직접 적은 이름.
+    Custom(FontName),
+}
+
+impl MonoFont {
+    /// 고를 수 있는 글꼴(직접 입력 빼고).
+    pub const LIST: [MonoFont; 6] = [
+        MonoFont::Default,
+        MonoFont::JetBrainsMono,
+        MonoFont::D2Coding,
+        MonoFont::SfMono,
+        MonoFont::FiraCode,
+        MonoFont::NotoSansMono,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            MonoFont::Default => "default",
+            MonoFont::JetBrainsMono => "jetbrains-mono",
+            MonoFont::D2Coding => "d2coding",
+            MonoFont::SfMono => "sf-mono",
+            MonoFont::FiraCode => "fira-code",
+            MonoFont::NotoSansMono => "noto-sans-mono",
+            MonoFont::Custom(_) => "custom",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MonoFont::Default => "기본",
+            MonoFont::JetBrainsMono => "JetBrains Mono",
+            MonoFont::D2Coding => "D2Coding",
+            MonoFont::SfMono => "SF Mono",
+            MonoFont::FiraCode => "Fira Code",
+            MonoFont::NotoSansMono => "Noto Sans Mono",
+            MonoFont::Custom(n) => n.as_str(),
+        }
+    }
+
+    /// 한 줄 설명(외형 탭).
+    pub fn note(self) -> &'static str {
+        match self {
+            MonoFont::Default => "Menlo, 없으면 시스템 고정폭",
+            MonoFont::JetBrainsMono => "앱에 들어 있음 · 어느 기기에서나 같다",
+            MonoFont::D2Coding => "한글 폭이 맞는 코딩 글꼴",
+            MonoFont::SfMono => "macOS에 들어 있다",
+            MonoFont::FiraCode => "설치해서 쓰는 코딩 글꼴",
+            MonoFont::NotoSansMono => "Linux·Android에 흔하다",
+            MonoFont::Custom(_) => "직접 적은 이름",
+        }
+    }
+
+    /// 고정폭 글에 거는 글꼴 목록. 기본이면 [`MONO_FAMILY`] 그대로, 그 밖은 앞에 이름을 붙인다.
+    pub fn family(self) -> std::borrow::Cow<'static, str> {
+        let head = match self {
+            MonoFont::Default => return std::borrow::Cow::Borrowed(MONO_FAMILY),
+            MonoFont::JetBrainsMono => "\"JetBrains Mono\"",
+            MonoFont::D2Coding => "D2Coding, \"D2Coding ligature\"",
+            MonoFont::SfMono => "\"SF Mono\", SFMono-Regular",
+            MonoFont::FiraCode => "\"Fira Code\"",
+            MonoFont::NotoSansMono => "\"Noto Sans Mono\", \"Noto Sans Mono CJK KR\"",
+            MonoFont::Custom(n) => n.as_str(),
+        };
+        std::borrow::Cow::Owned(format!("{head}, {MONO_FAMILY}"))
+    }
+
+    /// 앱에 들어 있는 글꼴이면 그 글꼴.
+    pub fn bundled(self) -> Option<Bundled> {
+        matches!(self, MonoFont::JetBrainsMono).then_some(Bundled::JetBrainsMono)
+    }
+
+    /// 설정 파일에 두는 값(`custom:<이름>`도).
+    pub fn to_pref(self) -> String {
+        match self {
+            MonoFont::Custom(n) => format!("custom:{}", n.as_str()),
+            f => f.key().to_string(),
+        }
+    }
+
+    /// [`Self::to_pref`]의 값을 읽는다. 모르는 값은 `None`.
+    pub fn from_pref(s: &str) -> Option<Self> {
+        if let Some(n) = s.strip_prefix("custom:") {
+            return FontName::new(n).map(MonoFont::Custom);
+        }
+        Self::LIST.into_iter().find(|f| f.key() == s)
+    }
+}
+
+/// 글꼴 목록의 첫 이름(따옴표를 뗀 것). 설치되었는지 재 볼 때 쓴다.
+pub fn first_family(list: &str) -> &str {
+    list.split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches(['"', '\''])
+}
 /// 데스크톱 화면 배치(휴대폰은 늘 같은 모양이다). 외형([`Look`])과 따로 둔다: 색·크기를 바꿔도
 /// 배치는 그대로고, 배치를 바꿔도 색은 그대로다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -800,16 +1193,39 @@ impl Layout {
 }
 
 /// 외형 설정 한 벌. 기본값이면 예전 화면과 같다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Look {
     pub theme: Theme,
     pub accent: Accent,
     pub density: Density,
-    pub text: TextSize,
+    /// 글자 크기(%, [`TEXT_MIN`]~[`TEXT_MAX`], 5% 단위). 작게·보통·크게는 [`TextSize::pct`].
+    pub text_pct: u8,
     pub corners: Corners,
+    /// 화면 글꼴.
+    pub font: UiFont,
+    /// 코드 글꼴.
+    pub mono: MonoFont,
+    /// 코드 글자 크기(%, [`CODE_MIN`]~[`CODE_MAX`]). 글자 크기에 한 번 더 곱한다.
+    pub code_pct: u8,
+    pub leading: Leading,
+    pub motion: MotionPref,
 }
 
 impl Look {
+    /// 기본 외형(예전 화면 그대로).
+    pub const DEFAULT: Look = Look {
+        theme: Theme::Jade,
+        accent: Accent::Theme,
+        density: Density::Comfortable,
+        text_pct: 100,
+        corners: Corners::Normal,
+        font: UiFont::System,
+        mono: MonoFont::Default,
+        code_pct: 100,
+        leading: Leading::Normal,
+        motion: MotionPref::System,
+    };
+
     /// 강조색까지 바꾼 색 묶음.
     pub fn palette(&self) -> Palette {
         let p = self.theme.palette();
@@ -819,28 +1235,44 @@ impl Look {
         }
     }
 
+    /// 글자 크기가 이름 붙은 단계와 같으면 그 단계.
+    pub fn text_size(&self) -> Option<TextSize> {
+        TextSize::from_pct(self.text_pct)
+    }
+
     /// 글자 크기 비율.
     pub fn text_scale(&self) -> f32 {
-        match self.text {
-            TextSize::Small => 0.92,
-            TextSize::Normal => 1.0,
-            TextSize::Large => 1.1,
+        if self.text_pct == 100 {
+            1.0
+        } else {
+            self.text_pct as f32 / 100.
+        }
+    }
+
+    /// 코드 글자 크기 비율(글자 크기 비율까지 곱한 것).
+    pub fn code_scale(&self) -> f32 {
+        if self.code_pct == 100 {
+            self.text_scale()
+        } else {
+            self.text_scale() * (self.code_pct as f32 / 100.)
         }
     }
 
     /// 간격 비율.
     pub fn space_scale(&self) -> f32 {
         match self.density {
-            Density::Comfortable => 1.0,
             Density::Compact => 0.75,
+            Density::Comfortable => 1.0,
+            Density::Spacious => 1.25,
         }
     }
 
     /// 단추 같은 높이의 비율.
     pub fn height_scale(&self) -> f32 {
         match self.density {
-            Density::Comfortable => 1.0,
             Density::Compact => 0.88,
+            Density::Comfortable => 1.0,
+            Density::Spacious => 1.12,
         }
     }
 
@@ -852,9 +1284,20 @@ impl Look {
             Corners::Square => 0.3,
         }
     }
+
+    /// 정해 둔 줄 높이의 비율(글자 크기 × 줄 간격).
+    pub fn line_scale(&self) -> f32 {
+        self.text_scale() * self.leading.scale()
+    }
 }
 
-/// 여러 값을 한 번에 고르는 묶음(“Orca 풍”, “Cursor 풍”).
+impl Default for Look {
+    fn default() -> Self {
+        Look::DEFAULT
+    }
+}
+
+/// 여러 값을 한 번에 고르는 묶음(“Orca 풍”, “Cursor 풍”…).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preset {
     pub key: &'static str,
@@ -863,41 +1306,59 @@ pub struct Preset {
     pub look: Look,
 }
 
-pub const PRESETS: [Preset; 3] = [
+pub const PRESETS: [Preset; 5] = [
     Preset {
         key: "default",
         name: "기본",
-        desc: "제이드 · 편안 · 보통",
-        look: Look {
-            theme: Theme::Jade,
-            accent: Accent::Theme,
-            density: Density::Comfortable,
-            text: TextSize::Normal,
-            corners: Corners::Normal,
-        },
+        desc: "제이드 · 편안 · 시스템 글꼴",
+        look: Look::DEFAULT,
     },
     Preset {
         key: "orca",
         name: "Orca 풍",
-        desc: "미드나이트 · 촘촘 · 각지게",
+        desc: "미드나이트 · 촘촘 · 각지게 · JetBrains Mono",
         look: Look {
             theme: Theme::Midnight,
-            accent: Accent::Theme,
             density: Density::Compact,
-            text: TextSize::Normal,
             corners: Corners::Square,
+            mono: MonoFont::JetBrainsMono,
+            ..Look::DEFAULT
         },
     },
     Preset {
         key: "cursor",
         name: "Cursor 풍",
-        desc: "그래파이트 · 편안 · 보통",
+        desc: "그래파이트 · 편안 · Pretendard",
         look: Look {
             theme: Theme::Graphite,
-            accent: Accent::Theme,
-            density: Density::Comfortable,
-            text: TextSize::Normal,
-            corners: Corners::Normal,
+            font: UiFont::Pretendard,
+            mono: MonoFont::JetBrainsMono,
+            ..Look::DEFAULT
+        },
+    },
+    Preset {
+        key: "reading",
+        name: "읽기 편하게",
+        desc: "글자 115% · 줄 간격 넓게 · 넓게",
+        look: Look {
+            density: Density::Spacious,
+            text_pct: 115,
+            code_pct: 100,
+            leading: Leading::Relaxed,
+            corners: Corners::Round,
+            font: UiFont::Pretendard,
+            ..Look::DEFAULT
+        },
+    },
+    Preset {
+        key: "calm",
+        name: "또렷하고 차분하게",
+        desc: "고대비 · 글자 110% · 움직임 줄이기",
+        look: Look {
+            theme: Theme::Contrast,
+            text_pct: 110,
+            motion: MotionPref::Reduce,
+            ..Look::DEFAULT
         },
     },
 ];
@@ -987,6 +1448,27 @@ pub fn height_px(v: f32) -> f32 {
 /// 모서리 토큰(px)에 모서리 비율을 곱한다(0.5px 단위).
 pub fn radius_px(v: f32) -> f32 {
     scaled(v, current().radius_scale(), 0.5)
+}
+
+/// 코드 글자 크기(px): 글자 크기 비율과 코드 글자 크기 비율을 곱한다. 둘 다 기본이면 그대로.
+pub fn code_px(v: f32) -> f32 {
+    let k = current().code_scale();
+    if k == 1.0 {
+        v
+    } else {
+        v * k
+    }
+}
+
+/// 정해 둔 줄 높이(px)에 글자 크기 비율과 줄 간격 비율을 곱한다(0.5px 단위).
+pub fn line_px(v: f32) -> f32 {
+    scaled(v, current().line_scale(), 0.5)
+}
+
+/// 코드 글의 정해 둔 줄 높이(px): 코드 글자 크기 비율과 줄 간격 비율을 곱한다(0.5px 단위).
+pub fn code_line_px(v: f32) -> f32 {
+    let l = current();
+    scaled(v, l.code_scale() * l.leading.scale(), 0.5)
 }
 
 // =====================================================================
@@ -1157,7 +1639,7 @@ mod tests {
     fn scales_follow_settings() {
         apply(Look {
             density: Density::Compact,
-            text: TextSize::Large,
+            text_pct: TextSize::Large.pct(),
             corners: Corners::Square,
             ..Look::default()
         });
@@ -1206,5 +1688,121 @@ mod tests {
         }
         assert_eq!(t, Theme::Jade);
         assert_eq!(PRESETS[0].look, Look::default());
+        for x in Leading::ALL {
+            assert_eq!(Leading::from_key(x.key()), Some(x));
+        }
+        for x in MotionPref::ALL {
+            assert_eq!(MotionPref::from_key(x.key()), Some(x));
+        }
+        for f in UiFont::LIST {
+            assert_eq!(UiFont::from_pref(&f.to_pref()), Some(f));
+        }
+        for f in MonoFont::LIST {
+            assert_eq!(MonoFont::from_pref(&f.to_pref()), Some(f));
+        }
+        for t in TextSize::ALL {
+            assert_eq!(TextSize::from_pct(t.pct()), Some(t));
+        }
+    }
+
+    #[test]
+    fn default_look_is_unchanged() {
+        let d = Look::default();
+        assert_eq!(d, Look::DEFAULT);
+        assert_eq!(d.text_size(), Some(TextSize::Normal));
+        assert_eq!(d.font.family(), None, "시스템 기본은 글꼴을 정하지 않는다");
+        assert_eq!(d.mono.family(), MONO_FAMILY);
+        assert_eq!(d.leading.multiple(), None);
+        assert_eq!(
+            (d.text_scale(), d.code_scale(), d.line_scale()),
+            (1.0, 1.0, 1.0)
+        );
+        apply(d);
+        assert_eq!(code_px(12.), 12.);
+        assert_eq!(line_px(19.), 19.);
+        assert_eq!(code_line_px(18.), 18.);
+    }
+
+    #[test]
+    fn fine_text_and_code_sizes() {
+        apply(Look {
+            text_pct: 120,
+            code_pct: 90,
+            leading: Leading::Relaxed,
+            ..Look::default()
+        });
+        assert!((text_px(10.) - 12.).abs() < 1e-4);
+        assert!(
+            (code_px(10.) - 10.8).abs() < 1e-4,
+            "코드는 글자 크기에 한 번 더 곱한다"
+        );
+        assert_eq!(line_px(20.), 27.5, "20 × 1.2 × 1.15 = 27.6 → 0.5 단위");
+        apply(Look {
+            density: Density::Spacious,
+            ..Look::default()
+        });
+        assert!(space_px(SP_4) > SP_4);
+        assert!(height_px(H_BTN) > H_BTN);
+        apply(Look::default());
+        assert_eq!(snap_pct(97, TEXT_MIN, TEXT_MAX), 95);
+        assert_eq!(snap_pct(98, TEXT_MIN, TEXT_MAX), 100);
+        assert_eq!(snap_pct(10, TEXT_MIN, TEXT_MAX), TEXT_MIN);
+        assert_eq!(snap_pct(999, CODE_MIN, CODE_MAX), CODE_MAX);
+    }
+
+    #[test]
+    fn font_families_fall_back() {
+        assert_eq!(
+            UiFont::Pretendard.family().as_deref(),
+            Some("\"Pretendard Variable\", Pretendard, system-ui")
+        );
+        assert_eq!(UiFont::Pretendard.bundled(), Some(Bundled::Pretendard));
+        assert_eq!(
+            MonoFont::JetBrainsMono.bundled(),
+            Some(Bundled::JetBrainsMono)
+        );
+        assert_eq!(UiFont::NotoSansKr.bundled(), None);
+        assert_eq!(
+            MonoFont::D2Coding.family(),
+            format!("D2Coding, \"D2Coding ligature\", {MONO_FAMILY}")
+        );
+        let n = FontName::new("  Inter,, 'Noto Sans KR' ;[x]").unwrap();
+        assert_eq!(n.as_str(), "Inter, 'Noto Sans KR' x");
+        assert_eq!(
+            UiFont::Custom(n).family().as_deref(),
+            Some("Inter, 'Noto Sans KR' x, system-ui")
+        );
+        assert_eq!(
+            MonoFont::Custom(FontName::new("Iosevka").unwrap()).family(),
+            format!("Iosevka, {MONO_FAMILY}")
+        );
+        // 같은 이름은 한 번만 붙잡는다.
+        assert_eq!(FontName::new("Inter"), FontName::new(" Inter "));
+        assert_eq!(FontName::new("  , ;"), None);
+        assert_eq!(FontName::new("\"\""), None);
+        assert_eq!(first_family("\"JetBrains Mono\", Menlo"), "JetBrains Mono");
+        assert!(
+            FontName::new(&"x".repeat(500))
+                .unwrap()
+                .as_str()
+                .chars()
+                .count()
+                <= FontName::MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn presets_are_distinct_and_named() {
+        let mut keys: Vec<&str> = PRESETS.iter().map(|p| p.key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), PRESETS.len());
+        for (i, a) in PRESETS.iter().enumerate() {
+            for b in &PRESETS[i + 1..] {
+                assert_ne!(a.look, b.look, "{}와 {}가 같다", a.key, b.key);
+            }
+            assert!((TEXT_MIN..=TEXT_MAX).contains(&a.look.text_pct));
+            assert!((CODE_MIN..=CODE_MAX).contains(&a.look.code_pct));
+        }
     }
 }

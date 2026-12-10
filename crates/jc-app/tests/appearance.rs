@@ -1,9 +1,14 @@
 //! 외형 설정: 테마를 바꾸면 셸이 새 색으로 다시 그려지고 보던 화면·쓰던 글이 남는다.
-//! 글자 크기·촘촘함·모서리·강조색도 곧장 적용되고 설정 파일에 남는다. 명령 팔레트로 테마를 돌린다.
+//! 글자 크기·촘촘함·모서리·강조색·글꼴·줄 간격·움직임도 곧장 적용되고 설정 파일에 남는다.
+//! 명령 팔레트로 테마를 돌린다. 휴대폰 폭에서도 외형 탭이 세로로 쌓여 쓸 수 있다.
 mod common;
 use common::*;
-use jc_client_core::look::{Accent, Corners, Density, Look, TextSize, Theme};
+use jc_client_core::look::{
+    Accent, Corners, Density, FontName, Leading, Look, MonoFont, MotionPref, PRESETS, TEXT_MIN,
+    TextSize, Theme, UiFont,
+};
 use jc_client_core::prefs;
+use jc_client_core::theme::MONO_FAMILY;
 use nsh_core::Checked;
 use std::sync::{Mutex, MutexGuard};
 
@@ -101,7 +106,7 @@ fn sizes_and_accent_apply_and_persist() {
     let head = |app: &App| {
         app.ui
             .screen()
-            .span_style("text:빠른 묶음")
+            .span_style("text:프리셋")
             .unwrap()
             .font_size
             .0
@@ -121,7 +126,7 @@ fn sizes_and_accent_apply_and_persist() {
     assert!(app.ui.screen().selected("id:appear-text-normal").unwrap());
 
     press(&mut app, "id:appear-text-large");
-    app.ui.wait_for("text:빠른 묶음").unwrap();
+    app.ui.wait_for("text:프리셋").unwrap();
     assert!(head(&app) > size0, "글이 커지지 않았다");
     assert!(app.ui.screen().selected("id:appear-text-large").unwrap());
 
@@ -141,8 +146,9 @@ fn sizes_and_accent_apply_and_persist() {
             theme: Theme::Jade,
             accent: Accent::Blue,
             density: Density::Compact,
-            text: TextSize::Large,
+            text_pct: TextSize::Large.pct(),
             corners: Corners::Square,
+            ..Look::default()
         }
     );
 
@@ -200,4 +206,417 @@ fn phone_shell_follows_theme() {
     app.ui.wait_for("id:tabs").unwrap();
     assert_ne!(bg(&app, "id:top-bar"), top, "위 막대 색이 그대로다");
     assert!(checked(&app, "id:appear-theme-paper"));
+}
+
+/// 미리보기의 코드 줄(코드 글꼴·코드 글자 크기를 본다).
+const CODE_LINE: &str = "+ button.addEventListener(\"pointerup\", login); // 한글 주석";
+
+/// 글의 글꼴 목록(`None`: 시스템 글꼴).
+fn family(app: &App, sel: &str) -> Option<String> {
+    app.ui
+        .screen()
+        .span_style(sel)
+        .unwrap()
+        .font_family
+        .map(|f| f.name().to_string())
+}
+
+fn font_size(app: &App, sel: &str) -> f32 {
+    app.ui.screen().span_style(sel).unwrap().font_size.0
+}
+
+/// 기본 외형의 외형 탭: 미리보기가 맨 위에 있고, 시스템 글꼴·기본 코드 글꼴로 그려진다.
+#[test]
+fn preview_shows_default_look() {
+    let _g = lock();
+    let mut app = start(fixture());
+    open_appearance(&mut app);
+    for id in [
+        "appear-preview",
+        "appear-presets",
+        "appear-fonts",
+        "appear-sizes",
+        "appear-font-system",
+        "appear-mono-default",
+        "appear-text-value",
+        "appear-code-value",
+        "appear-leading-normal",
+        "appear-motion-system",
+        "layout-classic",
+    ] {
+        assert!(
+            app.ui.screen().matches(&format!("id:{id}")).unwrap(),
+            "{id}"
+        );
+    }
+    // 미리보기가 구역들보다 위에 있다.
+    let top = |app: &App, sel: &str| {
+        app.ui
+            .screen()
+            .layout(sel)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+            .0
+    };
+    assert!(top(&app, "id:appear-preview") < top(&app, "id:appear-presets"));
+    assert!(top(&app, "id:appear-presets") < top(&app, "id:appear-fonts"));
+    assert!(top(&app, "id:appear-fonts") < top(&app, "id:appear-sizes"));
+    // 기본은 글꼴을 정하지 않고(시스템 글꼴), 코드 줄은 예전 고정폭 목록 그대로다.
+    assert_eq!(family(&app, "text:프리셋"), None);
+    assert_eq!(
+        family(&app, &format!("text:{CODE_LINE}")).as_deref(),
+        Some(MONO_FAMILY)
+    );
+    assert_eq!(font_size(&app, &format!("text:{CODE_LINE}")), 12.);
+    assert_eq!(
+        app.ui
+            .screen()
+            .span_style("text:프리셋")
+            .unwrap()
+            .line_height_multiple,
+        0.
+    );
+    assert!(checked(&app, "id:appear-font-system"));
+    assert!(checked(&app, "id:appear-mono-default"));
+    assert!(app.ui.screen().shows("100%"));
+    // 앱에 든 글꼴과 기본값에는 "설치되지 않았을 수 있음"을 달지 않는다.
+    for id in [
+        "font-system",
+        "font-pretendard",
+        "mono-default",
+        "mono-jetbrains-mono",
+    ] {
+        assert!(
+            !app.ui
+                .screen()
+                .matches(&format!("id:appear-{id}-missing"))
+                .unwrap(),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn fine_text_and_code_sizes_step_and_persist() {
+    let _g = lock();
+    let mut app = start(fixture());
+    open_appearance(&mut app);
+    let size0 = font_size(&app, "text:프리셋");
+    let code0 = font_size(&app, &format!("text:{CODE_LINE}"));
+
+    press(&mut app, "id:appear-text-inc");
+    app.ui.wait_for("text:105%").unwrap();
+    assert_eq!(prefs::load_look().text_pct, 105);
+    assert!(font_size(&app, "text:프리셋") > size0);
+    // 이름 붙은 단계 사이 값이면 묶음 단추는 아무것도 고르지 않는다.
+    for t in ["small", "normal", "large"] {
+        assert!(
+            !app.ui
+                .screen()
+                .selected(&format!("id:appear-text-{t}"))
+                .unwrap(),
+            "{t}"
+        );
+    }
+    // 작게는 90%. 줄이기를 여러 번 눌러도 85%에서 멈춘다.
+    press(&mut app, "id:appear-text-small");
+    app.ui.wait_for("text:90%").unwrap();
+    assert!(app.ui.screen().selected("id:appear-text-small").unwrap());
+    press(&mut app, "id:appear-text-dec");
+    assert_eq!(prefs::load_look().text_pct, TEXT_MIN);
+    assert!(!app.ui.screen().enabled("id:appear-text-dec").unwrap());
+    assert!(app.ui.screen().enabled("id:appear-text-inc").unwrap());
+    press(&mut app, "id:appear-text-normal");
+    assert_eq!(prefs::load_look().text_pct, 100);
+    assert_eq!(font_size(&app, "text:프리셋"), size0);
+
+    // 코드 글자 크기는 고정폭 글만 바꾼다.
+    press(&mut app, "id:appear-code-inc");
+    press(&mut app, "id:appear-code-inc");
+    app.ui.wait_for("text:110%").unwrap();
+    assert_eq!(prefs::load_look().code_pct, 110);
+    assert!(font_size(&app, &format!("text:{CODE_LINE}")) > code0);
+    assert_eq!(font_size(&app, "text:프리셋"), size0);
+}
+
+#[test]
+fn fonts_apply_to_the_shell_and_persist() {
+    let _g = lock();
+    let mut app = start(fixture());
+    open_appearance(&mut app);
+
+    press(&mut app, "id:appear-font-noto-sans-kr");
+    app.ui.wait_for("id:appear-font-noto-sans-kr").unwrap();
+    assert!(checked(&app, "id:appear-font-noto-sans-kr"));
+    let want = UiFont::NotoSansKr.family();
+    // 셸 바깥 틀에 건 글꼴을 모든 글이 물려받는다(구역 제목, 사이드바).
+    assert_eq!(family(&app, "text:프리셋"), want);
+    assert_eq!(family(&app, "id:sidebar >> text:설정"), want);
+    assert_eq!(prefs::load_look().font, UiFont::NotoSansKr);
+    // 앱에 없는 글꼴은 설치되지 않았을 수 있다고 알린다(시험 엔진은 글꼴마다 폭이 같다).
+    assert!(
+        app.ui
+            .screen()
+            .matches("id:appear-font-nanum-gothic-missing")
+            .unwrap()
+    );
+
+    // 앱에 든 Pretendard.
+    press(&mut app, "id:appear-font-pretendard");
+    assert_eq!(family(&app, "text:프리셋"), UiFont::Pretendard.family());
+    assert!(
+        !app.ui
+            .screen()
+            .matches("id:appear-font-pretendard-missing")
+            .unwrap()
+    );
+
+    // 코드 글꼴은 고정폭 글에만 걸린다.
+    press(&mut app, "id:appear-mono-d2coding");
+    assert!(checked(&app, "id:appear-mono-d2coding"));
+    assert_eq!(
+        family(&app, &format!("text:{CODE_LINE}")),
+        Some(MonoFont::D2Coding.family().into_owned())
+    );
+    assert_eq!(family(&app, "text:프리셋"), UiFont::Pretendard.family());
+    let l = prefs::load_look();
+    assert_eq!((l.font, l.mono), (UiFont::Pretendard, MonoFont::D2Coding));
+
+    // 시스템 기본으로 돌리면 글꼴을 정하지 않는다.
+    press(&mut app, "id:appear-font-system");
+    assert_eq!(family(&app, "text:프리셋"), None);
+}
+
+#[test]
+fn custom_font_names_are_entered_and_kept() {
+    let _g = lock();
+    let mut app = start(fixture());
+    open_appearance(&mut app);
+    press(&mut app, "id:appear-font-custom");
+    app.ui.wait_for("id:appear-font-input").unwrap();
+    // 비어 있으면 적용하지 않고 알린다.
+    press(&mut app, "id:appear-font-apply");
+    app.ui.wait_for("text:글꼴 이름을 적어 주세요.").unwrap();
+    assert_eq!(prefs::load_look().font, UiFont::System);
+
+    app.ui
+        .type_text("id:appear-font-input", "Inter, Noto Sans KR")
+        .unwrap();
+    app.ui.settle();
+    press(&mut app, "id:appear-font-apply");
+    let name = FontName::new("Inter, Noto Sans KR").unwrap();
+    assert_eq!(prefs::load_look().font, UiFont::Custom(name));
+    assert_eq!(
+        family(&app, "text:프리셋").as_deref(),
+        Some("Inter, Noto Sans KR, system-ui")
+    );
+    // 다시 그려진 탭에서도 직접 입력이 골라져 있고 칸에 그 이름이 남아 있다.
+    assert!(checked(&app, "id:appear-font-custom"));
+    assert_eq!(
+        app.ui.screen().input_text("id:appear-font-input").unwrap(),
+        Some("Inter, Noto Sans KR")
+    );
+
+    // 코드 글꼴도 직접 적는다(Enter로).
+    press(&mut app, "id:appear-mono-custom");
+    app.ui.wait_for("id:appear-mono-input").unwrap();
+    app.ui.type_text("id:appear-mono-input", "Iosevka").unwrap();
+    app.ui.submit("id:appear-mono-input").unwrap();
+    app.ui.settle();
+    assert_eq!(
+        prefs::load_look().mono,
+        MonoFont::Custom(FontName::new("Iosevka").unwrap())
+    );
+    assert_eq!(
+        family(&app, &format!("text:{CODE_LINE}")),
+        Some(format!("Iosevka, {MONO_FAMILY}"))
+    );
+}
+
+#[test]
+fn line_height_and_spacious_density() {
+    let _g = lock();
+    let mut app = start(fixture());
+    open_appearance(&mut app);
+    let reset_h = |app: &App| {
+        app.ui
+            .screen()
+            .layout("id:appear-reset")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height
+            .0
+    };
+    let h0 = reset_h(&app);
+    press(&mut app, "id:appear-leading-relaxed");
+    assert!(
+        app.ui
+            .screen()
+            .selected("id:appear-leading-relaxed")
+            .unwrap()
+    );
+    assert_eq!(
+        app.ui
+            .screen()
+            .span_style("text:프리셋")
+            .unwrap()
+            .line_height_multiple,
+        Leading::Relaxed.multiple().unwrap()
+    );
+    press(&mut app, "id:appear-leading-tight");
+    assert_eq!(
+        app.ui
+            .screen()
+            .span_style("text:프리셋")
+            .unwrap()
+            .line_height_multiple,
+        Leading::Tight.multiple().unwrap()
+    );
+    press(&mut app, "id:appear-density-spacious");
+    assert!(
+        app.ui
+            .screen()
+            .selected("id:appear-density-spacious")
+            .unwrap()
+    );
+    assert!(reset_h(&app) > h0, "단추가 높아지지 않았다");
+    let l = prefs::load_look();
+    assert_eq!((l.leading, l.density), (Leading::Tight, Density::Spacious));
+}
+
+/// 앱의 "움직임"이 기기 설정보다 앞선다: 끄기면 움직임이 없고, 줄이기는 짧은 흐려짐만 남기고,
+/// 시스템 따름이면 기기 설정을 따른다.
+#[test]
+fn motion_setting_overrides_the_system() {
+    let _g = lock();
+    let mut app = start(fixture());
+    open_appearance(&mut app);
+    app.ui.wait_for("text:지금: 움직임 있음").unwrap();
+    assert!(app.ui.screen().shows("기기 설정: 동작 줄이기 꺼짐"));
+
+    press(&mut app, "id:appear-motion-off");
+    assert!(app.ui.screen().selected("id:appear-motion-off").unwrap());
+    assert_eq!(prefs::load_look().motion, MotionPref::Off);
+    app.ui.wait_for("text:지금: 움직임 없음").unwrap();
+
+    press(&mut app, "id:appear-motion-reduce");
+    assert_eq!(prefs::load_look().motion, MotionPref::Reduce);
+    app.ui.wait_for("text:지금: 움직임 줄임").unwrap();
+
+    // 시스템 따름: 기기가 동작 줄이기를 켜면 움직임이 없다.
+    press(&mut app, "id:appear-motion-system");
+    app.ui.wait_for("text:지금: 움직임 있음").unwrap();
+    app.ui
+        .set_environment("reduce motion", |e| e.reduce_motion = true)
+        .unwrap();
+    app.ui.settle();
+    app.ui.wait_for("text:기기 설정: 동작 줄이기 켜짐").unwrap();
+    app.ui.wait_for("text:지금: 움직임 없음").unwrap();
+    assert_eq!(prefs::load_look().motion, MotionPref::System);
+}
+
+#[test]
+fn reset_restores_every_setting() {
+    let _g = lock();
+    let mut app = start(fixture());
+    open_appearance(&mut app);
+    press(&mut app, "id:appear-font-noto-sans-kr");
+    press(&mut app, "id:appear-mono-d2coding");
+    press(&mut app, "id:appear-text-inc");
+    press(&mut app, "id:appear-code-dec");
+    press(&mut app, "id:appear-leading-relaxed");
+    press(&mut app, "id:appear-motion-off");
+    press(&mut app, "id:appear-theme-paper");
+    app.ui.wait_for("id:shell-paper").unwrap();
+    assert_ne!(prefs::load_look(), Look::default());
+
+    press(&mut app, "id:appear-reset");
+    app.ui.wait_for("id:shell-jade").unwrap();
+    assert_eq!(prefs::load_look(), Look::default());
+    assert_eq!(family(&app, "text:프리셋"), None);
+    assert_eq!(
+        family(&app, &format!("text:{CODE_LINE}")).as_deref(),
+        Some(MONO_FAMILY)
+    );
+    assert!(checked(&app, "id:appear-font-system"));
+    assert!(app.ui.screen().selected("id:appear-motion-system").unwrap());
+}
+
+#[test]
+fn presets_set_fonts_and_sizes() {
+    let _g = lock();
+    let mut app = start(fixture());
+    open_appearance(&mut app);
+    let reading = PRESETS.iter().find(|p| p.key == "reading").unwrap().look;
+    press(&mut app, "id:appear-preset-reading");
+    assert!(checked(&app, "id:appear-preset-reading"));
+    assert_eq!(prefs::load_look(), reading);
+    assert_eq!(family(&app, "text:프리셋"), reading.font.family());
+    app.ui.wait_for("text:115%").unwrap();
+
+    press(&mut app, "id:appear-preset-calm");
+    app.ui.wait_for("id:shell-contrast").unwrap();
+    let l = prefs::load_look();
+    assert_eq!((l.motion, l.text_pct), (MotionPref::Reduce, 110));
+    assert!(!checked(&app, "id:appear-preset-reading"));
+
+    press(&mut app, "id:appear-preset-orca");
+    app.ui.wait_for("id:shell-midnight").unwrap();
+    assert_eq!(prefs::load_look().mono, MonoFont::JetBrainsMono);
+}
+
+/// 휴대폰 폭: 외형 탭이 세로로 쌓이고(레이아웃 구역 없음), 모든 고르는 것이 화면 폭 안에 있다.
+#[test]
+fn phone_appearance_tab_stacks() {
+    use nsh_core::geometry::{Size, px};
+    let _g = lock();
+    let mut app = start(fixture());
+    app.ui.set_viewport(Size::new(px(390.), px(844.))).unwrap();
+    app.ui.wait_for("id:tabs").unwrap();
+    press(&mut app, "id:tabs >> label:설정");
+    app.ui.wait_for("id:settings-tab-appearance").unwrap();
+    press(&mut app, "id:settings-tab-appearance");
+    app.ui.wait_for("id:appear-preview").unwrap();
+    assert!(!app.ui.screen().matches("id:layout-classic").unwrap());
+    let right = |app: &App, sel: &str| {
+        let b = app.ui.screen().layout(sel).unwrap().unwrap().bounds;
+        b.origin.x.0 + b.size.width.0
+    };
+    for id in [
+        "appear-preview",
+        "appear-font-custom",
+        "appear-mono-custom",
+        "appear-text-inc",
+        "appear-code-inc",
+        "appear-density-spacious",
+        "appear-leading-relaxed",
+        "appear-motion-off",
+        "appear-preset-calm",
+    ] {
+        assert!(
+            right(&app, &format!("id:{id}")) <= 390.5,
+            "{id}가 화면 밖으로 나간다"
+        );
+    }
+    // 글자 크기 줄: 이름이 위, 단추가 아래.
+    let y = |app: &App, sel: &str| {
+        app.ui
+            .screen()
+            .layout(sel)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+            .0
+    };
+    assert!(y(&app, "text:글자 크기") < y(&app, "id:appear-text-inc"));
+    press(&mut app, "id:appear-text-inc");
+    assert_eq!(prefs::load_look().text_pct, 105);
+    app.ui.wait_for("id:tabs").unwrap();
 }

@@ -313,11 +313,7 @@ fn code_note(parts: &[&str]) -> Text {
             if i % 2 == 0 {
                 t.child(text(p.to_string()))
             } else {
-                t.child(
-                    text(p.to_string())
-                        .font_family(MONO_FAMILY)
-                        .text_color(rgb(MUTED)),
-                )
+                t.child(text(p.to_string()).mono().text_color(rgb(MUTED)))
             }
         })
 }
@@ -341,7 +337,7 @@ fn code_chip(code: &'static str) -> View {
         .bg(rgb(RAISED))
         .border_1()
         .border_color(rgb(LINE))
-        .child(txt(FS_XS, MUTED, code).font_family(MONO_FAMILY))
+        .child(txt(FS_XS, MUTED, code).code(FS_XS))
 }
 
 /// 누르면 `code`를 클립보드에 담고 잠깐 "복사됨"으로 바뀌는 단추.
@@ -776,7 +772,7 @@ fn backend_tile(s: AppState) -> View {
                             None => b.label.clone(),
                         })
                     })
-                    .font_family(MONO_FAMILY)
+                    .code(FS_XS)
                     .truncate(),
                 )
                 .child(rtxt(FS_SUB, FAINT, move || {
@@ -824,7 +820,7 @@ fn logs_tile(s: AppState) -> View {
                 .min_w(px(0.))
                 .gap(px(2.))
                 .child(txt(FS_BODY, TEXT, "로그 폴더").font_weight(W_MEDIUM))
-                .child(txt(FS_XS, FAINT, path).font_family(MONO_FAMILY).truncate()),
+                .child(txt(FS_XS, FAINT, path).code(FS_XS).truncate()),
         )
         .child(btn_sm("로그 폴더 열기", Btn::Secondary).on_press(move || s.open_logs()))
 }
@@ -1851,7 +1847,7 @@ fn pair_panel(s: AppState) -> View {
             text(field(|p| p.display.clone()))
                 .text_size(fs(22.))
                 .text_color(rgb(TEXT))
-                .font_family(MONO_FAMILY)
+                .code(22.)
                 .font_weight(W_SEMI)
                 .test_id("pair-code"),
         )
@@ -1868,7 +1864,7 @@ fn pair_panel(s: AppState) -> View {
             text(field(|p| p.uri.clone()))
                 .text_size(fs(FS_XS))
                 .text_color(rgb(FAINT))
-                .font_family(MONO_FAMILY)
+                .code(FS_XS)
                 .test_id("pair-uri"),
         )
         .child(when(

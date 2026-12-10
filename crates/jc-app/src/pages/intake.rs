@@ -146,7 +146,7 @@ fn head(
                 latest.with(|i| i.as_ref().map(|i| i.title.clone()).unwrap_or_default())
             })
             .font_weight(W_BOLD)
-            .line_height(px(23.)),
+            .line_height(lh(23.)),
         );
     if !it.body.is_empty() {
         v = v.child(quote(it));
@@ -166,7 +166,7 @@ fn quote(it: &IntakeItem) -> View {
     if !it.from.is_empty() {
         inner = inner.child(txt(FS_XS, MUTED, it.from.clone()).font_weight(W_SEMI));
     }
-    inner = inner.child(txt(FS_SM, BODY, body).line_height(px(20.)).selectable(true));
+    inner = inner.child(txt(FS_SM, BODY, body).line_height(lh(20.)).selectable(true));
     let inner = inner
         .on_layout(move |r: &Bounds<Points>| overflows.set(r.size.height.0 > QUOTE_MAX_H + 1.));
     view()
@@ -278,7 +278,7 @@ fn triage_body(s: AppState, it: &IntakeItem, card: Memo<Option<String>>, busy: I
                 FAINT,
                 "오케스트레이터에게 맡기면 내용을 읽고 카드로 만들지 판단합니다. 카드로 만들면 원문 대신 짧은 요약만 워커에게 넘어갑니다. 타일을 단계 열로 끌어 놓아도 됩니다.",
             )
-            .line_height(px(17.))
+            .line_height(lh(17.))
             .number_of_lines(3),
         )
         .child(when(

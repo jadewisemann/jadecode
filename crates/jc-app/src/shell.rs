@@ -6,6 +6,7 @@
 //! 넓은 창은 외형 › 레이아웃에서 고른 배치로 그린다. 기본 배치는 여기의 사이드바 + 화면이고, 나머지
 //! 배치의 몸통은 `layouts`에 있다(화면 자리는 [`page_area_in`]을 함께 쓴다).
 
+use crate::parts::reduce_motion;
 use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, Modal, Nav, TOAST_MS, st};
@@ -45,7 +46,9 @@ pub fn shell() -> impl IntoElement {
         } else {
             desk_shell()
         };
-        root.test_id(&format!("shell-{}", theme.key()))
+        // 화면 글꼴·줄 간격은 바깥 틀에 걸어 안의 글(모달·토스트까지)이 물려받는다.
+        crate::appearance::dress(root)
+            .test_id(&format!("shell-{}", theme.key()))
             .into_element()
     })
 }
@@ -500,10 +503,14 @@ fn tab_bar() -> View {
 /// 판은 왼쪽에서 밀려 들어오고 막은 스며들며, 닫을 때는 둘 다 다 사라진 뒤에 내린다.
 fn drawer_host(open: Memo<bool>) -> impl IntoElement {
     let (scrim_m, panel_m) = (motion(), motion());
-    let panel_in = MotionSpec::new(KeyframeTiming::new(MS_PANEL as f32).easing(EASE_OUT))
-        .values(MotionChannel::TranslateX, [-SIDEBAR_W, 0.]);
-    let panel_out = MotionSpec::new(KeyframeTiming::new(MS_EXIT as f32).easing(EASE_IN))
-        .values(MotionChannel::TranslateX, [0., -SIDEBAR_W]);
+    let panel_in = shape(
+        timing(MS_PANEL, EASE_OUT),
+        &[(MotionChannel::TranslateX, &[-SIDEBAR_W, 0.])],
+    );
+    let panel_out = shape(
+        timing(MS_EXIT, EASE_IN),
+        &[(MotionChannel::TranslateX, &[0., -SIDEBAR_W])],
+    );
     overlay::linger(
         move || open.get(),
         vec![

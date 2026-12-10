@@ -442,7 +442,7 @@ fn human_row(t: String, ago: impl Fn() -> String + Clone + 'static, show_time: M
                 .child(
                     text(t)
                         .text_size(fs(FS_BODY))
-                        .line_height(px(22.))
+                        .line_height(lh(22.))
                         .text_color(rgb(TEXT))
                         .selectable(true),
                 ),
@@ -503,7 +503,7 @@ fn bot_row(item: Memo<Option<vm::ChatRow>>, instance: &str, bot: &str, ts: u64, 
             text(instance.chars().take(6).collect::<String>())
                 .text_size(fs(11.))
                 .text_color(rgba_of(FAINT, 0.6))
-                .font_family(MONO_FAMILY),
+                .code(11.),
         );
     }
     let mine = untracked(|| item.with(|it| it.as_ref().map(row_key)));
@@ -651,7 +651,7 @@ fn tools(first_seq: u64, lines: impl Fn() -> Vec<String> + 'static) -> View {
                 rtxt(11.5, FAINT, move || {
                     lines.with(|l| l.last().cloned().unwrap_or_default())
                 })
-                .font_family(MONO_FAMILY)
+                .code(11.5)
                 .truncate()
                 .min_w(px(0.))
             },
@@ -681,11 +681,8 @@ fn tools(first_seq: u64, lines: impl Fn() -> Vec<String> + 'static) -> View {
                     .child(dynamic(move || {
                         let mut col = view().flex_col().gap(px(2.));
                         for l in lines.get() {
-                            col = col.child(
-                                txt(11.5, MUTED, format!("› {l}"))
-                                    .font_family(MONO_FAMILY)
-                                    .truncate(),
-                            );
+                            col =
+                                col.child(txt(11.5, MUTED, format!("› {l}")).code(11.5).truncate());
                         }
                         col
                     }))
@@ -764,11 +761,7 @@ fn notice(seq: u64, kind: String, head: String, t: String, tone: &'static str, c
             .bg(rgb(BG))
             .border_1()
             .border_color(rgb(LINE))
-            .child(
-                txt(FS_MICRO, TEXT, t)
-                    .font_family(MONO_FAMILY)
-                    .selectable(true),
-            )
+            .child(txt(FS_MICRO, TEXT, t).code(FS_MICRO).selectable(true))
             .into_element()
     } else {
         md(t).into_element()
@@ -984,16 +977,31 @@ pub fn md(text: impl Into<SharedString>) -> impl IntoElement {
     )
 }
 
-/// markdown 부분별 모양(지금 테마의 대화 색, 글자 크기 설정).
+/// markdown 부분별 모양(지금 테마의 대화 색, 글자 크기·코드 글꼴·줄 간격 설정).
 fn md_classes() -> TextViewClasses {
+    use jc_client_core::look::{self, MonoFont};
     let c = |s: String| Some(SharedString::from(s));
     // 글자 크기 설정을 따른 크기(px, 0.1 단위).
-    let n = |v: f32| (jc_client_core::look::text_px(v) * 10.).round() / 10.;
+    let n = |v: f32| (look::text_px(v) * 10.).round() / 10.;
+    let code_n = |v: f32| (look::code_px(v) * 10.).round() / 10.;
+    // 코드 글꼴을 골랐을 때만 코드 글꼴 클래스를 단다(기본이면 nsh의 고정폭 글꼴 그대로).
+    let mono = look::current().mono;
+    let code_font = if mono == MonoFont::Default {
+        String::new()
+    } else {
+        let fam: String = mono
+            .family()
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\'' | '[' | ']'))
+            .map(|c| if c == ' ' { '_' } else { c })
+            .collect();
+        format!(" font-[family-name:{fam}]")
+    };
     TextViewClasses {
         root: c(format!(
             "text-[{}px] leading-[{}px] text-[{}]",
             n(FS_BODY),
-            n(23.),
+            look::line_px(23.),
             hex(BODY)
         )),
         paragraph: c(format!("text-[{}]", hex(BODY))),
@@ -1005,8 +1013,8 @@ fn md_classes() -> TextViewClasses {
         list_marker: c(format!("text-[{}]", hex(FAINT))),
         blockquote: c(format!("text-[{}] border-[{}]", hex(MUTED), hex(LINE2))),
         code: c(format!(
-            "text-[{}px] text-[{}] bg-[{}] rounded-[4px]",
-            n(12.5),
+            "text-[{}px] text-[{}] bg-[{}] rounded-[4px]{code_font}",
+            code_n(12.5),
             hex(TEXT),
             hex(RAISED)
         )),
@@ -1015,7 +1023,11 @@ fn md_classes() -> TextViewClasses {
             hex(BG),
             hex(LINE)
         )),
-        code_block_code: c(format!("text-[{}px] text-[{}]", n(12.), hex(TEXT))),
+        code_block_code: c(format!(
+            "text-[{}px] text-[{}]{code_font}",
+            code_n(12.),
+            hex(TEXT)
+        )),
         link: c(format!("text-[{}]", hex(ACCENT_SOFT))),
         rule: c(format!("bg-[{}]", hex(LINE))),
         ..Default::default()

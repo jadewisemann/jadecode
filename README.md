@@ -6,7 +6,8 @@
 - 무엇으로 만드는가: [`docs/architecture/`](docs/architecture/) (후보 비교, 스파이크 결과, 질문 목록)
 - 지금 어디까지: [`docs/implementation.md`](docs/implementation.md)
 - 하나씩 켜는 선택 기능(기능 깃발, 기본은 모두 꺼짐): [`docs/features.md`](docs/features.md)
-- 테마·화면 크기·레이아웃(외형): [`docs/appearance.md`](docs/appearance.md)
+- 테마·글꼴·화면 크기·움직임·레이아웃(외형): [`docs/appearance.md`](docs/appearance.md). 앱에 든 글꼴 Pretendard와
+  JetBrains Mono는 SIL Open Font License 1.1이다(`crates/jc-app/assets/fonts`).
 
 서버 · 네 에이전트 백엔드(Claude Code·OpenCode·omp·pi) · MCP 메시지 도구 · CLI · **nsh 데스크톱 앱(macOS·리눅스)과 휴대폰 앱(Android·iOS)**까지 들어 있다.
 

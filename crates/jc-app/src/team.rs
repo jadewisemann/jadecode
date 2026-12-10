@@ -339,7 +339,7 @@ fn pr_row(s: AppState, path: String) -> View {
                             })
                         })
                         .font_weight(W_SEMI)
-                        .font_family(MONO_FAMILY),
+                        .code(FS_SUB),
                     )
                     .child(pill_dyn(
                         move || {
@@ -1467,7 +1467,7 @@ fn mail_msg(m: ReadSignal<MailMsg>, peer: Memo<Option<String>>, clock: Signal<u6
             text(move || m.with(|m| m.text.clone()))
                 .text_size(fs(FS_SM))
                 .text_color(rgb(TEXT))
-                .line_height(px(19.))
+                .line_height(lh(19.))
                 .selectable(true),
         )
         .child(when(

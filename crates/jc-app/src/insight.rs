@@ -533,19 +533,14 @@ fn log_row(r: LogRow) -> View {
         row = row.pt(sp(SP_2));
     }
     if !r.time.is_empty() {
-        row = row.child(
-            txt(FS_XS, FAINT, r.time)
-                .flex_none()
-                .w(px(64.))
-                .font_family(MONO_FAMILY),
-        );
+        row = row.child(txt(FS_XS, FAINT, r.time).flex_none().w(px(64.)).code(FS_XS));
     }
     row.child(
         txt(FS_XS, color, r.text)
             .flex_1()
             .min_w(px(0.))
             .font_weight(weight)
-            .font_family(MONO_FAMILY),
+            .code(FS_XS),
     )
 }
 
@@ -1559,11 +1554,7 @@ fn issue_row(s: AppState, i: ReadSignal<Issue>) -> View {
             .flex_row()
             .items_center()
             .gap(sp(SP_2))
-            .child(
-                txt(FS_XS, FAINT, it.tag())
-                    .flex_none()
-                    .font_family(MONO_FAMILY),
-            )
+            .child(txt(FS_XS, FAINT, it.tag()).flex_none().code(FS_XS))
             .child(
                 rtxt(FS_SM, TEXT, move || i.with(|i| i.title.clone()))
                     .flex_1()

@@ -9,12 +9,14 @@
 //! 칩·상태 알약은 다시 만들지 않고 색이 넘어간다. 행동 단추가 생기고 빠지면 옆 단추가 미끄러진다.
 
 use crate::chat::{Scope, chat_view_or, md};
+use crate::parts::reduce_motion;
 use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, CardTab, project_label, st};
 use jc_client_core::board::{Card, Instance};
 use jc_client_core::controller::Action;
 use jc_client_core::format;
+use jc_client_core::look::MonoFont;
 use jc_client_core::view_model::{self as vm, Attention};
 use nsh_base::{
     DiffAnnotation, DiffFile, DiffFileStatus, DiffIndicators, DiffLayout, DiffLine, DiffSeparator,
@@ -316,7 +318,7 @@ fn head(pn: Pane, path: String) -> View {
                 .flex_1()
                 .min_w(px(0.))
                 .font_weight(W_BOLD)
-                .line_height(px(23.)),
+                .line_height(lh(23.)),
         )
         .child(
             // 제목 첫 줄 가운데에 맞춘다.
@@ -352,7 +354,7 @@ fn head(pn: Pane, path: String) -> View {
             project_label(&s.snap.get(), &project)
         }))
         .child(txt(FS_SUB, FAINT, "·"))
-        .child(txt(FS_MICRO, FAINT, format!("jc/{slug}")).font_family(MONO_FAMILY));
+        .child(txt(FS_MICRO, FAINT, format!("jc/{slug}")).code(FS_MICRO));
 
     // 머리는 두 묶음이다: 이 카드가 무엇인가(제목·상태), 무엇을 할 수 있는가(단계·단추·봇).
     let identity = view().flex_col().gap(sp(SP_2)).child(title_row).child(meta);
@@ -1327,11 +1329,7 @@ fn diff_loaded(
             extra = extra.child(txt(FS_XS, FAINT, "git에 아직 없는 새 파일"));
             // 많으면 앞의 몇 개만(diff 보기를 밀어내지 않게).
             for f in parts.untracked.iter().take(UNTRACKED_SHOWN) {
-                extra = extra.child(
-                    txt(FS_MICRO, MUTED, f.clone())
-                        .font_family(MONO_FAMILY)
-                        .truncate(),
-                );
+                extra = extra.child(txt(FS_MICRO, MUTED, f.clone()).code(FS_MICRO).truncate());
             }
             if parts.untracked.len() > UNTRACKED_SHOWN {
                 let more = parts.untracked.len() - UNTRACKED_SHOWN;
@@ -1346,7 +1344,8 @@ fn diff_loaded(
     if parts.patch.trim().is_empty() {
         return out.child(view().flex_1());
     }
-    // 파일 머리: 경로와 +/−. 누르면 그 파일을 접고 편다. 글꼴은 테마의 고정폭 목록(MONO_FAMILY).
+    // 파일 머리: 경로와 +/−. 누르면 그 파일을 접고 편다. 글꼴은 외형의 코드 글꼴(기본이면 정하지 않아
+    // nsh의 고정폭 글꼴), 크기는 코드 글자 크기를 따른다.
     // 긴 줄은 패널 폭에서 접어 잘리지 않게 한다.
     let dv = component_ref::<DiffView>();
     // 줄 메모(`diff_notes`): 깃발이 꺼져 있으면 줄을 받지 않고 아무것도 그리지 않는다.
@@ -1366,8 +1365,11 @@ fn diff_loaded(
                 .annotations(move || n3.annotations())
                 .render_annotation(move |a: &DiffAnnotation| n4.render(a))
                 .component_ref(&dv)
-                .font_size(px(12.))
-                .line_height(px(18.))
+                .font_family(
+                    (jc_client_core::look::current().mono != MonoFont::Default).then(mono_family),
+                )
+                .font_size(cfs(12.))
+                .line_height(clh(18.))
                 .classes(diff_classes())
                 .size_full(),
         ),
@@ -1433,7 +1435,7 @@ fn separator(dv: ComponentRef<DiffView>, sep: &DiffSeparator) -> View {
                     api.expand(gap, None, None);
                 }
             })
-            .child(txt(11., FAINT, format!("⋯ {n}줄")).font_family(MONO_FAMILY));
+            .child(txt(11., FAINT, format!("⋯ {n}줄")).code(11.));
     }
     match sep
         .header
@@ -1443,7 +1445,7 @@ fn separator(dv: ComponentRef<DiffView>, sep: &DiffSeparator) -> View {
     {
         Some(h) => row.child(
             txt(11., FAINT, h.to_string())
-                .font_family(MONO_FAMILY)
+                .code(11.)
                 .truncate()
                 .min_w(px(0.)),
         ),

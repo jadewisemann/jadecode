@@ -4,10 +4,13 @@
 //! - [`set`]으로 바꾸면 곧장 적용하고 저장한 뒤 [`get`]을 구독하는 셸이 통째로 다시 그려진다.
 //!   색·크기는 그릴 때 정해지므로(`parts::rgb`·`fs`…) 다시 그려야 고정된 색까지 바뀐다.
 //!   화면 상태(보던 화면, 쓰던 글, 고른 카드)는 시그널에 있어 그대로 남는다.
+//! - 글꼴: 화면 글꼴과 줄 간격은 [`dress`]가 셸 바깥 틀에 걸어 안의 모든 글이 물려받는다(시스템 기본·보통이면
+//!   아무것도 걸지 않아 예전 그대로다). 앱에 든 글꼴(Pretendard, JetBrains Mono)은 고를 때 한 번만 등록한다
+//!   ([`register_bundled`]). 설치되지 않은 글꼴 이름은 목록의 다음 글꼴(끝은 시스템 글꼴)로 그려진다.
 //! - 데스크톱 배치([`Layout`])는 따로 둔다. [`set_layout`]으로 바꾸면 셸 전체가 아니라 데스크톱 몸통만
 //!   새 배치로 다시 그려지고 스며들며 나타난다(모달·토스트 자리는 그대로).
 
-use jc_client_core::look::{self, Layout, Look, Theme};
+use jc_client_core::look::{self, Bundled, Layout, Look, Theme};
 use jc_client_core::prefs;
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
@@ -20,10 +23,80 @@ struct Current(Look);
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct CurrentLayout(Layout);
 
+/// 앱에 들어 있는 글꼴 파일(SIL OFL 1.1, `crates/jc-app/assets/fonts`). 고를 때만 등록한다.
+const PRETENDARD: &[u8] = include_bytes!("../assets/fonts/PretendardVariable.woff2");
+const JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Variable.woff2");
+
+thread_local! {
+    /// 이 엔진에 등록한(또는 등록 중인) 앱 글꼴.
+    static REGISTERED: std::cell::RefCell<Vec<Bundled>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 외형이 쓰는 앱 글꼴을 등록한다(엔진마다 한 번). 등록이 끝나면 그 이름을 쓰는 글이 새 글꼴로 다시
+/// 놓인다. 실패하면 기록만 남기고 목록의 다음 글꼴로 그린다.
+pub fn register_bundled(l: &Look) {
+    for b in [l.font.bundled(), l.mono.bundled()].into_iter().flatten() {
+        let fresh = REGISTERED.with(|r| {
+            let mut r = r.borrow_mut();
+            let fresh = !r.contains(&b);
+            if fresh {
+                r.push(b);
+            }
+            fresh
+        });
+        if !fresh {
+            continue;
+        }
+        let data = match b {
+            Bundled::Pretendard => PRETENDARD,
+            Bundled::JetBrainsMono => JETBRAINS_MONO,
+        };
+        let answer = register_font(data);
+        spawn(async move {
+            match answer.await {
+                Ok(family) => log::info!("글꼴 등록: {family}"),
+                Err(e) => log::warn!("글꼴 등록 실패({b:?}): {e}"),
+            }
+        });
+    }
+}
+
+/// 앱 글꼴을 등록했는가(시험용).
+pub fn is_registered(b: Bundled) -> bool {
+    REGISTERED.with(|r| r.borrow().contains(&b))
+}
+
+/// 셸 바깥 틀에 외형의 화면 글꼴과 줄 간격을 건다(안의 글이 물려받는다). 기본이면 아무것도 걸지 않는다.
+pub fn dress(v: View) -> View {
+    let l = get_untracked();
+    let v = match l.font.family() {
+        Some(f) => v.font_family(f),
+        None => v,
+    };
+    match l.leading.multiple() {
+        Some(m) => v.line_height(nsh_core::LineHeight::Multiple(m)),
+        None => v,
+    }
+}
+
+/// 글꼴 목록의 첫 글꼴이 이 기기에 없을 수 있는가. nsh는 설치된 글꼴 목록을 주지 않으므로, 그 이름으로
+/// 잰 글 폭이 없는 이름으로 잰 폭과 같으면(같은 대신 글꼴로 그려지면) 없을 수 있다고 본다. 앱에 든 글꼴과
+/// 기본값은 묻지 않는다.
+pub fn maybe_missing(list: &str) -> bool {
+    let name = look::first_family(list);
+    if name.is_empty() {
+        return false;
+    }
+    const PROBE: &str = "Hamburgefonstiv 0123 가나다라 한글 iiWW{}";
+    let width = |family: &str| measure_text(&format!("16px \"{family}\""), PROBE).0;
+    (width(name) - width("jadecode-no-such-font")).abs() < 0.01
+}
+
 /// 설정 파일의 외형을 적용한다. 루트 컴포넌트가 화면을 만들기 전에 부른다.
 pub fn init() {
     let l = prefs::load_look();
     look::apply(l);
+    register_bundled(&l);
     if l.theme.is_light() {
         set_color_scheme(Appearance::Light);
     }
@@ -53,6 +126,7 @@ pub fn set(l: Look) {
         return;
     }
     look::apply(l);
+    register_bundled(&l);
     prefs::save_look(&l);
     if old.theme.is_light() != l.theme.is_light() {
         set_color_scheme(if l.theme.is_light() {
@@ -62,6 +136,11 @@ pub fn set(l: Look) {
         });
     }
     global::<Current>().set(Current(l));
+}
+
+/// 외형을 모두 기본으로 되돌린다(배치는 그대로).
+pub fn reset() {
+    set(Look::default());
 }
 
 /// 한 칸만 고친다.
