@@ -15,6 +15,7 @@ pub mod intake;
 pub mod ops;
 pub mod rpc;
 pub mod server;
+pub mod slim;
 pub mod worktree;
 
 pub use instances::{InstanceInfo, InstanceManager, InstanceSpec, Role};

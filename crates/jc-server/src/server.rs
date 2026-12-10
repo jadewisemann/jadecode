@@ -861,6 +861,7 @@ where
                     }
                 };
                 let from_seq = params["from_seq"].as_u64().unwrap_or(0);
+                let slim = params["slim"].as_bool().unwrap_or(false);
                 let sid = next_sub;
                 next_sub += 1;
                 let head = *sh.head.borrow();
@@ -883,7 +884,7 @@ where
                 subs.insert(
                     sid,
                     access::spawn_as(actor.clone(), async move {
-                        if let Err(e) = subscription(sh2, sid, filter, from_seq, ev).await {
+                        if let Err(e) = subscription(sh2, sid, filter, from_seq, slim, ev).await {
                             eprintln!("sub {sid} end: {e}");
                         }
                     }),
@@ -1297,6 +1298,7 @@ async fn events_tail(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let before = params["before_seq"].as_u64();
     let root = sh.root.clone();
     let (cond, args) = event_filter(params, 2)?;
+    let slim = params["slim"].as_bool().unwrap_or(false);
     let rows = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, u64)> {
         let conn = index::open_index_ro(&root)?;
         // 감시 채널(head)은 묶음 끝에 갱신되므로, 색인이 아는 마지막 seq를 직접 읽는다(승인된 seq).
@@ -1324,6 +1326,12 @@ async fn events_tail(sh: &Shared, params: &Value) -> Result<Value, Error> {
             .query_map(pr.as_slice(), |r| r.get::<_, String>(0))?
             .filter_map(|x| x.ok())
             .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+            .map(|mut e| {
+                if slim {
+                    crate::slim::slim_event(&mut e);
+                }
+                e
+            })
             .collect();
         Ok((v.into_iter().rev().collect(), last))
     })
@@ -1346,6 +1354,30 @@ fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
     let needle = needle.trim_end_matches('/');
     if needle.is_empty() {
         return Err(Error::invalid_params("card required"));
+    }
+    // 빠른 길: 정확한 카드 경로(`work/<p>/<c>`)면 파일만 확인하고 끝낸다.
+    let seg: Vec<&str> = needle.split('/').collect();
+    if let ["work", p, c] = seg.as_slice() {
+        let safe = |x: &str| !x.is_empty() && x != "." && x != ".." && !x.contains('\\');
+        if safe(p) && safe(c) && sh.root.join(needle).join("task.md").is_file() {
+            return Ok(needle.to_string());
+        }
+    }
+    // 그다음 색인(경로·폴더 이름·ULID 앞부분). 색인이 없으면 파일을 훑는다.
+    if let Ok(rows) = card_rows(sh) {
+        let mut hits: Vec<String> = rows
+            .iter()
+            .filter(|r| {
+                r.path == needle
+                    || r.path.rsplit('/').next() == Some(needle)
+                    || (!r.id.is_empty() && r.id.starts_with(needle))
+            })
+            .map(|r| r.path.clone())
+            .collect();
+        hits.dedup();
+        if hits.len() == 1 {
+            return Ok(hits.remove(0));
+        }
     }
     let layout = index::scan_layout(&sh.root).map_err(|e| Error::internal(e.to_string()))?;
     let mut hits: Vec<String> = vec![];
@@ -1658,6 +1690,7 @@ async fn subscription(
     sid: u64,
     (cond, args): (String, Vec<String>),
     from_seq: u64,
+    slim: bool,
     out: mpsc::Sender<String>,
 ) -> Result<()> {
     const LIMIT: i64 = 512;
@@ -1695,6 +1728,11 @@ async fn subscription(
             let n = rows.len();
             let mut last = cursor;
             for (seq, line) in rows {
+                let line = if slim {
+                    crate::slim::slim_line(line)
+                } else {
+                    line
+                };
                 let msg = format!(
                     "{{\"jsonrpc\":\"2.0\",\"method\":\"events.event\",\"params\":{{\"subscription\":{sid},\"event\":{line}}}}}"
                 );
@@ -2477,6 +2515,7 @@ async fn sync_changes(sh: &Shared, params: &Value) -> Result<Value, Error> {
         .ok_or_else(|| Error::invalid_params("params.since_seq required"))?;
     let limit = params["limit"].as_u64().unwrap_or(200).clamp(1, 500);
     let (cond, args) = event_filter(params, 3)?;
+    let slim = params["slim"].as_bool().unwrap_or(false);
     let root = sh.root.clone();
     tokio::task::spawn_blocking(move || -> Result<Value, Error> {
         let conn = index::open_index_ro(&root).map_err(blocking_err)?;
@@ -2519,7 +2558,13 @@ async fn sync_changes(sh: &Shared, params: &Value) -> Result<Value, Error> {
             })
             .map_err(blocking_err)?
             .filter_map(|r| r.ok())
-            .filter_map(|(s, l)| serde_json::from_str(&l).ok().map(|v| (s, v)))
+            .filter_map(|(s, l)| serde_json::from_str::<Value>(&l).ok().map(|v| (s, v)))
+            .map(|(s, mut v)| {
+                if slim {
+                    crate::slim::slim_event(&mut v);
+                }
+                (s, v)
+            })
             .collect();
         let more = rows.len() as u64 == limit;
         let next = if more {

@@ -439,3 +439,41 @@ async fn inbox_and_sync() {
         vec!["msg.ask", "msg.error", "msg.note", "msg.dismissed"]
     );
 }
+
+#[tokio::test]
+async fn slim_tail_shrinks_big_tool_use() {
+    let dir = workspace("jps");
+    // 서버 소유 종류라 RPC로는 못 쓴다: 서버를 띄우기 전에 일지에 직접 넣는다.
+    {
+        let (mut st, _, _) = jc_core::Store::open(&dir, jc_core::Fsync::Batch).unwrap();
+        st.append(vec![jc_core::NewEvent::new(
+            "instance/w-1",
+            "instance.tool_use",
+            json!({"instance": "w-1", "tool": "Write",
+                   "input": {"file_path": "a.rs", "content": "y".repeat(200_000)}}),
+        )])
+        .unwrap();
+    }
+    let mut ws = start(&dir).await;
+    let q = json!({"topics": ["instance/w-1"], "kinds": ["instance.tool_use"]});
+    let full = call(&mut ws, 2, "events.tail", q.clone()).await;
+    let mut qs = q.clone();
+    qs["slim"] = json!(true);
+    let slim = call(&mut ws, 3, "events.tail", qs).await;
+    let f = &full["result"]["events"][0]["body"];
+    let s = &slim["result"]["events"][0]["body"];
+    assert_eq!(f["input"]["content"].as_str().unwrap().len(), 200_000);
+    assert!(s.get("input").is_none(), "{s}");
+    assert_eq!(s["path"], "a.rs");
+    assert_eq!(s["_slim"], true);
+    // 원본은 events.get으로.
+    let seq = slim["result"]["events"][0]["seq"].clone();
+    let g = call(&mut ws, 4, "events.get", json!({"seq": seq})).await;
+    assert_eq!(
+        g["result"]["event"]["body"]["input"]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        200_000
+    );
+}
