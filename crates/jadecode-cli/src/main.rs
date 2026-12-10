@@ -35,8 +35,10 @@ fn usage() -> &'static str {
   card status <card> <status>            상태 칸 쓰기
   card next <card>                       다음 단계로
   server [--socket <p>] [--port <p> [--host <h>] [--token <t>]]
-                                        서버 띄우기(기본 .jadecode/jadecode.sock). TCP는 Act 범위까지,
-                                        루프백이 아니면 토큰 필수(JADECODE_TOKEN)
+                                        서버 띄우기(기본 .jadecode/jadecode.sock). TCP는 Act 범위까지.
+                                        토큰(JADECODE_TOKEN)이나 짝지은 기기 토큰이 없으면 짝짓기만 된다
+  pair [--label <l>] [--host <h>]        휴대폰 짝짓기: 일회용 코드와 QR(5분)
+  devices [revoke|rename <id> [name]]    짝지은 기기 목록·해지·이름 바꾸기
   tail [--topics a,b] [--limit n]        최근 이벤트
   check                                  일지·색인 전수 검사
   rpc <method> [json]                    서버에 JSON-RPC 한 번
@@ -518,6 +520,83 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("pair") => {
+            let ws = open_ws()?;
+            let sock = socket_path(&ws, &args);
+            let mut p = json!({});
+            if let Some(l) = flag_value(&args, "--label") {
+                p["label"] = json!(l);
+            }
+            if let Some(h) = flag_value(&args, "--host") {
+                p["host"] = json!(h);
+            }
+            if let Some(sc) = flag_value(&args, "--scopes") {
+                p["scopes"] = json!(sc.split(',').map(|x| x.trim()).collect::<Vec<_>>());
+            }
+            let out = rt()
+                .block_on(rpc_call(&sock, "pairing.create", p))
+                .context("서버가 떠 있어야 한다(jadecode server)")?;
+            let uri = out["uri"].as_str().unwrap_or("");
+            println!("{}", qr_text(uri));
+            println!("코드: {}", out["display"].as_str().unwrap_or(""));
+            println!("주소: {uri}");
+            let left = out["expires_ms"].as_u64().unwrap_or(0) / 1000;
+            let now = jc_core::event::now_ms() / 1000;
+            println!("유효: {}분", left.saturating_sub(now).div_ceil(60));
+            if out["listening"].is_null() {
+                println!(
+                    "주의: 이 서버는 TCP로 열려 있지 않다. 휴대폰이 붙으려면 \
+                     jadecode server --port <p> --host <tailnet 주소> 로 띄워라."
+                );
+            }
+            Ok(())
+        }
+        Some("devices") => {
+            let ws = open_ws()?;
+            let sock = socket_path(&ws, &args);
+            match args.get(1).map(|s| s.as_str()) {
+                Some("revoke") => {
+                    let id = args.get(2).context("devices revoke <id>")?;
+                    rt().block_on(rpc_call(&sock, "devices.revoke", json!({"id": id})))?;
+                    println!("해지: {id}");
+                }
+                Some("rename") => {
+                    let id = args.get(2).context("devices rename <id> <name>")?;
+                    let name = args.get(3).context("devices rename <id> <name>")?;
+                    rt().block_on(rpc_call(
+                        &sock,
+                        "devices.rename",
+                        json!({"id": id, "name": name}),
+                    ))?;
+                }
+                _ => {
+                    let out = rt().block_on(rpc_call(&sock, "devices.list", json!({})))?;
+                    for d in out["devices"].as_array().cloned().unwrap_or_default() {
+                        let state = if d["revoked_ms"].is_null() {
+                            "active"
+                        } else {
+                            "revoked"
+                        };
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}",
+                            d["id"].as_str().unwrap_or(""),
+                            d["name"].as_str().unwrap_or(""),
+                            d["platform"].as_str().unwrap_or(""),
+                            d["scopes"]
+                                .as_array()
+                                .map(|a| a
+                                    .iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(","))
+                                .unwrap_or_default(),
+                            state,
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
         Some("bot") => {
             let ws = open_ws()?;
             let sock = socket_path(&ws, &args);
@@ -868,6 +947,17 @@ fn open_ws() -> Result<Workspace> {
         if !d.pop() {
             return Workspace::open(&dir);
         }
+    }
+}
+
+/// 터미널에 그리는 QR(위아래 반 칸 블록으로 두 줄씩).
+fn qr_text(data: &str) -> String {
+    match qrcode::QrCode::new(data.as_bytes()) {
+        Ok(code) => code
+            .render::<qrcode::render::unicode::Dense1x2>()
+            .quiet_zone(true)
+            .build(),
+        Err(_) => String::new(),
     }
 }
 

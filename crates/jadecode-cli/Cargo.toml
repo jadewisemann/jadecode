@@ -17,3 +17,4 @@ futures-util.workspace = true
 jc-core.workspace = true
 jc-server.workspace = true
 jc-driver.workspace = true
+qrcode = { version = "0.14", default-features = false }
