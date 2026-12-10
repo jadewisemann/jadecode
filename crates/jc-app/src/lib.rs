@@ -1,0 +1,36 @@
+//! jadecode 앱(nsh). Linux·macOS 데스크톱과 Android·iOS 휴대폰이 같은 화면 코드를 쓴다.
+//!
+//! - `state`: 화면 상태(시그널 묶음)와 GPUI `Workspace`에서 옮긴 동작.
+//! - `bridge`: 서버 스레드의 스냅숏·결과를 엔진 스레드로 넘긴다.
+//! - `shell`: 사이드바 + 화면 전환 + 모달·토스트 자리.
+//! - `pages/*`: 오케스트레이터, 확인 요청, 보드, 카드 패널, 설정, 첫 화면.
+//! - `chat`: 대화 목록과 컴포저(오케스트레이터·카드 패널이 같이 쓴다).
+//! - `overlay`: 모달(새 프로젝트·새 카드·빠른 입력), 명령 팔레트, 토스트.
+//! - `desktop`: 메뉴, 단축키, 트레이, 알림.
+
+pub mod bridge;
+pub mod chat;
+pub mod desktop;
+pub mod overlay;
+pub mod pages;
+pub mod parts;
+pub mod shell;
+pub mod state;
+
+pub use bridge::{Boot, install};
+pub use state::{AppState, BackendInfo};
+
+use nsh_core::element::desktop::window;
+use nsh_core::prelude::*;
+
+/// 앱의 루트 컴포넌트.
+#[component]
+pub fn App() -> impl IntoElement {
+    let s = bridge::mount();
+    desktop::install(s);
+    window()
+        .id("main")
+        .title(move || s.window_title())
+        .default_size(size(px(1280.), px(820.)))
+        .content(shell::shell)
+}

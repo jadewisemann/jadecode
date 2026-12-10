@@ -264,6 +264,12 @@ impl Live {
         }
     }
 
+    /// 스냅숏을 통째로 바꾸고 화면을 깨운다(시험·오프라인 화면용).
+    pub fn replace(&self, snap: BoardSnapshot) {
+        self.publish(&snap);
+        self.bump();
+    }
+
     fn bump(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
         let w = self.waker.lock().ok().and_then(|g| g.clone());
