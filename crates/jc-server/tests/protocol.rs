@@ -254,3 +254,93 @@ async fn actor_is_stamped_by_server() {
     assert_eq!(by_kind("card.status_changed")["actor"], "human:local");
     assert_eq!(by_kind("msg.note")["actor"], "instance:w-9");
 }
+
+#[tokio::test]
+async fn tail_filters_by_kind_profile_and_exact_topic() {
+    let dir = workspace("jpk");
+    let mut ws = start(&dir).await;
+    let card = card_path(&mut ws).await;
+    let ct = jc_core::topic::card_topic(&card);
+    let pt = "project/p1".to_string();
+    for (i, (topic, kind)) in [
+        (&pt, "msg.ask"),
+        (&pt, "msg.note"),
+        (&ct, "msg.ask"),
+        (&ct, "msg.note"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        call(
+            &mut ws,
+            10 + i as u64,
+            "events.append",
+            json!({"topic": topic, "kind": kind, "body": {}}),
+        )
+        .await;
+    }
+    let kinds_of = |v: &Value| -> Vec<(String, String)> {
+        v["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"].as_str().unwrap().starts_with("msg."))
+            .map(|e| {
+                (
+                    e["topic"].as_str().unwrap().to_string(),
+                    e["kind"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    // 앞부분 일치 + 종류: 프로젝트와 카드의 질문 둘 다.
+    let r = call(
+        &mut ws,
+        1,
+        "events.tail",
+        json!({"topics": [pt], "kinds": ["msg.ask"]}),
+    )
+    .await;
+    assert_eq!(kinds_of(&r).len(), 2, "{r}");
+    // 정확한 주제: 프로젝트 자신의 것만.
+    let r = call(
+        &mut ws,
+        2,
+        "events.tail",
+        json!({"topics": [{"t": pt, "mode": "exact"}]}),
+    )
+    .await;
+    let got = kinds_of(&r);
+    assert_eq!(got.len(), 2, "{r}");
+    assert!(got.iter().all(|(t, _)| t == "project/p1"));
+    // 프로필: 받은 편지함 종류만(msg.note 빠짐).
+    let r = call(&mut ws, 3, "events.tail", json!({"profile": "attention"})).await;
+    assert!(kinds_of(&r).iter().all(|(_, k)| k == "msg.ask"), "{r}");
+    let r = call(&mut ws, 4, "events.tail", json!({"profile": "nope"})).await;
+    assert!(r["error"].is_object());
+    // 구독도 같은 거르개를 쓴다.
+    let r = call(
+        &mut ws,
+        5,
+        "events.subscribe",
+        json!({"topics": [ct], "kinds": ["msg.note"], "from_seq": 0}),
+    )
+    .await;
+    assert!(r["result"]["subscription"].is_u64(), "{r}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let m = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .expect("event")
+            .unwrap()
+            .unwrap();
+        if let Message::Text(t) = m {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["method"] == "events.event" {
+                assert_eq!(v["params"]["event"]["kind"], "msg.note");
+                assert_eq!(v["params"]["event"]["topic"], json!(ct));
+                break;
+            }
+        }
+    }
+}

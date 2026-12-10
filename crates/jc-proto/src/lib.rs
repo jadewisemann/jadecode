@@ -19,6 +19,41 @@ pub const CHAT_KINDS: &[&str] = &[
     "permission.requested",
 ];
 
+/// "사람이 봐야 하는 것"(받은 편지함·알림): 질문·제안·도움 요청·오류·권한, 그리고 카드와
+/// 인스턴스의 큰 상태 변화.
+pub const ATTENTION_KINDS: &[&str] = &[
+    "msg.ask",
+    "msg.propose",
+    "msg.escalation",
+    "msg.error",
+    "msg.report_done",
+    "msg.human",
+    "msg.dismissed",
+    "permission.requested",
+    "permission.resolved",
+    "card.status_changed",
+    "card.stage_changed",
+    "instance.started",
+    "instance.exited",
+    "instance.failed",
+    "device.*",
+];
+
+/// 구독 프로필 → 종류 목록(`card.*` 같은 앞부분 포함). 모르는 이름이면 `None`.
+pub fn profile_kinds(name: &str) -> Option<Vec<&'static str>> {
+    match name {
+        "all" => Some(vec![]),
+        "chat" => Some(CHAT_KINDS.to_vec()),
+        "attention" => Some(ATTENTION_KINDS.to_vec()),
+        "board" => {
+            let mut v = ATTENTION_KINDS.to_vec();
+            v.extend(["card.*", "intake.*", "project.*"]);
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
 /// 서버·클라이언트 프로토콜 판(`server.hello`). 서버는 판 N과 N-1을 받는다.
 pub const PROTOCOL: u32 = 2;
 /// 이 서버가 받는 가장 낮은 클라이언트 프로토콜 판.

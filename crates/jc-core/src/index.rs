@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS events(
   line    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_topic ON events(topic, seq);
+CREATE INDEX IF NOT EXISTS events_kind ON events(kind, seq);
 CREATE TABLE IF NOT EXISTS journals(path TEXT PRIMARY KEY, off INTEGER NOT NULL, last_seq INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cards(
   path TEXT PRIMARY KEY, id TEXT, title TEXT, project TEXT,

@@ -853,14 +853,13 @@ where
                     .await;
             }
             Method::EventsSubscribe => {
-                let topics: Vec<String> = params["topics"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let filter = match event_filter(&params, 3) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = out.send(rpc::err(&id, e)).await;
+                        continue;
+                    }
+                };
                 let from_seq = params["from_seq"].as_u64().unwrap_or(0);
                 let sid = next_sub;
                 next_sub += 1;
@@ -884,7 +883,7 @@ where
                 subs.insert(
                     sid,
                     access::spawn_as(actor.clone(), async move {
-                        if let Err(e) = subscription(sh2, sid, topics, from_seq, ev).await {
+                        if let Err(e) = subscription(sh2, sid, filter, from_seq, ev).await {
                             eprintln!("sub {sid} end: {e}");
                         }
                     }),
@@ -1231,19 +1230,50 @@ async fn append(sh: Arc<Shared>, events: Vec<NewEvent>) -> Result<Vec<u64>, Erro
         .map_err(Error::internal)
 }
 
-async fn events_tail(sh: &Shared, params: &Value) -> Result<Value, Error> {
-    let topics: Vec<String> = params["topics"]
+/// 구독·tail의 거르개: `topics`(문자열 = 앞부분 일치, `{t, mode:"exact"}` = 정확히),
+/// `kinds`(정확한 종류나 `card.*`), `profile`(`chat`·`attention`·`board`·`all`).
+/// `kinds`와 `profile`을 함께 주면 둘 다 맞아야 한다. `first_index`는 첫 물음표 번호다.
+fn event_filter(params: &Value, first_index: usize) -> Result<(String, Vec<String>), Error> {
+    let mut sels = vec![];
+    for t in params["topics"].as_array().into_iter().flatten() {
+        match jc_core::topic::TopicSel::from_json(t) {
+            Some(s) => sels.push(s),
+            None => return Err(Error::invalid_params(format!("bad topic selector {t}"))),
+        }
+    }
+    let (tc, mut args) = jc_core::topic::topic_sel_sql(&sels, first_index);
+    let mut cond = format!("({tc})");
+    let kinds: Vec<String> = params["kinds"]
         .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+        .filter_map(|k| k.as_str().map(String::from))
+        .collect();
+    if !kinds.is_empty() {
+        let (kc, ka) = jc_core::topic::kinds_sql(&kinds, first_index + args.len());
+        cond = format!("{cond} AND ({kc})");
+        args.extend(ka);
+    }
+    if let Some(p) = params["profile"].as_str() {
+        let pk: Vec<String> = jc_proto::profile_kinds(p)
+            .ok_or_else(|| Error::invalid_params(format!("unknown profile {p}")))?
+            .into_iter()
+            .map(String::from)
+            .collect();
+        if !pk.is_empty() {
+            let (kc, ka) = jc_core::topic::kinds_sql(&pk, first_index + args.len());
+            cond = format!("{cond} AND ({kc})");
+            args.extend(ka);
+        }
+    }
+    Ok((cond, args))
+}
+
+async fn events_tail(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let limit = params["limit"].as_u64().unwrap_or(50).min(1000);
     let before = params["before_seq"].as_u64();
     let root = sh.root.clone();
-    let (cond, args) = jc_core::topic::topic_sql(&topics, 2);
+    let (cond, args) = event_filter(params, 2)?;
     let rows = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, u64)> {
         let conn = index::open_index_ro(&root)?;
         // 감시 채널(head)은 묶음 끝에 갱신되므로, 색인이 아는 마지막 seq를 직접 읽는다(승인된 seq).
@@ -1603,14 +1633,13 @@ fn projects_list(sh: &Shared) -> Result<Value, Error> {
 async fn subscription(
     sh: Arc<Shared>,
     sid: u64,
-    topics: Vec<String>,
+    (cond, args): (String, Vec<String>),
     from_seq: u64,
     out: mpsc::Sender<String>,
 ) -> Result<()> {
     const LIMIT: i64 = 512;
     let root = sh.root.clone();
     let conn = Arc::new(Mutex::new(index::open_index_ro(&root)?));
-    let (cond, args) = jc_core::topic::topic_sql(&topics, 3);
     let sql = format!(
         "SELECT seq, line FROM events WHERE seq > ?1 AND seq <= ?2 AND ({cond}) ORDER BY seq LIMIT {LIMIT}"
     );

@@ -7,3 +7,4 @@ description = "jadecode 프로토콜 공용 정의: 주제, 판, 대화 종류 (
 
 [dependencies]
 anyhow.workspace = true
+serde_json.workspace = true
