@@ -1266,93 +1266,110 @@ pub fn mood_of(card_status: &str, needs_you: bool, instance_state: Option<&str>)
     }
 }
 
-/// 봇 아바타 SVG: 둥근 사각형 몸에 눈 두 개, 봇마다 소품 하나.
-/// 세부는 줄이고(작은 크기에서도 읽히게) 눈으로 상태를 보여 준다.
+/// 봇 아바타 SVG: 둥근 사각형 머리 하나에 눈 두 개, 짧은 안테나.
+/// 18px에서도 읽히도록 세부는 최소로 두고, 상태는 눈(과 안테나 높이)으로만 보여 준다.
+/// 역할 차이도 작게 둔다: 오케스트레이터는 금색 안테나 끝, 워커는 이마 띠(안테나 없음),
+/// 리뷰어는 한쪽 눈에 렌즈, 리서처는 빛나는 전구 끝이다.
 pub fn bot_svg(key: &str, color: u32, mood: Mood) -> String {
     const INK: &str = "#141824";
     let body = format!("#{color:06x}");
+    // 안테나 줄기와 이마 띠에 쓰는 한 톤 어두운 몸 색이다.
+    let dark = {
+        let ch = |shift: u32| ((((color >> shift) & 0xff) as f32) * 0.7) as u32;
+        format!("#{:02x}{:02x}{:02x}", ch(16), ch(8), ch(0))
+    };
     let mut s = String::from(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 64 64">"##,
     );
-    // 소품(몸 뒤)
-    match key {
-        "researcher" => s.push_str(&format!(
-            r##"<rect x="30.5" y="3" width="3" height="10" rx="1.5" fill="{INK}"/><circle cx="32" cy="4.5" r="4" fill="#ffe27a"/>"##
-        )),
-        "orchestrator" => s.push_str(
-            r##"<path d="M19 15 L21 3 L27 9 L32 1 L37 9 L43 3 L45 15 Z" fill="#ffd25e"/>"##,
-        ),
-        _ => {}
+    // 안테나(머리 뒤). 기다릴 때는 살짝 올라온다.
+    if key != "worker" {
+        let top = if mood == Mood::Wait { 4.5f32 } else { 6.5 };
+        s.push_str(&format!(
+            r##"<rect x="30.5" y="{top}" width="3" height="{}" rx="1.5" fill="{dark}"/>"##,
+            16.0 - top
+        ));
+        let tip = match key {
+            "orchestrator" => "#ffd25e",
+            "researcher" => {
+                s.push_str(&format!(
+                    r##"<circle cx="32" cy="{top}" r="7" fill="#ffe680" fill-opacity="0.28"/>"##
+                ));
+                "#fff1a8"
+            }
+            _ => body.as_str(),
+        };
+        s.push_str(&format!(
+            r##"<circle cx="32" cy="{top}" r="4.5" fill="{tip}"/>"##
+        ));
     }
+    // 머리
     s.push_str(&format!(
-        r##"<rect x="5" y="11" width="54" height="51" rx="20" fill="{body}"/>"##
+        r##"<rect x="5" y="14" width="54" height="46" rx="15" fill="{body}"/>"##
     ));
     if key == "worker" {
-        s.push_str(r##"<path d="M13 21 Q13 5 32 5 Q51 5 51 21 Z" fill="#ffc83d"/><rect x="9" y="18" width="46" height="5" rx="2.5" fill="#f2a900"/>"##);
+        // 둥근 모서리 밖으로 삐져나가지 않게 조금 들여 그린다.
+        s.push_str(&format!(
+            r##"<rect x="6.5" y="23" width="51" height="4.5" fill="{dark}"/>"##
+        ));
     }
-    // 눈
-    let (lx, rx, ey) = (23.0f32, 41.0f32, 39.0f32);
-    match mood {
-        Mood::Rest => {
-            for x in [lx, rx] {
-                s.push_str(&format!(
-                    r##"<path d="M{} {ey} Q{x} {} {} {ey}" stroke="{INK}" stroke-width="3" fill="none" stroke-linecap="round"/>"##,
-                    x - 6.0,
-                    ey + 4.0,
-                    x + 6.0
-                ));
-            }
-        }
-        Mood::Done => {
-            for x in [lx, rx] {
-                s.push_str(&format!(
-                    r##"<path d="M{} {} Q{x} {} {} {}" stroke="{INK}" stroke-width="3" fill="none" stroke-linecap="round"/>"##,
-                    x - 6.0,
-                    ey + 2.0,
-                    ey - 6.0,
-                    x + 6.0,
-                    ey + 2.0
-                ));
-            }
-        }
-        _ => {
-            let (ry, dx, dy) = match mood {
-                Mood::Wait => (8.5, 0.0, -3.0),
-                Mood::Work => (7.0, 1.5, 2.5),
-                _ => (7.5, 0.0, 0.5),
-            };
-            for x in [lx, rx] {
-                s.push_str(&format!(
-                    r##"<ellipse cx="{x}" cy="{ey}" rx="6.5" ry="{ry}" fill="#ffffff"/><circle cx="{}" cy="{}" r="3.4" fill="{INK}"/>"##,
-                    x + dx,
-                    ey + dy
-                ));
-            }
-            match mood {
-                // 눈꺼풀: 몸 색으로 눈 위쪽을 덮는다
-                Mood::Work => {
-                    for x in [lx, rx] {
-                        s.push_str(&format!(
-                            r##"<rect x="{}" y="{}" width="15" height="6" fill="{body}"/>"##,
-                            x - 7.5,
-                            ey - 9.0
-                        ));
-                    }
-                }
-                Mood::Wait => s.push_str(&format!(
-                    r##"<path d="M17 26 Q23 22 29 26 M35 26 Q41 22 47 26" stroke="{INK}" stroke-width="2.6" fill="none" stroke-linecap="round"/>"##
-                )),
-                Mood::Stuck => s.push_str(&format!(
-                    r##"<path d="M17 29 L28 26 M36 26 L47 29" stroke="{INK}" stroke-width="2.6" fill="none" stroke-linecap="round"/>"##
-                )),
-                _ => {}
-            }
-        }
-    }
+    let (lx, rx, ey) = (22.5f32, 41.5f32, 40.0f32);
     if key == "reviewer" {
         s.push_str(&format!(
-            r##"<g fill="none" stroke="{INK}" stroke-width="2.4"><circle cx="{lx}" cy="{ey}" r="9.5"/><circle cx="{rx}" cy="{ey}" r="9.5"/><path d="M32.5 38 L31.5 38"/></g>"##
+            r##"<circle cx="{rx}" cy="{ey}" r="10" fill="#ffffff" fill-opacity="0.45" stroke="{INK}" stroke-width="2.5"/>"##
         ));
+    }
+    // 눈
+    let line = format!(
+        r##"stroke="{INK}" stroke-width="4.5" fill="none" stroke-linecap="round" stroke-linejoin="round""##
+    );
+    for x in [lx, rx] {
+        let eye = match mood {
+            // 정면을 보는 세로 알약
+            Mood::Talk => format!(
+                r##"<rect x="{}" y="{}" width="8" height="13" rx="4" fill="{INK}"/>"##,
+                x - 4.0,
+                ey - 6.5
+            ),
+            // 감은 눈: 납작한 선
+            Mood::Rest => format!(
+                r##"<path d="M{} {} H{}" {line}/>"##,
+                x - 4.5,
+                ey + 1.0,
+                x + 4.5
+            ),
+            // 일하는 중: 눈꺼풀을 반쯤 내리고 아래를 본다
+            Mood::Work => format!(
+                r##"<path d="M{} {} H{} A5 5 0 0 1 {} {} Z" fill="{INK}"/>"##,
+                x - 5.0,
+                ey - 0.5,
+                x + 5.0,
+                x - 5.0,
+                ey - 0.5
+            ),
+            // 기다림: 위를 보는 동그란 눈
+            Mood::Wait => format!(
+                r##"<circle cx="{x}" cy="{}" r="4.5" fill="{INK}"/>"##,
+                ey - 3.5
+            ),
+            // 막힘: x 눈
+            Mood::Stuck => format!(
+                r##"<path d="M{a} {b} L{c} {d} M{c} {b} L{a} {d}" {line}/>"##,
+                a = x - 3.5,
+                b = ey - 3.5,
+                c = x + 3.5,
+                d = ey + 3.5
+            ),
+            // 끝남: 웃는 눈
+            Mood::Done => format!(
+                r##"<path d="M{} {} Q{x} {} {} {}" {line}/>"##,
+                x - 4.5,
+                ey + 2.5,
+                ey - 6.0,
+                x + 4.5,
+                ey + 2.5
+            ),
+        };
+        s.push_str(&eye);
     }
     s.push_str("</svg>");
     s

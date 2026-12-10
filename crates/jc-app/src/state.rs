@@ -844,12 +844,12 @@ impl AppState {
                 self.open_card(path);
             }
             Outcome::Agents(a, b) => batch(|| {
-                self.agents.set(a);
+                self.agents.update(|x| *x = a);
                 self.bots.set(b);
             }),
             Outcome::Intake(v) => self.intake.set(v),
-            Outcome::Connectors(v) => self.connectors.set(v),
-            Outcome::Devices(v) => self.devices.set(v),
+            Outcome::Connectors(v) => self.connectors.update(|x| *x = v),
+            Outcome::Devices(v) => self.devices.update(|x| *x = v),
             Outcome::Pairing(p) => {
                 self.pairing.set(Some(p));
                 self.send(Action::LoadDevices);

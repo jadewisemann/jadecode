@@ -420,20 +420,10 @@ fn changes_tab_loads_and_shows_the_diff() {
     app.ui.press("label:src/lib.rs").unwrap();
     app.ui.wait_for("text:fn apply_coupon_once() {}").unwrap();
     app.sent();
-    // 새로고침 · 터미널
+    // 새로고침(터미널은 머리의 행동 줄에만 있다).
     app.ui.press("id:diff-refresh").unwrap();
-    app.ui.press("id:diff-term").unwrap();
     app.ui.settle();
-    same(
-        &app.sent(),
-        &[
-            Action::LoadDiff(C1.into()),
-            Action::OpenFolder {
-                card: Some(C1.into()),
-                terminal: true,
-            },
-        ],
-    );
+    same(&app.sent(), &[Action::LoadDiff(C1.into())]);
 }
 
 #[test]

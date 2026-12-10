@@ -382,7 +382,6 @@ fn empty_inbox_shows_the_calm_screen() {
     app.ui.wait_for("기다리는 일이 없습니다").unwrap();
     let screen = app.ui.screen();
     assert!(screen.shows("봇이 사람을 기다리는 일이 없습니다"));
-    assert!(screen.shows("✓"));
     assert!(screen.shows(
         "봇이 승인이나 답을 기다리면 여기에 모이고, 데스크톱 알림과 창 제목의 숫자로도 알려 드립니다."
     ));

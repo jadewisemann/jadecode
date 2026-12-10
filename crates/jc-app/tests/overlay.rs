@@ -146,7 +146,8 @@ fn palette_lists_commands_projects_and_filters() {
         "새 카드 직접 만들기",
         "설정 · 에이전트와 봇",
         "프로젝트 결제",
-        "↑↓ 고르기",
+        // 검색어가 없으면 종류별로 묶인다(↑↓·Enter·Esc 안내는 하드웨어 키보드가 있을 때만 보인다).
+        "이동",
     ] {
         assert!(t.ui.shows(s), "{s} 없음: {:?}", t.ui.screen().texts());
     }

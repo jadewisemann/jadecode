@@ -114,16 +114,16 @@ fn tabs_switch_and_reload_lists() {
     app.ui.wait_for("연결된 출처").unwrap();
     assert!(app.ui.screen().selected("label:연결").unwrap());
     assert!(!app.ui.screen().selected("label:일반").unwrap());
-    assert!(
-        app.ui
-            .screen()
-            .shows("아직 연결이 없습니다. 아래에서 Slack 채널을 연결하세요.")
-    );
     let sent = app.sent();
     assert!(
         sent.iter().any(|a| matches!(a, Action::LoadConnectors)),
         "{sent:?}"
     );
+    // 첫 답이 와야 빈 안내를 보인다(그 전에는 자리만 깜박인다).
+    feed(&mut app, Outcome::Connectors(vec![]));
+    app.ui
+        .wait_for("아직 연결이 없습니다. 아래에서 Slack 채널을 연결하세요.")
+        .unwrap();
 
     tab(&mut app, "에이전트·봇");
     app.ui.wait_for("확인하는 중…").unwrap();
@@ -144,17 +144,14 @@ fn start_screen_choice_is_saved() {
     let mut app = open(fixture());
     assert!(checked(&app, "id:start-orchestrator"));
     app.ui.press("id:start-board").unwrap();
-    app.ui
-        .wait_for("시작 화면을 보드(으)로 정했습니다")
-        .unwrap();
+    app.ui.settle();
     assert!(checked(&app, "id:start-board"));
     assert!(!checked(&app, "id:start-orchestrator"));
     assert_eq!(prefs::load_start_screen(), prefs::StartScreen::Board);
 
     app.ui.press("id:start-last").unwrap();
-    app.ui
-        .wait_for("시작 화면을 마지막으로 본 화면(으)로 정했습니다")
-        .unwrap();
+    app.ui.settle();
+    assert!(checked(&app, "id:start-last"));
     assert_eq!(prefs::load_start_screen(), prefs::StartScreen::Last);
 }
 
@@ -217,8 +214,8 @@ fn update_check_and_install() {
     app.ui.wait_for("새 판 v9.9.9").unwrap();
     app.ui.press("id:version >> label:업데이트 설치").unwrap();
     app.ui.wait_for("id:version >> label:설치하는 중…").unwrap();
-    // 설치하는 동안 다시 눌러도 한 번만 보낸다.
-    app.ui.press("id:version >> label:설치하는 중…").unwrap();
+    // 설치하는 동안 단추는 눌리지 않아 한 번만 보낸다.
+    assert!(app.ui.press("id:version >> label:설치하는 중…").is_err());
     let sent = app.sent();
     assert_eq!(
         sent.iter()
@@ -341,11 +338,15 @@ fn running_bots_open_and_stop() {
     let _g = lock();
     let mut app = open(fixture());
     tab(&mut app, "에이전트·봇");
-    app.ui.wait_for("실행 중인 봇 1").unwrap();
-    assert!(app.ui.screen().matches("id:inst:w-1").unwrap());
+    app.ui.wait_for("id:inst:w-1").unwrap();
+    assert!(app.ui.screen().shows("실행 중인 봇"));
     let _ = app.sent();
 
+    // 멈추기는 두 번 눌러야 한다.
     app.ui.press("id:inst:w-1 >> label:멈추기").unwrap();
+    app.ui.settle();
+    assert!(app.sent().is_empty());
+    app.ui.press("id:inst:w-1 >> label:정말 멈추기").unwrap();
     let sent = app.sent();
     assert!(
         sent.iter()
@@ -392,6 +393,9 @@ fn connector_actions() {
     );
 
     app.ui.press("id:conn:mail >> label:지우기").unwrap();
+    app.ui.settle();
+    assert!(app.sent().is_empty());
+    app.ui.press("id:conn:mail >> label:정말 지우기").unwrap();
     let sent = app.sent();
     assert!(
         matches!(&sent[..], [Action::RemoveConnector(n), Action::LoadConnectors] if n == "mail"),
@@ -603,6 +607,7 @@ fn devices_tab_lists_renames_and_revokes() {
     tab(&mut app, "기기");
     let sent = app.sent();
     assert!(matches!(&sent[..], [Action::LoadDevices]), "{sent:?}");
+    feed(&mut app, Outcome::Devices(vec![]));
     app.ui
         .wait_for("text:/^아직 짝지은 기기가 없습니다/")
         .unwrap();
@@ -610,7 +615,8 @@ fn devices_tab_lists_renames_and_revokes() {
     feed(&mut app, devices());
     app.ui.wait_for("id:device:dev_a").unwrap();
     let s = app.ui.screen();
-    assert!(s.shows("짝지은 기기 1"), "{:?}", s.texts());
+    assert!(s.shows("짝지은 기기"), "{:?}", s.texts());
+    assert!(s.shows("1"), "{:?}", s.texts());
     assert!(s.shows("사용 중"));
     assert!(s.shows("해지됨"));
     assert!(
@@ -619,9 +625,13 @@ fn devices_tab_lists_renames_and_revokes() {
             .any(|t| t.contains("android") && t.contains("tailnet pixel-8"))
     );
     // 해지한 기기에는 단추가 없다.
-    assert!(!s.matches("label:옛 폰 해지").unwrap());
+    assert!(!s.matches("id:device:dev_b >> label:해지").unwrap());
 
-    app.ui.press("label:내 폰 해지").unwrap();
+    // 해지는 두 번 눌러야 한다.
+    app.ui.press("id:device:dev_a >> label:해지").unwrap();
+    app.ui.settle();
+    assert!(app.sent().is_empty());
+    app.ui.press("id:device:dev_a >> label:정말 해지").unwrap();
     let sent = app.sent();
     assert!(
         matches!(&sent[..], [Action::RevokeDevice(id), Action::LoadDevices] if id == "dev_a"),
@@ -702,7 +712,7 @@ fn embedded_backend_can_take_phones() {
         Some(prefs::PHONE_LISTEN_DEFAULT)
     );
     app.ui
-        .wait_for("text:/^앱을 다시 열면 휴대폰 접속을 받습니다/")
+        .wait_for("text:/^앱을 다시 열면 로컬 백엔드를/")
         .unwrap();
 
     // 로컬 백엔드에서 닿지 않으면 스위치를 켜라고 안내한다.

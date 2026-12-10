@@ -126,11 +126,10 @@ fn tool_group_folds_and_unfolds() {
     app.ui.press("label:도구 2개 사용").unwrap();
     app.ui.wait_for("› Bash · ls work").unwrap();
     assert!(app.ui.screen().shows("› Read · work/p1/c1.md"));
-    assert!(app.ui.screen().shows("▾"));
-    // 다시 누르면 접힌다.
+    // 다시 누르면 접힌다(펼침 표시는 글자 대신 도는 › 그림이다).
     app.ui.press("label:도구 2개 사용").unwrap();
     app.ui.wait_for_gone("› Bash · ls work", SEC).unwrap();
-    assert!(app.ui.screen().shows("▸"));
+    assert!(app.ui.screen().shows("Read · work/p1/c1.md"));
 }
 
 #[test]
@@ -149,6 +148,9 @@ fn permission_in_thread_resolves() {
         )),
         "{sent:?}"
     );
+    // 한 번 답하면 서버가 닫을 때까지 단추가 잠긴다(두 번 눌리지 않게). 거절은 새로 띄워 본다.
+    let mut app = orch(chat_fixture());
+    app.ui.wait_for("권한 요청").unwrap();
     app.ui.press("label:거절").unwrap();
     let sent = app.sent();
     assert!(

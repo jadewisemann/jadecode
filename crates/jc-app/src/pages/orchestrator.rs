@@ -2,14 +2,20 @@
 //!
 //! 머리(얼굴 · 이름 · 상태 · 프로젝트 전환 · 멈추기), 본문(대화가 없으면 무엇을 맡길 수 있는지
 //! 보여 주는 첫 화면, 있으면 대화), 아래 입력(예시 칩 · 컴포저 · 안내).
+//!
+//! 움직임: 머리는 프로젝트가 바뀌어도 그대로 있고(전환 표시가 미끄러지고 얼굴이 바뀐다), 본문과
+//! 입력만 [`keyed`]로 갈아 끼워진다. 첫 화면↔대화도 같은 식으로 스며든다. 예시 칩이 빠지면
+//! 컴포저가 뚝 끊기지 않고 내려앉는다.
 
 use crate::chat::{Scope, chat_view, composer_with};
 use crate::parts::*;
-use crate::state::{AppState, project_label, st};
+use crate::state::{AppState, Modal, project_label, st};
 use jc_client_core::board::Instance;
 use jc_client_core::controller::Action;
 use jc_client_core::view_model as vm;
 use nsh_core::prelude::*;
+use std::cell::Cell;
+use std::time::Duration;
 
 /// 오케스트레이터에게 처음 말할 때 보여 줄 예시.
 pub const EXAMPLES: [&str; 3] = [
@@ -26,18 +32,24 @@ pub fn page() -> impl IntoElement {
             .get()
             .or_else(|| s.snap.with(|x| x.projects.first().map(|p| p.slug.clone())))
     });
+    let has = computed(move || project.with(|p| p.is_some()));
+    let slug = computed(move || project.get().unwrap_or_default());
     view()
         .flex_1()
         .flex_col()
         .min_w(px(0.))
         .min_h(px(0.))
-        .child(dynamic(move || match project.get() {
-            None => empty(
+        .child(when(has, move || orchestrator(s, slug)).otherwise(move || {
+            empty_state(
+                Icon::Folder,
+                ACCENT,
                 "프로젝트가 먼저 필요합니다",
-                "왼쪽의 + 를 눌러 프로젝트를 만들면 그 프로젝트의 오케스트레이터와 대화할 수 있습니다.",
+                "프로젝트를 만들면 그 프로젝트의 오케스트레이터와 대화할 수 있습니다.",
+                Some(
+                    btn("새 프로젝트", Btn::Primary)
+                        .on_press(move || s.open_modal(Modal::NewProject)),
+                ),
             )
-            .into_element(),
-            Some(p) => orchestrator(s, p).into_element(),
         }))
 }
 
@@ -51,55 +63,57 @@ fn orch_of(s: AppState, project: &str) -> Option<Instance> {
     })
 }
 
-fn orchestrator(s: AppState, project: String) -> View {
-    let p = project.clone();
-    let orch = computed(move || orch_of(s, &p));
-    let busy = computed(move || {
-        orch.with(|o| {
-            o.as_ref()
-                .is_some_and(|o| o.state == "busy" || o.state == "starting")
-        })
-    });
+/// 머리는 그대로 두고, 프로젝트가 바뀌면 본문과 입력만 스며들며 갈아 끼운다.
+fn orchestrator(s: AppState, project: Memo<String>) -> View {
+    view()
+        .flex_1()
+        .flex_col()
+        .min_h(px(0.))
+        .child(head(s, project))
+        .child(keyed(
+            move || project.get(),
+            move || thread(s, project.get_untracked()),
+        ))
+}
+
+/// 본문(첫 화면 또는 대화)과 입력.
+fn thread(s: AppState, project: String) -> View {
     let p = project.clone();
     let events = move || s.orch_events(&p);
     let ev2 = events.clone();
     let empty_thread = computed(move || ev2().is_empty());
     let draft = s.draft(format!("orch:{project}"));
 
-    // 본문: 대화가 없고 오케스트레이터가 쉬면 첫 화면, 아니면 대화.
+    // 본문: 대화가 없으면 첫 화면, 있으면 대화. 오케스트레이터가 깨어나는 동안에도 첫 화면은 남는다
+    // (머리의 상태 점이 일하는 것을 알린다). 바뀔 때는 스며든다.
     let p = project.clone();
-    let body = view().flex_1().flex_col().min_h(px(0.)).child(
-        when(
-            move || empty_thread.get() && !busy.get(),
-            move || hero(s, p.clone()),
-        )
-        .otherwise({
-            let p = project.clone();
-            move || chat_view(events.clone(), Scope::Orchestrator(p.clone()))
-        }),
-    );
+    let body = view().flex_1().flex_col().min_h(px(0.)).child(keyed(
+        move || empty_thread.get(),
+        move || {
+            if empty_thread.get_untracked() {
+                hero(s, p.clone()).into_element()
+            } else {
+                chat_view(events.clone(), Scope::Orchestrator(p.clone())).into_element()
+            }
+        },
+    ));
 
-    // 입력: 예시 칩 · 상자 · 안내
-    let mut chips = view().flex_row().flex_wrap().gap(px(8.));
+    // 첫 말이 들어가 예시 칩이 빠지면 컴포저가 부드럽게 내려앉는다.
+    let first = Cell::new(true);
+    effect(move || {
+        empty_thread.with(|_| ());
+        if !first.replace(false) {
+            layout_ease(MS_ENTER as f32);
+        }
+    });
+
+    // 입력: 예시 칩(대화가 없을 때만) · 상자 · 안내
+    let mut chips = view().flex_row().flex_wrap().gap(px(SP_2));
     for ex in EXAMPLES {
-        chips = chips.child(
-            view()
-                .flex_row()
-                .items_center()
-                .h(px(30.))
-                .px(px(12.))
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(LINE))
-                .hover(|x| x.border_color(rgb(LINE2)).bg(rgb(SURF)))
-                .role(AccessibilityRole::Button)
-                .label(ex)
-                .on_press(move || {
-                    draft.set(ex.to_string());
-                    s.request_composer_focus();
-                })
-                .child(txt(FS_SUB, MUTED, ex)),
-        );
+        chips = chips.child(chip(ex).on_press(move || {
+            draft.set(ex.to_string());
+            s.request_composer_focus();
+        }));
     }
     let p = project.clone();
     let placeholder = move || {
@@ -115,23 +129,20 @@ fn orchestrator(s: AppState, project: String) -> View {
         .flex_none()
         .flex_row()
         .justify_center()
-        .px(px(24.))
-        .pt(px(8.))
-        .pb(px(18.))
+        .px(px(SP_6))
+        .pt(px(SP_2))
+        .pb(px(SP_4))
         .child(
             view()
                 .flex_col()
                 .gap(px(10.))
                 .flex_1()
-                .max_w(px(740.))
-                .child(when(
-                    move || empty_thread.get() || !busy.get(),
-                    move || chips.clone(),
-                ))
+                .max_w(px(READ_W))
+                .child(when(move || empty_thread.get(), move || chips.clone()))
                 .child(input_box)
                 .child(when(shows_shortcuts, || {
                     txt(
-                        11.5,
+                        FS_XS,
                         FAINT,
                         keys("Enter 보내기 · ⇧Enter 줄바꿈 · ⌘J 어디서든 부르기"),
                     )
@@ -143,29 +154,96 @@ fn orchestrator(s: AppState, project: String) -> View {
         .flex_1()
         .flex_col()
         .min_h(px(0.))
-        .child(head(s, project))
         .child(body)
         .child(composer)
 }
 
-/// 머리: 얼굴 · 이름 · 상태 · 프로젝트 전환 · 멈추기.
-fn head(s: AppState, project: String) -> View {
-    let p = project.clone();
-    let orch = computed(move || orch_of(s, &p));
+/// 오케스트레이터 상태를 짧게: 머리 글, 상태 점 색, 점이 숨 쉬는가.
+fn status_of(o: Option<&Instance>) -> (&'static str, u32, bool) {
+    match o.map(|o| o.state.as_str()) {
+        Some("busy") => ("일하는 중", instance_color("busy"), true),
+        Some("starting") => ("깨어나는 중", instance_color("starting"), true),
+        Some(_) => (
+            "기다리는 중 · 말을 보내면 바로 답합니다",
+            instance_color("idle"),
+            false,
+        ),
+        None => ("쉬는 중 · 말을 보내면 깨어납니다", FAINT, false),
+    }
+}
+
+/// 머리: 얼굴 · 이름 · 상태 · 프로젝트 전환 · 멈추기. 프로젝트가 바뀌어도 그대로 있다.
+fn head(s: AppState, project: Memo<String>) -> View {
+    let orch = computed(move || orch_of(s, &project.get()));
     let mood = computed(move || {
         orch.with(|o| vm::mood_of("", false, o.as_ref().map(|o| o.state.as_str())))
     });
-    let p = project.clone();
+    let status = computed(move || orch.with(|o| status_of(o.as_ref())));
     let sub = computed(move || {
-        let status = orch.with(|o| match o {
-            Some(o) if o.state == "busy" => "일하는 중",
-            Some(o) if o.state == "starting" => "깨어나는 중",
-            Some(_) => "기다리는 중 · 말을 보내면 바로 답합니다",
-            None => "쉬는 중 · 말을 보내면 깨어납니다",
-        });
-        format!("{} · {status}", s.project_label(&p))
+        let label = s.project_label(&project.get());
+        format!("{label} · {}", status.get().0)
     });
-    // 프로젝트가 둘 이상이면 전환 묶음 단추.
+
+    // 얼굴: 기분이 바뀌면 같은 자리에서 살짝 작고 흐린 데서 제자리로 돌아온다.
+    let look = vm::bot_look("orchestrator");
+    let face = motion();
+    let first = Cell::new(true);
+    effect(move || {
+        mood.with(|_| ());
+        if !first.replace(false) {
+            let _ = face.play(swap_in());
+        }
+    });
+    let avatar = view()
+        .flex_none()
+        .bind_motion(&face)
+        .child(dynamic(move || avatar_mood(&look, mood.get(), 36.)));
+
+    // 상태 점: 일하거나 깨어나는 중이면 숨 쉬고, 기다리면 가만히 있다. 상태가 바뀔 때만 새로 그린다.
+    let dot = dynamic(move || {
+        let (_, color, live) = status.get();
+        if live {
+            live_dot(color, 6.)
+        } else {
+            view()
+                .flex_none()
+                .w(px(6.))
+                .h(px(6.))
+                .rounded_full()
+                .bg(rgb(color))
+        }
+    });
+    let title = view()
+        .flex_col()
+        .min_w(px(0.))
+        .gap(px(1.))
+        .child(
+            txt(FS_TITLE, TEXT, "오케스트레이터")
+                .font_weight(W_BOLD)
+                .truncate(),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .min_w(px(0.))
+                .child(dot)
+                .child(
+                    rtxt(FS_SUB, FAINT, move || sub.get())
+                        .text_color(move || {
+                            if status.get().2 {
+                                rgb(MUTED)
+                            } else {
+                                rgb(FAINT)
+                            }
+                        })
+                        .eased_colors(MS_STATE)
+                        .truncate(),
+                ),
+        );
+
+    // 프로젝트가 둘 이상이면 전환 묶음 단추(고른 칸 뒤 바탕이 미끄러진다).
     let projects = computed(move || {
         s.snap.with(|x| {
             x.projects
@@ -174,42 +252,82 @@ fn head(s: AppState, project: String) -> View {
                 .collect::<Vec<_>>()
         })
     });
-    let me = project.clone();
     let switch = dynamic(move || {
         let list = projects.get();
         if list.len() < 2 {
             return view().into_element();
         }
-        let mut seg_row = seg();
-        for (slug, label) in list {
-            let on = slug == me;
-            seg_row = seg_row.child(seg_item(label, move || on).on_press(move || {
+        let items = list
+            .into_iter()
+            .map(|(slug, label)| (slug, SharedString::from(label)))
+            .collect();
+        seg_tabs(
+            items,
+            move || project.get(),
+            move |slug: String| {
                 // 한 번에: 새 프로젝트의 컴포저가 뜨면서 초점 요청을 받는다.
                 batch(|| {
-                    s.set_project(Some(slug.clone()));
+                    s.set_project(Some(slug));
                     s.request_composer_focus();
                 })
-            }));
-        }
-        seg_row.test_id("orch-projects").into_element()
+            },
+        )
+        .test_id("orch-projects")
+        .into_element()
     });
-    let stop = dynamic(
-        move || match orch.with(|o| o.as_ref().map(|o| o.id.clone())) {
-            Some(id) => btn_sm("멈추기", Btn::Ghost)
-                .on_press(move || {
-                    s.send(Action::StopInstance(id.clone()));
-                    s.toast("오케스트레이터를 쉬게 했습니다", false);
-                })
-                .into_element(),
-            None => view().into_element(),
-        },
-    );
-    let look = vm::bot_look("orchestrator");
+
+    // 멈추기: 자리는 늘 두고(전환 단추가 옆으로 밀리지 않게) 인스턴스가 없으면 흐려져 숨는다.
+    // 누른 뒤 상태가 바뀔 때까지 "멈추는 중"으로 막아 두 번 보내지 않는다.
+    let has = computed(move || orch.with(|o| o.is_some()));
+    let stopping = signal(false);
+    let state = computed(move || orch.with(|o| o.as_ref().map(|o| o.state.clone())));
+    effect(move || {
+        state.with(|_| ());
+        untracked(|| stopping.set(false));
+    });
+    let stop = view()
+        .flex_none()
+        .opacity(move || if has.get() { 1f32 } else { 0. })
+        .eased_ms(MS_EXIT)
+        .pointer_events(move || {
+            if has.get() {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .accessibility_elements_hidden(move || !has.get())
+        .child(
+            btn_busy(
+                move || {
+                    if stopping.get() {
+                        "멈추는 중"
+                    } else {
+                        "멈추기"
+                    }
+                    .to_string()
+                },
+                Btn::Ghost,
+                move || stopping.get() || !has.get(),
+            )
+            .on_press(move || {
+                let Some(id) = orch.with_untracked(|o| o.as_ref().map(|o| o.id.clone())) else {
+                    return;
+                };
+                if stopping.get_untracked() {
+                    return;
+                }
+                stopping.set(true);
+                // 상태가 끝내 바뀌지 않아도 단추가 영영 막히지 않게.
+                set_timeout(Duration::from_secs(5), move || stopping.set(false));
+                s.send(Action::StopInstance(id));
+                s.toast("오케스트레이터를 쉬게 했습니다", false);
+            }),
+        );
+
     page_head()
-        .child(dynamic(move || avatar_mood(&look, mood.get(), 36.)))
-        .child(dynamic(move || {
-            head_title("오케스트레이터", Some(sub.get()))
-        }))
+        .child(avatar)
+        .child(title)
         .child(view().flex_1())
         .child(switch)
         .child(stop)
@@ -217,11 +335,12 @@ fn head(s: AppState, project: String) -> View {
 
 /// 아직 대화가 없을 때: 무엇을 맡길 수 있는지 보여 준다.
 fn hero(s: AppState, project: String) -> View {
-    let step = |n: &'static str, color: u32, title: &'static str, sub: String| {
+    // 세 단계는 같은 모양: 옅은 보라 동그라미 속 번호, 제목과 그 아래 흐린 설명.
+    let step = |n: &'static str, title: &'static str, sub: String| {
         view()
             .flex_row()
-            .items_center()
-            .gap(px(12.))
+            .items_start()
+            .gap(px(SP_3))
             .child(
                 view()
                     .flex_none()
@@ -230,11 +349,17 @@ fn hero(s: AppState, project: String) -> View {
                     .rounded_full()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(color))
-                    .child(txt(11., BG, n).font_weight(W_BOLD)),
+                    .bg(rgba_of(ACCENT, 0.14))
+                    .child(txt(FS_XS, ACCENT_SOFT, n).font_weight(W_SEMI)),
             )
-            .child(txt(FS_BODY, TEXT, title))
-            .child(txt(FS_SM, FAINT, sub))
+            .child(
+                view()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .gap(px(2.))
+                    .child(txt(FS_BODY, TEXT, title).font_weight(W_MEDIUM))
+                    .child(txt(FS_SUB, FAINT, sub)),
+            )
     };
     let counts = move || {
         let snap = s.snap.get();
@@ -242,59 +367,42 @@ fn hero(s: AppState, project: String) -> View {
         let cards = snap.cards.iter().filter(|c| c.project == project).count();
         format!("이 프로젝트의 카드 {cards}장 · 기다리는 확인 요청 {waiting}건")
     };
-    let rise = motion().entering(
-        MotionSpec::new(KeyframeTiming::default())
-            .timing(|mut t| {
-                t.duration_ms = MS_ENTER as f32;
-                t.easing = Easing::EaseOut;
-                t
-            })
-            .values(MotionChannel::Opacity, [0., 1.])
-            .values(MotionChannel::TranslateY, [6., 0.]),
-    );
     view()
         .flex_1()
         .flex_col()
         .items_center()
         .justify_center()
+        .px(px(SP_6))
+        .py(px(SP_6))
         .child(
-            view()
-                .flex_col()
-                .gap(px(20.))
-                .w(px(460.))
-                .bind_motion(&rise)
-                .child(avatar_mood(
-                    &vm::bot_look("orchestrator"),
-                    vm::Mood::Rest,
-                    48.,
-                ))
-                .child(
-                    txt(26., TEXT, "무엇을 맡길까요?")
-                        .font_weight(W_BOLD)
-                        .line_height(px(34.)),
-                )
-                .child(
-                    txt(
-                        15.,
-                        MUTED,
+                view()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(SP_5))
+                    .w_full()
+                    .max_w(px(460.))
+                    .child(hero_head(
+                        avatar_mood(&vm::bot_look("orchestrator"), vm::Mood::Rest, 48.),
+                        "무엇을 맡길까요?",
                         "말 한마디면 오케스트레이터가 카드를 만들고 워커를 붙입니다. 사람은 승인과 질문에만 답하면 됩니다.",
+                    ))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(SP_3))
+                            .w_full()
+                            .pt(px(SP_4))
+                            .border_t_1()
+                            .border_color(rgb(LINE))
+                            .bind_motion(&rising())
+                            .child(step("1", "말한다", keys("아래 칸 또는 ⌘J 어디서든")))
+                            .child(step("2", "봇이 일한다", "카드 · 워크트리 · 워커".into()))
+                            .child(step(
+                                "3",
+                                "막히면 묻는다",
+                                "확인 요청 · 데스크톱 알림".into(),
+                            )),
                     )
-                    .line_height(px(25.)),
-                )
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(12.))
-                        .pt(px(4.))
-                        .child(step("1", ACCENT, "말한다", keys("아래 칸 또는 ⌘J 어디서든")))
-                        .child(step("2", TEAL, "봇이 일한다", "카드 · 워크트리 · 워커".into()))
-                        .child(step(
-                            "3",
-                            AMBER,
-                            "막히면 묻는다",
-                            "확인 요청 · 데스크톱 알림".into(),
-                        )),
-                )
-                .child(rtxt(FS_SUB, FAINT, counts)),
-        )
+                    .child(rtxt(FS_SUB, FAINT, counts).text_center()),
+            )
 }

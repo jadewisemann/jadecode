@@ -192,7 +192,7 @@ fn sidebar_shows_brand_pages_projects_and_status() {
         "일하는 중",
         // 오프라인 시험 백엔드는 앱 밖의 서버로 친다.
         "연결됨 · 서버",
-        "오프라인",
+        // 백엔드 설명("오프라인")은 데스크톱에서는 연결 줄의 풀이 말풍선에만 있다.
     ] {
         assert!(scr.shows(t), "{t} 없음: {:?}", scr.texts());
     }

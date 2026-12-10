@@ -4,24 +4,97 @@
 //! 모달은 `modal`·`modal_epoch`가 바뀔 때마다 새로 그린다(첫 칸이 `auto_focus`로 초점을 받는다).
 //! 입력칸의 글은 `modal_host`가 한 번 만든 시그널에 두어, 닫았다 다시 열어도 남는다(GPUI와 같다).
 //! 만들기·보내기에 성공하면 비운다.
+//!
+//! 움직임: 막은 모달이 하나라도 열려 있는 동안 떠 있다(모달끼리 넘어갈 때는 그대로). 대화상자는
+//! 열릴 때마다 위에서 살짝 내려앉고([`pop_in`]), 닫힐 때는 막과 함께 흐려진 **뒤에** 내린다([`linger`]).
 
 use crate::parts::*;
-use crate::state::{AppState, CardTab, Modal, Nav, SettingsTab, project_label, st};
+use crate::state::{AppState, CardTab, Modal, Nav, SettingsTab, Toast, project_label, st};
 use jc_client_core::format;
 use jc_client_core::view_model as vm;
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
+use nsh_core::{LayoutTransition, RevealOptions, ScrollAlignment};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::Duration;
 
-/// 대화상자 바탕색.
-const DIALOG_BG: u32 = 0x17191e;
-/// 모달 뒤를 덮는 막.
-pub const SCRIM: u32 = 0x050608;
-/// 토스트 바탕과 오류 테두리.
-const TOAST_BG: u32 = 0x22252c;
+/// 오류 토스트의 테두리.
 const TOAST_ERR_LINE: u32 = 0x5a2a2c;
 /// 입력기 조합을 끝내라고 한 뒤 확정된 글이 들어올 때까지 기다리는 시간.
 const COMMIT_WAIT_MS: u64 = 150;
+/// 팔레트 한 줄의 높이.
+const PAL_ROW_H: f32 = 38.;
+
+// ---------- 나타나고 사라지는 겹 ----------
+
+/// `shown()`이 참이면 `make()`를 띄우고, 거짓이 되면 `layers`의 사라지는 움직임을 **다 돈 뒤에** 내린다.
+///
+/// [`presence`]와 같지만 겹마다 움직임을 따로 붙일 수 있고(막은 흐려지고 판은 밀려 나간다),
+/// 뿌리가 `overlay()`여도 된다. `layers`는 (움직임, 나타남, 사라짐)이고, `make()`가 각 움직임을
+/// 제 자리에 `bind_motion`한다. 사라지는 중에 다시 참이 되면 그 자리에서 다시 나타난다.
+/// 움직임 줄이기에서는 `Motion::play`가 곧장 끝나므로 바로 내린다.
+pub(crate) fn linger(
+    shown: impl Fn() -> bool + 'static,
+    layers: Vec<(Motion, MotionSpec, MotionSpec)>,
+    make: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    // 값이 바뀔 때만 알린다(모달끼리 넘어갈 때 막이 다시 나타나지 않게).
+    let shown = computed(shown);
+    let mounted = signal(shown.get_untracked());
+    let layers = Rc::new(layers);
+    let epoch = Rc::new(Cell::new(0u64));
+    let first = Rc::new(Cell::new(true));
+    let watch = layers.clone();
+    effect(move || {
+        let on = shown.get();
+        if first.replace(false) {
+            return;
+        }
+        let e = epoch.get() + 1;
+        epoch.set(e);
+        untracked(|| {
+            if on {
+                if !mounted.get() {
+                    mounted.set(true);
+                } else {
+                    // 사라지던 중이었다: 그 자리에서 다시 나타난다.
+                    for (m, enter, _) in watch.iter() {
+                        let _ = m.play(enter.clone());
+                    }
+                }
+            } else if mounted.get() {
+                let ends: Vec<_> = watch
+                    .iter()
+                    .map(|(m, _, exit)| m.play(exit.clone()))
+                    .collect();
+                let epoch = epoch.clone();
+                spawn(async move {
+                    for end in ends {
+                        end.await;
+                    }
+                    if epoch.get() == e {
+                        mounted.set(false);
+                    }
+                });
+            }
+        });
+    });
+    when(mounted, move || {
+        for (m, enter, _) in layers.iter() {
+            let _ = m.entering(enter.clone());
+        }
+        make()
+    })
+    .into_element()
+}
+
+/// 제자리(아무것도 움직이지 않는 1ms): 다른 겹이 나타나는 동안 이 겹은 그대로 둔다.
+fn still() -> MotionSpec {
+    MotionSpec::new(KeyframeTiming::new(1.))
+        .values(MotionChannel::Opacity, [1., 1.])
+        .values(MotionChannel::Scale, [1., 1.])
+}
 
 // ---------- 명령 팔레트 ----------
 
@@ -42,6 +115,19 @@ pub enum PaletteRun {
     Card(String),
     Settings(SettingsTab),
     ToggleWaiting,
+}
+
+impl PaletteRun {
+    /// 검색어가 없을 때 줄을 묶는 이름.
+    fn group(&self) -> &'static str {
+        match self {
+            PaletteRun::Go(_) => "이동",
+            PaletteRun::Modal(_) | PaletteRun::ToggleWaiting => "명령",
+            PaletteRun::Settings(_) => "설정",
+            PaletteRun::Project(_) => "프로젝트",
+            PaletteRun::Card(_) => "카드",
+        }
+    }
 }
 
 fn item(label: impl Into<String>, hint: impl Into<String>, run: PaletteRun) -> PaletteItem {
@@ -130,26 +216,29 @@ impl AppState {
         let Some(it) = items.get(self.palette_sel.get_untracked()).cloned() else {
             return;
         };
-        self.close_modal();
-        match it.run {
-            PaletteRun::Go(n) => self.go(n),
-            PaletteRun::Modal(m) => self.open_modal(m),
-            PaletteRun::Project(p) => {
-                self.set_project(Some(p));
-                if self.nav.get_untracked() != Nav::Orchestrator {
-                    self.go(Nav::Board);
+        // 한 번에 바꾼다: 팔레트에서 다른 모달로 넘어갈 때 막이 닫혔다 다시 열리지 않는다.
+        batch(|| {
+            self.close_modal();
+            match it.run {
+                PaletteRun::Go(n) => self.go(n),
+                PaletteRun::Modal(m) => self.open_modal(m),
+                PaletteRun::Project(p) => {
+                    self.set_project(Some(p));
+                    if self.nav.get_untracked() != Nav::Orchestrator {
+                        self.go(Nav::Board);
+                    }
                 }
+                PaletteRun::Card(c) => {
+                    self.card_tab.set(CardTab::Thread);
+                    self.open_card(c);
+                }
+                PaletteRun::Settings(t) => {
+                    self.settings_tab.set(t);
+                    self.go(Nav::Settings);
+                }
+                PaletteRun::ToggleWaiting => self.toggle_waiting(),
             }
-            PaletteRun::Card(c) => {
-                self.card_tab.set(CardTab::Thread);
-                self.open_card(c);
-            }
-            PaletteRun::Settings(t) => {
-                self.settings_tab.set(t);
-                self.go(Nav::Settings);
-            }
-            PaletteRun::ToggleWaiting => self.toggle_waiting(),
-        }
+        });
     }
 
     /// 팔레트 고른 줄을 `d`만큼 옮긴다(끝에서 돌아 나온다).
@@ -211,33 +300,52 @@ impl Ime {
     }
 }
 
-/// 테두리 있는 한 줄 입력칸(GPUI `TextInput` 기본 모양).
+/// 테두리 있는 한 줄 입력칸(공통 모양 [`input_box`]: 잡히면 강조색 테두리와 옅은 고리).
 fn field(id: &'static str, value: Signal<String>, el: ElementRef, ime: Ime) -> Input {
-    nsh_base::input()
-        .element_ref(&el)
-        .test_id(id)
-        .value(value)
-        .on_change(move |t: &str| value.set(t.to_string()))
-        .on_composition_change(move |c: &Composition| {
-            ime.composing.set(if c.composing { Some(el) } else { None })
-        })
-        .min_w(px(0.))
-        .px(px(12.))
-        .py(px(8.))
-        .rounded(px(10.))
-        .bg(rgb(INPUT))
-        .border_1()
-        .border_color(rgb(LINE2))
-        .focus(|x| x.border_color(rgba_of(ACCENT, 0.6)))
-        .text_size(px(FS_SM))
-        .text_color(rgb(TEXT))
-        .placeholder_color(rgb(FAINT))
-        .caret_color(rgb(ACCENT))
+    input_box(
+        nsh_base::input()
+            .element_ref(&el)
+            .test_id(id)
+            .value(value)
+            .on_change(move |t: &str| value.set(t.to_string()))
+            .on_composition_change(move |c: &Composition| {
+                ime.composing.set(if c.composing { Some(el) } else { None })
+            }),
+    )
+}
+
+/// 칸 위의 작은 이름표.
+fn field_label(t: &'static str) -> Text {
+    txt(FS_XS, MUTED, t).font_weight(W_MEDIUM)
+}
+
+/// 이름표와 칸 한 묶음(사이 6).
+fn field_group(label: &'static str, field: impl IntoElement) -> View {
+    view()
+        .flex_col()
+        .gap(px(6.))
+        .child(field_label(label))
+        .child(field)
+}
+
+/// 비어서 보낼 수 없을 때 칸을 흔드는 움직임(칸을 감싼 틀에 붙인다).
+fn shake(m: Motion) {
+    let _ = m.play(nudge());
+}
+
+/// 대화상자 가운데(머리와 아래 줄 사이).
+fn dialog_body() -> View {
+    view()
+        .flex_col()
+        .gap(px(SP_4))
+        .px(px(SP_5))
+        .pt(px(SP_2))
+        .pb(px(SP_5))
 }
 
 // ---------- 모달 ----------
 
-/// 열린 모달(없으면 아무것도 그리지 않는다).
+/// 열린 모달. 막은 모달이 하나라도 열려 있는 동안 떠 있고, 대화상자는 (모달, 연 번호)마다 새로 뜬다.
 pub fn modal_host() -> impl IntoElement {
     let s = st();
     let d = Drafts {
@@ -255,84 +363,72 @@ pub fn modal_host() -> impl IntoElement {
             d.query.set(String::new());
         }
     });
-    dynamic(move || {
-        let Some(m) = s.modal.get() else {
-            return view().into_element();
-        };
-        s.modal_epoch.get();
-        // 대화상자 안이 읽는 시그널이 이 자리를 다시 그리게 하지 않는다(입력 중인 칸을 지키려고).
-        untracked(|| modal_view(s, d, m)).into_element()
-    })
+    // 마지막으로 연 모달과 그 번호. 닫히는 동안에도 남아 대화상자가 흐려지며 사라질 수 있다.
+    let open = computed(move || s.modal.get().map(|m| (m, s.modal_epoch.get())));
+    let shown = signal(open.get_untracked());
+    effect(move || {
+        if let Some(k) = open.get() {
+            shown.set(Some(k));
+        }
+    });
+    let compact = horizontal_size_class() == SizeClass::Compact;
+    let top = move || match shown.get().map(|x| x.0) {
+        _ if compact => safe_area().top.0 + 24.,
+        Some(Modal::QuickAsk | Modal::Palette) => 110.,
+        _ => 96.,
+    };
+    let (scrim_m, box_m) = (motion(), motion());
+    linger(
+        move || s.modal.get().is_some(),
+        vec![
+            (scrim_m, opacity_in(MS_OVERLAY), opacity_out(MS_EXIT)),
+            (box_m, still(), pop_out()),
+        ],
+        move || {
+            overlay()
+                .absolute()
+                .inset(px(0.))
+                .on_cancel(move || s.close_modal())
+                .child(
+                    // 막을 누르면 닫히고, 대화상자 안을 누르면 닫히지 않는다(대화상자가 받는다).
+                    view()
+                        .test_id("modal-backdrop")
+                        .flex_1()
+                        .flex_col()
+                        .items_center()
+                        .justify_start()
+                        .pt(move || px(top()))
+                        .bg(rgba_of(SCRIM, 0.6))
+                        .bind_motion(&scrim_m)
+                        .on_press(move || s.close_modal())
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .items_center()
+                                .bind_motion(&box_m)
+                                .child(dynamic(move || {
+                                    let Some((m, _)) = shown.get() else {
+                                        return view().into_element();
+                                    };
+                                    // 대화상자 안이 읽는 시그널이 이 자리를 다시 그리게 하지 않는다(입력 중인 칸을 지키려고).
+                                    untracked(|| dialog(s, d, m))
+                                })),
+                        ),
+                )
+                .into_element()
+        },
+    )
 }
 
-/// 모달 하나: 뒤를 덮는 막 + 대화상자. 막을 누르면 닫히고, 대화상자 안을 누르면 닫히지 않는다.
-fn modal_view(s: AppState, d: Drafts, m: Modal) -> impl IntoElement {
-    let dialog = match m {
+/// 모달 하나의 대화상자.
+fn dialog(s: AppState, d: Drafts, m: Modal) -> AnyElement {
+    match m {
         Modal::QuickAsk => quick_ask(s, d).into_element(),
         Modal::Palette => palette(s, d).into_element(),
         Modal::NewProject => new_project(s, d).into_element(),
         Modal::NewCard => new_card(s, d).into_element(),
-    };
-    let top = match m {
-        Modal::QuickAsk | Modal::Palette => 110.,
-        _ => 96.,
-    };
-    overlay()
-        .absolute()
-        .inset(px(0.))
-        .on_cancel(move || s.close_modal())
-        .child(
-            view()
-                .test_id("modal-backdrop")
-                .flex_1()
-                .flex_col()
-                .items_center()
-                .justify_start()
-                .pt(px(top))
-                .bg(rgba_of(SCRIM, 0.6))
-                .on_press(move || s.close_modal())
-                .child(dialog),
-        )
-}
-
-/// 대화상자 틀.
-fn dialog_base(w: f32) -> View {
-    view()
-        .test_id("dialog")
-        .flex_none()
-        .flex_col()
-        .w(px(w))
-        .max_w(relative(0.92))
-        .rounded(px(18.))
-        .bg(rgb(DIALOG_BG))
-        .border_1()
-        .border_color(rgb(LINE2))
-        .shadow([
-            BoxShadow {
-                offset_x: px(0.),
-                offset_y: px(18.),
-                blur: px(48.),
-                spread: px(0.),
-                color: rgba_of(0x000000, 0.55).into(),
-                inset: false,
-            },
-            BoxShadow {
-                offset_x: px(0.),
-                offset_y: px(2.),
-                blur: px(6.),
-                spread: px(0.),
-                color: rgba_of(0x000000, 0.35).into(),
-                inset: false,
-            },
-        ])
-        .overflow_hidden()
-        // 대화상자 안을 눌러도 막까지 가지 않게 여기서 받는다.
-        .on_press(|| {})
-}
-
-/// 대화상자 아래 줄(Enter·Esc 안내와 단추).
-fn footer_row() -> View {
-    view().flex_row().items_center().gap(px(8.)).pt(px(6.))
+    }
 }
 
 /// ⌘J: 오케스트레이터에게 한마디.
@@ -361,7 +457,7 @@ fn quick_ask(s: AppState, d: Drafts) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .px(px(16.))
+        .px(px(SP_4))
         .pt(px(14.))
         .child(dynamic(move || {
             let mood = if orch_busy() {
@@ -370,6 +466,7 @@ fn quick_ask(s: AppState, d: Drafts) -> impl IntoElement {
                 vm::Mood::Talk
             };
             avatar_mood(&vm::bot_look("orchestrator"), mood, 22.)
+                .bind_motion(&motion().entering(swap_in()))
         }))
         .child(txt(FS_SM, MUTED, "오케스트레이터에게"))
         .child(dynamic(move || {
@@ -400,9 +497,9 @@ fn quick_ask(s: AppState, d: Drafts) -> impl IntoElement {
         .child(view().flex_1())
         .child(kbd("Esc"));
     let body = view()
-        .px(px(18.))
+        .px(px(SP_5))
         .pt(px(14.))
-        .pb(px(16.))
+        .pb(px(SP_4))
         .min_h(px(88.))
         .child(
             nsh_base::input()
@@ -437,12 +534,12 @@ fn quick_ask(s: AppState, d: Drafts) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .px(px(16.))
+        .px(px(SP_4))
         .py(px(10.))
         .border_t_1()
         .border_color(rgb(LINE))
         .child(
-            rtxt(12., FAINT, move || {
+            rtxt(FS_MICRO, FAINT, move || {
                 if orch_busy() {
                     "오케스트레이터가 일하는 중입니다 · 끝나면 이어서 처리합니다".into()
                 } else {
@@ -453,9 +550,9 @@ fn quick_ask(s: AppState, d: Drafts) -> impl IntoElement {
             .min_w(px(0.))
             .truncate(),
         )
-        .child(txt(12., FAINT, "Enter 보내고 닫기"))
+        .child(txt(FS_MICRO, FAINT, "Enter 보내고 닫기"))
         .child(kbd("⇧Enter 줄바꿈"));
-    dialog_base(640.).child(head).child(body).child(foot)
+    dialog_surface(640.).child(head).child(body).child(foot)
 }
 
 /// ⌘K: 찾기와 명령.
@@ -473,15 +570,29 @@ fn palette(s: AppState, d: Drafts) -> impl IntoElement {
     on_key_with("down", arrows, move |_| {
         s.palette_move(&q.get_untracked(), 1)
     });
+    // 줄마다의 ref(목록을 다시 그릴 때 바뀐다). 고른 줄이 목록 밖이면 보이게 굴린다.
+    let rows: Rc<RefCell<Vec<ElementRef>>> = Rc::default();
+    let reveal = rows.clone();
+    effect(move || {
+        let i = s.palette_sel.get();
+        if let Some(r) = reveal.borrow().get(i) {
+            r.reveal(
+                RevealOptions::default()
+                    .vertical(ScrollAlignment::Nearest)
+                    .animated(!reduce_motion()),
+            );
+        }
+    });
+    let list_ref = element_ref();
     let head = view()
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .px(px(16.))
+        .px(px(SP_4))
         .h(px(52.))
         .border_b_1()
         .border_color(rgb(LINE))
-        .child(txt(15., FAINT, "⌕"))
+        .child(icon(Icon::Search, 16., FAINT))
         .child(
             nsh_base::input()
                 .test_id("palette-input")
@@ -489,6 +600,13 @@ fn palette(s: AppState, d: Drafts) -> impl IntoElement {
                 .placeholder("화면, 카드, 명령 찾기")
                 .value(q)
                 .on_change(move |t: &str| {
+                    // 결과 수가 바뀌어 대화상자 높이가 바뀌면 아래 끝이 튀지 않고 미끄러진다(줄은 그대로).
+                    if !reduce_motion() {
+                        list_ref.animate_layout(LayoutTransition::new(
+                            layout_ease_out(),
+                            MS_FAST as f32,
+                        ));
+                    }
                     batch(|| {
                         q.set(t.to_string());
                         s.palette_sel.set(0);
@@ -509,66 +627,159 @@ fn palette(s: AppState, d: Drafts) -> impl IntoElement {
         )
         .child(kbd("Esc"));
     let list = scroll()
+        .element_ref(&list_ref)
         .test_id("palette-list")
-        .max_h(px(380.))
+        // 줄 열 개와 묶음 머리가 반쯤 잘리지 않는 높이.
+        .max_h(px(10. * PAL_ROW_H + 9. * 2. + 36.))
         .child(dynamic(move || {
-            let items = s.palette_items(&q.get());
+            let query = q.get();
+            let items = s.palette_items(&query);
+            // 검색어가 없으면 종류(이동·명령·설정·프로젝트)별로 묶는다.
+            let grouped = query.trim().is_empty();
             let n = items.len();
+            let mut refs = Vec::with_capacity(n);
             let mut col = view().flex_col().gap(px(2.)).p(px(6.));
             if items.is_empty() {
-                col = col.child(view().px(px(12.)).py(px(14.)).child(txt(
+                col = col.child(view().px(px(SP_3)).py(px(14.)).child(txt(
                     FS_SM,
                     FAINT,
                     "맞는 항목이 없습니다",
                 )));
             }
+            let mut group = "";
             for (i, it) in items.into_iter().enumerate() {
-                let on = move || s.palette_sel.get().min(n.saturating_sub(1)) == i;
-                col = col.child(
-                    view()
-                        .test_id(&format!("pal:{i}"))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.))
-                        .h(px(38.))
-                        .px(px(12.))
-                        .rounded(px(9.))
-                        .bg(move || if on() { rgb(HOVER) } else { rgb(DIALOG_BG) })
-                        .role(AccessibilityRole::Button)
-                        .label(it.label.clone())
-                        .on_mouse_move(move |_: &MouseEvent| {
-                            if s.palette_sel.get_untracked() != i {
-                                s.palette_sel.set(i);
-                            }
-                        })
-                        .on_press(move || {
-                            s.palette_sel.set(i);
-                            s.palette_run(&q.get_untracked());
-                        })
-                        .child(
-                            text(it.label)
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(FS_UI))
-                                .text_color(move || if on() { rgb(TEXT) } else { rgb(MUTED) }),
-                        )
-                        .child(txt(12., FAINT, keys(&it.hint)).flex_none()),
-                );
+                let g = it.run.group();
+                if grouped && g != group {
+                    group = g;
+                    col = col.child(
+                        view()
+                            .px(px(SP_3))
+                            .pt(px(if i == 0 { 4. } else { 10. }))
+                            .pb(px(4.))
+                            .child(section(g)),
+                    );
+                }
+                let r = element_ref();
+                refs.push(r);
+                col = col.child(palette_row(s, q, it, i, n, r));
             }
+            *rows.borrow_mut() = refs;
             col.into_element()
         }));
-    let foot = view()
+    let mut d = dialog_surface(600.).child(head).child(list);
+    if shows_shortcuts() {
+        let hint = |k: &'static str, t: &'static str| {
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(kbd(k))
+                .child(txt(FS_XS, FAINT, t))
+        };
+        d = d.child(
+            view()
+                .flex_row()
+                .gap(px(SP_4))
+                .px(px(SP_4))
+                .py(px(SP_2))
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .child(hint("↑↓", "고르기"))
+                .child(hint("Enter", "열기"))
+                .child(hint("Esc", "닫기")),
+        );
+    }
+    d
+}
+
+/// 팔레트 한 줄: 앞 아이콘(프로젝트는 색 점), 이름, 단축키(칩) 또는 종류(흐린 글).
+fn palette_row(
+    s: AppState,
+    q: Signal<String>,
+    it: PaletteItem,
+    i: usize,
+    n: usize,
+    r: ElementRef,
+) -> View {
+    let on = move || s.palette_sel.get().min(n.saturating_sub(1)) == i;
+    let hint = if it.hint.contains('⌘') {
+        kbd(it.hint.clone())
+    } else {
+        view().flex_none().child(txt(FS_XS, FAINT, keys(&it.hint)))
+    };
+    view()
+        .element_ref(&r)
+        .test_id(&format!("pal:{i}"))
         .flex_row()
-        .gap(px(14.))
-        .px(px(16.))
-        .py(px(8.))
-        .border_t_1()
-        .border_color(rgb(LINE))
-        .child(txt(11.5, FAINT, "↑↓ 고르기"))
-        .child(txt(11.5, FAINT, "Enter 열기"))
-        .child(txt(11.5, FAINT, "Esc 닫기"));
-    dialog_base(600.).child(head).child(list).child(foot)
+        .items_center()
+        .gap(px(10.))
+        .h(px(PAL_ROW_H))
+        .px(px(SP_3))
+        .rounded(px(R_MD + 1.))
+        .bg(move || {
+            if on() {
+                rgb(HOVER)
+            } else {
+                rgba_of(OVERLAY, 0.)
+            }
+        })
+        .eased_colors(90)
+        .cursor_pointer()
+        .role(AccessibilityRole::Button)
+        .label(it.label.clone())
+        .on_mouse_move(move |_: &MouseEvent| {
+            if s.palette_sel.get_untracked() != i {
+                s.palette_sel.set(i);
+            }
+        })
+        .on_press(move || {
+            s.palette_sel.set(i);
+            s.palette_run(&q.get_untracked());
+        })
+        .child(palette_lead(&it.run))
+        .child(
+            text(it.label)
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(FS_UI))
+                .text_color(move || if on() { rgb(TEXT) } else { rgb(MUTED) })
+                .eased_colors(90),
+        )
+        .child(hint)
+}
+
+/// 팔레트 줄 앞의 16px 표시.
+fn palette_lead(run: &PaletteRun) -> View {
+    let dot = |size: f32, radius: f32, color: u32| {
+        view()
+            .flex_none()
+            .w(px(16.))
+            .h(px(16.))
+            .items_center()
+            .justify_center()
+            .child(
+                view()
+                    .w(px(size))
+                    .h(px(size))
+                    .rounded(px(radius))
+                    .bg(rgb(color)),
+            )
+    };
+    let kind = match run {
+        PaletteRun::Go(Nav::Orchestrator) => Icon::Chat,
+        PaletteRun::Go(Nav::Inbox) => Icon::Inbox,
+        PaletteRun::Go(Nav::Board) => Icon::Board,
+        PaletteRun::Go(Nav::Settings) | PaletteRun::Settings(_) => Icon::Settings,
+        PaletteRun::Modal(Modal::QuickAsk) => Icon::Bolt,
+        PaletteRun::Modal(Modal::NewCard) => Icon::Plus,
+        PaletteRun::Modal(Modal::NewProject) => Icon::Folder,
+        PaletteRun::Modal(Modal::Palette) => Icon::Search,
+        PaletteRun::ToggleWaiting => Icon::Check,
+        PaletteRun::Project(slug) => return dot(8., 3., project_color(slug)),
+        PaletteRun::Card(_) => return dot(6., 3., FAINT),
+    };
+    icon(kind, 16., FAINT)
 }
 
 /// 홈 폴더를 `~`로 줄여 보인다.
@@ -584,9 +795,11 @@ fn new_project(s: AppState, d: Drafts) -> impl IntoElement {
     let name_el = element_ref();
     let repo_el = element_ref();
     let ime = Ime::new();
+    let name_m = motion();
     let submit = move || {
         let name = d.name.get_untracked();
         if name.trim().is_empty() {
+            shake(name_m);
             name_el.focus();
             return;
         }
@@ -631,55 +844,76 @@ fn new_project(s: AppState, d: Drafts) -> impl IntoElement {
     };
     let name = field("np-name", d.name, name_el, ime)
         .auto_focus(true)
-        .placeholder("프로젝트 이름 (영문·숫자)")
+        .placeholder("영문·숫자 · 예: shop")
         .on_submit(move |_: &str| repo_el.focus())
         .on_key_press(esc);
     let repo = field("np-repo", d.repo, repo_el, ime)
-        .placeholder("코드 레포 폴더 · 예: ~/code/myapp")
+        .placeholder("예: ~/code/myapp")
         .on_submit(move |_: &str| submit())
         .on_key_press(esc)
         .flex_1();
-    dialog_base(540.).child(
-        view()
-            .flex_col()
-            .gap(px(12.))
-            .p(px(22.))
-            .child(txt(17., TEXT, "새 프로젝트").font_weight(W_SEMI))
-            .child(name)
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(repo)
-                    .child(btn("폴더 고르기…", Btn::Secondary).on_press(pick)),
-            )
-            .child(
-                txt(
-                    FS_SUB,
-                    FAINT,
-                    "레포를 고르면 카드마다 그 레포의 git 워크트리(브랜치 jc/<카드>)를 열어 워커가 거기서 일합니다.",
-                )
-                .line_height(px(19.)),
-            )
-            .child(
-                footer_row()
-                    .child(txt(12., FAINT, "Enter 다음 칸 · Esc 닫기"))
-                    .child(view().flex_1())
-                    .child(btn("취소", Btn::Ghost).on_press(move || s.close_modal()))
-                    .child(btn("만들기", Btn::Primary).on_press(move || ime.then(submit))),
-            ),
-    )
+    dialog_surface(540.)
+        .child(dialog_head(
+            "새 프로젝트",
+            Some("코드 레포 하나를 묶습니다. 카드와 워커가 그 레포에서 일합니다.".into()),
+        ))
+        .child(
+            dialog_body()
+                .child(field_group(
+                    "이름",
+                    view().flex_col().bind_motion(&name_m).child(name),
+                ))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(field_label("코드 레포 폴더"))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SP_2))
+                                .child(repo)
+                                .child(btn("폴더 고르기…", Btn::Secondary).on_press(pick)),
+                        )
+                        .child(
+                            txt(
+                                FS_XS,
+                                FAINT,
+                                "카드마다 이 레포의 git 워크트리(브랜치 jc/<카드>)를 열어 워커가 거기서 일합니다.",
+                            )
+                            .line_height(px(17.)),
+                        ),
+                ),
+        )
+        .child(dialog_foot(
+            Some(view().child(txt(FS_MICRO, FAINT, "Enter 다음 칸 · Esc 닫기"))),
+            vec![
+                btn("취소", Btn::Ghost).on_press(move || s.close_modal()),
+                primary_when(btn("만들기", Btn::Primary), move || {
+                    !d.name.get().trim().is_empty()
+                })
+                .on_press(move || ime.then(submit)),
+            ],
+        ))
+}
+
+/// 보낼 수 있을 때만 또렷한 주 단추(비었으면 흐리게; 눌러도 막지는 않고 빈 칸을 흔든다).
+fn primary_when(b: View, ready: impl Fn() -> bool + 'static) -> View {
+    b.opacity(move || if ready() { 1f32 } else { 0.5 })
 }
 
 /// 새 카드: 제목·설명, 바로 워커 붙이기, 에이전트.
 fn new_card(s: AppState, d: Drafts) -> impl IntoElement {
     let title_el = element_ref();
     let body_el = element_ref();
+    let dialog_el = element_ref();
     let ime = Ime::new();
+    let title_m = motion();
     let submit = move || {
         let title = d.title.get_untracked();
         if title.trim().is_empty() {
+            shake(title_m);
             title_el.focus();
             return;
         }
@@ -716,8 +950,11 @@ fn new_card(s: AppState, d: Drafts) -> impl IntoElement {
         }
         row.into_element()
     });
-    // 바로 워커를 붙일 때, 설치된 에이전트가 둘 이상이면 고르게 한다.
+    // 바로 워커를 붙일 때, 설치된 에이전트가 둘 이상이면 고르게 한다. 켤 때는 스며들며 나타난다
+    // (대화상자가 처음 뜰 때는 대화상자와 함께 뜨므로 따로 움직이지 않는다).
+    let first = Rc::new(Cell::new(true));
     let agents = dynamic(move || {
+        let animate = !first.replace(false);
         if !s.new_card_start.get() {
             return view().into_element();
         }
@@ -747,8 +984,9 @@ fn new_card(s: AppState, d: Drafts) -> impl IntoElement {
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(px(6.))
-            .child(txt(FS_SUB, FAINT, "에이전트"))
+            .gap(px(SP_2))
+            .bind_motion(&appear_with(animate, fade_in()))
+            .child(field_label("에이전트"))
             .child(row)
             .into_element()
     });
@@ -765,127 +1003,217 @@ fn new_card(s: AppState, d: Drafts) -> impl IntoElement {
         .on_key_press(esc)
         .min_h(px(64.))
         .max_h(px(6. * 20. + 16.));
-    let start = view()
-        .test_id("nc-start")
-        .flex_row()
-        .items_center()
-        .gap(px(12.))
-        .px(px(14.))
-        .py(px(10.))
-        .rounded(px(12.))
-        .bg(rgb(SURF))
-        .border_1()
-        .border_color(rgb(LINE))
-        .role(AccessibilityRole::Switch)
-        .label("바로 워커 붙이기")
-        .on_press(move || s.new_card_start.update(|on| *on = !*on))
+    let on = move || s.new_card_start.get();
+    let start = pressable(
+        view()
+            .test_id("nc-start")
+            .flex_row()
+            .items_center()
+            .gap(px(SP_3))
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(R_LG))
+            .bg(rgb(SURF))
+            .border_1()
+            .border_color(move || {
+                if on() {
+                    rgba_of(ACCENT, 0.35)
+                } else {
+                    rgb(LINE)
+                }
+            })
+            .role(AccessibilityRole::Switch)
+            .label("바로 워커 붙이기")
+            .accessibility_state(move || AccessibilityState {
+                checked: Some(if on() {
+                    nsh_core::Checked::True
+                } else {
+                    nsh_core::Checked::False
+                }),
+                ..AccessibilityState::default()
+            }),
+        RAISED,
+        HOVER,
+    )
+    .on_press(move || {
+        // 에이전트 줄이 생기거나 사라져 대화상자 높이가 바뀌면 아래 단추가 튀지 않고 미끄러진다.
+        if !reduce_motion() {
+            dialog_el.animate_layout(LayoutTransition::new(layout_ease_out(), MS_STATE as f32));
+        }
+        s.new_card_start.update(|on| *on = !*on)
+    })
+    .child(
+        view()
+            .flex_1()
+            .flex_col()
+            .gap(px(2.))
+            .child(txt(FS_UI, TEXT, "바로 워커 붙이기").font_weight(W_MEDIUM))
+            .child(txt(
+                FS_MICRO,
+                FAINT,
+                "카드 작업 공간을 열고 워커가 곧바로 일을 시작합니다",
+            )),
+    )
+    .child(switch(on));
+    dialog_surface(560.)
+        .element_ref(&dialog_el)
         .child(
             view()
-                .flex_1()
-                .flex_col()
-                .child(txt(FS_UI, TEXT, "바로 워커 붙이기").font_weight(W_MEDIUM))
-                .child(txt(
-                    12.,
-                    FAINT,
-                    "카드 작업 공간을 열고 워커가 곧바로 일을 시작합니다",
-                )),
+                .flex_row()
+                .items_start()
+                .child(
+                    dialog_head(
+                        "새 카드",
+                        Some(keys(
+                            "무엇을 할지 알고 있을 때 카드를 직접 만듭니다. 판단을 맡기려면 ⌘J로 오케스트레이터에게 말하세요.",
+                        )),
+                    )
+                    .flex_1()
+                    .min_w(px(0.)),
+                )
+                .child(view().flex_none().pt(px(16.)).pr(px(SP_5)).child(projects)),
         )
-        .child(switch(move || s.new_card_start.get()));
-    dialog_base(560.).child(
-        view()
-            .flex_col()
-            .gap(px(12.))
-            .p(px(22.))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(txt(17., TEXT, "새 카드").font_weight(W_SEMI))
-                    .child(view().flex_1())
-                    .child(projects),
-            )
-            .child(txt(
-                FS_SUB,
+        .child(
+            dialog_body()
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(SP_2))
+                        .child(view().flex_col().bind_motion(&title_m).child(title))
+                        .child(body),
+                )
+                .child(start)
+                .child(agents),
+        )
+        .child(dialog_foot(
+            Some(view().child(txt(
+                FS_MICRO,
                 FAINT,
-                keys("무엇을 할지 알고 있을 때 카드를 직접 만듭니다. 판단을 맡기려면 ⌘J로 오케스트레이터에게 말하세요."),
-            ))
-            .child(title)
-            .child(body)
-            .child(start)
-            .child(agents)
-            .child(
-                footer_row()
-                    .child(txt(
-                        12.,
-                        FAINT,
-                        "Enter 다음 칸 · 마지막 칸에서 Enter로 만들기",
-                    ))
-                    .child(view().flex_1())
-                    .child(btn("취소", Btn::Ghost).on_press(move || s.close_modal()))
-                    .child(btn("만들기", Btn::Primary).on_press(move || ime.then(submit))),
-            ),
-    )
+                "Enter 다음 칸 · 마지막 칸에서 Enter로 만들기",
+            ))),
+            vec![
+                btn("취소", Btn::Ghost).on_press(move || s.close_modal()),
+                primary_when(btn("만들기", Btn::Primary), move || {
+                    !d.title.get().trim().is_empty()
+                })
+                .on_press(move || ime.then(submit)),
+            ],
+        ))
+}
+
+/// `animate`일 때만 `spec`으로 나타나는 움직임.
+fn appear_with(animate: bool, spec: MotionSpec) -> Motion {
+    if animate {
+        motion().entering(spec)
+    } else {
+        motion()
+    }
 }
 
 // ---------- 토스트 ----------
 
-/// 토스트(창 위쪽 가운데). 내리는 것은 셸의 효과가 한다.
+/// 토스트. 새 토스트는 위에서 살짝 내려오고, 내릴 때(셸의 효과가 `toast`를 비운다)는 흐려지며
+/// 올라간 **뒤에** 사라진다. 떠 있는 동안 새 토스트가 오면 새 것만 들어온다.
 pub fn toast_host() -> impl IntoElement {
     let s = st();
-    dynamic(move || match s.toast.get() {
-        Some(t) => toast_view(t.text, t.error).into_element(),
-        None => view().into_element(),
-    })
+    // 사라지는 동안 보일 마지막 토스트.
+    let last = signal(s.toast.get_untracked());
+    effect(move || {
+        if let Some(t) = s.toast.get() {
+            last.set(Some(t));
+        }
+    });
+    let compact = horizontal_size_class() == SizeClass::Compact;
+    let m = motion();
+    linger(
+        move || s.toast.with(|t| t.is_some()),
+        vec![(m, toast_in(), toast_out())],
+        move || {
+            let first = Rc::new(Cell::new(true));
+            let inset = safe_area();
+            let row = view()
+                .absolute()
+                .left(px(0.))
+                .right(px(0.))
+                .flex_row()
+                .justify_center()
+                .bind_motion(&m)
+                // 줄 전체가 아래 화면의 누름을 가로채지 않게 한다.
+                .pointer_events(PointerEvents::BoxNone);
+            // 휴대폰은 위 막대 바로 아래 양옆 12, 데스크톱은 화면 머리(60) 아래.
+            let row = if compact {
+                row.top(px(inset.top.0 + crate::shell::TOP_BAR_H + SP_2))
+                    .px(px(SP_3))
+            } else {
+                row.top(px(72.))
+            };
+            row.child(each(
+                move || last.get().into_iter().collect::<Vec<_>>(),
+                |t: &Toast| t.id,
+                move |t, _| {
+                    // 떠 있는 토스트를 새 토스트가 바꿀 때만 그 자리에서 들어온다.
+                    let animate = !first.replace(false);
+                    toast_view(s, t.get_untracked(), compact)
+                        .bind_motion(&appear_with(animate, toast_in()))
+                },
+            ))
+            .into_element()
+        },
+    )
 }
 
-fn toast_view(msg: String, err: bool) -> impl IntoElement {
-    view()
-        .absolute()
-        .top(px(64.))
-        .left(px(0.))
-        .right(px(0.))
+/// 토스트가 들어올 때: 8px 위에서 내려오며 보인다. 180ms.
+fn toast_in() -> MotionSpec {
+    MotionSpec::new(KeyframeTiming::new(MS_ENTER as f32).easing(EASE_OUT))
+        .values(MotionChannel::Opacity, [0., 1.])
+        .values(MotionChannel::TranslateY, [-8., 0.])
+}
+
+/// 토스트가 나갈 때: 4px 올라가며 흐려진다. `MS_EXIT`.
+fn toast_out() -> MotionSpec {
+    MotionSpec::new(KeyframeTiming::new(MS_EXIT as f32).easing(EASE_IN))
+        .values(MotionChannel::Opacity, [1., 0.])
+        .values(MotionChannel::TranslateY, [0., -4.])
+}
+
+fn toast_view(s: AppState, t: Toast, compact: bool) -> View {
+    let err = t.error;
+    let v = view()
+        .test_id("toast")
         .flex_row()
-        .justify_center()
-        // 줄 전체가 아래 화면의 누름을 가로채지 않게 한다.
-        .pointer_events(PointerEvents::BoxNone)
+        .items_center()
+        .gap(px(10.))
+        .max_w(px(560.))
+        .pl(px(14.))
+        .pr(px(if err { 8. } else { SP_4 }))
+        .py(px(10.))
+        .rounded(px(R_LG))
+        .bg(rgb(POPOVER))
+        .border_1()
+        .border_color(rgb(if err { TOAST_ERR_LINE } else { LINE2 }))
+        .shadow(shadow_lg())
         .child(
             view()
-                .test_id("toast")
-                .flex_row()
+                .flex_none()
+                .w(px(18.))
+                .h(px(18.))
+                .rounded_full()
                 .items_center()
-                .gap(px(10.))
-                .max_w(px(560.))
-                .px(px(16.))
-                .py(px(10.))
-                .rounded(px(12.))
-                .bg(rgb(TOAST_BG))
-                .border_1()
-                .border_color(rgb(if err { TOAST_ERR_LINE } else { LINE2 }))
-                .shadow([BoxShadow {
-                    offset_x: px(0.),
-                    offset_y: px(18.),
-                    blur: px(48.),
-                    spread: px(0.),
-                    color: rgba_of(0x000000, 0.55).into(),
-                    inset: false,
-                }])
+                .justify_center()
+                .bg(rgb(if err { RED } else { GREEN }))
                 .child(
-                    view()
-                        .flex_none()
-                        .w(px(18.))
-                        .h(px(18.))
-                        .rounded_full()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(if err { RED } else { GREEN }))
-                        .child(
-                            text(if err { "!" } else { "✓" })
-                                .text_size(px(11.))
-                                .font_weight(W_SEMI)
-                                .text_color(rgb(BG)),
-                        ),
-                )
-                .child(txt(FS_UI, TEXT, msg).min_w(px(0.))),
+                    text(if err { "!" } else { "✓" })
+                        .text_size(px(11.))
+                        .font_weight(W_SEMI)
+                        .text_color(rgb(BG)),
+                ),
         )
+        .child(txt(FS_UI, TEXT, t.text).min_w(px(0.)).flex_shrink(1.));
+    let v = if compact { v.flex_1() } else { v };
+    if err {
+        // 오류는 오래 떠 있으므로 직접 닫을 수 있다.
+        v.child(icon_btn(Icon::Close, "알림 닫기").on_press(move || s.toast.set(None)))
+    } else {
+        v
+    }
 }

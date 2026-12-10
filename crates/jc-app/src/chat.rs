@@ -5,12 +5,17 @@
 //! - [`chat_view`]`(events, scope)`: 거꾸로 쌓는 가상 목록(새 말이 아래, 아래에 붙어 있는다).
 //!   사람 말은 오른쪽 말풍선, 봇 말은 얼굴 + 이름 + 본문(markdown), 이어진 도구 호출은 한 줄 칩
 //!   (누르면 펼친다, `AppState.open_tools`), 봇이 한 일은 행동 카드(누르면 그 카드를 연다),
-//!   권한 요청·질문은 대화 안에서 바로 답한다. 봇이 일하는 동안 입력 중 점이 움직인다.
+//!   권한 요청·질문은 대화 안에서 바로 답한다. 봇이 일하는 동안 목록 아래 띠에서 입력 중 점이 움직인다.
+//!   [`chat_view_or`]는 말이 하나도 없을 때 보일 안내를 더한다(첫 말이 떠오르며 들어온다).
 //! - [`composer`]`(placeholder, focus_signal, on_send)`: 여러 줄 입력 + 보내기 단추.
 //!   Enter 보내기, Shift+Enter 줄바꿈, Esc 초점 놓기. `focus_signal`이 오르면 스스로 초점을 잡는다.
 //!   [`composer_with`]는 입력 글을 밖에서 쥔다(예시 칩이 글을 채운다)·작은 모양(카드 패널)을 고른다.
 //! - [`md`]`(text)`: 대화 글 크기·색의 markdown 본문.
 //! - [`action_card`]`(a)`: 행동 카드 하나.
+//!
+//! 움직임: 처음 보인 칸은 그대로, 그 뒤에 생긴 칸만 떠오른다. 한 번에 여러 칸이 오면(사람 말 +
+//! 시스템 줄, 카드 다섯 장) 모두 떠오르고 위에서부터 30ms씩 늦게 시작한다. 봇 묶음은 말이 늘어도
+//! 다시 그리지 않고 새 말만 떠오른다.
 //!
 //! 입력기(IME) 우회: Linux·Windows에서 `on_change`는 확정된 글만 싣고, 조합 중에 앱이 값을
 //! 넣으면 그 값이 조합을 덮는다. 그래서 조합 중에 보내기 단추를 누르면 조합하던 음절이
@@ -25,7 +30,9 @@ use jc_client_core::format;
 use jc_client_core::view_model as vm;
 use nsh_base::{TextViewClasses, text_view};
 use nsh_core::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,40 +63,30 @@ impl Scope {
     }
 }
 
-/// 목록의 한 칸: 대화 칸이거나 일하는 봇.
+/// 이 대화에서 일하는 봇. 목록 밖, 목록 바로 아래 띠에 보인다(답이 오며 사라질 때 목록이 튀지 않게).
 #[derive(Debug, Clone, PartialEq)]
-enum Item {
-    Row(vm::ChatRow),
-    Busy {
-        id: String,
-        bot: String,
-        starting: bool,
-    },
+struct Busy {
+    id: String,
+    bot: String,
+    starting: bool,
 }
 
-impl Item {
-    /// 칸이 처음 생긴 이벤트(일하는 봇은 없음).
-    fn seq(&self) -> Option<u64> {
-        match self {
-            Item::Row(vm::ChatRow::Human { seq, .. })
-            | Item::Row(vm::ChatRow::System { seq, .. }) => Some(*seq),
-            Item::Row(vm::ChatRow::Action(a)) => Some(a.seq),
-            Item::Row(vm::ChatRow::Bot { entries, ts, .. }) => {
-                Some(entries.iter().find_map(entry_seq).unwrap_or(*ts))
-            }
-            Item::Busy { .. } => None,
-        }
+/// 칸이 처음 생긴 이벤트 번호.
+fn row_seq(r: &vm::ChatRow) -> u64 {
+    match r {
+        vm::ChatRow::Human { seq, .. } | vm::ChatRow::System { seq, .. } => *seq,
+        vm::ChatRow::Action(a) => a.seq,
+        vm::ChatRow::Bot { entries, ts, .. } => entries.iter().find_map(entry_seq).unwrap_or(*ts),
     }
+}
 
-    /// 목록 키. 같은 봇 묶음은 말이 늘어도 키가 같다.
-    fn key(&self) -> String {
-        match self {
-            Item::Row(vm::ChatRow::Human { seq, .. }) => format!("h{seq}"),
-            Item::Row(vm::ChatRow::System { seq, .. }) => format!("s{seq}"),
-            Item::Row(vm::ChatRow::Action(a)) => format!("a{}", a.seq),
-            Item::Row(vm::ChatRow::Bot { .. }) => format!("b{}", self.seq().unwrap_or(0)),
-            Item::Busy { id, .. } => format!("busy-{id}"),
-        }
+/// 목록 키. 같은 봇 묶음은 말이 늘어도 키가 같다.
+fn row_key(r: &vm::ChatRow) -> String {
+    match r {
+        vm::ChatRow::Human { seq, .. } => format!("h{seq}"),
+        vm::ChatRow::System { seq, .. } => format!("s{seq}"),
+        vm::ChatRow::Action(a) => format!("a{}", a.seq),
+        vm::ChatRow::Bot { .. } => format!("b{}", row_seq(r)),
     }
 }
 
@@ -100,6 +97,27 @@ fn entry_seq(e: &vm::ChatEntry) -> Option<u64> {
         vm::ChatEntry::Action(a) => Some(a.seq),
         vm::ChatEntry::TurnEnd { .. } => None,
     }
+}
+
+/// 봇 묶음 안 줄마다 키를 붙인다: 이벤트 번호, 턴 끝은 바로 앞 줄 번호 뒤에 `e`와 차례.
+fn keyed_entries(entries: &[vm::ChatEntry]) -> Vec<(String, vm::ChatEntry)> {
+    let (mut last, mut ends) = (0u64, 0usize);
+    entries
+        .iter()
+        .map(|e| {
+            let key = match entry_seq(e) {
+                Some(q) => {
+                    (last, ends) = (q, 0);
+                    q.to_string()
+                }
+                None => {
+                    ends += 1;
+                    format!("{last}e{ends}")
+                }
+            };
+            (key, e.clone())
+        })
+        .collect()
 }
 
 /// 대화 칸을 그릴 때 함께 쓰는 것.
@@ -116,11 +134,43 @@ impl Ctx {
             .with_untracked(|v| v.iter().find(|e| e.seq == seq).cloned())
     }
 
-    fn ago(&self, ts: u64) -> impl Fn() -> String + 'static {
+    fn ago(&self, ts: u64) -> impl Fn() -> String + Clone + 'static {
         let clock = self.clock;
         move || format::ago(clock.get(), ts)
     }
 }
+
+/// 떠오르는 칸이 `delay_ms` 늦게 시작한다(한 번에 온 칸들이 위에서부터 차례로).
+fn rise_after(delay_ms: f32) -> MotionSpec {
+    rise_in().timing(|t| t.delay(delay_ms))
+}
+
+/// 칸이 새로 생겨 떠오를 것이면 늦게 시작할 시간(ms), 아니면 `None`.
+type Fresh = Rc<dyn Fn(&vm::ChatRow) -> Option<f32>>;
+
+/// `i`번 칸(0이 가장 새 칸)의 바로 앞(더 오래된) 칸, 그 칸, 바로 뒤(더 새) 칸.
+fn neighbors(
+    v: &[vm::ChatRow],
+    i: usize,
+) -> (
+    Option<&vm::ChatRow>,
+    Option<&vm::ChatRow>,
+    Option<&vm::ChatRow>,
+) {
+    let idx = v.len().wrapping_sub(1 + i);
+    (
+        idx.checked_sub(1).and_then(|p| v.get(p)),
+        v.get(idx),
+        idx.checked_add(1).and_then(|n| v.get(n)),
+    )
+}
+
+/// 같은 사람이 이어 말한 칸 사이(이보다 가까우면 앞 칸의 "언제"를 숨긴다).
+const SAME_RUN_MS: u64 = 2 * 60 * 1000;
+
+/// 칸 사이 간격. 이어진 행동 카드끼리는 한 묶음으로 보이게 좁다.
+const ROW_GAP: f32 = 18.;
+const ACTION_GAP: f32 = 6.;
 
 /// 대화 본문: 거꾸로 쌓는 가상 목록(0번이 가장 새 칸, 아래에 붙어 있는다).
 /// `events`는 구독하며 읽는다(`AppState::orch_events`·`card_events`).
@@ -128,32 +178,76 @@ pub fn chat_view(
     events: impl Fn() -> Vec<EventRow> + Clone + 'static,
     scope: Scope,
 ) -> impl IntoElement {
+    thread(events, scope, None)
+}
+
+/// [`chat_view`]에 빈 대화 안내를 더한다. 말이 하나도 없으면 `empty()`가 보이고, 첫 말이 오면
+/// 안내는 흐려져 사라지고 그 말은 떠오르며 들어온다(목록을 미리 만들어 두므로).
+pub fn chat_view_or(
+    events: impl Fn() -> Vec<EventRow> + Clone + 'static,
+    scope: Scope,
+    empty: impl Fn() -> View + 'static,
+) -> impl IntoElement {
+    thread(events, scope, Some(Rc::new(empty)))
+}
+
+fn thread(
+    events: impl Fn() -> Vec<EventRow> + Clone + 'static,
+    scope: Scope,
+    empty: Option<Rc<dyn Fn() -> View>>,
+) -> View {
     let s = st();
     let clock = signal(now_ms());
     set_interval(Duration::from_secs(30), move || clock.set(now_ms()));
     let evs = computed(move || Arc::new(events()));
-    let busy_scope = scope.clone();
     let items = computed(move || {
         let ev = evs.get();
-        let snap = s.snap.get();
-        let map = vm::bot_map(&ev, &snap.instances);
-        let mut v: Vec<Item> = vm::chat_rows(&ev, &map)
-            .into_iter()
-            .map(Item::Row)
-            .collect();
-        for i in snap.instances.iter().filter(|i| busy_scope.busy_here(i)) {
-            v.push(Item::Busy {
-                id: i.id.clone(),
-                bot: i.bot.clone(),
-                starting: i.state == "starting",
-            });
-        }
-        v
+        let map = s.snap.with(|snap| vm::bot_map(&ev, &snap.instances));
+        vm::chat_rows(&ev, &map)
     });
-    // 처음 보인 칸들은 그대로, 그 뒤에 생긴 칸만 떠오르며 나타난다.
-    let top = signal(untracked(|| {
-        items.with(|v| v.iter().filter_map(Item::seq).max().unwrap_or(0))
-    }));
+    let busy_scope = scope.clone();
+    let busy = computed(move || {
+        s.snap.with(|snap| {
+            snap.instances
+                .iter()
+                .filter(|i| busy_scope.busy_here(i))
+                .map(|i| Busy {
+                    id: i.id.clone(),
+                    bot: i.bot.clone(),
+                    starting: i.state == "starting",
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+
+    // 처음 보인 칸들은 그대로, 그 뒤에 생긴 칸만 떠오른다. 새 칸이 들어올 때마다 목록 쪽에서
+    // 한 번 물마루(`top`)를 올리고, 그 전 물마루(`prev_top`)보다 새 칸이면 떠오른다.
+    // (칸마다 올리면 한 번에 온 여러 칸 중 먼저 그려진 칸만 떠오른다.)
+    let max_seq = move || items.with(|v| v.iter().map(row_seq).max().unwrap_or(0));
+    let start = untracked(max_seq);
+    let top = signal(start);
+    let prev_top = signal(start);
+    effect(move || {
+        let m = max_seq();
+        let t = top.get_untracked();
+        if m > t {
+            prev_top.set(t);
+            top.set(m);
+        }
+    });
+    // 이미 떠오른 칸(스크롤해 다시 보여도 또 떠오르지 않게).
+    let risen: Rc<RefCell<HashSet<String>>> = Rc::default();
+    let fresh: Fresh = Rc::new(move |r| {
+        let (q, prev) = (row_seq(r), prev_top.get_untracked());
+        if q <= prev || !risen.borrow_mut().insert(row_key(r)) {
+            return None;
+        }
+        // 같은 때 온 칸 가운데 몇 번째인가(위에서부터, 넷째부터는 같이).
+        let rank =
+            items.with_untracked(|v| v.iter().map(row_seq).filter(|&x| x > prev && x < q).count());
+        Some(rank.min(3) as f32 * 30.)
+    });
+
     let wide = scope.wide();
     let cx = Ctx { clock, events: evs };
     let at = move |i: usize| items.with(|v| v.get(v.len().wrapping_sub(1 + i)).cloned());
@@ -169,98 +263,167 @@ pub fn chat_view(
         }
     });
 
-    list(
+    let rows = list(
         move || items.with(|v| v.len()),
         move |pos| {
             let item = computed(move || at(pos.index()));
-            let fresh = move |it: &Option<Item>| match it.as_ref().map(Item::seq) {
-                Some(Some(q)) => q > top.get_untracked(),
-                Some(None) => true,
-                None => false,
-            };
+            let key = computed(move || item.with(|it| it.as_ref().map(row_key)));
             let first = untracked(|| item.get());
-            let m = if fresh(&first) {
-                if let Some(Some(q)) = first.as_ref().map(Item::seq) {
-                    top.set(q);
-                }
-                motion().entering(rise_in())
-            } else {
-                motion()
+            let m = match first.as_ref().and_then(|r| fresh(r)) {
+                Some(d) => motion().entering(rise_after(d)),
+                None => motion(),
             };
             // 칸이 다른 줄을 보이게 되었을 때(재활용)도 새 칸이면 떠오른다.
-            let last_key = signal(first.as_ref().map(Item::key));
+            let last_key = RefCell::new(untracked(|| key.get()));
+            let fresh = fresh.clone();
             effect(move || {
-                let it = item.get();
-                let key = it.as_ref().map(Item::key);
-                if key == last_key.get_untracked() {
+                let k = key.get();
+                if *last_key.borrow() == k {
                     return;
                 }
-                last_key.set(key);
-                if fresh(&it) {
-                    if let Some(Some(q)) = it.as_ref().map(Item::seq) {
-                        top.set(q);
-                    }
-                    m.play(rise_in());
+                *last_key.borrow_mut() = k;
+                if let Some(d) = untracked(|| item.with(|it| it.as_ref().and_then(|r| fresh(r)))) {
+                    let _ = m.play(rise_after(d));
                 }
+            });
+            // 이어진 행동 카드는 붙여서, 이어진 사람 말은 마지막 칸에만 "언제".
+            let gap = computed(move || {
+                items.with(|v| match neighbors(v, pos.index()) {
+                    (Some(vm::ChatRow::Action(_)), Some(vm::ChatRow::Action(_)), _) => ACTION_GAP,
+                    _ => ROW_GAP,
+                })
+            });
+            let show_time = computed(move || {
+                items.with(|v| match neighbors(v, pos.index()) {
+                    (
+                        _,
+                        Some(vm::ChatRow::Human { ts, .. }),
+                        Some(vm::ChatRow::Human { ts: next, .. }),
+                    ) => next.saturating_sub(*ts) >= SAME_RUN_MS,
+                    _ => true,
+                })
             });
             let mut body = view().flex_col().flex_1().min_w(px(0.));
             if wide {
                 // 오케스트레이터: 가운데 정렬한 읽기 폭.
-                body = body.max_w(px(740.));
+                body = body.max_w(px(READ_W));
             }
             let body = body
                 .px(px(if wide { 24. } else { 20. }))
-                .bind_motion(&m)
-                .child(dynamic(move || match item.get() {
-                    Some(Item::Row(r)) => chat_row(r, &cx),
-                    Some(Item::Busy { bot, starting, .. }) => busy_row(&bot, starting),
-                    None => view().into_element(),
-                }));
+                .pt(move || px(gap.get()))
+                .child(view().flex_col().bind_motion(&m).child(dynamic(move || {
+                    key.get();
+                    untracked(|| row_view(item, &cx, show_time))
+                })));
             view().flex_row().justify_center().child(body)
         },
     )
     .inverted()
     .element_ref(&lref)
-    .keys(move || items.with(|v| v.iter().rev().map(Item::key).collect::<Vec<_>>()))
+    .keys(move || items.with(|v| v.iter().rev().map(row_key).collect::<Vec<_>>()))
     .estimated_item_size(px(72.))
-    .row_gap(px(18.))
-    .content_padding_top(px(24.))
+    .content_padding_top(px(24. - ROW_GAP))
     .content_padding_bottom(px(12.))
     .flex_1()
-    .min_h(px(0.))
+    .min_h(px(0.));
+
+    let mut area = view()
+        .flex_1()
+        .flex_col()
+        .min_h(px(0.))
+        .relative()
+        .child(rows);
+    if let Some(empty) = empty {
+        area = area.child(presence(
+            move || items.with(|v| v.is_empty()),
+            opacity_in(MS_STATE),
+            fade_out(),
+            move || view().absolute().inset(px(0.)).flex_col().child(empty()),
+        ));
+    }
+    // 위 가장자리: 목록이 탭 밑에서 뚝 잘리지 않고 바탕으로 흐려진다.
+    let edge = if wide { BG } else { PANEL };
+    area = area.child(
+        view()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .h(px(16.))
+            .pointer_events(PointerEvents::None)
+            .accessibility_elements_hidden(true)
+            .bg_linear_to_b()
+            .gradient_from(rgba_of(edge, 1.))
+            .gradient_to(rgba_of(edge, 0.)),
+    );
+
+    view()
+        .flex_1()
+        .flex_col()
+        .min_h(px(0.))
+        .child(area)
+        .child(busy_strip(busy, wide))
 }
 
-/// 새로 나타나는 칸: 살짝 아래에서 떠오르며 보인다(GPUI `parts::rise_in`).
-fn rise_in() -> MotionSpec {
-    MotionSpec::new(KeyframeTiming::default())
-        .timing(|mut t| {
-            t.duration_ms = MS_ENTER as f32;
-            t.easing = Easing::EaseOut;
-            t
-        })
-        .values(MotionChannel::Opacity, [0., 1.])
-        .values(MotionChannel::TranslateY, [6., 0.])
+/// 목록 아래 띠: 이 대화에서 일하는 봇. 새로 일하기 시작하면 흐려진 데서 나타나고, 끝나면
+/// 레이아웃 움직임으로 흐려지며 빠진다(목록은 그만큼 부드럽게 내려간다).
+fn busy_strip(busy: Memo<Vec<Busy>>, wide: bool) -> View {
+    let initial: HashSet<String> =
+        busy.with_untracked(|b| b.iter().map(|b| b.id.clone()).collect());
+    let first = Cell::new(true);
+    effect(move || {
+        busy.with(|b| b.len());
+        if !first.replace(false) {
+            layout_ease(MS_STATE as f32);
+        }
+    });
+    let rows = each(
+        move || busy.get(),
+        |b: &Busy| b.id.clone(),
+        move |b, _| {
+            let animate = !b.with_untracked(|b| initial.contains(&b.id));
+            busy_row(b).bind_motion(&if animate {
+                motion().entering(fade_in())
+            } else {
+                motion()
+            })
+        },
+    );
+    let mut inner = view()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.))
+        .px(px(if wide { 24. } else { 20. }));
+    if wide {
+        inner = inner.max_w(px(READ_W));
+    }
+    view()
+        .flex_none()
+        .flex_row()
+        .justify_center()
+        .child(inner.child(rows))
 }
 
-fn chat_row(row: vm::ChatRow, cx: &Ctx) -> AnyElement {
-    match row {
-        vm::ChatRow::Human { ts, text: t, .. } => human_row(t, cx.ago(ts)).into_element(),
-        vm::ChatRow::System { seq, text: t, tone } => {
+/// 한 칸: 칸 종류는 키마다 한 번 정한다. 봇 묶음은 그 안에서 새 말만 더한다.
+fn row_view(item: Memo<Option<vm::ChatRow>>, cx: &Ctx, show_time: Memo<bool>) -> AnyElement {
+    match item.get_untracked() {
+        None => view().into_element(),
+        Some(vm::ChatRow::Human { ts, text: t, .. }) => {
+            human_row(t, cx.ago(ts), show_time).into_element()
+        }
+        Some(vm::ChatRow::System { seq, text: t, tone }) => {
             let ts = cx.event(seq).map(|e| e.ts);
             system_row(t, tone, ts.map(|ts| cx.ago(ts))).into_element()
         }
-        vm::ChatRow::Action(a) => view().pl(px(42.)).child(action_card(a)).into_element(),
-        vm::ChatRow::Bot {
-            instance,
-            bot,
-            ts,
-            entries,
-        } => bot_row(&instance, &bot, ts, entries, cx).into_element(),
+        Some(vm::ChatRow::Action(a)) => view().pl(px(42.)).child(action_card(a)).into_element(),
+        Some(vm::ChatRow::Bot {
+            instance, bot, ts, ..
+        }) => bot_row(item, &instance, &bot, ts, cx).into_element(),
     }
 }
 
-/// 사람 말: 오른쪽 말풍선 + 언제.
-fn human_row(t: String, ago: impl Fn() -> String + 'static) -> View {
+/// 사람 말: 오른쪽 말풍선 + 언제(이어 말한 칸들은 마지막 칸에만).
+fn human_row(t: String, ago: impl Fn() -> String + Clone + 'static, show_time: Memo<bool>) -> View {
     view()
         .flex_col()
         .items_end()
@@ -270,11 +433,11 @@ fn human_row(t: String, ago: impl Fn() -> String + 'static) -> View {
                 .max_w(relative(0.78))
                 .px(px(14.))
                 .py(px(10.))
-                .rounded(px(16.))
+                .rounded(px(R_XL))
                 .rounded_br(px(4.))
                 .bg(rgb(HUMAN_BUBBLE))
                 .border_1()
-                .border_color(rgba_of(ACCENT, 0.3))
+                .border_color(rgba_of(ACCENT, 0.18))
                 .child(
                     text(t)
                         .text_size(px(FS_BODY))
@@ -283,7 +446,10 @@ fn human_row(t: String, ago: impl Fn() -> String + 'static) -> View {
                         .selectable(true),
                 ),
         )
-        .child(rtxt(11., FAINT, ago))
+        .child(when(
+            move || show_time.get(),
+            move || rtxt(11., FAINT, ago.clone()),
+        ))
 }
 
 /// 시스템 줄: 가운데 작은 알약(점 + 글 + 언제).
@@ -295,7 +461,7 @@ fn system_row(t: String, tone: &str, ago: Option<impl Fn() -> String + 'static>)
         "muted" => LINE2,
         _ => ACCENT,
     };
-    let fg = if tone == "err" { 0xffadae } else { FAINT };
+    let fg = if tone == "err" { RED_SOFT } else { FAINT };
     let mut pill = view()
         .flex_row()
         .items_center()
@@ -314,106 +480,117 @@ fn system_row(t: String, tone: &str, ago: Option<impl Fn() -> String + 'static>)
                 .rounded_full()
                 .bg(rgb(dot)),
         )
-        .child(txt(12., fg, t).truncate().min_w(px(0.)));
+        .child(txt(FS_MICRO, fg, t).truncate().min_w(px(0.)));
     if let Some(ago) = ago {
-        pill = pill.child(rtxt(12., fg, ago).flex_none());
+        pill = pill.child(rtxt(FS_MICRO, fg, ago).flex_none());
     }
     view().flex_row().justify_center().child(pill)
 }
 
-/// 봇 말 묶음: 얼굴 + (이름 · 언제 · 인스턴스) + 말들.
-fn bot_row(instance: &str, bot: &str, ts: u64, entries: Vec<vm::ChatEntry>, cx: &Ctx) -> View {
+/// 봇 말 묶음: 얼굴 + (이름 · 언제 · 인스턴스) + 말들. 말이 늘면 새 말만 더하고 떠오른다
+/// (묶음 전체를 다시 그리면 고르던 글이 풀리고 펼친 도구가 다시 떠오른다).
+fn bot_row(item: Memo<Option<vm::ChatRow>>, instance: &str, bot: &str, ts: u64, cx: &Ctx) -> View {
     let look = vm::bot_look(bot);
     let mut head = view()
         .flex_row()
         .items_baseline()
         .gap(px(8.))
         .child(txt(FS_SM, TEXT, look.name.clone()).font_weight(W_SEMI))
-        .child(rtxt(12., FAINT, cx.ago(ts)));
+        .child(rtxt(FS_MICRO, FAINT, cx.ago(ts)));
     if instance.chars().count() > 2 {
         head = head.child(
-            txt(11., LINE2, instance.chars().take(6).collect::<String>()).font_family(MONO_FAMILY),
+            text(instance.chars().take(6).collect::<String>())
+                .text_size(px(11.))
+                .text_color(rgba_of(FAINT, 0.6))
+                .font_family(MONO_FAMILY),
         );
     }
-    let mut body = view()
-        .flex_col()
-        .gap(px(8.))
-        .flex_1()
-        .min_w(px(0.))
-        .child(head);
-    for en in entries {
-        body = body.child(chat_entry(en, cx));
-    }
+    let mine = untracked(|| item.with(|it| it.as_ref().map(row_key)));
+    let entries = computed(move || {
+        item.with(|it| match it {
+            Some(r @ vm::ChatRow::Bot { entries, .. }) if Some(row_key(r)) == mine => {
+                keyed_entries(entries)
+            }
+            _ => Vec::new(),
+        })
+    });
+    let initial: HashSet<String> =
+        entries.with_untracked(|v| v.iter().map(|(k, _)| k.clone()).collect());
+    let cx = *cx;
+    let lines = each(
+        entries,
+        |(k, _): &(String, vm::ChatEntry)| k.clone(),
+        move |e, _| {
+            let animate = !e.with_untracked(|(k, _)| initial.contains(k));
+            view()
+                .flex_col()
+                .min_w(px(0.))
+                .bind_motion(&appear(animate))
+                .child(chat_entry(e, &cx))
+        },
+    );
     view()
         .flex_row()
         .items_start()
         .gap(px(12.))
         .child(avatar(&look, 30.))
-        .child(body)
+        .child(
+            // 이름 줄의 가운데를 얼굴의 가운데에 맞춘다.
+            view()
+                .flex_col()
+                .gap(px(8.))
+                .flex_1()
+                .min_w(px(0.))
+                .pt(px(5.))
+                .child(head)
+                .child(view().flex_col().gap(px(8.)).min_w(px(0.)).child(lines)),
+        )
 }
 
 /// 일하는 봇: 일하는 얼굴 + 입력 중 점 + 한 줄.
-fn busy_row(bot: &str, starting: bool) -> AnyElement {
-    let look = vm::bot_look(bot);
-    let line = if starting {
-        format!("{}가 들어오는 중입니다", look.name)
-    } else {
-        format!("{}가 일하는 중입니다", look.name)
-    };
+fn busy_row(b: ReadSignal<Busy>) -> View {
+    let look = vm::bot_look(&b.with_untracked(|b| b.bot.clone()));
+    let name = look.name.clone();
     view()
         .flex_row()
         .items_center()
         .gap(px(12.))
+        .pb(px(10.))
         .child(avatar_mood(&look, vm::Mood::Work, 30.))
-        .child(typing_dots())
-        .child(txt(12., FAINT, line))
-        .into_element()
-}
-
-/// 입력 중 점 세 개. 차례로 밝아진다.
-fn typing_dots() -> View {
-    let mut row = view()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(px(4.))
-        .px(px(12.))
-        .py(px(10.))
-        .rounded(px(12.))
-        .bg(rgb(SURF))
-        .border_1()
-        .border_color(rgb(LINE));
-    for i in 0..3 {
-        let spec = MotionSpec::new(KeyframeTiming::default())
-            .timing(|mut t| {
-                t.duration_ms = 1100.;
-                t.delay_ms = i as f32 * 1100. / 3.;
-                t.easing = Easing::Linear;
-                t.iterations = None;
-                t
-            })
-            .values(MotionChannel::Opacity, [0.25, 1., 0.25]);
-        let m = motion().entering(spec);
-        row = row.child(
+        .child(
             view()
-                .w(px(6.))
-                .h(px(6.))
-                .rounded_full()
-                .bg(rgb(MUTED))
-                .bind_motion(&m),
-        );
-    }
-    row
+                .flex_none()
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(R_LG))
+                .bg(rgb(SURF))
+                .border_1()
+                .border_color(rgb(LINE))
+                .child(typing_dots()),
+        )
+        .child(rtxt(FS_MICRO, FAINT, move || {
+            if b.with(|b| b.starting) {
+                format!("{name}가 들어오는 중입니다")
+            } else {
+                format!("{name}가 일하는 중입니다")
+            }
+        }))
 }
 
-/// 봇 말 묶음 안의 한 줄.
-fn chat_entry(en: vm::ChatEntry, cx: &Ctx) -> AnyElement {
-    match en {
+/// 봇 말 묶음 안의 한 줄. 종류는 키마다 같다(도구 묶음만 줄이 는다).
+fn chat_entry(e: ReadSignal<(String, vm::ChatEntry)>, cx: &Ctx) -> AnyElement {
+    match e.with_untracked(|(_, en)| en.clone()) {
         vm::ChatEntry::Text { text: t, .. } => md(t).into_element(),
         vm::ChatEntry::Action(a) => action_card(a).into_element(),
-        vm::ChatEntry::Tools { first_seq, lines } => tools(first_seq, lines).into_element(),
+        vm::ChatEntry::Tools { first_seq, .. } => tools(first_seq, move || {
+            e.with(|(_, en)| match en {
+                vm::ChatEntry::Tools { lines, .. } => lines.clone(),
+                _ => Vec::new(),
+            })
+        })
+        .into_element(),
         vm::ChatEntry::TurnEnd { text: t, tone } => {
-            txt(11.5, if tone == "err" { RED } else { FAINT }, t).into_element()
+            txt(FS_XS, if tone == "err" { RED } else { FAINT }, t).into_element()
         }
         vm::ChatEntry::Notice {
             seq,
@@ -425,44 +602,57 @@ fn chat_entry(en: vm::ChatEntry, cx: &Ctx) -> AnyElement {
     }
 }
 
-/// 이어진 도구 호출: 접힌 칩(마지막 줄 미리보기). 누르면 펼친다.
-fn tools(first_seq: u64, lines: Vec<String>) -> View {
+/// 이어진 도구 호출: 접힌 칩(마지막 줄 미리보기). 누르면 펼친다. › 표시가 돌고, 펼친 목록은
+/// 누른 때만 흐려진 데서 나타나며, 접을 때는 아래 대화가 부드럽게 올라온다.
+fn tools(first_seq: u64, lines: impl Fn() -> Vec<String> + 'static) -> View {
     let s = st();
     let open = computed(move || s.open_tools.with(|o| o.contains(&first_seq)));
-    let n = lines.len();
-    let last = lines.last().cloned().unwrap_or_default();
-    let label = format!("도구 {n}개 사용");
+    let lines = computed(lines);
+    let label = move || format!("도구 {}개 사용", lines.with(|l| l.len()));
+    // 사용자가 눌러 펼쳤는가(다시 그려진 칸에서 펼친 목록이 또 나타나지 않게).
+    let pressed = Rc::new(Cell::new(false));
+    let p = pressed.clone();
     let chip = view()
         .flex_row()
         .items_center()
-        .gap(px(8.))
+        .gap(px(6.))
         .max_w(relative(1.))
         .h(px(26.))
-        .px(px(10.))
-        .rounded(px(8.))
+        .pl(px(6.))
+        .pr(px(10.))
+        .rounded(px(R_MD))
         .border_1()
         .border_color(rgb(LINE))
-        .hover(|x| x.bg(rgb(SURF)))
+        .cursor_pointer()
+        .hover(|x| x.bg(rgb(SURF)).border_color(rgb(LINE2)))
+        .active(|x| x.bg(rgb(RAISED)))
+        .eased()
         .role(AccessibilityRole::Button)
-        .label(label.clone())
+        .label(move || SharedString::from(label()))
+        .accessibility_state(move || AccessibilityState {
+            expanded: Some(open.get()),
+            ..AccessibilityState::default()
+        })
         .on_press(move || {
+            p.set(true);
+            layout_ease(MS_STATE as f32);
             s.open_tools.update(|o| {
                 if !o.remove(&first_seq) {
                     o.insert(first_seq);
                 }
             })
         })
-        .child(rtxt(12., MUTED, move || {
-            if open.get() { "▾" } else { "▸" }.to_string()
-        }))
-        .child(txt(12., MUTED, label).flex_none())
+        .child(chevron(move || open.get()))
+        .child(rtxt(FS_MICRO, MUTED, label).flex_none())
         .child(when(
             move || !open.get(),
             move || {
-                txt(11.5, FAINT, last.clone())
-                    .font_family(MONO_FAMILY)
-                    .truncate()
-                    .min_w(px(0.))
+                rtxt(11.5, FAINT, move || {
+                    lines.with(|l| l.last().cloned().unwrap_or_default())
+                })
+                .font_family(MONO_FAMILY)
+                .truncate()
+                .min_w(px(0.))
             },
         ));
     view()
@@ -473,29 +663,41 @@ fn tools(first_seq: u64, lines: Vec<String>) -> View {
         .child(when(
             move || open.get(),
             move || {
-                let mut list = view()
+                let m = if pressed.replace(false) {
+                    motion().entering(fade_in())
+                } else {
+                    motion()
+                };
+                view()
                     .self_stretch()
                     .flex_col()
-                    .gap(px(2.))
                     .p(px(10.))
-                    .rounded(px(10.))
+                    .rounded(px(R_INPUT))
                     .bg(rgb(BG))
                     .border_1()
                     .border_color(rgb(LINE))
-                    .bind_motion(&motion().entering(rise_in()));
-                for l in &lines {
-                    list = list.child(
-                        txt(11.5, MUTED, format!("› {l}"))
-                            .font_family(MONO_FAMILY)
-                            .truncate(),
-                    );
-                }
-                list
+                    .bind_motion(&m)
+                    .child(dynamic(move || {
+                        let mut col = view().flex_col().gap(px(2.));
+                        for l in lines.get() {
+                            col = col.child(
+                                txt(11.5, MUTED, format!("› {l}"))
+                                    .font_family(MONO_FAMILY)
+                                    .truncate(),
+                            );
+                        }
+                        col
+                    }))
             },
         ))
 }
 
+/// 답을 보낸 뒤 서버가 받아 닫을 때까지 기다리는 가장 긴 시간(그 뒤에는 다시 누를 수 있다).
+const ANSWER_WAIT: Duration = Duration::from_secs(4);
+
 /// 권한 요청·질문·보고 같은 구조화 메시지. 아직 답을 기다리면 대화 안에서 바로 답한다.
+/// 답을 누르면 단추가 흐려지고 "보내는 중"이 보이며(두 번 눌리지 않게), 서버가 닫으면
+/// 단추 줄이 흐려지며 빠지고 바탕·테두리 색이 넘어간다.
 fn notice(seq: u64, kind: String, head: String, t: String, tone: &'static str, cx: &Ctx) -> View {
     let s = st();
     let is_perm = kind == "permission.requested";
@@ -513,6 +715,29 @@ fn notice(seq: u64, kind: String, head: String, t: String, tone: &'static str, c
     let ago = when_ts.map(|ts| cx.ago(ts));
     let asks = kind == "msg.ask";
     let ev = cx.event(seq);
+    // 답을 보냈고 아직 서버가 닫지 않았다.
+    let sent = signal(false);
+    let answer = move |act: Box<dyn Fn()>| {
+        if sent.get_untracked() {
+            return;
+        }
+        sent.set(true);
+        act();
+        set_timeout(ANSWER_WAIT, move || {
+            sent.try_set(false);
+        });
+    };
+    // 처리되어 단추 줄이 빠지면 카드가 부드럽게 줄어든다.
+    let was_live = live.get_untracked();
+    {
+        let first = Cell::new(true);
+        effect(move || {
+            let on = live.get();
+            if !first.replace(false) && !on {
+                layout_ease(MS_ENTER as f32);
+            }
+        });
+    }
 
     let mut head_row = view()
         .flex_row()
@@ -523,59 +748,101 @@ fn notice(seq: u64, kind: String, head: String, t: String, tone: &'static str, c
     }
     head_row = head_row.child(when(
         move || !live.get() && (is_perm || asks),
-        || txt(FS_XS, FAINT, "· 처리됨"),
+        move || {
+            view()
+                .bind_motion(&appear_soft(was_live))
+                .child(txt(FS_XS, FAINT, "· 처리됨"))
+        },
     ));
 
     let body: AnyElement = if is_perm {
         view()
             .px(px(12.))
             .py(px(8.))
-            .rounded(px(10.))
+            .rounded(px(R_INPUT))
             .bg(rgb(BG))
             .border_1()
             .border_color(rgb(LINE))
-            .child(txt(12., TEXT, t).font_family(MONO_FAMILY).selectable(true))
+            .child(
+                txt(FS_MICRO, TEXT, t)
+                    .font_family(MONO_FAMILY)
+                    .selectable(true),
+            )
             .into_element()
     } else {
         md(t).into_element()
     };
 
-    let answers = dynamic(move || {
-        if !live.get() {
-            return view().into_element();
-        }
-        if is_perm {
-            return view()
-                .flex_row()
-                .gap(px(8.))
-                .child(
-                    btn_sm("승인", Btn::Ok)
-                        .on_press(move || s.send(Action::ResolvePermission { seq, allow: true })),
-                )
-                .child(
-                    btn_sm("거절", Btn::No)
-                        .on_press(move || s.send(Action::ResolvePermission { seq, allow: false })),
-                )
-                .into_element();
-        }
-        let Some(e) = ev.clone().filter(|_| asks) else {
-            return view().into_element();
-        };
-        let mut col = view().flex_col().gap(px(10.));
-        let opts = vm::ask_options(&e);
-        if !opts.is_empty() {
-            let mut row = view().flex_row().flex_wrap().gap(px(8.));
-            for o in opts {
-                let e = e.clone();
-                let label = o.clone();
-                row = row
-                    .child(btn_sm(o, Btn::Secondary).on_press(move || s.answer(&e, label.clone())));
+    let dim = move || if sent.get() { 0.5f32 } else { 1. };
+    let pending = move || {
+        when(
+            move || sent.get(),
+            || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .bind_motion(&motion().entering(fade_in()))
+                    .child(live_dot(MUTED, 6.))
+                    .child(txt(FS_XS, FAINT, "보내는 중"))
+            },
+        )
+    };
+    let answers = when(
+        move || live.get(),
+        move || {
+            if is_perm {
+                return view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        btn_sm("승인", Btn::Ok)
+                            .disabled(move || sent.get())
+                            .opacity(dim)
+                            .on_press(move || {
+                                answer(Box::new(move || {
+                                    s.send(Action::ResolvePermission { seq, allow: true })
+                                }))
+                            }),
+                    )
+                    .child(
+                        btn_sm("거절", Btn::No)
+                            .disabled(move || sent.get())
+                            .opacity(dim)
+                            .on_press(move || {
+                                answer(Box::new(move || {
+                                    s.send(Action::ResolvePermission { seq, allow: false })
+                                }))
+                            }),
+                    )
+                    .child(pending());
             }
-            col = col.child(row);
-        }
-        col.child(txt(11.5, FAINT, "아래 칸에 적어 답할 수도 있습니다"))
-            .into_element()
-    });
+            let Some(e) = ev.clone().filter(|_| asks) else {
+                return view();
+            };
+            let mut col = view().flex_col().gap(px(10.));
+            let opts = vm::ask_options(&e);
+            if !opts.is_empty() {
+                let mut row = view().flex_row().flex_wrap().items_center().gap(px(8.));
+                for o in opts {
+                    let e = e.clone();
+                    let label = o.clone();
+                    row = row.child(
+                        btn_sm(o, Btn::Secondary)
+                            .disabled(move || sent.get())
+                            .opacity(dim)
+                            .on_press(move || {
+                                let (e, label) = (e.clone(), label.clone());
+                                answer(Box::new(move || s.answer(&e, label.clone())))
+                            }),
+                    );
+                }
+                col = col.child(row.child(pending()));
+            }
+            col.child(txt(11.5, FAINT, "아래 칸에 적어 답할 수도 있습니다"))
+        },
+    );
 
     view()
         .flex_col()
@@ -583,42 +850,53 @@ fn notice(seq: u64, kind: String, head: String, t: String, tone: &'static str, c
         .max_w(px(560.))
         .px(px(14.))
         .py(px(12.))
-        .rounded(px(12.))
+        .rounded(px(R_LG))
         .bg(move || {
             if live.get() && tone == "warn" {
-                rgb(0x1c1a14)
+                rgb(AMBER_TINT)
             } else {
                 rgb(SURF)
             }
         })
         .border_1()
         .border_color(move || rgba_of(accent, if live.get() { 0.35 } else { 0.2 }))
+        .eased_colors(200)
         .child(head_row)
         .child(body)
         .child(answers)
 }
 
-/// 행동 아이콘 칸(30px 둥근 사각형 + 글자).
-fn icon_box(glyph: &'static str, color: u32) -> View {
+/// 상태가 바뀌어 새로 생긴 것만 [`fade_in`]으로 나타난다(`animate`가 거짓이면 그대로).
+fn appear_soft(animate: bool) -> Motion {
+    if animate {
+        motion().entering(fade_in())
+    } else {
+        motion()
+    }
+}
+
+/// 행동 아이콘 칸(30px 둥근 사각형 + 선 아이콘).
+fn icon_box(kind: Icon, color: u32) -> View {
     view()
         .flex_none()
         .w(px(30.))
         .h(px(30.))
-        .rounded(px(8.))
+        .rounded(px(R_MD))
         .items_center()
         .justify_center()
-        .bg(rgba_of(color, 0.16))
-        .child(txt(FS_SM, color, glyph).font_weight(W_SEMI))
+        .bg(rgba_of(color, 0.14))
+        .child(icon(kind, 16., color))
 }
 
-/// 행동 카드: 아이콘 + 한 일 + 카드 제목 + →. 누르면 그 카드를 대화 탭으로 연다.
+/// 행동 카드: 아이콘 + 한 일 + 카드 제목 + ›. 누르면 그 카드를 대화 탭으로 연다.
+/// 올리면 면이 밝아지고 ›가 살짝 오른쪽으로 간다.
 pub fn action_card(a: vm::ChatAction) -> View {
     let s = st();
-    let (glyph, color) = match a.icon {
-        "bot" => ("W", TEAL),
-        "stage" => ("›", BLUE),
-        "intake" => ("↘", AMBER),
-        _ => ("▤", ACCENT),
+    let (kind, color) = match a.icon {
+        "bot" => (Icon::Bot, TEAL),
+        "stage" => (Icon::ArrowRight, BLUE),
+        "intake" => (Icon::Inbox, AMBER),
+        _ => (Icon::Board, ACCENT),
     };
     let card = a.card.clone();
     let has_card = card.is_some();
@@ -659,11 +937,11 @@ pub fn action_card(a: vm::ChatAction) -> View {
         .max_w(px(540.))
         .px(px(12.))
         .py(px(10.))
-        .rounded(px(12.))
+        .rounded(px(R_LG))
         .bg(rgb(SURF))
         .border_1()
         .border_color(rgb(LINE))
-        .child(icon_box(glyph, color))
+        .child(icon_box(kind, color))
         .child(
             view()
                 .flex_col()
@@ -674,7 +952,11 @@ pub fn action_card(a: vm::ChatAction) -> View {
         );
     if has_card {
         v = v
+            .group()
+            .cursor_pointer()
             .hover(|x| x.border_color(rgb(LINE2)).bg(rgb(RAISED)))
+            .active(|x| x.bg(rgb(HOVER)))
+            .eased()
             .role(AccessibilityRole::Button)
             .on_press(move || {
                 if let Some(c) = card.clone() {
@@ -682,7 +964,11 @@ pub fn action_card(a: vm::ChatAction) -> View {
                     s.open_card(c);
                 }
             })
-            .child(txt(FS_BODY, FAINT, "→"));
+            .child(
+                icon(Icon::ChevronRight, 16., FAINT)
+                    .group_hover(|x| x.translate_x(px(2.)))
+                    .eased(),
+            );
     }
     v
 }
@@ -879,22 +1165,50 @@ pub fn composer_with(
         .placeholder_color(rgb(FAINT))
         .caret_color(rgb(ACCENT));
 
+    // 보내기 단추: 글이 있으면 강조색으로 넘어가고(화살표도 함께), 올리면 살짝 밝아지고, 누르면 눌린다.
+    let arrow = move |color: u32, when_empty: bool| {
+        icon(Icon::ArrowUp, 16., color)
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .opacity(move || if empty() == when_empty { 1f32 } else { 0. })
+            .eased()
+    };
     let button = view()
         .flex_none()
+        .relative()
         .w(px(btn_size))
         .h(px(btn_size))
         .rounded(px(btn_r))
         .items_center()
         .justify_center()
         .bg(move || if empty() { rgb(RAISED) } else { rgb(ACCENT) })
+        .group()
+        .cursor_pointer()
+        .active(|x| x.scale(0.94))
+        .focus_visible(|x| x.ring(px(2.)).ring_color(rgba_of(ACCENT, 0.55)))
+        .eased()
         .role(AccessibilityRole::Button)
         .label("보내기")
         .on_press(press_send)
         .child(
-            text("↑")
-                .text_size(px(16.))
-                .font_weight(W_SEMI)
-                .text_color(move || if empty() { rgb(FAINT) } else { rgb(ON_ACCENT) }),
+            view()
+                .absolute()
+                .inset(px(0.))
+                .rounded(px(btn_r))
+                .bg(rgba_of(WHITE, 0.))
+                .group_hover(|x| x.bg(rgba_of(WHITE, 0.08)))
+                .pointer_events(PointerEvents::None)
+                .eased(),
+        )
+        .child(
+            view()
+                .relative()
+                .w(px(16.))
+                .h(px(16.))
+                .pointer_events(PointerEvents::None)
+                .child(arrow(FAINT, true))
+                .child(arrow(ON_ACCENT, false)),
         );
 
     view()
@@ -904,20 +1218,16 @@ pub fn composer_with(
         .pl(px(pl))
         .pr(px(6.))
         .py(px(6.))
-        .rounded(px(14.))
+        .rounded(px(R_CARD))
         .bg(rgb(SURF))
         .border_1()
         .border_color(rgb(LINE2))
         .focus_within(|x| {
-            x.border_color(rgba_of(ACCENT, 0.6)).shadow([BoxShadow {
-                offset_x: px(0.),
-                offset_y: px(0.),
-                blur: px(0.),
-                spread: px(4.),
-                color: rgba_of(ACCENT, 0.14).into(),
-                inset: false,
-            }])
+            x.border_color(rgba_of(ACCENT, 0.6))
+                .ring(px(3.))
+                .ring_color(rgba_of(ACCENT, 0.12))
         })
+        .eased_ms(MS_STATE)
         .child(input)
         .child(button)
 }

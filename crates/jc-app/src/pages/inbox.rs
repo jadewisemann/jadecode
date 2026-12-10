@@ -2,11 +2,15 @@
 //!
 //! 머리(제목 · 몇 건 · J/K/A/D 안내), 왼쪽 목록(오래 기다린 순, 누르면 고른다), 오른쪽 맥락
 //! (고른 요청의 카드 제목 · 단계 · 최근 대화 · 직접 답하기 · 카드 열기). 기다리는 일이 없으면
-//! 빈 화면 안내.
+//! 빈 화면 안내. 휴대폰처럼 좁으면 맥락 칸 없이 고른 줄이 펼쳐져 답 칸과 카드 열기를 보인다.
 //!
 //! J/K/A/D 키는 셸이 건다(`AppState::inbox_move`·`resolve_selected`). 여기서는 고른 줄이 질문일
 //! 때만 A를 받아 답 칸에 초점을 준다(GPUI `InboxAllow`). 답 칸에서 Esc를 누르면 목록으로
 //! 초점이 돌아가 다시 J/K로 옮겨 다닌다.
+//!
+//! 움직임: 화면을 열 때 이미 있던 줄은 그대로 보이고, 그 뒤 들어온 줄만 떠오른다. 단추로 처리한
+//! 줄은 왼쪽으로 밀리며 사라지고(서버 답을 기다리지 않는다), 줄이 빠지면 남은 줄이 미끄러져
+//! 올라온다. 고른 요청이 바뀌면 맥락 칸이 살짝 떠오르며 갈아 끼워진다.
 
 use crate::chat::md;
 use crate::parts::*;
@@ -16,37 +20,59 @@ use jc_client_core::format;
 use jc_client_core::view_model::{self as vm, InboxItem};
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::Duration;
+
+/// 목록 줄의 가장 넓은 폭(아주 넓은 창에서 줄이 끝없이 늘어나지 않게).
+const LIST_W: f32 = 760.;
+/// 오른쪽 맥락 칸의 폭.
+const CONTEXT_W: f32 = 380.;
 
 pub fn page() -> impl IntoElement {
     let s = st();
     let items = computed(move || s.inbox_items());
     let n = computed(move || items.with(|v| v.len()));
+    // 화면을 처음 그릴 때는 그대로 보이고, 그 뒤 빈 화면↔목록이 바뀔 때만 스며든다.
+    let first = Rc::new(Cell::new(true));
+    let f2 = first.clone();
     view()
         .flex_1()
         .flex_col()
         .min_w(px(0.))
         .min_h(px(0.))
         .child(head(n))
-        .child(when(move || n.get() == 0, empty_state).otherwise(move || body(s, items)))
+        .child(
+            when(
+                move || n.get() == 0,
+                move || {
+                    first.set(false);
+                    calm()
+                },
+            )
+            .otherwise(move || body(s, items, !f2.replace(false))),
+        )
 }
 
-/// 머리: 제목 · 몇 건 · 키 안내.
+/// 머리: 제목 · 몇 건 · 키 안내(처리할 것이 있을 때만, 목록과 함께 스며들고 사라진다).
 fn head(n: Memo<usize>) -> View {
-    let hints = view()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .child(kbd("J"))
-        .child(kbd("K"))
-        .child(txt(FS_SUB, FAINT, "이동"))
-        .child(view().w(px(6.)))
-        .child(kbd("A"))
-        .child(txt(FS_SUB, FAINT, "승인"))
-        .child(view().w(px(6.)))
-        .child(kbd("D"))
-        .child(txt(FS_SUB, FAINT, "거절"));
+    let hints = || {
+        view()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(kbd("J"))
+            .child(kbd("K"))
+            .child(txt(FS_SUB, FAINT, "이동"))
+            .child(view().w(px(6.)))
+            .child(kbd("A"))
+            .child(txt(FS_SUB, FAINT, "승인"))
+            .child(view().w(px(6.)))
+            .child(kbd("D"))
+            .child(txt(FS_SUB, FAINT, "거절"))
+    };
     page_head()
         .child(dynamic(move || {
             let n = n.get();
@@ -60,52 +86,23 @@ fn head(n: Memo<usize>) -> View {
             )
         }))
         .child(view().flex_1())
-        .child(hints)
+        .child(presence(
+            move || n.get() > 0 && shows_shortcuts(),
+            fade_in(),
+            fade_out(),
+            hints,
+        ))
 }
 
 /// 기다리는 일이 없을 때.
-fn empty_state() -> View {
-    view().flex_1().flex_col().child(
-        view()
-            .flex_1()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(12.))
-            .bind_motion(&motion().entering(rise_in()))
-            .child(
-                view()
-                    .w(px(44.))
-                    .h(px(44.))
-                    .rounded_full()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgba_of(GREEN, 0.14))
-                    .child(txt(20., GREEN, "✓")),
-            )
-            .child(txt(FS_TITLE, TEXT, "기다리는 일이 없습니다").font_weight(W_SEMI))
-            .child(
-                txt(
-                    FS_SM,
-                    MUTED,
-                    "봇이 승인이나 답을 기다리면 여기에 모이고, 데스크톱 알림과 창 제목의 숫자로도 알려 드립니다.",
-                )
-                .max_w(px(400.))
-                .text_center(),
-            ),
-    )
-}
-
-/// 새로 나타나는 것: 살짝 아래에서 떠오르며 보인다(GPUI `parts::rise_in`).
-fn rise_in() -> MotionSpec {
-    MotionSpec::new(KeyframeTiming::default())
-        .timing(|mut t| {
-            t.duration_ms = MS_ENTER as f32;
-            t.easing = Easing::EaseOut;
-            t
-        })
-        .values(MotionChannel::Opacity, [0., 1.])
-        .values(MotionChannel::TranslateY, [6., 0.])
+fn calm() -> View {
+    view().flex_1().flex_col().child(empty_state(
+        Icon::Check,
+        GREEN,
+        "기다리는 일이 없습니다",
+        "봇이 승인이나 답을 기다리면 여기에 모이고, 데스크톱 알림과 창 제목의 숫자로도 알려 드립니다.",
+        None,
+    ))
 }
 
 /// 목록과 맥락에서 같이 쓰는 것.
@@ -122,10 +119,33 @@ struct Inbox {
     list: ElementRef,
     /// 직접 답하기 칸.
     answer: ElementRef,
+    /// 단추로 처리해 사라지는 중인 줄(서버 답이 오면 목록에서 빠진다).
+    leaving: Signal<Option<u64>>,
+    /// 좁은 화면(휴대폰): 맥락 칸 없이 고른 줄이 펼쳐진다.
+    compact: Memo<bool>,
 }
 
-/// 기다리는 일이 있을 때: 왼쪽 목록 + 오른쪽 맥락.
-fn body(s: AppState, items: Memo<Vec<InboxItem>>) -> View {
+impl Inbox {
+    /// `seq` 줄을 사라지게 하고 `act`를 보낸다. 줄은 서버 답을 기다리지 않고 밀려 나간다.
+    fn settle(self, seq: u64, act: impl FnOnce()) {
+        self.leaving.set(Some(seq));
+        act();
+    }
+
+    /// 고른 줄을 사라지게 하고 `act`를 보낸다(답 칸에서 보낼 때).
+    fn settle_selected(self, act: impl FnOnce()) {
+        let seq = self
+            .current
+            .with_untracked(|c| c.as_ref().map(|i| i.event().seq));
+        if let Some(seq) = seq {
+            self.leaving.set(Some(seq));
+        }
+        act();
+    }
+}
+
+/// 기다리는 일이 있을 때: 왼쪽 목록 + 오른쪽 맥락. `animate`면 빈 화면에서 넘어온 것이라 스며든다.
+fn body(s: AppState, items: Memo<Vec<InboxItem>>, animate: bool) -> View {
     let clock = signal(now_ms());
     set_interval(Duration::from_secs(30), move || clock.set(now_ms()));
     let sel = computed(move || {
@@ -133,6 +153,7 @@ fn body(s: AppState, items: Memo<Vec<InboxItem>>) -> View {
         s.inbox_sel.get().min(n.saturating_sub(1))
     });
     let current = computed(move || items.with(|v| v.get(sel.get()).cloned()));
+    let compact = computed(|| horizontal_size_class() == SizeClass::Compact);
     let ib = Inbox {
         s,
         sel,
@@ -140,6 +161,8 @@ fn body(s: AppState, items: Memo<Vec<InboxItem>>) -> View {
         clock,
         list: element_ref(),
         answer: element_ref(),
+        leaving: signal(None),
+        compact,
     };
 
     // 고른 줄이 질문이면 A는 승인 대신 답 칸으로 간다(권한 요청의 A는 셸이 받는다).
@@ -156,10 +179,23 @@ fn body(s: AppState, items: Memo<Vec<InboxItem>>) -> View {
         }
     });
 
+    // 처음 그릴 때 이미 있던 줄은 그대로 보이고, 그 뒤 들어온 줄만 떠오른다.
+    let top = untracked(|| items.with(|v| v.iter().map(|i| i.event().seq).max().unwrap_or(0)));
+    // 줄이 빠지거나 들어오면(키보드로 처리한 줄 포함) 남은 줄이 뚝 끊기지 않고 미끄러진다.
+    let seqs =
+        computed(move || items.with(|v| v.iter().map(|i| i.event().seq).collect::<Vec<_>>()));
+    let first = Cell::new(true);
+    effect(move || {
+        seqs.with(|_| ());
+        if !first.replace(false) {
+            animate_list_change();
+        }
+    });
+
     let rows = each(
         move || items.get(),
         |it: &InboxItem| it.event().seq,
-        move |it, at| row(ib, it.get_untracked(), at),
+        move |it, at| row(ib, it.get_untracked(), at, top),
     );
     let list = scroll()
         .element_ref(&ib.list)
@@ -168,13 +204,27 @@ fn body(s: AppState, items: Memo<Vec<InboxItem>>) -> View {
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
-        .child(view().flex_col().gap(px(12.)).p(px(24.)).child(rows));
+        .child(
+            view()
+                .flex_col()
+                .self_center()
+                .w_full()
+                .max_w(px(LIST_W))
+                .gap(px(SP_3))
+                .p(px(SP_5))
+                .child(rows),
+        );
     view()
         .flex_1()
         .flex_row()
         .min_h(px(0.))
+        .bind_motion(&if animate {
+            motion().entering(fade_in())
+        } else {
+            motion()
+        })
         .child(list)
-        .child(context(ib))
+        .child(when(move || !compact.get(), move || context(ib)))
 }
 
 /// 요청을 보낸 카드(없으면 오케스트레이터).
@@ -184,18 +234,40 @@ fn card_title(snap: &BoardSnapshot, topic: &str) -> String {
         .unwrap_or_else(|| "오케스트레이터".to_string())
 }
 
+/// 종류 알약의 색: 권한 요청은 기다림(호박), 오류는 빨강, 그 밖의 질문은 파랑.
+fn kind_tone(it: &InboxItem, label: &str) -> Tone {
+    match (it, label) {
+        (InboxItem::Permission(_), _) => Tone::Wait,
+        (_, "오류") => Tone::Err,
+        _ => Tone::Work,
+    }
+}
+
 /// 목록의 한 줄: 종류 · 누가 · 프로젝트 · 얼마나 기다렸나, 카드 제목, 내용과 답하는 단추.
-fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>) -> View {
+fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>, top: u64) -> View {
     let s = ib.s;
     let e = it.event().clone();
     let seq = e.seq;
     let on = computed(move || ib.sel.get() == at.get());
-    let hovered = signal(false);
     let me = element_ref();
     // J/K로 고른 줄이 가려져 있으면 보이게 옮긴다.
     effect(move || {
         if on.get() {
             me.reveal(RevealOptions::default().vertical(ScrollAlignment::Nearest));
+        }
+    });
+    // 화면을 연 뒤 들어온 줄만 떠오른다.
+    let m = rise_if_new(seq, top);
+    // 단추로 처리하면 왼쪽으로 밀리며 사라진다. 서버가 받지 못해 줄이 남으면 잠시 뒤 다시 보인다.
+    effect(move || {
+        if ib.leaving.get() == Some(seq) {
+            let _ = m.play(slide_away());
+            set_timeout(Duration::from_secs(4), move || {
+                if ib.leaving.get_untracked() == Some(seq) {
+                    ib.leaving.set(None);
+                }
+                let _ = m.play(fade_in());
+            });
         }
     });
 
@@ -209,6 +281,7 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>) -> View {
             )
         }
     };
+    let tone = kind_tone(&it, &kind_label);
     let e2 = e.clone();
     let meta = move || {
         let snap = s.snap.get();
@@ -225,33 +298,79 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>) -> View {
     let topic = e.topic.clone();
     let title = move || card_title(&s.snap.get(), &topic);
 
-    let mut v = view()
-        .flex_col()
-        .gap(px(10.))
-        .p(px(16.))
-        .rounded(px(14.))
-        .bg(rgb(SURF))
-        .border_1()
-        .border_color(move || {
-            if on.get() {
-                rgb(ACCENT)
-            } else if hovered.get() {
-                rgb(LINE2)
-            } else {
-                rgb(LINE)
+    // 무엇에 대한 요청인가: 카드 제목(굵게)과 그 아래 내용.
+    let mut what = view().flex_col().pt(px(SP_2)).child(
+        rtxt(FS_BODY + 1., TEXT, title)
+            .font_weight(W_SEMI)
+            .line_height(px(21.))
+            .number_of_lines(2u32),
+    );
+    let actions = match it {
+        InboxItem::Permission(_) => {
+            what = what.gap(px(SP_2)).child(
+                view()
+                    .px(px(SP_3))
+                    .py(px(10.))
+                    .rounded(px(R_INPUT))
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        txt(FS_SM, BODY, body)
+                            .font_family(MONO_FAMILY)
+                            .selectable(true),
+                    ),
+            );
+            view()
+                .flex_row()
+                .gap(px(SP_2))
+                .child(
+                    btn_sm("승인", Btn::Ok)
+                        .test_id(&format!("inbox-ok-{seq}"))
+                        .child(kbd_on("A", ON_ACCENT, ON_ACCENT).opacity(0.7))
+                        .on_press(move || ib.settle(seq, || s.resolve(seq, true))),
+                )
+                .child(
+                    btn_sm("거절", Btn::No)
+                        .test_id(&format!("inbox-no-{seq}"))
+                        .child(kbd_on("D", RED_SOFT, RED).opacity(0.7))
+                        .on_press(move || ib.settle(seq, || s.resolve(seq, false))),
+                )
+        }
+        InboxItem::Question(_) => {
+            // 본문은 제목보다 한 단계 옅게.
+            what = what
+                .gap(px(SP_1))
+                .child(view().opacity(0.88).child(md(body)));
+            let mut btns = view().flex_row().flex_wrap().gap(px(SP_2));
+            for o in vm::ask_options(&e) {
+                let ev = e.clone();
+                let label = o.clone();
+                btns = btns.child(btn_sm(o, Btn::Secondary).on_press(move || {
+                    let (ev, label) = (ev.clone(), label.clone());
+                    ib.settle(seq, move || s.answer(&ev, label));
+                }));
             }
-        })
-        // 고른 줄의 강조색 고리(선택 상태는 아래 accessibility_state가 준다).
-        .selected(|x| {
-            x.shadow([BoxShadow {
-                offset_x: px(0.),
-                offset_y: px(0.),
-                blur: px(0.),
-                spread: px(3.),
-                color: rgba_of(ACCENT, 0.18).into(),
-                inset: false,
-            }])
-        })
+            btns = btns.child(
+                btn_sm("직접 답하기", Btn::Ghost)
+                    .test_id(&format!("inbox-reply-{seq}"))
+                    .on_press(move || {
+                        pick(ib, at.get_untracked());
+                        ib.answer.focus();
+                    }),
+            );
+            // 답이 필요 없어진 질문을 닫는다(서버가 `msg.dismissed`를 남겨 다른 기기에서도 닫힌다).
+            btns.child(
+                btn_sm("답 없이 닫기", Btn::Ghost)
+                    .test_id(&format!("inbox-dismiss-{seq}"))
+                    .on_press(move || ib.settle(seq, || s.dismiss(seq))),
+            )
+        }
+    };
+
+    card_frame(move || on.get())
+        .p(px(SP_4))
+        .active(|x| x.bg(rgb(RAISED)))
         .element_ref(&me)
         .test_id(&format!("inbox-{seq}"))
         .role(AccessibilityRole::Button)
@@ -259,132 +378,50 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>) -> View {
             selected: on.get(),
             ..AccessibilityState::default()
         })
-        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_press(move || {
-            s.inbox_sel.set(at.get_untracked());
+            pick(ib, at.get_untracked());
             ib.list.focus();
         })
-        .bind_motion(&motion().entering(rise_in()))
+        .bind_motion(&m)
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(10.))
-                .child(pill(kind_label, Tone::Wait))
+                .child(pill(kind_label, tone))
                 .child(rtxt(FS_SUB, FAINT, meta).flex_1().min_w(px(0.)).truncate())
                 .child(rtxt(FS_SUB, FAINT, waited).flex_none()),
         )
-        .child(
-            rtxt(FS_BODY, TEXT, title)
-                .font_weight(W_SEMI)
-                .line_height(px(20.))
-                .number_of_lines(2u32),
-        );
-
-    match it {
-        InboxItem::Permission(_) => {
-            v = v
-                .child(
-                    view()
-                        .px(px(12.))
-                        .py(px(10.))
-                        .rounded(px(10.))
-                        .bg(rgb(BG))
-                        .border_1()
-                        .border_color(rgb(LINE))
-                        .child(
-                            txt(13., TEXT, body)
-                                .font_family(MONO_FAMILY)
-                                .selectable(true),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .gap(px(8.))
-                        .child(
-                            btn_sm("승인", Btn::Ok)
-                                .gap(px(6.))
-                                .test_id(&format!("inbox-ok-{seq}"))
-                                .child(key_hint("A", 0x7fe0b2))
-                                .on_press(move || s.resolve(seq, true)),
-                        )
-                        .child(
-                            btn_sm("거절", Btn::No)
-                                .gap(px(6.))
-                                .test_id(&format!("inbox-no-{seq}"))
-                                .child(kbd("D"))
-                                .on_press(move || s.resolve(seq, false)),
-                        ),
-                );
-        }
-        InboxItem::Question(_) => {
-            let mut btns = view().flex_row().flex_wrap().gap(px(8.));
-            for o in vm::ask_options(&e) {
-                let ev = e.clone();
-                let label = o.clone();
-                btns = btns.child(
-                    btn_sm(o, Btn::Secondary).on_press(move || s.answer(&ev, label.clone())),
-                );
-            }
-            btns = btns.child(
-                btn_sm("직접 답하기", Btn::Ghost)
-                    .test_id(&format!("inbox-reply-{seq}"))
-                    .on_press(move || {
-                        s.inbox_sel.set(at.get_untracked());
-                        ib.answer.focus();
-                    }),
-            );
-            // 답이 필요 없어진 질문을 닫는다(서버가 `msg.dismissed`를 남겨 다른 기기에서도 닫힌다).
-            btns = btns.child(
-                btn_sm("답 없이 닫기", Btn::Ghost)
-                    .test_id(&format!("inbox-dismiss-{seq}"))
-                    .on_press(move || s.dismiss(seq)),
-            );
-            v = v.child(md(body)).child(btns);
-        }
-    }
-    v
+        .child(what)
+        .child(view().pt(px(SP_3)).child(actions))
+        // 좁은 화면: 고른 줄이 펼쳐져 답 칸과 카드 열기를 보인다(맥락 칸 대신).
+        .child(when(
+            move || ib.compact.get() && on.get(),
+            move || inline_context(ib),
+        ))
 }
 
-/// 강조색 단추 안의 단축키 표시(글자색을 고른 [`kbd`]).
-fn key_hint(label: &'static str, color: u32) -> View {
+/// 줄을 고른다. 좁은 화면에서는 고른 줄이 펼쳐지므로 자리 옮김을 부드럽게 한다.
+fn pick(ib: Inbox, at: usize) {
+    if ib.compact.get_untracked() && ib.s.inbox_sel.get_untracked() != at {
+        layout_ease(MS_ENTER as f32);
+    }
+    ib.s.inbox_sel.set(at);
+}
+
+/// 좁은 화면에서 고른 줄 아래에 펼쳐지는 것: 직접 답하기, 카드 열기.
+fn inline_context(ib: Inbox) -> View {
     view()
-        .flex_none()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .border_1()
-        .border_color(rgba_of(WHITE, 0.25))
-        .child(txt(FS_XS, color, label))
-}
-
-/// 단계 진행선: 지난 단계는 흐린 보라, 지금 단계는 강조색(GPUI `parts::stage_path`).
-fn stage_path(stages: &[String], current: &str) -> View {
-    let cur = stages.iter().position(|s| s == current);
-    let mut row = view().flex_row().gap(px(4.));
-    for (i, s) in stages.iter().enumerate() {
-        let (bar, fg, w) = match cur {
-            Some(c) if i < c => (ACCENT_DIM, FAINT, None),
-            Some(c) if i == c => (ACCENT, TEXT, Some(W_SEMI)),
-            _ => (LINE2, FAINT, None),
-        };
-        let mut label = txt(FS_XS, fg, format::stage_label(s)).truncate();
-        if let Some(w) = w {
-            label = label.font_weight(w);
-        }
-        row = row.child(
-            view()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.))
-                .gap(px(6.))
-                .child(view().h(px(4.)).rounded(px(2.)).bg(rgb(bar)))
-                .child(label),
-        );
-    }
-    row
+        .flex_col()
+        .gap(px(SP_2))
+        .mt(px(SP_3))
+        .pt(px(SP_3))
+        .border_t_1()
+        .border_color(rgb(LINE))
+        .bind_motion(&rising())
+        .child(answer_label(ib))
+        .child(answer_box(ib))
+        .child(open_card(ib))
 }
 
 /// 맥락 머리에 보일 카드(없으면 오케스트레이터 대화).
@@ -395,16 +432,68 @@ struct CardInfo {
     stage: String,
 }
 
-/// 오른쪽 맥락: 고른 요청의 카드, 최근 대화, 직접 답하기, 카드 열기.
-fn context(ib: Inbox) -> View {
-    let s = ib.s;
+/// 최근 대화 한 줄: 누가(색 점과 이름), 무엇을. 시스템 줄은 이름 없이 흐리게.
+#[derive(Debug, Clone, PartialEq)]
+struct Line {
+    key: String,
+    who: String,
+    color: u32,
+    text: String,
+    system: bool,
+}
+
+/// 고른 요청이 나온 카드 경로(오케스트레이터 대화면 없음).
+fn card_path_of(ib: Inbox) -> Memo<Option<String>> {
     let current = ib.current;
-    let card_path = computed(move || {
+    computed(move || {
         current.with(|c| {
             c.as_ref()
                 .and_then(|it| vm::card_of_topic(&it.event().topic))
         })
-    });
+    })
+}
+
+/// 답 칸 위의 이름: 권한 요청이면 거절 사유, 질문이면 직접 답하기.
+fn answer_label(ib: Inbox) -> Text {
+    let current = ib.current;
+    text(move || {
+        match current.get() {
+            Some(InboxItem::Permission(_)) => "거절하며 다르게 하라고 말하기",
+            _ => "직접 답하기",
+        }
+        .to_string()
+    })
+    .text_size(px(FS_XS))
+    .font_weight(W_SEMI)
+    .text_color(rgb(FAINT))
+}
+
+/// 카드 열기(오케스트레이터 대화면 빈 자리).
+fn open_card(ib: Inbox) -> AnyElement {
+    let s = ib.s;
+    let card_path = card_path_of(ib);
+    dynamic(move || match card_path.get() {
+        Some(p) => view()
+            .flex_row()
+            .child(btn_sm("카드 열기 →", Btn::Secondary).on_press(move || {
+                s.card_tab.set(CardTab::Thread);
+                s.open_card(p.clone());
+            }))
+            .into_element(),
+        None => view().into_element(),
+    })
+    .into_element()
+}
+
+/// 오른쪽 맥락: 고른 요청의 카드, 최근 대화, 직접 답하기, 카드 열기.
+///
+/// 고른 요청이 바뀌면 카드 머리와 최근 대화가 [`keyed`]로 갈아 끼워진다. 답 칸은 그대로 두어
+/// 쓰던 글과 초점이 남는다.
+fn context(ib: Inbox) -> View {
+    let s = ib.s;
+    let current = ib.current;
+    let key = computed(move || current.with(|c| c.as_ref().map(|i| i.event().seq)));
+    let card_path = card_path_of(ib);
     let info = computed(move || {
         let path = card_path.get()?;
         let snap = s.snap.get();
@@ -418,23 +507,32 @@ fn context(ib: Inbox) -> View {
     let head = view()
         .flex_none()
         .flex_col()
-        .gap(px(6.))
-        .px(px(20.))
-        .py(px(16.))
+        .gap(px(SP_2))
+        .px(px(SP_5))
+        .py(px(SP_4))
         .border_b_1()
         .border_color(rgb(LINE))
-        .child(txt(FS_SUB, FAINT, "맥락 · 선택한 요청의 카드"))
-        .child(dynamic(move || match info.get() {
-            Some(c) => view()
-                .flex_col()
-                .gap(px(6.))
-                .child(txt(15., TEXT, c.title).font_weight(W_BOLD))
-                .child(view().pt(px(6.)).child(stage_path(&c.stages, &c.stage)))
-                .into_element(),
-            None => txt(15., TEXT, "오케스트레이터 대화")
-                .font_weight(W_BOLD)
-                .into_element(),
-        }));
+        .child(section("맥락 · 선택한 요청의 카드"))
+        .child(keyed(
+            move || key.get(),
+            move || {
+                dynamic(move || match info.get() {
+                    Some(c) => view()
+                        .flex_col()
+                        .gap(px(SP_3))
+                        .child(
+                            txt(15., TEXT, c.title)
+                                .font_weight(W_BOLD)
+                                .line_height(px(21.)),
+                        )
+                        .child(stage_path(&c.stages, &c.stage))
+                        .into_element(),
+                    None => txt(15., TEXT, "오케스트레이터 대화")
+                        .font_weight(W_BOLD)
+                        .into_element(),
+                })
+            },
+        ));
 
     // 최근 대화 몇 줄(누가, 무엇을).
     let recent = computed(move || {
@@ -452,53 +550,34 @@ fn context(ib: Inbox) -> View {
                 .unwrap_or_default(),
         };
         let map = vm::bot_map(&events, &s.snap.get().instances);
-        let rows: Vec<(String, String)> = vm::chat_rows(&events, &map)
+        let rows: Vec<Line> = vm::chat_rows(&events, &map)
             .into_iter()
             .filter_map(recent_line)
             .collect();
         let skip = rows.len().saturating_sub(4);
         rows.into_iter().skip(skip).collect::<Vec<_>>()
     });
-    let recent_list = dynamic(move || {
-        let mut col = view().flex_col().gap(px(10.));
-        for (who, t) in recent.get() {
-            let mut line = view().flex_col().gap(px(2.));
-            if !who.is_empty() {
-                line = line.child(txt(FS_XS, FAINT, who).font_weight(W_SEMI));
-            }
-            col = col.child(line.child(txt(FS_SM, MUTED, t).number_of_lines(4u32)));
-        }
-        col
-    });
-
-    let answer_label = move || {
-        match current.get() {
-            Some(InboxItem::Permission(_)) => "거절하며 다르게 하라고 말하기",
-            _ => "직접 답하기",
-        }
-        .to_string()
-    };
-    let answer = view()
-        .flex_col()
-        .gap(px(8.))
-        .child(rtxt(FS_SUB, FAINT, answer_label))
-        .child(answer_box(ib));
-
-    let open = dynamic(move || match card_path.get() {
-        Some(p) => view()
-            .flex_row()
-            .child(btn_sm("카드 열기 →", Btn::Secondary).on_press(move || {
-                s.card_tab.set(CardTab::Thread);
-                s.open_card(p.clone());
-            }))
-            .into_element(),
-        None => view().into_element(),
-    });
+    let recent_list = keyed(
+        move || key.get(),
+        move || {
+            // 갈아 끼울 때 이미 있던 줄은 그대로, 그 뒤 새로 온 줄만 떠오른다.
+            let known: Rc<HashSet<String>> =
+                Rc::new(recent.with_untracked(|v| v.iter().map(|l| l.key.clone()).collect()));
+            view().flex_col().gap(px(SP_3)).child(each(
+                move || recent.get(),
+                |l: &Line| l.key.clone(),
+                move |l, _| {
+                    let fresh = l.with_untracked(|l| !known.contains(&l.key));
+                    recent_row(l).bind_motion(&appear(fresh))
+                },
+            ))
+        },
+    );
 
     view()
         .flex_none()
         .flex_col()
-        .w(px(380.))
+        .w(px(CONTEXT_W))
         .bg(rgb(PANEL))
         .border_l_1()
         .border_color(rgb(LINE))
@@ -507,24 +586,86 @@ fn context(ib: Inbox) -> View {
             scroll().flex_1().min_h(px(0.)).child(
                 view()
                     .flex_col()
-                    .gap(px(16.))
-                    .px(px(20.))
-                    .py(px(16.))
-                    .child(txt(FS_SUB, FAINT, "최근 대화"))
-                    .child(recent_list)
-                    .child(answer)
-                    .child(open),
+                    .gap(px(SP_4))
+                    .px(px(SP_5))
+                    .py(px(SP_4))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(SP_3))
+                            .child(section("최근 대화"))
+                            .child(recent_list),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(SP_2))
+                            .child(answer_label(ib))
+                            .child(answer_box(ib)),
+                    )
+                    .child(open_card(ib)),
             ),
         )
 }
 
+/// 최근 대화 한 줄을 그린다: 색 점 · 이름(굵게, 흐리게) · 내용. 시스템 줄은 흐린 점과 작은 글.
+fn recent_row(l: ReadSignal<Line>) -> View {
+    let (who, color, system) = l.with_untracked(|l| (l.who.clone(), l.color, l.system));
+    let mut col = view().flex_col().flex_1().min_w(px(0.)).gap(px(2.));
+    if !who.is_empty() {
+        col = col.child(txt(FS_XS, MUTED, who).font_weight(W_SEMI));
+    }
+    let (size, fg) = if system {
+        (FS_SUB, FAINT)
+    } else {
+        (FS_SM, MUTED)
+    };
+    col = col.child(rtxt(size, fg, move || l.with(|l| l.text.clone())).number_of_lines(4u32));
+    view()
+        .flex_row()
+        .items_start()
+        .gap(px(SP_2))
+        .child(
+            view()
+                .flex_none()
+                .w(px(6.))
+                .h(px(6.))
+                .mt(px(6.))
+                .rounded_full()
+                .bg(rgb(color)),
+        )
+        .child(col)
+}
+
 /// 대화 칸 하나를 맥락의 한 줄로(누가, 무엇을). 빈 줄은 뺀다.
-fn recent_line(r: vm::ChatRow) -> Option<(String, String)> {
-    let (who, t) = match r {
-        vm::ChatRow::Human { text, .. } => ("나".to_string(), text),
-        vm::ChatRow::System { text, .. } => (String::new(), text),
-        vm::ChatRow::Action(a) => (String::new(), format!("{} · {}", a.verb, a.title)),
-        vm::ChatRow::Bot { bot, entries, .. } => {
+fn recent_line(r: vm::ChatRow) -> Option<Line> {
+    let line = |key: String, who: String, color: u32, text: String, system: bool| Line {
+        key,
+        who,
+        color,
+        text,
+        system,
+    };
+    let l = match r {
+        vm::ChatRow::Human { seq, text, .. } => {
+            line(format!("h{seq}"), "나".into(), ACCENT, text, false)
+        }
+        vm::ChatRow::System { seq, text, .. } => {
+            line(format!("s{seq}"), String::new(), FAINT, text, true)
+        }
+        vm::ChatRow::Action(a) => line(
+            format!("a{}", a.seq),
+            String::new(),
+            FAINT,
+            format!("{} · {}", a.verb, a.title),
+            true,
+        ),
+        vm::ChatRow::Bot {
+            instance,
+            bot,
+            ts,
+            entries,
+        } => {
             let t = entries
                 .iter()
                 .rev()
@@ -535,10 +676,11 @@ fn recent_line(r: vm::ChatRow) -> Option<(String, String)> {
                     _ => None,
                 })
                 .unwrap_or_default();
-            (vm::bot_look(&bot).name, t)
+            let look = vm::bot_look(&bot);
+            line(format!("b{instance}:{ts}"), look.name, look.color, t, false)
         }
     };
-    (!t.trim().is_empty()).then_some((who, t))
+    (!l.text.trim().is_empty()).then_some(l)
 }
 
 /// 직접 답하기 칸: 여러 줄, Enter 보내기 · Shift+Enter 줄바꿈 · Esc 목록으로.
@@ -556,15 +698,19 @@ fn answer_box(ib: Inbox) -> View {
         .multiline(true)
         .submit_behavior(SubmitBehavior::Submit)
         .return_key_type(ReturnKeyType::Send)
-        .placeholder("직접 답하기 · Enter로 보내기")
+        .placeholder(if shows_shortcuts() {
+            "답을 적고 Enter"
+        } else {
+            "답을 적으세요"
+        })
         .value(draft)
         .on_change(move |t: &str| draft.set(t.to_string()))
         .on_submit(move |t: &str| {
-            let t = t.trim();
+            let t = t.trim().to_string();
             if t.is_empty() {
                 return;
             }
-            s.answer_selected(t.to_string());
+            ib.settle_selected(|| s.answer_selected(t));
             draft.set(String::new());
             field.commit_composition();
         })
@@ -583,15 +729,10 @@ fn answer_box(ib: Inbox) -> View {
         .text_color(rgb(TEXT))
         .placeholder_color(rgb(FAINT))
         .caret_color(rgb(ACCENT));
-    view()
+    field_frame()
         .flex_row()
-        .px(px(12.))
+        .px(px(SP_3))
         .py(px(10.))
-        .rounded(px(12.))
-        .bg(rgb(SURF))
-        .border_1()
-        .border_color(rgb(LINE2))
-        .focus_within(|x| x.border_color(rgba_of(ACCENT, 0.6)))
         // 상자의 여백을 눌러도 입력칸에 초점이 간다.
         .on_press(move || field.focus())
         .focusable(false)

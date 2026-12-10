@@ -458,6 +458,7 @@ fn phone_body() -> impl IntoElement {
         }
     });
 
+    // 단계가 바뀔 때마다 그 단계 화면을 새로 그린다: 카드가 떠오르며 나타나고(`card`), 셸은 스며든다.
     view()
         .flex_1()
         .flex_col()
@@ -465,7 +466,12 @@ fn phone_body() -> impl IntoElement {
         .child(dynamic(move || match gate.get() {
             Gate::Ready => {
                 bridge::mount();
-                shell::shell().into_element()
+                view()
+                    .flex_1()
+                    .flex_col()
+                    .bind_motion(&motion().entering(fade_in()))
+                    .child(shell::shell())
+                    .into_element()
             }
             Gate::Pairing => pair_screen(uri, name, None, begin_pair.clone()).into_element(),
             Gate::PairFailed(e) => {
@@ -484,60 +490,81 @@ fn frame() -> View {
         .flex_col()
         .items_center()
         .justify_center()
-        .pt(px(inset.top.0 + 24.))
-        .pb(px(inset.bottom.0 + 24.))
-        .px(px(20.))
+        .pt(px(inset.top.0 + SP_6))
+        .pb(px(inset.bottom.0 + SP_6))
+        .px(px(SP_5))
 }
 
+/// 단계 화면의 카드(대화상자와 같은 면). 단계가 바뀌어 새로 그려질 때 떠오르며 나타난다.
 fn card() -> View {
     view()
         .w_full()
         .max_w(px(420.))
         .flex_col()
-        .gap(px(14.))
-        .p(px(20.))
-        .rounded(px(14.))
-        .bg(rgb(PANEL))
+        .gap(px(18.))
+        .p(px(SP_5))
+        .rounded(px(R_XL))
+        .bg(rgb(OVERLAY))
         .border_1()
         .border_color(rgb(LINE))
+        .bind_motion(&rising())
 }
 
+/// 상표 줄(데스크톱 사이드바와 같은 표시).
 fn brand_row() -> View {
     view()
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .child(
-            view()
-                .w(px(28.))
-                .h(px(28.))
-                .rounded(px(8.))
-                .bg(rgb(ACCENT))
-                .items_center()
-                .justify_center()
-                .child(txt(FS_BODY, 0xffffff, "j").font_weight(W_BOLD)),
-        )
+        .child(brand_mark(28.))
         .child(txt(FS_TITLE, TEXT, "jadecode").font_weight(W_SEMI))
 }
 
-fn field(id: &'static str, value: Signal<String>, placeholder: &'static str) -> impl IntoElement {
-    nsh_base::input()
-        .test_id(id)
-        .value(value)
-        .on_change(move |t: &str| value.set(t.to_string()))
-        .placeholder(placeholder)
-        .min_w(px(0.))
-        .px(px(12.))
-        .py(px(10.))
-        .rounded(px(10.))
-        .bg(rgb(INPUT))
+/// 이름표와 칸 한 묶음(사이 6).
+fn group(label: &'static str, field: impl IntoElement) -> View {
+    view()
+        .flex_col()
+        .gap(px(6.))
+        .child(section(label))
+        .child(field)
+}
+
+/// 읽는 설명 글(한국어가 빽빽하지 않게 줄 간격을 둔다).
+fn para(color: u32, t: impl Into<SharedString>) -> Text {
+    txt(FS_SM, color, t).line_height(px(20.))
+}
+
+/// 오류 상자: 옅은 빨강 면에 경고 아이콘과 글. 떠오르며 나타난다.
+fn error_box(e: String) -> View {
+    view()
+        .flex_row()
+        .items_start()
+        .gap(px(SP_2))
+        .p(px(10.))
+        .rounded(px(R_MD))
+        .bg(rgba_of(RED, 0.08))
         .border_1()
-        .border_color(rgb(LINE2))
-        .focus(|x| x.border_color(rgba_of(ACCENT, 0.6)))
-        .text_size(px(FS_SM))
-        .text_color(rgb(TEXT))
-        .placeholder_color(rgb(FAINT))
-        .caret_color(rgb(ACCENT))
+        .border_color(rgba_of(RED, 0.3))
+        .bind_motion(&rising())
+        .child(view().pt(px(1.)).child(icon(Icon::Warning, 16., RED)))
+        .child(
+            txt(FS_SM, TEXT, e)
+                .line_height(px(19.))
+                .selectable(true)
+                .flex_1()
+                .min_w(px(0.)),
+        )
+}
+
+fn field(id: &'static str, value: Signal<String>, placeholder: &'static str) -> Input {
+    input_box(
+        nsh_base::input()
+            .test_id(id)
+            .value(value)
+            .on_change(move |t: &str| value.set(t.to_string()))
+            .placeholder(placeholder),
+    )
+    .py(px(10.))
 }
 
 fn pair_screen(
@@ -549,47 +576,66 @@ fn pair_screen(
     let mut c = card()
         .test_id("pair")
         .child(brand_row())
-        .child(txt(FS_BODY, TEXT, "서버와 짝짓기").font_weight(W_SEMI))
-        .child(txt(
-            FS_SM,
-            MUTED,
-            "서버 머신에서 `jadecode pair`를 실행하면 QR이 나옵니다. 휴대폰 카메라로 찍으면 이 앱이 열리며 바로 짝짓습니다. 주소를 복사해 붙여 넣어도 됩니다.",
-        ))
-        .child(section("짝짓기 주소"))
-        .child(field("pair-uri", uri, "jadecode://pair?host=…#code=…"))
         .child(
-            view().flex_row().gap(px(8.)).child(
-                btn_sm("붙여넣기", Btn::Secondary)
-                    .test_id("pair-paste")
-                    .on_press(move || {
-                        spawn(async move {
-                            let t = nsh_core::element::clipboard_text().await;
-                            if !t.trim().is_empty() {
-                                uri.set(t.trim().to_string());
-                            }
-                        });
-                    }),
-            ),
+            view()
+                .flex_col()
+                .gap(px(6.))
+                .child(txt(FS_BODY, TEXT, "서버와 짝짓기").font_weight(W_SEMI))
+                .child(para(
+                    MUTED,
+                    "서버 머신에서 `jadecode pair`를 실행하면 QR이 나옵니다. 휴대폰 카메라로 찍으면 이 앱이 열리며 바로 짝짓습니다. 주소를 복사해 붙여 넣어도 됩니다.",
+                )),
         )
-        .child(section("이 기기 이름"))
-        .child(field("pair-device", name, "서버의 기기 목록에 보일 이름"));
+        .child(group(
+            "짝짓기 주소",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(SP_2))
+                .child(field("pair-uri", uri, "jadecode://pair?host=…#code=…").flex_1())
+                .child(
+                    btn_sm("붙여넣기", Btn::Secondary)
+                        .test_id("pair-paste")
+                        .on_press(move || {
+                            spawn(async move {
+                                let t = nsh_core::element::clipboard_text().await;
+                                if !t.trim().is_empty() {
+                                    uri.set(t.trim().to_string());
+                                }
+                            });
+                        }),
+                ),
+        ))
+        .child(group(
+            "이 기기 이름",
+            field("pair-device", name, "서버의 기기 목록에 보일 이름"),
+        ));
     if let Some(e) = error {
-        c = c.child(txt(FS_SM, RED, e).test_id("pair-error").selectable(true));
+        c = c.child(error_box(e).test_id("pair-error"));
     }
     frame().child(c.child(btn("짝짓기", Btn::Primary).test_id("pair-go").on_press(go)))
 }
 
 fn connecting(what: String) -> impl IntoElement {
     frame().child(
-        card()
-            .test_id("connecting")
-            .child(brand_row())
-            .child(txt(FS_BODY, TEXT, what))
-            .child(txt(
-                FS_SM,
-                FAINT,
-                "서버가 응답하지 않으면 잠시 뒤 다시 알려 드립니다.",
-            )),
+        card().test_id("connecting").child(brand_row()).child(
+            view()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    // 멈춘 것처럼 보이지 않게 도는 고리를 붙인다.
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(spinner(16., ACCENT))
+                        .child(txt(FS_BODY, TEXT, what)),
+                )
+                .child(para(
+                    FAINT,
+                    "서버가 응답하지 않으면 잠시 뒤 다시 알려 드립니다.",
+                )),
+        ),
     )
 }
 
@@ -598,17 +644,21 @@ fn offline(error: String, retry: impl Fn() + Clone + 'static) -> impl IntoElemen
         card()
             .test_id("offline")
             .child(brand_row())
-            .child(txt(FS_BODY, TEXT, "서버에 붙지 못했습니다").font_weight(W_SEMI))
-            .child(txt(FS_SM, RED, error).selectable(true))
-            .child(txt(
-                FS_SM,
-                MUTED,
-                "서버가 꺼져 있거나 같은 네트워크(Tailscale 등)에 있지 않을 수 있습니다. 서버에서 이 기기를 해지했다면 짝을 끊고 다시 짝지으세요.",
-            ))
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(txt(FS_BODY, TEXT, "서버에 붙지 못했습니다").font_weight(W_SEMI))
+                    .child(error_box(error))
+                    .child(para(
+                        MUTED,
+                        "서버가 꺼져 있거나 같은 네트워크(Tailscale 등)에 있지 않을 수 있습니다. 서버에서 이 기기를 해지했다면 짝을 끊고 다시 짝지으세요.",
+                    )),
+            )
             .child(
                 view()
                     .flex_row()
-                    .gap(px(8.))
+                    .gap(px(SP_2))
                     .child(
                         btn("다시 시도", Btn::Primary)
                             .test_id("retry")

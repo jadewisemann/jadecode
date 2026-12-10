@@ -9,17 +9,20 @@ use crate::{overlay, pages};
 use jc_client_core::controller::Action;
 use jc_client_core::view_model::{self as vm, Attention};
 use nsh_core::prelude::*;
+use nsh_core::{Haptic, LayoutAnimation, LayoutCurve, LayoutTransition};
 
 /// 사이드바 너비.
 pub const SIDEBAR_W: f32 = 232.;
 
 pub fn shell() -> impl IntoElement {
     let s = st();
-    // 토스트는 TOAST_MS 뒤에 내린다. 새 토스트가 뜨면 앞의 타이머는 효과와 함께 끝난다.
+    // 토스트는 TOAST_MS 뒤에(오류는 두 배) 내린다. 새 토스트가 뜨면 앞의 타이머는 효과와 함께 끝난다.
+    // 내리면 토스트가 흐려지며 올라간 뒤에 사라진다(`overlay::toast_host`).
     effect(move || {
         if let Some(t) = s.toast.get() {
             let toast = s.toast;
-            set_timeout(std::time::Duration::from_millis(TOAST_MS), move || {
+            let ms = if t.error { TOAST_MS * 2 } else { TOAST_MS };
+            set_timeout(std::time::Duration::from_millis(ms), move || {
                 if toast.with_untracked(|x| x.as_ref().map(|x| x.id)) == Some(t.id) {
                     toast.set(None);
                 }
@@ -51,11 +54,15 @@ fn desk_shell() -> impl IntoElement {
 
 /// 지금 고른 화면. 보드가 비었는지와 nav만 보고 다시 만든다. 스냅숏을 직접 읽으면 판이 바뀔
 /// 때마다 화면이 새로 만들어져 컴포저에 쓰던 글과 포커스가 날아간다.
+///
+/// 화면을 옮기면 새 화면이 4px 아래에서 스며든다([`fade_in`]). 옛 화면은 바로 내려 바뀜이 짧다.
+/// 첫 그림과 첫 화면(빈 보드)만 바뀐 때는 움직이지 않는다.
 fn page_area() -> View {
     let s = st();
     let none = computed(move || s.snap.with(|x| x.projects.is_empty() && x.cards.is_empty()));
     // 화면을 만든 횟수. 시험이 `page-<n>`으로 화면이 다시 만들어졌는지 본다.
     let built = std::cell::Cell::new(0u64);
+    let shown_nav = std::cell::Cell::new(None::<Nav>);
     view()
         .flex_1()
         .flex_col()
@@ -76,12 +83,18 @@ fn page_area() -> View {
             };
             let n = built.get() + 1;
             built.set(n);
+            let moved = shown_nav.replace(Some(nav)).is_some_and(|was| was != nav);
             view()
                 .test_id(&format!("page-{n}"))
                 .flex_1()
                 .flex_col()
                 .min_w(px(0.))
                 .min_h(px(0.))
+                .bind_motion(&if moved {
+                    motion().entering(fade_in())
+                } else {
+                    motion()
+                })
                 .child(page)
         }))
 }
@@ -111,6 +124,19 @@ fn phone_shell() -> impl IntoElement {
     // 화면 키보드: 앱이 직접 비킨다(Android `adjustNothing`). 키보드가 떠 있으면 아래 탭을
     // 숨기고 그 높이만큼 비워 컴포저가 키보드 위에 오게 한다.
     let keyboard = computed(|| keyboard_height().0);
+    // 비키는 것(아래 여백, 탭 막대)이 키보드와 같은 곡선으로 함께 움직인다.
+    let first = std::cell::Cell::new(true);
+    effect(move || {
+        keyboard.get();
+        if first.replace(false) || reduce_motion() {
+            return;
+        }
+        animate_layout(LayoutAnimation {
+            create: Some(LayoutTransition::new(LayoutCurve::EaseOut, MS_STATE as f32)),
+            update: Some(LayoutTransition::new(LayoutCurve::Keyboard, 250.)),
+            delete: Some(LayoutTransition::new(LayoutCurve::EaseIn, MS_FAST as f32)),
+        });
+    });
     view()
         .flex_1()
         .flex_col()
@@ -119,7 +145,7 @@ fn phone_shell() -> impl IntoElement {
         .child(top_bar(drawer))
         .child(page_area())
         .child(when(move || keyboard.get() <= 0., tab_bar))
-        .child(when(move || drawer.get(), drawer_view))
+        .child(drawer_host(drawer))
         .child(overlay::modal_host())
         .child(overlay::toast_host())
 }
@@ -133,30 +159,66 @@ fn nav_title(nav: Nav) -> &'static str {
     }
 }
 
-fn icon_button(label: &'static str, glyph: &'static str) -> View {
-    view()
-        .flex_none()
-        .w(px(40.))
-        .h(px(40.))
-        .rounded(px(10.))
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(|x| x.bg(rgb(HOVER)))
-        .role(AccessibilityRole::Button)
-        .label(label)
-        .child(txt(FS_TITLE, MUTED, glyph))
+fn nav_icon(nav: Nav) -> Icon {
+    match nav {
+        Nav::Orchestrator => Icon::Chat,
+        Nav::Inbox => Icon::Inbox,
+        Nav::Board => Icon::Board,
+        Nav::Settings => Icon::Settings,
+    }
+}
+
+/// 위 막대의 40×40 아이콘 단추(누르면 바탕이 짙어진다).
+fn icon_button(label: &'static str, kind: Icon) -> View {
+    pressable(
+        view()
+            .flex_none()
+            .w(px(40.))
+            .h(px(40.))
+            .rounded(px(R_INPUT))
+            .items_center()
+            .justify_center()
+            .role(AccessibilityRole::Button)
+            .label(label)
+            .child(icon(kind, 20., MUTED)),
+        HOVER,
+        RAISED,
+    )
 }
 
 fn top_bar(drawer: Memo<bool>) -> View {
     let s = st();
     let inset = safe_area();
+    // 제목은 화면이 바뀔 때만 다시 만들고 스며들게 한다(첫 그림은 그대로).
+    let first = std::rc::Rc::new(std::cell::Cell::new(true));
+    let title = each(
+        move || vec![nav_title(s.nav.get())],
+        |t: &&'static str| *t,
+        move |t, _| {
+            let animate = !first.replace(false);
+            view()
+                .flex_row()
+                .min_w(px(0.))
+                .bind_motion(&if animate {
+                    motion().entering(opacity_in(MS_FAST))
+                } else {
+                    motion()
+                })
+                .child(
+                    txt(FS_BODY, TEXT, t.get_untracked())
+                        .font_weight(W_SEMI)
+                        .truncate(),
+                )
+        },
+    );
+    // 프로젝트 이름 자리는 늘 두어(높이 고정) 고르고 풀 때 제목이 위아래로 뛰지 않는다.
+    let has_project = move || s.project.get().is_some();
     view()
         .test_id("top-bar")
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(4.))
+        .gap(px(SP_1))
         .h(px(TOP_BAR_H + inset.top.0))
         .pt(px(inset.top.0))
         .px(px(6.))
@@ -164,7 +226,7 @@ fn top_bar(drawer: Memo<bool>) -> View {
         .border_b_1()
         .border_color(rgb(LINE))
         .child(
-            icon_button("메뉴", "☰")
+            icon_button("메뉴", Icon::Menu)
                 .test_id("menu")
                 .accessibility_state(move || AccessibilityState {
                     expanded: Some(drawer.get()),
@@ -176,80 +238,133 @@ fn top_bar(drawer: Memo<bool>) -> View {
                 }),
         )
         .child(
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .flex_col()
-                .child(
-                    rtxt(FS_BODY, TEXT, move || nav_title(s.nav.get()).to_string())
-                        .font_weight(W_SEMI)
-                        .truncate(),
-                )
-                .child(when(
-                    move || s.project.get().is_some(),
-                    move || {
-                        rtxt(FS_XS, FAINT, move || {
-                            let p = s.project.get().unwrap_or_default();
-                            s.snap.with(|x| crate::state::project_label(x, &p))
+            view().flex_1().min_w(px(0.)).flex_col().child(title).child(
+                view()
+                    .h(px(15.))
+                    .opacity(move || if has_project() { 1f32 } else { 0. })
+                    .eased_ms(MS_STATE)
+                    .child(
+                        rtxt(FS_XS, FAINT, move || match s.project.get() {
+                            Some(p) => s.snap.with(|x| crate::state::project_label(x, &p)),
+                            None => String::new(),
                         })
-                        .truncate()
-                    },
-                )),
+                        .truncate(),
+                    ),
+            ),
         )
         .child(
-            icon_button("찾기 또는 명령", "⌕")
+            icon_button("찾기 또는 명령", Icon::Search)
                 .test_id("search")
                 .accessibility_state(opens(s, Modal::Palette))
                 .on_press(move || s.open_modal(Modal::Palette)),
         )
         .child(
-            icon_button("+ 새 일 맡기기", "+")
+            icon_button("+ 새 일 맡기기", Icon::Plus)
                 .test_id("new-work")
                 .accessibility_state(opens(s, Modal::QuickAsk))
                 .on_press(move || s.open_modal(Modal::QuickAsk)),
         )
 }
 
-/// 아래 탭 하나: 이름과 (있으면) 수 배지.
-fn tab(me: Nav, count: impl Fn() -> (usize, bool) + 'static) -> View {
+/// 아래 탭이 다는 표시: 수 배지, 또는 일하는 중이면 숨 쉬는 점.
+enum TabMark {
+    None,
+    Count(Box<dyn Fn() -> usize>, bool),
+    Busy(Box<dyn Fn() -> bool>),
+}
+
+/// 아래 탭 하나: 위 강조 막대, 아이콘, 이름, 오른쪽 위 표시. 표시는 겹쳐 두어 이름이 움직이지 않는다.
+fn tab(me: Nav, mark: TabMark) -> View {
     let s = st();
     let on = move || s.nav.get() == me;
+    let mark = match mark {
+        TabMark::None => view(),
+        TabMark::Count(n, loud) => {
+            let n: std::rc::Rc<dyn Fn() -> usize> = n.into();
+            badge(move || n(), move || loud)
+        }
+        // "1" 같은 수는 읽지 않은 수로 읽힌다: 일하는 중은 숨 쉬는 점으로 보인다.
+        TabMark::Busy(busy) => view().w(px(8.)).h(px(8.)).child(when(busy, || {
+            live_dot(ACCENT, 8.).bind_motion(&motion().entering(opacity_in(MS_STATE)))
+        })),
+    };
+    let glyph = |color: u32, show: bool| {
+        icon(nav_icon(me), 20., color)
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .opacity(move || if on() == show { 1f32 } else { 0. })
+            .eased_ms(MS_STATE)
+    };
     view()
         .flex_1()
+        .relative()
         .flex_col()
         .items_center()
         .justify_center()
         .gap(px(3.))
         .h_full()
         .cursor_pointer()
+        .active(|x| x.opacity(0.7))
+        .eased()
         .role(AccessibilityRole::Tab)
         .label(nav_title(me))
         .accessibility_state(move || AccessibilityState {
             selected: on(),
             ..AccessibilityState::default()
         })
-        .on_press(move || s.go(me))
-        .child(view().w(px(24.)).h(px(3.)).rounded_full().bg(move || {
-            if on() {
-                rgb(ACCENT)
-            } else {
-                rgba_of(ACCENT, 0.)
+        .on_press(move || {
+            if s.nav.get_untracked() != me {
+                haptic(Haptic::Selection);
             }
-        }))
+            s.go(me)
+        })
+        .child(
+            view()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .flex_row()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    view()
+                        .w(px(24.))
+                        .h(px(3.))
+                        .rounded_b(px(3.))
+                        .bg(rgb(ACCENT))
+                        .opacity(move || if on() { 1f32 } else { 0. })
+                        .scale_x(move || if on() { 1f32 } else { 0.5 })
+                        .eased_ms(MS_ENTER),
+                ),
+        )
+        .child(
+            view()
+                .relative()
+                .w(px(20.))
+                .h(px(20.))
+                .child(glyph(FAINT, false))
+                .child(glyph(TEXT, true)),
+        )
         .child(
             text(nav_title(me))
                 .text_size(px(FS_XS))
                 .font_weight(W_MEDIUM)
-                .text_color(move || if on() { rgb(TEXT) } else { rgb(FAINT) }),
+                .text_color(move || if on() { rgb(TEXT) } else { rgb(FAINT) })
+                .eased_colors(MS_STATE),
         )
-        .child(dynamic(move || {
-            let (n, loud) = count();
-            if n > 0 {
-                badge(n, loud).into_element()
-            } else {
-                view().h(px(16.)).into_element()
-            }
-        }))
+        .child(
+            view()
+                .absolute()
+                .top(px(5.))
+                .left(px(0.))
+                .right(px(0.))
+                .flex_row()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(view().ml(px(28.)).child(mark)),
+        )
 }
 
 fn tab_bar() -> View {
@@ -265,18 +380,40 @@ fn tab_bar() -> View {
         .bg(rgb(SIDEBAR))
         .border_t_1()
         .border_color(rgb(LINE))
-        .child(tab(Nav::Orchestrator, move || {
-            (usize::from(s.orchestrator_busy()), false)
-        }))
-        .child(tab(Nav::Inbox, move || (s.waiting_count(), true)))
-        .child(tab(Nav::Board, move || {
-            (s.snap.with(|x| x.cards.len()), false)
-        }))
-        .child(tab(Nav::Settings, || (0, false)))
+        .child(tab(
+            Nav::Orchestrator,
+            TabMark::Busy(Box::new(move || s.orchestrator_busy())),
+        ))
+        .child(tab(
+            Nav::Inbox,
+            TabMark::Count(Box::new(move || s.waiting_count()), true),
+        ))
+        .child(tab(
+            Nav::Board,
+            TabMark::Count(Box::new(move || s.snap.with(|x| x.cards.len())), false),
+        ))
+        .child(tab(Nav::Settings, TabMark::None))
 }
 
 /// 왼쪽에서 나오는 서랍: 데스크톱 사이드바를 그대로 쓴다. 막을 누르면 닫힌다.
-fn drawer_view() -> impl IntoElement {
+/// 판은 왼쪽에서 밀려 들어오고 막은 스며들며, 닫을 때는 둘 다 다 사라진 뒤에 내린다.
+fn drawer_host(open: Memo<bool>) -> impl IntoElement {
+    let (scrim_m, panel_m) = (motion(), motion());
+    let panel_in = MotionSpec::new(KeyframeTiming::new(MS_PANEL as f32).easing(EASE_OUT))
+        .values(MotionChannel::TranslateX, [-SIDEBAR_W, 0.]);
+    let panel_out = MotionSpec::new(KeyframeTiming::new(MS_EXIT as f32).easing(EASE_IN))
+        .values(MotionChannel::TranslateX, [0., -SIDEBAR_W]);
+    overlay::linger(
+        move || open.get(),
+        vec![
+            (scrim_m, opacity_in(MS_OVERLAY), opacity_out(MS_EXIT)),
+            (panel_m, panel_in, panel_out),
+        ],
+        move || drawer_view(scrim_m, panel_m).into_element(),
+    )
+}
+
+fn drawer_view(scrim_m: Motion, panel_m: Motion) -> impl IntoElement {
     let inset = safe_area();
     overlay()
         .absolute()
@@ -287,6 +424,15 @@ fn drawer_view() -> impl IntoElement {
                 .test_id("drawer")
                 .flex_1()
                 .flex_row()
+                // 화면 전체를 어둡게 하는 막(판이 미끄러지는 동안에도 뒤가 어둡다).
+                .child(
+                    view()
+                        .absolute()
+                        .inset(px(0.))
+                        .bg(rgba_of(SCRIM, 0.6))
+                        .bind_motion(&scrim_m)
+                        .on_press(close_drawer),
+                )
                 .child(
                     view()
                         .flex_none()
@@ -294,13 +440,21 @@ fn drawer_view() -> impl IntoElement {
                         .pt(px(inset.top.0))
                         .pb(px(inset.bottom.0))
                         .bg(rgb(SIDEBAR))
+                        .shadow([BoxShadow {
+                            offset_x: px(8.),
+                            offset_y: px(0.),
+                            blur: px(24.),
+                            spread: px(0.),
+                            color: rgba_of(0x000000, 0.4).into(),
+                            inset: false,
+                        }])
+                        .bind_motion(&panel_m)
                         .child(sidebar()),
                 )
                 .child(
                     view()
                         .test_id("drawer-scrim")
                         .flex_1()
-                        .bg(rgba_of(overlay::SCRIM, 0.6))
                         .on_press(close_drawer),
                 ),
         )
@@ -351,30 +505,14 @@ impl AppState {
 
 // ---------- 작은 부품 ----------
 
-/// 숫자 배지(GPUI `parts::count`). `loud`면 호박색 바탕(사람을 기다린다), 아니면 흐린 숫자.
-fn badge(n: usize, loud: bool) -> View {
-    let v = view()
-        .flex_none()
-        .min_w(px(20.))
-        .h(px(20.))
-        .px(px(6.))
-        .rounded_full()
-        .items_center()
-        .justify_center();
-    if loud {
-        v.bg(rgb(AMBER)).child(
-            text(n.to_string())
-                .text_size(px(FS_XS))
-                .font_weight(W_SEMI)
-                .text_color(rgb(0x1a1203)),
-        )
-    } else {
-        v.child(
-            text(n.to_string())
-                .text_size(px(FS_XS))
-                .text_color(rgb(FAINT)),
-        )
-    }
+/// 사이드바·탭의 수 배지([`count_badge`]): 늘 붙어 있고 0이면 흐려진다. 수가 늘면 한 번 톡 커진다.
+/// `loud`면 호박색 바탕(사람을 기다린다), 아니면 조용한 수도 같은 알약 모양(옅은 바탕)이다.
+fn badge(
+    n: impl Fn() -> usize + Clone + 'static,
+    loud: impl Fn() -> bool + Clone + 'static,
+) -> View {
+    let l = loud.clone();
+    count_badge(n, loud).bg(move || if l() { rgb(AMBER) } else { rgba_of(TEXT, 0.06) })
 }
 
 /// 사이드바 한 줄. 켜져 있으면 왼쪽에 강조색 막대를 둔다. 글은 `label`(시험에서 `label:<글>`).
@@ -382,7 +520,8 @@ fn nav_item(label: impl Into<SharedString>, on: impl Fn() -> bool + Clone + 'sta
     nav_item_with(label, on, None)
 }
 
-/// 글 앞에 `lead`(프로젝트 색 점)를 둔 사이드바 줄.
+/// 글 앞에 `lead`(프로젝트 색 점)를 둔 사이드바 줄. 고른 줄이 바뀌면 바탕·글 색이 넘어가고
+/// 강조 막대가 제자리에서 자라며 보인다(늘 붙어 있다).
 fn nav_item_with(
     label: impl Into<SharedString>,
     on: impl Fn() -> bool + Clone + 'static,
@@ -398,32 +537,17 @@ fn nav_item_with(
         .gap(px(10.))
         .h(px(34.))
         .px(px(10.))
-        .rounded(px(9.))
-        .cursor_pointer()
-        .bg(move || {
-            if on_bg() {
-                rgb(RAISED)
-            } else {
-                rgba_of(SIDEBAR, 0.)
-            }
-        })
-        .hover(|x| x.bg(rgb(HOVER)))
+        .rounded(px(R_MD))
+        .bg(selectable_bg(on_bg, RAISED, rgba_of(SIDEBAR, 0.)))
         .role(AccessibilityRole::Button)
         .label(label.clone())
         .accessibility_state(move || AccessibilityState {
             selected: on_a11y(),
             ..AccessibilityState::default()
         })
-        .child(when(on_bar, || {
-            view()
-                .absolute()
-                .left(px(-12.))
-                .top(px(8.))
-                .bottom(px(8.))
-                .w(px(3.))
-                .rounded_r(px(3.))
-                .bg(rgb(ACCENT))
-        }));
+        // 사이드바 안쪽 여백(12)만큼 왼쪽, 사이드바 가장자리에 붙는다.
+        .child(accent_bar(on_bar).left(px(-12.)));
+    let row = pressable(row, HOVER, RAISED);
     let row = match lead {
         Some(lead) => row.child(lead),
         None => row,
@@ -432,6 +556,7 @@ fn nav_item_with(
         text(label)
             .text_size(px(FS_UI))
             .text_color(move || if on_fg() { rgb(TEXT) } else { rgb(MUTED) })
+            .eased_colors(MS_STATE)
             .flex_1()
             .truncate(),
     )
@@ -453,17 +578,6 @@ fn nav_row(label: &'static str, me: Nav) -> View {
     nav_item(label, move || s.nav.get() == me).on_press(move || s.go(me))
 }
 
-/// 깜박이는 점(일하는 중·다시 연결하는 중).
-fn pulse_dot(color: u32, size: f32) -> View {
-    view()
-        .flex_none()
-        .w(px(size))
-        .h(px(size))
-        .rounded_full()
-        .bg(rgb(color))
-        .animate_pulse()
-}
-
 /// 모달을 여는 단추의 접근성 상태: 그 모달이 열려 있으면 펼쳐짐.
 fn opens(s: AppState, m: Modal) -> impl Fn() -> AccessibilityState + 'static {
     move || AccessibilityState {
@@ -473,20 +587,10 @@ fn opens(s: AppState, m: Modal) -> impl Fn() -> AccessibilityState + 'static {
     }
 }
 
-/// 풀이 말풍선(GPUI `Tip`).
-fn tip(t: impl Into<SharedString>) -> View {
-    view()
-        .px(px(10.))
-        .py(px(6.))
-        .rounded(px(8.))
-        .bg(rgb(0x22252c))
-        .border_1()
-        .border_color(rgb(LINE2))
-        .child(txt(12., TEXT, t.into()))
-}
-
 // ---------- 사이드바 ----------
 
+/// 사이드바: 위(상표·단추·화면 셋), 프로젝트 목록(남는 높이를 다 쓰고 굴린다), 아래(새 판·설정·연결).
+/// 프로젝트 목록은 사이드바 폭 전체를 굴려, 고른 줄의 강조 막대가 잘리지 않는다.
 fn sidebar() -> impl IntoElement {
     view()
         .test_id("sidebar")
@@ -497,45 +601,40 @@ fn sidebar() -> impl IntoElement {
         .bg(rgb(SIDEBAR))
         .border_r_1()
         .border_color(rgb(LINE))
-        .px(px(12.))
         .pt(px(14.))
-        .pb(px(10.))
-        .gap(px(3.))
-        .child(brand())
-        .child(new_work_button())
-        .child(search_button())
-        .child(pages_rows())
+        .pb(px(SP_3))
+        .child(
+            view()
+                .flex_none()
+                .flex_col()
+                .px(px(SP_3))
+                .child(brand())
+                .child(new_work_button())
+                .child(search_button())
+                .child(pages_rows()),
+        )
         .child(projects())
-        .child(update_box())
-        .child(bottom())
+        .child(
+            view()
+                .flex_none()
+                .flex_col()
+                .px(px(SP_3))
+                .child(update_box())
+                .child(bottom()),
+        )
 }
 
-/// 상표 줄: 강조색 네모 속 "j"와 이름.
+/// 상표 줄: 강조색 네모 속 작은 봇 얼굴과 이름.
 fn brand() -> View {
     view()
         .flex_none()
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .px(px(8.))
+        .px(px(SP_2))
         .pt(px(2.))
-        .pb(px(12.))
-        .child(
-            view()
-                .flex_none()
-                .w(px(24.))
-                .h(px(24.))
-                .rounded(px(7.))
-                .bg(rgb(ACCENT))
-                .items_center()
-                .justify_center()
-                .child(
-                    text("j")
-                        .text_size(px(13.))
-                        .font_weight(W_BOLD)
-                        .text_color(rgb(BG)),
-                ),
-        )
+        .pb(px(14.))
+        .child(brand_mark(24.))
         .child(
             text("jadecode")
                 .text_size(px(15.))
@@ -553,14 +652,17 @@ fn new_work_button() -> View {
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(8.))
-        .h(px(32.))
+        .gap(px(SP_2))
+        .h(px(H_BTN))
         .px(px(14.))
-        .mb(px(8.))
-        .rounded(px(10.))
+        .mb(px(SP_2))
+        .rounded(px(R_MD))
         .bg(rgb(ACCENT))
-        .hover(|x| x.bg(rgb(ACCENT_HOVER)))
         .cursor_pointer()
+        .hover(|x| x.bg(rgb(ACCENT_HOVER)))
+        .active(|x| x.bg(rgb(ACCENT_PRESS)).scale(0.98))
+        .focus_visible(|x| x.ring(px(2.)).ring_color(rgba_of(ACCENT, 0.55)))
+        .eased()
         .role(AccessibilityRole::Button)
         .label("+ 새 일 맡기기")
         .accessibility_state(opens(s, Modal::QuickAsk))
@@ -585,19 +687,24 @@ fn search_button() -> View {
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(8.))
-        .h(px(34.))
+        .gap(px(SP_2))
+        .h(px(H_BTN))
         .px(px(10.))
-        .mb(px(10.))
-        .rounded(px(10.))
+        .mb(px(SP_4))
+        .rounded(px(R_MD))
+        .bg(rgba_of(SURF, 0.))
         .border_1()
         .border_color(rgb(LINE))
-        .hover(|x| x.border_color(rgb(LINE2)))
         .cursor_pointer()
+        .hover(|x| x.border_color(rgb(LINE2)).bg(rgb(SURF)))
+        .active(|x| x.bg(rgb(RAISED)))
+        .focus_visible(|x| x.ring(px(2.)).ring_color(rgba_of(ACCENT, 0.55)))
+        .eased()
         .role(AccessibilityRole::Button)
         .label("찾기 또는 명령")
         .accessibility_state(opens(s, Modal::Palette))
         .on_press(move || s.open_modal(Modal::Palette))
+        .child(icon(Icon::Search, 14., FAINT))
         .child(txt(FS_SM, FAINT, "찾기 또는 명령").flex_1().truncate())
         .child(kbd(key_label("mod+k")))
 }
@@ -608,7 +715,7 @@ fn pages_rows() -> View {
     view()
         .flex_none()
         .flex_col()
-        .gap(px(3.))
+        .gap(px(2.))
         .child(nav_row("오케스트레이터", Nav::Orchestrator).child(when(
             move || s.orchestrator_busy(),
             || {
@@ -616,21 +723,16 @@ fn pages_rows() -> View {
                     .flex_row()
                     .items_center()
                     .gap(px(6.))
-                    .child(pulse_dot(ACCENT, 6.))
+                    .bind_motion(&motion().entering(opacity_in(MS_STATE)))
+                    .child(live_dot(ACCENT, 6.))
                     .child(txt(FS_XS, ACCENT_SOFT, "일하는 중"))
             },
         )))
-        .child(nav_row("확인 요청", Nav::Inbox).child(dynamic(move || {
-            let n = s.waiting_count();
-            if n > 0 {
-                badge(n, true).into_element()
-            } else {
-                view().into_element()
-            }
-        })))
-        .child(nav_row("보드", Nav::Board).child(dynamic(move || {
-            badge(s.snap.with(|x| x.cards.len()), false).into_element()
-        })))
+        .child(nav_row("확인 요청", Nav::Inbox).child(badge(move || s.waiting_count(), || true)))
+        .child(
+            nav_row("보드", Nav::Board)
+                .child(badge(move || s.snap.with(|x| x.cards.len()), || false)),
+        )
 }
 
 /// 프로젝트 목록: 둘 이상이면 "모든 프로젝트" 줄을 먼저 둔다. 고르면 보드가 그 프로젝트를 본다.
@@ -640,83 +742,97 @@ fn projects() -> View {
         .flex_none()
         .flex_row()
         .items_center()
-        .child(
-            view()
-                .px(px(10.))
-                .pt(px(16.))
-                .pb(px(6.))
-                .child(section("프로젝트")),
-        )
+        .h(px(26.))
+        .mt(px(SP_4))
+        .mb(px(SP_1))
+        .pl(px(22.))
+        .pr(px(SP_4))
+        .child(section("프로젝트"))
         .child(view().flex_1())
         // 프로젝트 만들기는 관리자 범위다(짝지은 휴대폰에서는 숨긴다).
-        .child(dynamic(move || {
-            if !s.is_admin() {
-                return view().into_element();
-            }
-            view()
-                .mt(px(10.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .hover(|x| x.bg(rgb(HOVER)))
-                .cursor_pointer()
-                .role(AccessibilityRole::Button)
-                .label("새 프로젝트")
-                .accessibility_state(opens(s, Modal::NewProject))
-                .on_press(move || s.open_modal(Modal::NewProject))
-                .child(txt(15., FAINT, "+"))
-                .into_element()
-        }));
-    // 줄은 프로젝트(이름·카드 수)가 바뀔 때만 다시 만든다. 기다리는 수는 줄마다 따로 구독한다.
+        .child(when(
+            move || s.is_admin(),
+            move || {
+                pressable(
+                    view()
+                        .flex_none()
+                        .w(px(22.))
+                        .h(px(22.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(R_SM))
+                        .group()
+                        .role(AccessibilityRole::Button)
+                        .label("새 프로젝트")
+                        .tooltip(tip("새 프로젝트"))
+                        .accessibility_state(opens(s, Modal::NewProject))
+                        .on_press(move || s.open_modal(Modal::NewProject)),
+                    HOVER,
+                    RAISED,
+                )
+                .child(
+                    icon(Icon::Plus, 14., TEXT)
+                        .opacity(0.55)
+                        .group_hover(|x| x.opacity(1.))
+                        .eased(),
+                )
+            },
+        ));
+    // 줄은 프로젝트(이름)가 바뀔 때만 다시 만든다. 수는 줄마다 따로 구독한다.
     let rows = computed(move || {
         s.snap.with(|snap| {
-            let rows: Vec<(String, String, usize)> = snap
-                .projects
+            snap.projects
                 .iter()
-                .map(|p| {
-                    let total = snap.cards.iter().filter(|c| c.project == p.slug).count();
-                    let name = crate::state::project_label(snap, &p.slug);
-                    (p.slug.clone(), name, total)
-                })
-                .collect();
-            (rows, snap.cards.len())
+                .map(|p| (p.slug.clone(), crate::state::project_label(snap, &p.slug)))
+                .collect::<Vec<(String, String)>>()
         })
     });
-    let list = dynamic(move || {
-        let (rows, all) = rows.get();
-        let mut col = view().flex_col().gap(px(2.));
-        if rows.len() > 1 {
-            col = col.child(
+    // 처음 그릴 때 있던 프로젝트. 그 뒤에 생긴 줄만 떠오르며 들어온다.
+    let initial: std::collections::HashSet<String> =
+        rows.get_untracked().into_iter().map(|r| r.0).collect();
+    let list = view()
+        .flex_col()
+        .gap(px(2.))
+        .px(px(SP_3))
+        .pb(px(SP_2))
+        .child(when(
+            move || rows.with(|r| r.len() > 1),
+            move || {
                 nav_item_with(
                     "모든 프로젝트",
                     move || s.nav.get() == Nav::Board && s.project.get().is_none(),
                     Some(color_dot(FAINT)),
                 )
-                .child(project_count(s, None, all))
-                .on_press(move || s.pick_project(None)),
-            );
-        }
-        for (slug, name, total) in &rows {
-            let me = slug.clone();
-            let on = move || {
-                s.project.with(|x| x.as_deref() == Some(me.as_str()))
-                    && matches!(s.nav.get(), Nav::Board | Nav::Orchestrator)
-            };
-            let pick = slug.clone();
-            col = col.child(
-                nav_item_with(name.clone(), on, Some(color_dot(project_color(slug))))
-                    .child(project_count(s, Some(slug.clone()), *total))
-                    .on_press(move || s.pick_project(Some(pick.clone()))),
-            );
-        }
-        if rows.is_empty() {
-            col = col.child(view().px(px(10.)).py(px(4.)).child(txt(
-                FS_XS,
-                FAINT,
-                "아직 프로젝트가 없습니다",
-            )));
-        }
-        col.into_element()
-    });
+                .child(project_count(s, None))
+                .on_press(move || s.pick_project(None))
+            },
+        ))
+        .child(each(
+            move || rows.get(),
+            |r: &(String, String)| r.clone(),
+            move |r, _| {
+                let (slug, name) = r.get_untracked();
+                let me = slug.clone();
+                let on = move || {
+                    s.project.with(|x| x.as_deref() == Some(me.as_str()))
+                        && matches!(s.nav.get(), Nav::Board | Nav::Orchestrator)
+                };
+                let pick = slug.clone();
+                nav_item_with(name, on, Some(color_dot(project_color(&slug))))
+                    .child(project_count(s, Some(slug.clone())))
+                    .bind_motion(&appear(!initial.contains(&slug)))
+                    .on_press(move || s.pick_project(Some(pick.clone())))
+            },
+        ))
+        .child(when(
+            move || rows.with(|r| r.is_empty()),
+            || {
+                view()
+                    .px(px(10.))
+                    .py(px(SP_1))
+                    .child(txt(FS_XS, FAINT, "아직 프로젝트가 없습니다"))
+            },
+        ));
     view()
         .flex_1()
         .min_h(px(0.))
@@ -726,18 +842,27 @@ fn projects() -> View {
 }
 
 /// 프로젝트 줄의 수: 기다리는 카드가 있으면 그 수(호박색), 아니면 전체 카드 수.
-fn project_count(s: AppState, project: Option<String>, total: usize) -> impl IntoElement {
-    dynamic(move || {
-        let n = s.needs_count(project.as_deref());
-        if n > 0 {
-            badge(n, true).into_element()
-        } else {
-            badge(total, false).into_element()
-        }
-    })
+fn project_count(s: AppState, project: Option<String>) -> View {
+    let p = project.clone();
+    let needs = computed(move || s.needs_count(p.as_deref()));
+    let total = computed(move || {
+        s.snap.with(|x| {
+            x.cards
+                .iter()
+                .filter(|c| project.as_deref().is_none_or(|p| c.project == p))
+                .count()
+        })
+    });
+    badge(
+        move || match needs.get() {
+            0 => total.get(),
+            n => n,
+        },
+        move || needs.get() > 0,
+    )
 }
 
-/// 새 판 알림(있을 때만).
+/// 새 판 알림(있을 때만). 새 판이 오면 떠오르며 나타나고, 설치하는 동안 단추에 도는 고리가 붙는다.
 fn update_box() -> impl IntoElement {
     let s = st();
     dynamic(move || {
@@ -754,13 +879,15 @@ fn update_box() -> impl IntoElement {
         view()
             .flex_none()
             .flex_col()
-            .gap(px(8.))
-            .mb(px(8.))
-            .p(px(12.))
-            .rounded(px(12.))
+            .gap(px(SP_2))
+            .mt(px(SP_2))
+            .mb(px(SP_2))
+            .p(px(SP_3))
+            .rounded(px(R_LG))
             .bg(rgba_of(ACCENT, 0.1))
             .border_1()
             .border_color(rgba_of(ACCENT, 0.4))
+            .bind_motion(&rising())
             .child(
                 text(format!("새 판 {tag}"))
                     .text_size(px(FS_SM))
@@ -768,20 +895,26 @@ fn update_box() -> impl IntoElement {
                     .text_color(rgb(TEXT)),
             )
             .child(
+                // 작은 주 단추 모양. 설치하는 동안에도 누를 수는 있다(`run_update`가 한 번만 돈다).
                 view()
                     .flex_none()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .h(px(26.))
+                    .gap(px(7.))
+                    .h(px(H_BTN_SM))
                     .px(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(R_MD))
                     .bg(rgb(ACCENT))
-                    .hover(|x| x.bg(rgb(ACCENT_HOVER)))
                     .cursor_pointer()
+                    .hover(|x| x.bg(rgb(ACCENT_HOVER)))
+                    .active(|x| x.bg(rgb(ACCENT_PRESS)).scale(0.98))
+                    .opacity(move || if s.updating.get() { 0.7f32 } else { 1. })
+                    .eased()
                     .role(AccessibilityRole::Button)
                     .label(move || label().to_string())
                     .on_press(move || s.run_update())
+                    .child(when(move || s.updating.get(), || spinner(12., ON_ACCENT)))
                     .child(
                         text(move || label().to_string())
                             .text_size(px(FS_SUB))
@@ -794,27 +927,37 @@ fn update_box() -> impl IntoElement {
 }
 
 /// 아래: 설정과 연결 상태. 연결 줄을 누르면 작업 폴더를 연다.
+/// 연결 점은 늘 붙어 있다: 연결되면 초록 점과 옅은 고리, 끊기면 호박색으로 넘어가며 숨 쉰다.
+/// 백엔드 설명(경로)은 데스크톱에서는 풀이 말풍선에만, 휴대폰 서랍에서는 아래 줄에 보인다.
 fn bottom() -> View {
     let s = st();
     let tooltip = s.backend.with_untracked(|b| b.label.clone());
-    view()
+    let compact = horizontal_size_class() == SizeClass::Compact;
+    let tone = move || if s.connected.get() { GREEN } else { AMBER };
+    let breath = motion();
+    effect(move || {
+        if !s.connected.get() && !reduce_motion() {
+            let _ = breath.play(breathe());
+        } else {
+            breath.reset();
+        }
+    });
+    let v = view()
         .flex_none()
         .flex_col()
         .gap(px(2.))
-        .pt(px(10.))
+        .pt(px(SP_2))
         .border_t_1()
         .border_color(rgb(LINE))
         .child(nav_row("설정", Nav::Settings).child(kbd(key_label("mod+,"))))
-        .child(
+        .child(pressable(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(SP_2))
+                .h(px(34.))
                 .px(px(10.))
-                .py(px(8.))
-                .rounded(px(9.))
-                .hover(|x| x.bg(rgb(HOVER)))
-                .cursor_pointer()
+                .rounded(px(R_MD))
                 .role(AccessibilityRole::Button)
                 .label("연결 상태")
                 .tooltip(tip(tooltip))
@@ -824,38 +967,45 @@ fn bottom() -> View {
                         terminal: false,
                     })
                 })
-                .child(dynamic(move || {
-                    if s.connected.get() {
-                        // 초록 점 둘레에 옅은 고리(GPUI `ring`).
-                        view()
-                            .flex_none()
-                            .w(px(13.))
-                            .h(px(13.))
-                            .rounded_full()
-                            .bg(rgba_of(GREEN, 0.2))
-                            .items_center()
-                            .justify_center()
-                            .child(view().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(GREEN)))
-                            .into_element()
-                    } else {
-                        view()
-                            .flex_none()
-                            .w(px(13.))
-                            .h(px(13.))
-                            .items_center()
-                            .justify_center()
-                            .child(pulse_dot(RED, 7.))
-                            .into_element()
-                    }
-                }))
-                .child(rtxt(12., FAINT, move || conn_label(s)).flex_1().truncate()),
-        )
-        .child(
+                .child(
+                    // 초록 점 둘레에 옅은 고리(GPUI `ring`).
+                    view()
+                        .flex_none()
+                        .w(px(13.))
+                        .h(px(13.))
+                        .rounded_full()
+                        .bg(move || rgba_of(tone(), 0.2))
+                        .items_center()
+                        .justify_center()
+                        .eased_ms(200)
+                        .child(
+                            view()
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(move || rgb(tone()))
+                                .eased_ms(200)
+                                .bind_motion(&breath),
+                        ),
+                )
+                .child(
+                    rtxt(FS_MICRO, FAINT, move || conn_label(s))
+                        .flex_1()
+                        .truncate(),
+                ),
+            HOVER,
+            RAISED,
+        ));
+    if compact {
+        v.child(
             view()
                 .px(px(10.))
                 .pb(px(2.))
                 .child(rtxt(FS_XS, FAINT, move || s.backend.with(|b| b.label.clone())).truncate()),
         )
+    } else {
+        v
+    }
 }
 
 /// 연결 줄의 글.

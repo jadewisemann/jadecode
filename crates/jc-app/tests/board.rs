@@ -74,10 +74,11 @@ fn shows_columns_and_tiles() {
         "환불 API 정리",
         "+ 카드",
         "카드가 끝나 출처로 회신할 일이 생기면 여기에 옵니다.",
-        "지금 동기화",
     ] {
         assert!(screen.shows(t), "{t}: {:?}", screen.texts());
     }
+    // 동기화는 들어온 일 열 머리의 아이콘 단추다.
+    assert!(screen.matches("label:지금 동기화").unwrap());
     assert!(
         screen
             .matches("text:/^카드 3장 · 진행 중 [0-9]+$/")
@@ -117,7 +118,10 @@ fn only_waiting_filters_cards() {
     app.ui.wait_for("환불 API 정리").unwrap();
     assert!(app.ui.screen().shows("나를 기다리는 일 2"));
     app.ui.press("id:only-waiting").unwrap();
-    app.ui.wait_for("모든 카드 보기").unwrap();
+    // 글은 그대로이고, 켜면 기다리지 않는 카드가 빠진다.
+    app.ui
+        .wait_for_gone("환불 API 정리", std::time::Duration::from_secs(2))
+        .unwrap();
     app.ui.settle();
     assert!(!app.ui.screen().shows("환불 API 정리"));
     assert!(app.ui.screen().shows("쿠폰 중복 적용 버그"));
@@ -379,7 +383,11 @@ fn missing_intake_item_says_so() {
     app.ui.press("id:intake:i1").unwrap();
     app.ui.wait_for("바로 카드로").unwrap();
     app.outcomes.send(Outcome::Intake(vec![])).unwrap();
-    app.ui.wait_for("항목이 없습니다").unwrap();
+    // 열어 둔 항목이 사라지면 알리고 칸을 닫는다.
+    app.ui.wait_for("처리되었습니다").unwrap();
+    app.ui
+        .wait_for_gone("id:side", std::time::Duration::from_secs(2))
+        .unwrap();
 }
 
 #[test]
@@ -420,7 +428,7 @@ fn reply_app() -> App {
         &mut app,
         vec![intake("r1", "배포 일정 문의", "reply_pending")],
     );
-    app.ui.wait_for("slack-c1 로 회신").unwrap();
+    app.ui.wait_for("slack-c1 · 회신 대기").unwrap();
     assert!(app.ui.screen().shows("회신 대기"));
     app.ui.press("id:intake:r1").unwrap();
     app.ui.wait_for("slack-c1에 보내기").unwrap();
