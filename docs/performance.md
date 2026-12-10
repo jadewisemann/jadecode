@@ -106,9 +106,9 @@ $B check /tmp/bench
 
 ## GPU 병목을 재려면 (Mac에서)
 
-1. `jadecode-client`를 `cargo build --release`로 빌드.
+1. `jadecode-app`을 `cargo build --release -p jc-app`으로 빌드.
 2. Instruments의 Metal System Trace 또는 `xcrun xctrace record --template 'Metal System Trace'`.
 3. 카드 1,000개 워크스페이스를 만들고(`jc-bench gen`) 보드를 스크롤하며 프레임 시간을 본다.
 4. 보는 값: 프레임당 CPU 시간, GPU 시간, 드로우 콜 수, 텍스트 아틀라스 재생성 횟수.
-5. GPUI는 텍스트를 아틀라스에 굽는다. 카드가 많아지면 **글리프 아틀라스 재업로드**와
-   **불필요한 레이아웃 재계산**이 첫 병목일 가능성이 크다. `docs/implementation.md`의 남은 일에 적어 두었다.
+5. 화면은 nsh(macOS는 AppKit 뷰)가 그린다. 카드가 많아지면 **보드 칸 다시 그리기**와
+   **불필요한 레이아웃 재계산**이 첫 병목일 가능성이 크다(GPUI 시절에는 글리프 아틀라스 재업로드도 의심했다). `docs/implementation.md`의 남은 일에 적어 두었다.

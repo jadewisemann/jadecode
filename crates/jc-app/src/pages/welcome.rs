@@ -62,28 +62,28 @@ pub fn page() -> impl IntoElement {
         .items_center()
         .justify_center()
         .child(
-            view()
-                .flex_col()
-                .w(px(440.))
-                .max_w(relative(0.92))
-                .gap(px(14.))
-                .child(txt(FS_TITLE, TEXT, "jadecode에 오신 것을 환영합니다").font_weight(W_SEMI))
-                .child(txt(
-                    FS_SM,
-                    MUTED,
-                    "말 한마디로 일을 맡기면 봇이 카드와 워크트리를 만들어 일하고, 막히면 묻습니다.",
-                ))
-                .child(agent)
-                .child(txt(FS_BODY, TEXT, "앱을 열면 먼저 볼 화면").font_weight(W_SEMI))
-                .child(view().flex_row().child(start))
-                .child(
-                    view().flex_row().pt(px(6.)).child(
-                        btn("새 프로젝트", Btn::Primary)
-                            .test_id("welcome-new-project")
-                            .on_press(move || s.open_modal(Modal::NewProject)),
-                    ),
+        view()
+            .flex_col()
+            .w(px(440.))
+            .max_w(relative(0.92))
+            .gap(px(14.))
+            .child(txt(FS_TITLE, TEXT, "jadecode에 오신 것을 환영합니다").font_weight(W_SEMI))
+            .child(txt(
+                FS_SM,
+                MUTED,
+                "말 한마디로 일을 맡기면 봇이 카드와 워크트리를 만들어 일하고, 막히면 묻습니다.",
+            ))
+            .child(agent)
+            .child(txt(FS_BODY, TEXT, "앱을 열면 먼저 볼 화면").font_weight(W_SEMI))
+            .child(view().flex_row().child(start))
+            .child(
+                view().flex_row().pt(px(6.)).child(
+                    btn("새 프로젝트", Btn::Primary)
+                        .test_id("welcome-new-project")
+                        .on_press(move || s.open_modal(Modal::NewProject)),
                 ),
-        )
+            ),
+    )
 }
 
 #[cfg(test)]

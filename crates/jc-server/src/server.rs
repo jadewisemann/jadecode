@@ -469,13 +469,7 @@ where
         (Bound::Tcp { .. }, Some(p)) => Some(Bind::Unix(p.clone()).listen().await?),
         _ => None,
     };
-    on_ready(&bound);
-    eprintln!(
-        "jadecode server listening on {} pid={} ready_ms={}",
-        bound.describe(),
-        std::process::id(),
-        t0.elapsed().as_millis()
-    );
+    // 준비를 알리기 전에 적는다. 준비 신호를 받은 쪽(앱 안 백엔드, 시험)이 곧바로 읽는다.
     let _ = std::fs::create_dir_all(root.join(".jadecode"));
     let _ = std::fs::write(
         root.join(".jadecode/server.json"),
@@ -485,6 +479,13 @@ where
                    _ => String::new(),
                }})
             .to_string(),
+    );
+    on_ready(&bound);
+    eprintln!(
+        "jadecode server listening on {} pid={} ready_ms={}",
+        bound.describe(),
+        std::process::id(),
+        t0.elapsed().as_millis()
     );
 
     // MCP 소켓은 인스턴스가 붙을 곳이다. 지정이 없으면 연 소켓을 그대로 쓴다(Unix일 때).

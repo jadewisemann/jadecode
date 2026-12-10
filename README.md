@@ -6,7 +6,7 @@
 - 무엇으로 만드는가: [`docs/architecture/`](docs/architecture/) (후보 비교, 스파이크 결과, 질문 목록)
 - 지금 어디까지: [`docs/implementation.md`](docs/implementation.md)
 
-서버 · 네 에이전트 백엔드(Claude Code·OpenCode·omp·pi) · MCP 메시지 도구 · CLI · **GPUI 데스크톱 클라이언트**까지 들어 있다.
+서버 · 네 에이전트 백엔드(Claude Code·OpenCode·omp·pi) · MCP 메시지 도구 · CLI · **nsh 데스크톱 앱(macOS·리눅스)과 휴대폰 앱(Android·iOS)**까지 들어 있다.
 
 ## 설치
 
@@ -99,7 +99,7 @@ xattr -dr com.apple.quarantine /Applications/jadecode.app
 ## 처음 실행
 
 ```sh
-open /Applications/jadecode.app    # macOS 앱 (또는 jadecode-client)
+open /Applications/jadecode.app    # macOS 앱 (또는 jadecode-app)
 ```
 
 앱은 이렇게 백엔드를 고른다.
@@ -141,9 +141,10 @@ $J permission list                   # 사람 답을 기다리는 권한 요청
 $J permission allow 42 "merge ok"    # 그 요청 승인
 $J check                             # 일지·색인 전수 대조
 
-cargo build -p jc-client --features ui    # 클라이언트는 GPUI 기능을 켜서 빌드
-jadecode-client                      # GPUI 창(서버가 없으면 앱 안에서 로컬 백엔드를 띄운다)
-jadecode-client --dump               # 창 없이 보드 스냅숏 JSON
+cargo build -p jc-app                # 데스크톱 앱(nsh, 리눅스는 GTK 4.14 이상)
+jadecode-app                         # 앱 창(서버가 없으면 앱 안에서 로컬 백엔드를 띄운다)
+jadecode-app --dump                  # 창 없이 보드 스냅숏 JSON
+JADECODE_SHOTS=/tmp/shots jadecode-app   # 화면 15개를 차례로 찍고 끝낸다
 ```
 
 실제 Claude Code로 끝까지 돌려 보려면(구독 로그인 필요, 과금):
@@ -165,9 +166,12 @@ crates/jc-core      일지(정본)·색인(재생성 가능)·task.md·레이아
 crates/jc-driver    에이전트 백엔드: claude stream-json · ACP(opencode·omp) · pi RPC
 crates/jc-mcp       인스턴스용 MCP 서버(report/ask/propose/error, ack/send/reply, permission RPC)
 crates/jc-server    JSON-RPC over WebSocket, 쓰기 스레드, 구독, 감시, 인스턴스·권한·깨우기
-crates/jc-client    GPUI 데스크톱 클라이언트(보드·카드·대화·봇)
+crates/jc-client-core 화면과 무관한 클라이언트 계층(데이터·컨트롤러·뷰 모델, 휴대폰도 쓴다)
+crates/jc-client    데스크톱 호스트(로컬 백엔드 띄우기·로그·운영체제 연동)
+crates/jc-app       nsh 앱: 데스크톱(jadecode-app)과 휴대폰 화면
+crates/jc-android   Android 진입점(libnsh.so)
+crates/jc-ios       iOS 진입점
 crates/jadecode-cli `jadecode` 바이너리
-vendor/xattr        GPUI 빌드용 xattr 0.2 사본(최신 libc 호환 패치)
 crates/jc-bench     성능 측정(일지·색인·구독·클라이언트 데이터 계층)
 tools/              e2e.sh · wake.sh · full.sh · agents.sh · client.sh · crash-test.sh
 ```
@@ -234,7 +238,7 @@ cargo build --release -p jc-bench
 jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 ```
 
-**GPU 렌더 병목은 이 환경에서 못 잰다**(virtio GPU + llvmpipe, GPUI는 Vulkan 필요). Mac에서 재는 절차는
+**GPU 렌더 병목은 이 환경에서 못 잰다**(virtio GPU + llvmpipe). Mac에서 재는 절차는
 `docs/performance.md` 끝에 있다.
 
 ## RPC

@@ -88,7 +88,12 @@ pub fn initial_size() -> Size<Points> {
     let area = untracked(nsh_core::element::desktop::displays)
         .into_iter()
         .find(|d| d.primary)
-        .map(|d| (d.visible_bounds.size.width.0, d.visible_bounds.size.height.0));
+        .map(|d| {
+            (
+                d.visible_bounds.size.width.0,
+                d.visible_bounds.size.height.0,
+            )
+        });
     let (w, h) = fit(area);
     size(px(w), px(h))
 }

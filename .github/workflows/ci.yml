@@ -29,12 +29,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: server
-      - name: build (client·앱 제외)
-        run: cargo build --workspace --exclude jc-client --exclude jc-app --bins
-      - name: build (client 데이터 계층, GPUI 없이)
-        run: cargo build -p jc-client --bins
-      - name: test (client·앱 제외)
-        run: cargo test --workspace --exclude jc-client --exclude jc-app
+      - name: build (앱 제외)
+        run: cargo build --workspace --exclude jc-app --bins
+      - name: test (앱 제외)
+        run: cargo test --workspace --exclude jc-app
 
   # 클라이언트 코어: 휴대폰 타깃으로 빌드되고 데스크톱·서버 의존성이 없어야 한다.
   core-mobile:
@@ -52,40 +50,6 @@ jobs:
         run: tools/check-core-deps.sh
       - name: test (client core)
         run: cargo test -p jc-proto -p jc-client-core
-
-  # 클라이언트: GPUI가 X11/Wayland/Vulkan/fontconfig 헤더를 요구한다(리눅스).
-  client:
-    name: client (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: client
-      - name: linux 시스템 라이브러리
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libfontconfig1-dev libfreetype-dev libvulkan-dev libx11-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxcb-randr0-dev libxcb-xkb-dev libssl-dev pkg-config
-      - name: build client (GPUI)
-        run: cargo build -p jc-client --features ui --bins
-      - name: app bundle (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          ./tools/make-app.sh target/debug/jadecode-client dist
-          ./tools/make-app.sh --check dist/jadecode.app
-      - name: test client
-        run: cargo test -p jc-client --features ui
 
   # nsh 앱(jc-app): 리눅스는 GTK 4.14+ 헤더가 필요하다. 시험은 머리 없는 엔진(nsh-testing)으로 돈다.
   app:
@@ -108,6 +72,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends libgtk-4-dev libssl-dev pkg-config
       - name: build app
         run: cargo build -p jc-app --bins
+      - name: app bundle (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          ./tools/make-app.sh target/debug/jadecode-app dist
+          ./tools/make-app.sh --check dist/jadecode.app
       - name: test app
         run: cargo test -p jc-app
 
@@ -124,12 +94,8 @@ jobs:
       - name: linux 시스템 라이브러리
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libfontconfig1-dev libfreetype-dev libvulkan-dev libx11-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxcb-randr0-dev libxcb-xkb-dev libssl-dev pkg-config libgtk-4-dev
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libssl-dev pkg-config
       - name: 워크플로 구조 검사
         run: python3 tools/check-workflows.py
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --features jc-client/ui -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings

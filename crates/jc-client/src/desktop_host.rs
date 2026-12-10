@@ -6,7 +6,7 @@
 use jc_client_core::controller::{Host, Outcome};
 use std::path::Path;
 
-/// GPUI·nsh 데스크톱 앱이 쓰는 호스트.
+/// nsh 데스크톱 앱이 쓰는 호스트.
 pub struct DesktopHost;
 
 impl Host for DesktopHost {

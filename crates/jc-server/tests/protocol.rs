@@ -510,9 +510,18 @@ async fn deltas_since_seq_if_hash_and_resync() {
     assert_eq!(r["cards"].as_array().unwrap().len(), 1, "{d}");
     assert_eq!(r["cards"][0]["path"], json!(c1));
     assert_eq!(r["paths"].as_array().unwrap().len(), 2, "{d}");
-    // 그 뒤로 아무 일도 없으면 빈 목록.
-    let head1 = r["head_seq"].as_u64().unwrap();
-    let e = call(&mut ws, 5, "cards.list", json!({"since_seq": head1})).await;
+    // 그 뒤로 아무 일도 없으면 빈 목록. 파일 감시가 방금 쓴 카드를 늦게 알려 올 수 있어
+    // (부하가 클 때) 조용해질 때까지 기다린다.
+    let mut head1 = r["head_seq"].as_u64().unwrap();
+    let mut e = json!(null);
+    for _ in 0..30 {
+        e = call(&mut ws, 5, "cards.list", json!({"since_seq": head1})).await;
+        if e["result"]["cards"] == json!([]) {
+            break;
+        }
+        head1 = e["result"]["head_seq"].as_u64().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     assert_eq!(e["result"]["cards"], json!([]), "{e}");
 
     // if_hash가 같으면 본문을 다시 보내지 않는다.

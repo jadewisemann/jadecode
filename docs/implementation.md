@@ -79,7 +79,12 @@
 - 인증 환경변수(`ANTHROPIC_API_KEY`·`OPENAI_API_KEY`·`DEEPSEEK_API_KEY` 등)만 자식에 넘긴다. `CLAUDECODE*`는 계속 차단한다.
 - 봇의 `agent` 칸이 백엔드를 고른다. `instance.start --agent`로 덮어쓸 수 있다. `jadecode agents`가 설치·버전·MCP 지원을 보여 준다.
 
-## 클라이언트 (GPUI)
+## 클라이언트 (GPUI → nsh)
+
+> 2026-12-10: 데스크톱 앱을 nsh(`crates/jc-app`, 바이너리 `jadecode-app`)로 옮기고 GPUI 화면(`jc-client/src/ui/`,
+> `jadecode-client`)과 `gpui` 의존성을 지웠다. 화면 구성과 동작은 아래와 같게 맞췄다(동등성 점검 뒤 남은 차이를 고침).
+> `jc-client`는 화면 없는 데스크톱 호스트(`local`·`logging`·`desktop_host`)만 남는다. 아래 `ui/…` 경로와
+> "GPUI"는 옮기기 전 기록이다. 옮긴 앱의 화면 확인은 `JADECODE_SHOTS=<폴더> jadecode-app`(화면 15개)으로 한다.
 
 화면 구성(2026-11-24, PoC → 실사용 수준으로 다시 짰다):
 
@@ -113,9 +118,9 @@
 - **서버 변경**: `instance.send`가 사람 말을 `msg.human` 이벤트로 남긴다(대화 앞뒤가 이력에 이어진다).
 - 쓰기 동작은 별도 스레드·별도 연결로 실행한다(GPUI 실행기와 tokio를 섞지 않는다). 결과는 80ms 주기로 화면에 반영한다.
 - **로컬 백엔드**(`jc-client::local`): 서버에 못 붙으면 앱 프로세스 안의 백그라운드 스레드에서 `jc_server::serve`를 돌리고 그 소켓에 붙는다. 워크스페이스가 없으면 `~/jc/work`를 만든다. macOS 앱은 PATH가 짧아 로그인 셸 PATH와 흔한 설치 위치(`/opt/homebrew/bin` 등)를 붙인다. `JADECODE_NO_EMBED=1`이면 띄우지 않는다.
-- `jadecode-client --dump`는 창 없이 스냅숏을 JSON으로 낸다(CI·헤드리스 시험용).
-- **이 컨테이너에서는 창이 검게 나온다**: Vulkan 드라이버가 없어(`/dev/dri` 없음) 렌더 결과가 화면에 오지 않는다. lavapipe(소프트웨어 Vulkan)+Xvfb에서도 창은 뜨지만 픽셀은 검다. 실제 픽셀 확인은 Mac(또는 GPU 있는 리눅스)에서 해야 한다.
-- GPUI 0.2.2가 끌어오는 `zed-async-tar`가 `xattr 0.2`를 고정하는데 그 판이 최신 libc(aarch64)에서 `libc::ENOATTR`로 깨진다 → `vendor/xattr`에 상수만 고친 사본을 두고 `[patch.crates-io]`로 쓴다.
+- `jadecode-app --dump`는 창 없이 스냅숏을 JSON으로 낸다(CI·헤드리스 시험용).
+- (GPUI 시절) 이 컨테이너에서는 Vulkan 드라이버가 없어 창이 검게 나왔다. nsh 앱은 GTK 4라 Xvfb에서도 그려진다.
+- (GPUI 시절) `zed-async-tar`가 고정한 `xattr 0.2`를 `vendor/xattr` 사본으로 고쳐 썼다. GPUI를 지우면서 사본도 지웠다.
 
 ## 바깥 사이클: 수집함과 커넥터
 
@@ -181,29 +186,29 @@ RPC: `intake.add|list|get|triage|close|reply|sync_github`, `connectors.list|pres
 
 ## CI · 릴리즈
 
-`.github/workflows/ci.yml`(push·PR): 리눅스·macOS에서 server(GPUI 없이)·client(GPUI 포함)
-빌드+테스트, fmt+clippy. 다섯 잡 모두 통과(2026-11-11).
+`.github/workflows/ci.yml`(push·PR): 리눅스·macOS에서 server(앱 제외)·app(nsh 앱, macOS는 `.app` 구조 검사 포함)
+빌드+테스트, 휴대폰 타깃 코어 검사, fmt+clippy.
 
 `.github/workflows/release.yml`(태그 `v*` 또는 수동): `linux-x86_64`·`macos-aarch64`
 바이너리를 아카이브로 만들어 Draft Release에 붙인다(설치 스크립트·체크섬 포함).
 
 - 첫 릴리즈: **v0.1.0-alpha** — `jadecode-v0.1.0-alpha-{linux-x86_64,macos-aarch64}.tar.gz`(12MB/7MB)
 - 릴리즈 프로파일에서 debug 심볼을 빼고 strip+thin LTO → 로컬 609MB → 26MB
-- GPUI는 `jc-client`의 `ui` feature 뒤에 있다. 기본 빌드는 데이터 계층만이라 X11/Vulkan 없이도 된다.
+- 리눅스 빌드에 필요한 시스템 라이브러리는 GTK 4.14 이상(`libgtk-4-dev`)뿐이다.
 - CI에서 고친 것: macOS 유닉스 소켓 경로 한도, 테스트 임시 경로 충돌, `/bin/false` 이식성,
   `jc-bench`→`jc-client`(GPUI) 의존으로 인한 링크 실패, `macos-14` 라벨 미지원 → `macos-latest`.
 
 ## macOS 앱 번들 (.app)
 
-`tools/make-app.sh`가 `jadecode-client` 바이너리로 `jadecode.app`을 만든다.
+`tools/make-app.sh`가 `jadecode-app` 바이너리로 `jadecode.app`을 만든다.
 `release.yml`의 macOS 잡과 `tools/package.sh`(Darwin에서만)가 같은 스크립트를 부른다.
 
 ```
 jadecode.app/Contents/
   Info.plist            CFBundleName/DisplayName=jadecode, id=dev.jadewisemann.jadecode,
-                        CFBundleExecutable=jadecode-client, CFBundlePackageType=APPL,
+                        CFBundleExecutable=jadecode-app, CFBundlePackageType=APPL,
                         CFBundleShortVersionString=태그의 숫자 부분, LSMinimumSystemVersion=14.0
-  MacOS/jadecode-client 실행 권한 있는 바이너리
+  MacOS/jadecode-app    실행 권한 있는 바이너리
   Resources/            아이콘 자리. assets/jadecode.icns 가 있으면 자동으로 넣는다.
 ```
 
@@ -212,11 +217,11 @@ jadecode.app/Contents/
   zip을 따로 내면 사용자가 두 파일을 받아야 하고 체크섬·설치 스크립트도 둘로 늘어난다.
   `install.sh`가 아카이브 안의 `.app`을 `/Applications`로 복사한다(쓸 수 없으면 안내만).
 - **`--check` 모드**: 맥이 없어도 번들 구조·실행 권한·`Info.plist`(python3 `plistlib`)를 검사한다.
-  CI의 macOS 클라이언트 잡이 빌드 직후 이 검사를 돌린다.
+  CI의 macOS 앱 잡이 빌드 직후 이 검사를 돌린다.
 - **버전**: 태그 `v0.1.0-alpha` → `CFBundleShortVersionString` `0.1.0`. Apple은 숫자·점만 받으므로
   `-alpha` 같은 꼬리는 버린다(원래 값이 다르면 로그에 남긴다).
 - 이 환경(리눅스 aarch64)에서 확인한 것: `bash -n` 두 스크립트, plist 파싱, 구조 검사,
-  GPUI 바이너리가 없을 때 안내 후 종료(코드 3). 맥 실기 실행은 CI에서만 확인된다.
+  앱 바이너리가 없을 때 안내 후 종료(코드 3). 맥 실기 실행은 CI에서만 확인된다.
 
 ### 서명·공증 (자리만 있음)
 

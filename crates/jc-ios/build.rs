@@ -17,7 +17,10 @@ fn main() {
     let xml = manifest.join("../../ios/simulator.xcent");
     let xml = xml.canonicalize().unwrap_or(xml);
     println!("cargo:rerun-if-changed={}", xml.display());
-    println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__entitlements,{}", xml.display());
+    println!(
+        "cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__entitlements,{}",
+        xml.display()
+    );
 
     // Xcode처럼 DER 사본도 넣는다(`__ents_der`). derq는 macOS에만 있다.
     let derq = std::path::Path::new("/usr/bin/derq");
@@ -32,7 +35,10 @@ fn main() {
             .status()
             .is_ok_and(|s| s.success());
         if ok {
-            println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__ents_der,{}", der.display());
+            println!(
+                "cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__ents_der,{}",
+                der.display()
+            );
         } else {
             println!("cargo:warning=derq가 권한을 DER로 바꾸지 못해 XML 섹션만 넣는다");
         }

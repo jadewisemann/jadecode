@@ -353,10 +353,7 @@ fn escape_blurs_and_focus_request_refocuses() {
     app.ui.settle();
     app.ui.press("label:오케스트레이터").unwrap();
     app.ui.settle();
-    assert_eq!(
-        app.ui.screen().input_text("id:composer").unwrap(),
-        Some("")
-    );
+    assert_eq!(app.ui.screen().input_text("id:composer").unwrap(), Some(""));
 }
 
 #[test]

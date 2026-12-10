@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 description = "jadecode 클라이언트 코어: 연결·스냅숏·뷰모델·컨트롤러 (UI 무관, 데스크톱·휴대폰 공용)"
 
-# 이 크레이트는 휴대폰(Android·iOS)으로도 빌드된다. GPUI·nsh 같은 화면 도구,
+# 이 크레이트는 휴대폰(Android·iOS)으로도 빌드된다. nsh 같은 화면 도구,
 # SQLite(rusqlite), 서버(jc-server), 프로세스 실행에 기대는 데스크톱 전용 코드를 들이지 않는다.
 # CI의 `tools/check-core-deps.sh`가 의존성 나무를 검사한다.
 

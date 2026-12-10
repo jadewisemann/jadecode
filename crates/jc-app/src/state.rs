@@ -426,7 +426,8 @@ impl AppState {
         let draft = signal(start);
         effect(move || {
             let t = draft.get();
-            let same = drafts.with_untracked(|d| d.get(&key).map(String::as_str) == Some(t.as_str()));
+            let same =
+                drafts.with_untracked(|d| d.get(&key).map(String::as_str) == Some(t.as_str()));
             if same || (t.is_empty() && drafts.with_untracked(|d| !d.contains_key(&key))) {
                 return;
             }
