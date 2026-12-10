@@ -472,7 +472,13 @@ where
         sent: AtomicU64::new(0),
         instances,
         agent_bins: std::sync::Mutex::new(config.bins.clone()),
-        ops: Default::default(),
+        ops: match crate::state::StateDb::open(&root) {
+            Ok(db) => crate::ops::Ops::with_db(Arc::new(db)),
+            Err(e) => {
+                eprintln!("state.sqlite를 열지 못해 op 결과를 메모리에만 둔다: {e}");
+                Default::default()
+            }
+        },
     });
 
     if std::env::var("JADECODE_NO_CONNECTORS").is_err() {

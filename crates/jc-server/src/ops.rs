@@ -5,12 +5,12 @@
 //! 도는 중에 같은 열쇠가 오면 끝날 때까지 기다렸다가 같은 결과를 준다. 실패한 요청은
 //! 기억하지 않는다(다시 보내면 다시 돈다).
 //!
-//! 지금은 메모리에만 둔다(24시간, 최대 5000개). 서버 재시작을 넘는 보관은 `state.sqlite`의
-//! `ops` 표로 옮길 때 한다(`docs/architecture/mobile.md` 6.6).
+//! 메모리에 24시간·최대 5000개를 두고, 끝난 결과는 `state.sqlite`의 `ops` 표에도 적어
+//! 서버를 다시 띄운 뒤에 온 재전송에도 같은 결과를 준다.
 
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -25,6 +25,7 @@ enum Entry {
 #[derive(Default)]
 pub struct Ops {
     map: Mutex<HashMap<String, Entry>>,
+    db: Option<Arc<crate::state::StateDb>>,
 }
 
 /// `begin`의 판정.
@@ -38,12 +39,29 @@ pub enum Begin {
 }
 
 impl Ops {
+    /// 끝난 결과를 `state.sqlite`에도 적는다(오래된 것은 연다 때 지운다).
+    pub fn with_db(db: Arc<crate::state::StateDb>) -> Self {
+        let now = jc_core::event::now_ms();
+        let _ = db.prune_ops(now, KEEP.as_millis() as u64);
+        Self {
+            map: Mutex::default(),
+            db: Some(db),
+        }
+    }
+
     pub fn begin(&self, key: &str) -> Begin {
         let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
         match m.get(key) {
             Some(Entry::Done(at, v)) if at.elapsed() < KEEP => return Begin::Done(v.clone()),
             Some(Entry::Pending(tx)) => return Begin::Wait(tx.subscribe()),
             _ => {}
+        }
+        if let Some(db) = &self.db {
+            let since = jc_core::event::now_ms().saturating_sub(KEEP.as_millis() as u64);
+            if let Some(v) = db.op_get(key, since) {
+                m.insert(key.to_string(), Entry::Done(Instant::now(), v.clone()));
+                return Begin::Done(v);
+            }
         }
         if m.len() >= MAX {
             m.retain(|_, e| matches!(e, Entry::Done(at, _) if at.elapsed() < KEEP));
@@ -73,6 +91,11 @@ impl Ops {
         let prev = m.remove(key);
         if let Some(v) = &result {
             m.insert(key.to_string(), Entry::Done(Instant::now(), v.clone()));
+            if let Some(db) = &self.db {
+                if let Err(e) = db.op_put(key, jc_core::event::now_ms(), v) {
+                    eprintln!("op {key}를 state.sqlite에 적지 못했다: {e}");
+                }
+            }
         }
         if let Some(Entry::Pending(tx)) = prev {
             let _ = tx.send(result);
@@ -111,5 +134,20 @@ mod tests {
         assert!(matches!(ops.begin("intake.reply:b"), Begin::New));
         ops.finish("intake.reply:b", None);
         assert!(matches!(ops.begin("intake.reply:b"), Begin::New));
+    }
+
+    #[test]
+    fn survives_restart_through_state_db() {
+        let dir = jc_core::short_temp_root("jops");
+        {
+            let ops = Ops::with_db(Arc::new(crate::state::StateDb::open(&dir).unwrap()));
+            assert!(matches!(ops.begin("card.add:x"), Begin::New));
+            ops.finish("card.add:x", Some(json!({"path": "work/p/c"})));
+        }
+        let ops = Ops::with_db(Arc::new(crate::state::StateDb::open(&dir).unwrap()));
+        let Begin::Done(v) = ops.begin("card.add:x") else {
+            panic!("재시작 뒤에도 결과를 기억해야 한다")
+        };
+        assert_eq!(v["path"], "work/p/c");
     }
 }
