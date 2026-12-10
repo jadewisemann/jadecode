@@ -42,6 +42,8 @@ pub mod error_codes {
 ///   Unix 소켓(0600, 같은 사용자)만 갖는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
+    /// 짝짓기 전 원격 연결: 인사와 코드 교환만.
+    Pair,
     Read,
     Act,
     Admin,
@@ -50,6 +52,7 @@ pub enum Scope {
 impl Scope {
     pub fn name(self) -> &'static str {
         match self {
+            Scope::Pair => "pair",
             Scope::Read => "read",
             Scope::Act => "act",
             Scope::Admin => "admin",
@@ -127,6 +130,11 @@ pub enum Method {
     InboxDismiss,
     SyncState,
     SyncChanges,
+    PairingCreate,
+    PairingExchange,
+    DevicesList,
+    DevicesRename,
+    DevicesRevoke,
     /// 수집함·커넥터(외부 사이클) 메서드. 이름을 그대로 들고 있다.
     Ext(&'static str),
 }
@@ -183,6 +191,11 @@ impl Method {
             "inbox.dismiss" => Method::InboxDismiss,
             "sync.state" => Method::SyncState,
             "sync.changes" => Method::SyncChanges,
+            "pairing.create" => Method::PairingCreate,
+            "pairing.exchange" => Method::PairingExchange,
+            "devices.list" => Method::DevicesList,
+            "devices.rename" => Method::DevicesRename,
+            "devices.revoke" => Method::DevicesRevoke,
             other => Method::Ext(EXT_METHODS.iter().find(|m| **m == other)?),
         })
     }
@@ -190,8 +203,8 @@ impl Method {
     /// 이 메서드를 부르는 데 필요한 범위.
     pub fn scope(&self) -> Scope {
         match self {
+            Method::ServerHello | Method::PairingExchange => Scope::Pair,
             Method::ServerInfo
-            | Method::ServerHello
             | Method::EventsSubscribe
             | Method::EventsUnsubscribe
             | Method::EventsHead
@@ -221,7 +234,11 @@ impl Method {
             | Method::CardAppendEvent
             | Method::ProjectAdd
             | Method::PermissionRequest
-            | Method::PolicyGet => Scope::Admin,
+            | Method::PolicyGet
+            | Method::PairingCreate
+            | Method::DevicesList
+            | Method::DevicesRename
+            | Method::DevicesRevoke => Scope::Admin,
             Method::Ext(name) => match *name {
                 "intake.list" | "intake.get" => Scope::Read,
                 "intake.add" | "intake.triage" | "intake.close" | "intake.reply" => Scope::Act,
@@ -265,6 +282,11 @@ impl Method {
             "inbox.dismiss",
             "sync.state",
             "sync.changes",
+            "pairing.create",
+            "pairing.exchange",
+            "devices.list",
+            "devices.rename",
+            "devices.revoke",
         ];
         v.extend_from_slice(EXT_METHODS);
         v

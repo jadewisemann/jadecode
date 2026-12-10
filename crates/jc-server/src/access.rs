@@ -34,38 +34,65 @@ pub fn is_loopback_host(host: &str) -> bool {
     }
 }
 
-/// TCP 손잡기 결과.
+/// TCP 연결의 인증 결과.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Handshake {
-    Ok(Scope),
-    /// HTTP 상태와 이유.
+pub enum Auth {
+    Ok {
+        scope: Scope,
+        /// 짝지은 기기 토큰으로 붙었으면 그 id.
+        device: Option<String>,
+    },
     Reject(u16, &'static str),
 }
 
 /// TCP 손잡기 머리를 본다.
 ///
-/// - `Origin`이 있으면 거절한다. 브라우저 페이지가 루프백 포트로 붙는 것을 막는다
-///   (네이티브 클라이언트는 `Origin`을 보내지 않는다).
-/// - 토큰을 정했으면 `Authorization: Bearer <토큰>`이 맞아야 한다.
-/// - 통과하면 `Act`. TCP는 `Admin`을 갖지 않는다.
-pub fn check_tcp_handshake(
+/// - `Origin`이 있으면 403(브라우저 페이지가 붙는 것을 막는다).
+/// - `Authorization: Bearer x`가 있으면: 서버 토큰과 같으면 `Act`, 짝지은 기기 토큰이면 그
+///   기기 범위(해지됐으면 401), 둘 다 아니면 401.
+/// - 없으면: 토큰 없이 루프백에 연 서버(`open_without_token`)는 예전처럼 `Act`,
+///   아니면 짝짓기만 할 수 있는 `Pair`.
+pub fn authorize_tcp(
     origin: Option<&str>,
     authorization: Option<&str>,
     token: Option<&str>,
-) -> Handshake {
+    open_without_token: bool,
+    lookup: impl Fn(&str) -> Option<crate::state::Device>,
+) -> Auth {
     if origin.is_some() {
-        return Handshake::Reject(403, "origin not allowed");
+        return Auth::Reject(403, "origin not allowed");
+    }
+    let Some(a) = authorization else {
+        let scope = if open_without_token {
+            Scope::Act
+        } else {
+            Scope::Pair
+        };
+        return Auth::Ok {
+            scope,
+            device: None,
+        };
+    };
+    let got = a.strip_prefix("Bearer ").map(str::trim).unwrap_or("");
+    if got.is_empty() {
+        return Auth::Reject(401, "bad authorization header");
     }
     if let Some(want) = token {
-        let got = authorization
-            .and_then(|a| a.strip_prefix("Bearer "))
-            .map(str::trim)
-            .unwrap_or("");
-        if !constant_time_eq(got.as_bytes(), want.as_bytes()) {
-            return Handshake::Reject(401, "bad or missing token");
+        if constant_time_eq(got.as_bytes(), want.as_bytes()) {
+            return Auth::Ok {
+                scope: Scope::Act,
+                device: None,
+            };
         }
     }
-    Handshake::Ok(Scope::Act)
+    match lookup(&crate::auth::hash(got)) {
+        Some(d) if !d.revoked => Auth::Ok {
+            scope: crate::auth::scope_of(&d.scopes),
+            device: Some(d.id),
+        },
+        Some(_) => Auth::Reject(401, "device revoked"),
+        None => Auth::Reject(401, "bad or missing token"),
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -206,7 +233,10 @@ fn valid_instance_id(id: &str) -> bool {
 
 /// 요청의 주체. 유닉스 소켓(관리자)은 `_actor: "instance:<id>"`로 인스턴스를 대신할 수 있다
 /// (MCP 다리가 그렇게 부른다). 원격 연결은 주장할 수 없다.
-pub fn request_actor(scope: Scope, params: &Value) -> String {
+pub fn request_actor(scope: Scope, device: Option<&str>, params: &Value) -> String {
+    if let Some(d) = device {
+        return format!("human:{d}");
+    }
     if scope == Scope::Admin {
         if let Some(id) = params
             .get("_actor")
@@ -247,27 +277,59 @@ mod tests {
     }
 
     #[test]
-    fn handshake() {
+    fn tcp_authorization() {
+        use crate::state::Device;
+        let dev = |revoked| {
+            move |h: &str| {
+                (h == crate::auth::hash("jcd_ok")).then(|| Device {
+                    id: "dev_1".into(),
+                    name: "폰".into(),
+                    scopes: vec!["read".into()],
+                    revoked,
+                })
+            }
+        };
+        let none = |_: &str| None;
         assert_eq!(
-            check_tcp_handshake(Some("http://evil"), None, None),
-            Handshake::Reject(403, "origin not allowed")
+            authorize_tcp(Some("http://evil"), None, None, true, none),
+            Auth::Reject(403, "origin not allowed")
         );
         assert_eq!(
-            check_tcp_handshake(None, None, None),
-            Handshake::Ok(Scope::Act)
+            authorize_tcp(None, None, None, true, none),
+            Auth::Ok {
+                scope: Scope::Act,
+                device: None
+            }
         );
         assert_eq!(
-            check_tcp_handshake(None, Some("Bearer s3cret"), Some("s3cret")),
-            Handshake::Ok(Scope::Act)
+            authorize_tcp(None, None, Some("s3cret"), false, none),
+            Auth::Ok {
+                scope: Scope::Pair,
+                device: None
+            }
+        );
+        assert_eq!(
+            authorize_tcp(None, Some("Bearer s3cret"), Some("s3cret"), false, none),
+            Auth::Ok {
+                scope: Scope::Act,
+                device: None
+            }
         );
         assert!(matches!(
-            check_tcp_handshake(None, Some("Bearer nope"), Some("s3cret")),
-            Handshake::Reject(401, _)
+            authorize_tcp(None, Some("Bearer nope"), Some("s3cret"), false, none),
+            Auth::Reject(401, _)
         ));
-        assert!(matches!(
-            check_tcp_handshake(None, None, Some("s3cret")),
-            Handshake::Reject(401, _)
-        ));
+        assert_eq!(
+            authorize_tcp(None, Some("Bearer jcd_ok"), None, false, dev(false)),
+            Auth::Ok {
+                scope: Scope::Read,
+                device: Some("dev_1".into())
+            }
+        );
+        assert_eq!(
+            authorize_tcp(None, Some("Bearer jcd_ok"), None, false, dev(true)),
+            Auth::Reject(401, "device revoked")
+        );
     }
 
     #[test]
@@ -301,10 +363,10 @@ mod tests {
     #[test]
     fn actor_rules() {
         let p = serde_json::json!({"_actor": "instance:w-1"});
-        assert_eq!(request_actor(Scope::Admin, &p), "instance:w-1");
-        assert_eq!(request_actor(Scope::Act, &p), "human:remote");
+        assert_eq!(request_actor(Scope::Admin, None, &p), "instance:w-1");
+        assert_eq!(request_actor(Scope::Act, None, &p), "human:remote");
         let bad = serde_json::json!({"_actor": "human:ceo"});
-        assert_eq!(request_actor(Scope::Admin, &bad), "human:local");
+        assert_eq!(request_actor(Scope::Admin, None, &bad), "human:local");
         let e = jc_core::event::NewEvent::new("x", "k", serde_json::json!({"instance": "w-2"}));
         assert_eq!(default_actor(e).actor.as_deref(), Some("instance:w-2"));
         let e = jc_core::event::NewEvent::new("x", "k", serde_json::json!({}));

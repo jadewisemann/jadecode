@@ -6,6 +6,7 @@
 //! - `task.md` 감시는 "다시 확인하라는 신호"로만 쓴다. 읽기 알림은 무시한다.
 
 pub mod access;
+pub mod auth;
 pub mod connectors;
 pub mod diff;
 pub mod hello;

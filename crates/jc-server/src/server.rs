@@ -1,6 +1,6 @@
 //! 서버 본체: 쓰기 스레드, WebSocket JSON-RPC 연결, 일지 구독, `task.md` 감시.
 
-use crate::access::{self, Handshake};
+use crate::access;
 use crate::rpc::{self, error_codes, Error, Method, Request, Scope};
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -67,6 +67,34 @@ pub struct Shared {
     pub agent_bins: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// `op` 멱등성(다시 보낸 바꾸기 요청에 처음 결과를 준다).
     pub ops: crate::ops::Ops,
+    /// `.jadecode/state.sqlite`(기기·짝짓기·op). 열지 못했으면 없다(짝짓기 불가).
+    pub state: Option<Arc<crate::state::StateDb>>,
+    /// 짝짓기 코드 교환 속도 제한.
+    pub pair_limit: crate::auth::RateLimit,
+    /// 해지한 기기 id. 그 기기의 살아 있는 연결이 듣고 닫는다.
+    pub revoked: tokio::sync::broadcast::Sender<String>,
+    /// TCP로 열었으면 그 주소(짝짓기 URI에 쓴다).
+    pub tcp_addr: Mutex<Option<std::net::SocketAddr>>,
+}
+
+/// 연결 하나의 신원.
+#[derive(Debug, Clone)]
+pub struct Conn {
+    pub scope: Scope,
+    /// 짝지은 기기로 붙었으면 그 id.
+    pub device: Option<String>,
+    /// 원격 주소(TCP).
+    pub peer: String,
+}
+
+impl Conn {
+    fn admin() -> Self {
+        Self {
+            scope: Scope::Admin,
+            device: None,
+            peer: String::new(),
+        }
+    }
 }
 
 impl Shared {
@@ -410,11 +438,11 @@ where
         start_watcher(root.clone(), cmd_tx.clone(), config.debounce)?;
     }
 
-    if let Bind::Tcp(host, _) = &bind {
-        if !access::is_loopback_host(host) && config.tcp_token.is_none() {
-            bail!("루프백이 아닌 TCP 주소({host})에는 토큰이 필요하다(ServerConfig.tcp_token)");
-        }
-    }
+    // 루프백이 아닌 주소에 토큰이 없으면 인증 없는 연결은 짝짓기만 할 수 있다(`Scope::Pair`).
+    let open_without_token = match &bind {
+        Bind::Tcp(host, _) => access::is_loopback_host(host) && config.tcp_token.is_none(),
+        Bind::Unix(_) => false,
+    };
     let bound = bind.listen().await?;
     // TCP와 함께 여는 Unix 소켓(관리자·MCP 연결용).
     let extra_unix = match (&bound, &config.also_unix) {
@@ -464,6 +492,13 @@ where
         socket_for_mcp,
         config.wake_interval,
     );
+    let state = match crate::state::StateDb::open(&root) {
+        Ok(db) => Some(Arc::new(db)),
+        Err(e) => {
+            eprintln!("state.sqlite를 열지 못해 op 결과를 메모리에만 두고 짝짓기를 끈다: {e}");
+            None
+        }
+    };
     let shared = Arc::new(Shared {
         root: root.clone(),
         head: head_rx,
@@ -472,13 +507,17 @@ where
         sent: AtomicU64::new(0),
         instances,
         agent_bins: std::sync::Mutex::new(config.bins.clone()),
-        ops: match crate::state::StateDb::open(&root) {
-            Ok(db) => crate::ops::Ops::with_db(Arc::new(db)),
-            Err(e) => {
-                eprintln!("state.sqlite를 열지 못해 op 결과를 메모리에만 둔다: {e}");
-                Default::default()
-            }
+        ops: match &state {
+            Some(db) => crate::ops::Ops::with_db(db.clone()),
+            None => Default::default(),
         },
+        state,
+        pair_limit: Default::default(),
+        revoked: tokio::sync::broadcast::channel(16).0,
+        tcp_addr: Mutex::new(match &bound {
+            Bound::Tcp { addr, .. } => Some(*addr),
+            _ => None,
+        }),
     });
 
     if std::env::var("JADECODE_NO_CONNECTORS").is_err() {
@@ -494,7 +533,9 @@ where
         });
     }
     match bound {
-        Bound::Tcp { listener, .. } => accept_tcp(shared, listener, config.tcp_token).await,
+        Bound::Tcp { listener, .. } => {
+            accept_tcp(shared, listener, config.tcp_token, open_without_token).await
+        }
         Bound::Unix { listener, .. } => accept_unix(shared, listener).await,
     }
 }
@@ -507,7 +548,7 @@ async fn accept_unix(shared: Arc<Shared>, listener: tokio::net::UnixListener) ->
         tokio::spawn(async move {
             match tokio_tungstenite::accept_async(sock).await {
                 Ok(ws) => {
-                    if let Err(e) = handle_ws(sh, ws, Scope::Admin).await {
+                    if let Err(e) = handle_ws(sh, ws, Conn::admin()).await {
                         eprintln!("conn end: {e}");
                     }
                 }
@@ -517,31 +558,45 @@ async fn accept_unix(shared: Arc<Shared>, listener: tokio::net::UnixListener) ->
     }
 }
 
-/// TCP는 손잡기에서 Origin·토큰을 보고, 통과하면 `Act`까지만 갖는다.
+/// TCP는 손잡기에서 Origin·토큰을 본다. 통과하면 `Act`까지만 갖는다.
+/// 짝지은 기기 토큰이면 그 기기의 범위, 인증이 없으면 짝짓기만(`Pair`).
 // 손잡기 콜백의 오류 타입은 tungstenite가 정한다.
 #[allow(clippy::result_large_err)]
 async fn accept_tcp(
     shared: Arc<Shared>,
     listener: tokio::net::TcpListener,
     token: Option<String>,
+    open_without_token: bool,
 ) -> Result<()> {
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     loop {
-        let (sock, _) = listener.accept().await?;
+        let (sock, peer) = listener.accept().await?;
         let _ = sock.set_nodelay(true);
         let sh = shared.clone();
         let token = token.clone();
         tokio::spawn(async move {
-            let mut scope = Scope::Read;
+            let mut conn = Conn {
+                scope: Scope::Pair,
+                device: None,
+                peer: peer.to_string(),
+            };
+            let state = sh.state.clone();
             let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
                 let h = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok());
-                match access::check_tcp_handshake(h("origin"), h("authorization"), token.as_deref())
-                {
-                    Handshake::Ok(s) => {
-                        scope = s;
+                let lookup = |hash: &str| state.as_ref().and_then(|s| s.device_by_token_hash(hash));
+                match access::authorize_tcp(
+                    h("origin"),
+                    h("authorization"),
+                    token.as_deref(),
+                    open_without_token,
+                    lookup,
+                ) {
+                    access::Auth::Ok { scope, device } => {
+                        conn.scope = scope;
+                        conn.device = device;
                         Ok(resp)
                     }
-                    Handshake::Reject(code, why) => {
+                    access::Auth::Reject(code, why) => {
                         let mut r = ErrorResponse::new(Some(why.to_string()));
                         *r.status_mut() =
                             tokio_tungstenite::tungstenite::http::StatusCode::from_u16(code)
@@ -554,7 +609,10 @@ async fn accept_tcp(
             };
             match tokio_tungstenite::accept_hdr_async(sock, check).await {
                 Ok(ws) => {
-                    if let Err(e) = handle_ws(sh, ws, scope).await {
+                    if let (Some(d), Some(st)) = (&conn.device, &sh.state) {
+                        st.device_touch(d, jc_core::event::now_ms());
+                    }
+                    if let Err(e) = handle_ws(sh, ws, conn).await {
                         eprintln!("conn end: {e}");
                     }
                 }
@@ -680,12 +738,17 @@ pub async fn serve_unix(root: PathBuf, socket: PathBuf, config: ServerConfig) ->
 async fn handle_ws<S>(
     sh: Arc<Shared>,
     ws: tokio_tungstenite::WebSocketStream<S>,
-    scope: Scope,
+    conn: Conn,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let scope = conn.scope;
     let (mut sink, mut stream) = ws.split();
+    // 해지되면 보낼 닫기(4401).
+    let (close_tx, mut close_rx) = oneshot::channel::<(u16, String)>();
+    let mut close_tx = Some(close_tx);
+    let mut revoked_rx = sh.revoked.subscribe();
     // 연결당 보내기 줄 둘: 응답 줄과 이벤트 줄. 응답을 먼저 뺀다(재생 이벤트 수백 개 뒤에
     // "허용" 응답이 줄 서지 않게). 둘 다 작게 묶어 느린 클라이언트가 서버 메모리를 키우지 않게
     // 한다(TCP 역압).
@@ -701,6 +764,18 @@ where
         loop {
             let s = tokio::select! {
                 biased;
+                c = &mut close_rx => {
+                    if let Ok((code, why)) = c {
+                        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+                        let _ = sink
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::from(code),
+                                reason: why.into(),
+                            })))
+                            .await;
+                    }
+                    break;
+                }
                 m = out_rx.recv() => match m { Some(s) => s, None => break },
                 m = ev_rx.recv() => match m { Some(s) => s, None => continue },
                 _ = ping.tick(), if keepalive => {
@@ -723,13 +798,33 @@ where
     let mut subs: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut next_sub = 1u64;
     loop {
-        let next = if keepalive {
-            match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
-                Ok(n) => n,
-                Err(_) => break,
+        let read = async {
+            if keepalive {
+                tokio::time::timeout(Duration::from_secs(60), stream.next())
+                    .await
+                    .map_err(|_| ())
+            } else {
+                Ok(stream.next().await)
             }
-        } else {
-            stream.next().await
+        };
+        let next = tokio::select! {
+            n = read => match n {
+                Ok(n) => n,
+                Err(()) => break,
+            },
+            r = revoked_rx.recv(), if conn.device.is_some() => {
+                match r {
+                    Ok(id) if Some(&id) == conn.device.as_ref() => {
+                        if let Some(tx) = close_tx.take() {
+                            let _ = tx.send((4401, "device revoked".into()));
+                        }
+                        // 닫기 프레임이 나갈 틈을 준다.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
         };
         let Some(msg) = next else { break };
         let msg = msg?;
@@ -841,12 +936,17 @@ where
             },
         };
 
-        let actor = access::request_actor(scope, &params);
+        let actor = access::request_actor(scope, conn.device.as_deref(), &params);
         match method {
             Method::ServerHello => {
                 let head = *sh.head.borrow();
                 let resp = match crate::hello::hello(&sh.root, &params, head, scope) {
-                    Ok(v) => rpc::ok(&id, v),
+                    Ok(mut v) => {
+                        if let Some(d) = &conn.device {
+                            v["device"] = json!({"id": d});
+                        }
+                        rpc::ok(&id, v)
+                    }
                     Err(e) => rpc::err(&id, e),
                 };
                 let _ = out.send(resp).await;
@@ -1169,6 +1269,28 @@ where
                 let sh2 = sh.clone();
                 access::spawn_as(actor.clone(), async move {
                     let resp = match card_set_status(&sh2, &params).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
+            }
+            Method::PairingCreate
+            | Method::PairingExchange
+            | Method::DevicesList
+            | Method::DevicesRename
+            | Method::DevicesRevoke => {
+                let sh2 = sh.clone();
+                let peer = conn.peer.clone();
+                access::spawn_as(actor.clone(), async move {
+                    let r = match method {
+                        Method::PairingCreate => pairing_create(&sh2, &params).await,
+                        Method::PairingExchange => pairing_exchange(&sh2, &params, &peer).await,
+                        Method::DevicesList => devices_list(&sh2),
+                        Method::DevicesRename => devices_rename(&sh2, &params),
+                        _ => devices_revoke(&sh2, &params).await,
+                    };
+                    let resp = match r {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
                     };
@@ -2583,4 +2705,159 @@ async fn sync_changes(sh: &Shared, params: &Value) -> Result<Value, Error> {
     })
     .await
     .map_err(blocking_err)?
+}
+
+// ---------- 짝짓기·기기 ----------
+
+fn state_db(sh: &Shared) -> Result<&Arc<crate::state::StateDb>, Error> {
+    sh.state
+        .as_ref()
+        .ok_or_else(|| Error::refused("state.sqlite is not available", "no_state"))
+}
+
+/// `pairing.create {label?, scopes?, ttl_s=300, host?}` → `{code, display, uri, expires_ms}`.
+async fn pairing_create(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let db = state_db(sh)?;
+    let label = params["label"]
+        .as_str()
+        .unwrap_or("phone")
+        .trim()
+        .to_string();
+    let asked: Vec<String> = params["scopes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let scopes = crate::auth::device_scopes(&asked);
+    let ttl = params["ttl_s"].as_u64().unwrap_or(300).clamp(30, 3600);
+    let code = crate::auth::new_code();
+    let expires = jc_core::event::now_ms() + ttl * 1000;
+    db.pairing_put(&crate::auth::hash(&code), &label, &scopes, expires)
+        .map_err(blocking_err)?;
+    let addr = *sh.tcp_addr.lock().unwrap_or_else(|e| e.into_inner());
+    let host = params["host"]
+        .as_str()
+        .map(String::from)
+        .or_else(|| addr.map(|a| a.ip().to_string()));
+    let (ws_id, _) = crate::hello::workspace_identity(&sh.root);
+    let uri = crate::auth::pair_uri(host.as_deref(), addr.map(|a| a.port()), &ws_id, &code);
+    let _ = sh
+        .append(vec![NewEvent::new(
+            "global",
+            "pairing.created",
+            json!({"label": label, "scopes": scopes, "expires_ms": expires}),
+        )])
+        .await;
+    Ok(json!({
+        "code": code,
+        "display": crate::auth::display_code(&code),
+        "uri": uri,
+        "scopes": scopes,
+        "expires_ms": expires,
+        "listening": addr.map(|a| a.to_string()),
+    }))
+}
+
+/// `pairing.exchange {code, device{name, platform, app_version}}` → `{device_id, token, scopes}`.
+/// 짝짓기 전 연결에서 부른다. 서버 전체에 속도 제한이 있다.
+async fn pairing_exchange(sh: &Shared, params: &Value, peer: &str) -> Result<Value, Error> {
+    if !sh.pair_limit.allow() {
+        return Err(Error::refused(
+            "too many pairing attempts, wait a minute",
+            "rate_limited",
+        ));
+    }
+    let db = state_db(sh)?;
+    let code = crate::auth::normalize_code(params["code"].as_str().unwrap_or(""));
+    if code.len() != crate::auth::CODE_LEN {
+        return Err(Error::refused("invalid or expired code", "bad_code"));
+    }
+    let dev = &params["device"];
+    let token = crate::auth::new_token();
+    let id = crate::auth::new_device_id();
+    let name: String = dev["name"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(64)
+        .collect();
+    let platform: String = dev["platform"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(32)
+        .collect();
+    let app_version: String = dev["app_version"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(32)
+        .collect();
+    let r = db
+        .pairing_exchange(
+            &crate::auth::hash(&code),
+            jc_core::event::now_ms(),
+            crate::state::NewDevice {
+                id: &id,
+                name: &name,
+                platform: &platform,
+                app_version: &app_version,
+                token_hash: &crate::auth::hash(&token),
+                peer,
+            },
+        )
+        .map_err(blocking_err)?;
+    match r {
+        crate::state::Exchange::Invalid => {
+            Err(Error::refused("invalid or expired code", "bad_code"))
+        }
+        crate::state::Exchange::Paired(scopes) => {
+            let _ = sh
+                .append(vec![NewEvent::new(
+                    "global",
+                    "device.paired",
+                    json!({"device": id, "name": name, "platform": platform, "scopes": scopes}),
+                )
+                .with_actor(format!("human:{id}"))])
+                .await;
+            Ok(json!({"device_id": id, "token": token, "scopes": scopes}))
+        }
+    }
+}
+
+fn devices_list(sh: &Shared) -> Result<Value, Error> {
+    let db = state_db(sh)?;
+    Ok(json!({"devices": db.devices_list().map_err(blocking_err)?}))
+}
+
+fn devices_rename(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let db = state_db(sh)?;
+    let id = require_str(params, "id")?;
+    let name = require_str(params, "name")?;
+    if !db.device_rename(&id, name.trim()).map_err(blocking_err)? {
+        return Err(Error::invalid_params(format!("no device {id}")));
+    }
+    Ok(json!({"id": id, "name": name.trim()}))
+}
+
+/// `devices.revoke {id}`: 토큰을 못 쓰게 하고 그 기기의 살아 있는 연결을 4401로 닫는다.
+async fn devices_revoke(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let db = state_db(sh)?;
+    let id = require_str(params, "id")?;
+    if !db
+        .device_revoke(&id, jc_core::event::now_ms())
+        .map_err(blocking_err)?
+    {
+        return Err(Error::invalid_params(format!("no active device {id}")));
+    }
+    let _ = sh.revoked.send(id.clone());
+    let _ = sh
+        .append(vec![NewEvent::new(
+            "global",
+            "device.revoked",
+            json!({"device": id}),
+        )])
+        .await;
+    Ok(json!({"id": id, "revoked": true}))
 }

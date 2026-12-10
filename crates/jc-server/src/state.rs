@@ -17,7 +17,54 @@ CREATE TABLE IF NOT EXISTS ops(
   result TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ops_at ON ops(at_ms);
+CREATE TABLE IF NOT EXISTS devices(
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  platform     TEXT NOT NULL DEFAULT '',
+  app_version  TEXT NOT NULL DEFAULT '',
+  token_hash   TEXT NOT NULL UNIQUE,
+  scopes       TEXT NOT NULL,
+  peer         TEXT NOT NULL DEFAULT '',
+  created_ms   INTEGER NOT NULL,
+  last_seen_ms INTEGER NOT NULL DEFAULT 0,
+  revoked_ms   INTEGER
+);
+CREATE TABLE IF NOT EXISTS pairings(
+  code_hash   TEXT PRIMARY KEY,
+  label       TEXT NOT NULL,
+  scopes      TEXT NOT NULL,
+  expires_ms  INTEGER NOT NULL,
+  consumed_ms INTEGER,
+  device_id   TEXT
+);
 ";
+
+/// 짝지은 기기(토큰 해시로 찾은 것).
+#[derive(Debug, Clone)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub revoked: bool,
+}
+
+/// 코드 교환에 쓰는 기기 정보.
+pub struct NewDevice<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub platform: &'a str,
+    pub app_version: &'a str,
+    pub token_hash: &'a str,
+    pub peer: &'a str,
+}
+
+/// 코드 교환 결과.
+pub enum Exchange {
+    /// 기기를 만들었다(코드의 범위).
+    Paired(Vec<String>),
+    /// 코드가 없거나, 이미 썼거나, 만료됐다.
+    Invalid,
+}
 
 pub struct StateDb {
     conn: Mutex<Connection>,
@@ -27,7 +74,13 @@ impl StateDb {
     pub fn open(root: &Path) -> Result<Self> {
         let dir = root.join(".jadecode");
         std::fs::create_dir_all(&dir)?;
-        let conn = Connection::open(dir.join("state.sqlite"))?;
+        let path = dir.join("state.sqlite");
+        let conn = Connection::open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
@@ -67,5 +120,129 @@ impl StateDb {
             params![key, at_ms as i64, result.to_string()],
         )?;
         Ok(())
+    }
+
+    // --- 짝짓기·기기 ---
+
+    pub fn pairing_put(
+        &self,
+        code_hash: &str,
+        label: &str,
+        scopes: &[String],
+        expires_ms: u64,
+    ) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO pairings(code_hash, label, scopes, expires_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![code_hash, label, scopes.join(","), expires_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// 코드를 기기로 바꾼다. 기기를 만든 **뒤** 같은 트랜잭션에서 코드를 쓴 것으로 표시한다
+    /// (발급이 실패하면 코드는 그대로 남는다).
+    pub fn pairing_exchange(&self, code_hash: &str, now_ms: u64, d: NewDevice) -> Result<Exchange> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT label, scopes FROM pairings \
+                 WHERE code_hash = ?1 AND consumed_ms IS NULL AND expires_ms >= ?2",
+                params![code_hash, now_ms as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((label, scopes)) = row else {
+            return Ok(Exchange::Invalid);
+        };
+        let name = if d.name.trim().is_empty() {
+            label.as_str()
+        } else {
+            d.name
+        };
+        tx.execute(
+            "INSERT INTO devices(id, name, platform, app_version, token_hash, scopes, peer, created_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![d.id, name, d.platform, d.app_version, d.token_hash, scopes, d.peer, now_ms as i64],
+        )?;
+        tx.execute(
+            "UPDATE pairings SET consumed_ms = ?2, device_id = ?3 WHERE code_hash = ?1",
+            params![code_hash, now_ms as i64, d.id],
+        )?;
+        tx.commit()?;
+        Ok(Exchange::Paired(
+            scopes
+                .split(',')
+                .filter(|x| !x.is_empty())
+                .map(String::from)
+                .collect(),
+        ))
+    }
+
+    pub fn device_by_token_hash(&self, token_hash: &str) -> Option<Device> {
+        self.lock()
+            .query_row(
+                "SELECT id, name, scopes, revoked_ms IS NOT NULL FROM devices WHERE token_hash = ?1",
+                params![token_hash],
+                |r| {
+                    let scopes: String = r.get(2)?;
+                    Ok(Device {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        scopes: scopes.split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
+                        revoked: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn device_touch(&self, id: &str, now_ms: u64) {
+        let _ = self.lock().execute(
+            "UPDATE devices SET last_seen_ms = ?2 WHERE id = ?1",
+            params![id, now_ms as i64],
+        );
+    }
+
+    pub fn devices_list(&self) -> Result<Vec<Value>> {
+        let c = self.lock();
+        let mut st = c.prepare(
+            "SELECT id, name, platform, app_version, scopes, peer, created_ms, last_seen_ms, revoked_ms \
+             FROM devices ORDER BY created_ms",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                let scopes: String = r.get(4)?;
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "platform": r.get::<_, String>(2)?,
+                    "app_version": r.get::<_, String>(3)?,
+                    "scopes": scopes.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>(),
+                    "peer": r.get::<_, String>(5)?,
+                    "created_ms": r.get::<_, i64>(6)?,
+                    "last_seen_ms": r.get::<_, i64>(7)?,
+                    "revoked_ms": r.get::<_, Option<i64>>(8)?,
+                }))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn device_rename(&self, id: &str, name: &str) -> Result<bool> {
+        Ok(self.lock().execute(
+            "UPDATE devices SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )? == 1)
+    }
+
+    /// 해지한다. 이미 해지했거나 없으면 `false`.
+    pub fn device_revoke(&self, id: &str, now_ms: u64) -> Result<bool> {
+        Ok(self.lock().execute(
+            "UPDATE devices SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL",
+            params![id, now_ms as i64],
+        )? == 1)
     }
 }

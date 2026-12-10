@@ -13,6 +13,11 @@ type Ws =
 
 /// 워크스페이스를 만들고 TCP(+ 관리용 Unix 소켓)로 띄운다. 주소를 돌려준다.
 async fn start(token: Option<&str>) -> (std::net::SocketAddr, std::path::PathBuf) {
+    start_on("127.0.0.1", token).await
+}
+
+/// 워크스페이스를 만들고 주어진 주소에 TCP(+ 관리용 Unix 소켓)로 띄운다.
+async fn start_on(host: &str, token: Option<&str>) -> (std::net::SocketAddr, std::path::PathBuf) {
     let dir = jc_core::short_temp_root("jca");
     let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
     ws.add_project("p1", None).unwrap();
@@ -23,9 +28,10 @@ async fn start(token: Option<&str>) -> (std::net::SocketAddr, std::path::PathBuf
         ..Default::default()
     };
     let root = dir.clone();
+    let host = host.to_string();
     tokio::spawn(async move {
         let mut tx = Some(tx);
-        let _ = serve(root, Bind::Tcp("127.0.0.1".into(), 0), cfg, move |b| {
+        let _ = serve(root, Bind::Tcp(host, 0), cfg, move |b| {
             if let (Some(tx), jc_server::server::Bound::Tcp { addr, .. }) = (tx.take(), b) {
                 let _ = tx.send(*addr);
             }
@@ -113,8 +119,12 @@ async fn origin_is_refused() {
 #[tokio::test]
 async fn token_is_checked() {
     let (addr, _dir) = start(Some("s3cret")).await;
-    let e = connect(addr, &[]).await.unwrap_err();
-    assert!(e.contains("401"), "{e}");
+    // 인증 없이는 짝짓기만 할 수 있다.
+    let mut ws = connect(addr, &[]).await.unwrap();
+    let r = call(&mut ws, "server.info", json!({})).await;
+    assert_eq!(r["error"]["code"], 4003, "{r}");
+    let h = call(&mut ws, "server.hello", json!({"protocol": 2})).await;
+    assert_eq!(h["result"]["scope"], "pair", "{h}");
     let e = connect(addr, &[("authorization", "Bearer nope")])
         .await
         .unwrap_err();
@@ -127,17 +137,138 @@ async fn token_is_checked() {
 }
 
 #[tokio::test]
-async fn non_loopback_without_token_fails() {
-    let dir = jc_core::short_temp_root("jcb");
-    Workspace::init(&dir, "test").unwrap();
-    let r = serve(
-        dir,
-        Bind::Tcp("0.0.0.0".into(), 0),
-        ServerConfig::default(),
-        |_| {},
+async fn non_loopback_without_token_only_pairs() {
+    let (addr, _dir) = start_on("0.0.0.0", None).await;
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{}", addr.port()).parse().unwrap();
+    let mut ws = connect(addr, &[]).await.unwrap();
+    let h = call(&mut ws, "server.hello", json!({"protocol": 2})).await;
+    assert_eq!(h["result"]["scope"], "pair");
+    let r = call(&mut ws, "projects.list", json!({})).await;
+    assert_eq!(r["error"]["code"], 4003, "{r}");
+}
+
+type UnixWs = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
+
+async fn admin(dir: &std::path::Path) -> UnixWs {
+    let s = tokio::net::UnixStream::connect(dir.join(".jadecode/s.sock"))
+        .await
+        .unwrap();
+    tokio_tungstenite::client_async("ws://localhost/jadecode", s)
+        .await
+        .unwrap()
+        .0
+}
+
+async fn ucall(ws: &mut UnixWs, method: &str, params: Value) -> Value {
+    ws.send(Message::text(
+        json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}).to_string(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Text(t) = m {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["id"] == 7 {
+                return v;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pairing_issues_device_tokens_and_revoke_closes() {
+    let (addr, dir) = start_on("0.0.0.0", None).await;
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{}", addr.port()).parse().unwrap();
+    let mut adm = admin(&dir).await;
+    let p = ucall(&mut adm, "pairing.create", json!({"label": "내 폰"})).await;
+    let code = p["result"]["code"].as_str().unwrap().to_string();
+    let uri = p["result"]["uri"].as_str().unwrap();
+    assert!(
+        uri.starts_with("jadecode://pair?") && uri.ends_with(&format!("#code={code}")),
+        "{uri}"
+    );
+    assert!(uri.contains(&format!("port={}", addr.port())), "{uri}");
+
+    // 원격에서는 만들 수 없다.
+    let mut anon = connect(addr, &[]).await.unwrap();
+    let r = call(&mut anon, "pairing.create", json!({})).await;
+    assert_eq!(r["error"]["code"], 4003);
+    // 사람이 친 모양(소문자·끊는 글자)도 받는다.
+    let shown = p["result"]["display"].as_str().unwrap().to_lowercase();
+    let x = call(
+        &mut anon,
+        "pairing.exchange",
+        json!({"code": shown, "device": {"name": "Pixel", "platform": "android"}}),
     )
     .await;
-    assert!(r.unwrap_err().to_string().contains("토큰"));
+    let token = x["result"]["token"].as_str().expect("token").to_string();
+    let dev = x["result"]["device_id"].as_str().unwrap().to_string();
+    assert_eq!(x["result"]["scopes"], json!(["read", "act"]));
+    // 같은 코드는 한 번만.
+    let again = call(&mut anon, "pairing.exchange", json!({"code": code})).await;
+    assert_eq!(again["error"]["data"]["reason"], "bad_code", "{again}");
+
+    // 토큰으로 붙으면 기기다. 남는 사건의 주체도 그 기기다.
+    let bearer = format!("Bearer {token}");
+    let mut phone = connect(addr, &[("authorization", &bearer)]).await.unwrap();
+    let h = call(&mut phone, "server.hello", json!({"protocol": 2})).await;
+    assert_eq!(h["result"]["scope"], "act");
+    assert_eq!(h["result"]["device"]["id"], json!(dev));
+    let c = call(
+        &mut phone,
+        "card.add",
+        json!({"project": "p1", "title": "폰에서"}),
+    )
+    .await;
+    assert!(c["result"].is_object(), "{c}");
+    let t = ucall(
+        &mut adm,
+        "events.tail",
+        json!({"kinds": ["card.created"], "limit": 5}),
+    )
+    .await;
+    let last = t["result"]["events"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last["actor"], format!("human:{dev}"), "{last}");
+
+    let l = ucall(&mut adm, "devices.list", json!({})).await;
+    assert_eq!(l["result"]["devices"][0]["name"], "Pixel");
+    assert_eq!(
+        l["result"]["devices"][0]["peer"]
+            .as_str()
+            .unwrap()
+            .split(':')
+            .next(),
+        Some("127.0.0.1")
+    );
+
+    // 해지하면 살아 있던 연결이 4401로 닫히고, 다시 붙을 수 없다.
+    let r = ucall(&mut adm, "devices.revoke", json!({"id": dev})).await;
+    assert_eq!(r["result"]["revoked"], true, "{r}");
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(5), phone.next())
+            .await
+            .unwrap()
+        {
+            Some(Ok(Message::Close(f))) => break f,
+            Some(Ok(_)) => continue,
+            other => panic!("close frame expected: {other:?}"),
+        }
+    };
+    assert_eq!(u16::from(closed.unwrap().code), 4401);
+    let e = connect(addr, &[("authorization", &bearer)])
+        .await
+        .unwrap_err();
+    assert!(e.contains("401"), "{e}");
 }
 
 #[tokio::test]
