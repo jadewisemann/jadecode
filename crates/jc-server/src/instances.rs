@@ -688,44 +688,35 @@ impl Manager {
         if orchestrators.is_empty() {
             return;
         }
+        let known: Vec<Option<u64>> = orchestrators
+            .iter()
+            .map(|i| self.wake_cursor.get(&i.id).copied())
+            .collect();
         let root = self.root.clone();
-        let rows =
-            tokio::task::spawn_blocking(move || -> Result<Vec<(u64, String, String, String)>> {
-                let conn = index::open_index_ro(&root)?;
-                let mut st = conn.prepare(
-                "SELECT seq, topic, kind, line FROM events WHERE seq > ?1 ORDER BY seq LIMIT 500",
-            )?;
-                let from = 0i64;
-                let v = st
-                    .query_map([from], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)? as u64,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    })?
-                    .filter_map(|x| x.ok())
-                    .collect();
-                Ok(v)
-            })
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
+        let scan = tokio::task::spawn_blocking(move || -> Result<WakeScan> {
+            let conn = index::open_index_ro(&root)?;
+            scan_wake_rows(&conn, &known)
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+        let Some((head, by_cursor)) = scan else {
+            return;
+        };
 
         for inst in orchestrators {
-            let cursor = *self.wake_cursor.get(&inst.id).unwrap_or(&0);
             // 처음 보는 오케스트레이터는 지금 head부터 본다(과거 이벤트를 몰아 받지 않는다).
-            if cursor == 0 {
-                let head = rows.last().map(|r| r.0).unwrap_or(0);
+            let Some(cursor) = self.wake_cursor.get(&inst.id).copied() else {
                 self.wake_cursor.insert(inst.id.clone(), head);
                 continue;
-            }
+            };
+            let Some(rows) = by_cursor.get(&cursor) else {
+                continue;
+            };
             let prefix = format!("project/{}", inst.project);
             let mut picked: Vec<(u64, String, Value)> = vec![];
             let mut max_seq = cursor;
-            for (seq, topic, kind, line) in &rows {
+            for (seq, topic, kind, line) in rows {
                 if *seq <= cursor {
                     continue;
                 }
@@ -793,6 +784,47 @@ impl Manager {
     fn wake_keys_settle(&mut self, id: &str, seq: u64) {
         self.wake_cursor.insert(id.to_string(), seq);
     }
+}
+
+type WakeRow = (u64, String, String, String);
+
+/// 깨우기 한 번에 읽는 이벤트 수. 더 남았으면 다음 tick이 이어서 읽는다.
+const WAKE_SCAN_LIMIT: i64 = 500;
+
+type WakeScan = (u64, HashMap<u64, Vec<WakeRow>>);
+
+/// 색인에서 head와, 아는 커서마다 그 뒤의 이벤트를 최대 `WAKE_SCAN_LIMIT`개 읽는다.
+/// 오케스트레이터마다 자기 커서 뒤를 읽으므로 한 쪽이 뒤처져도 다른 쪽이 멈추지 않는다.
+fn scan_wake_rows(conn: &rusqlite::Connection, known: &[Option<u64>]) -> Result<WakeScan> {
+    let head: i64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    let mut st = conn.prepare(
+        "SELECT seq, topic, kind, line FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+    )?;
+    let mut by_cursor = HashMap::new();
+    for from in wake_scan_starts(known) {
+        let v: Vec<WakeRow> = st
+            .query_map(rusqlite::params![from as i64, WAKE_SCAN_LIMIT], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+        by_cursor.insert(from, v);
+    }
+    Ok((head as u64, by_cursor))
+}
+
+/// 깨우기 탐색을 시작할 seq들: 아는 커서마다 하나(중복 없이).
+/// 처음 보는 오케스트레이터(커서 없음)는 읽지 않고 head에서 시작한다.
+fn wake_scan_starts(known: &[Option<u64>]) -> Vec<u64> {
+    let mut v: Vec<u64> = known.iter().flatten().copied().collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// 깨우는 이벤트 종류.
@@ -1434,5 +1466,40 @@ async fn decide_permission_task(
         allow,
         message,
         seq: Some(seq),
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use jc_core::store::{Fsync, Store};
+    use jc_core::NewEvent;
+
+    #[test]
+    fn scan_starts_dedup_and_skip_unknown() {
+        assert_eq!(
+            wake_scan_starts(&[None, Some(7), Some(3), Some(7)]),
+            vec![3, 7]
+        );
+        assert!(wake_scan_starts(&[None]).is_empty());
+    }
+
+    /// 일지가 500개를 넘어도 커서 뒤의 새 이벤트를 읽는다(예전에는 늘 seq 1~500만 읽었다).
+    #[test]
+    fn scan_reads_past_the_first_500_events() {
+        let dir = jc_core::short_temp_root("jcw");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut store, _, _) = Store::open(&dir, Fsync::Batch).unwrap();
+        let evs: Vec<NewEvent> = (0..700)
+            .map(|i| NewEvent::new("project/p1", "msg.report", serde_json::json!({"i": i})))
+            .collect();
+        store.append(evs).unwrap();
+        let conn = index::open_index_ro(&dir).unwrap();
+        let (head, by_cursor) = scan_wake_rows(&conn, &[Some(650), None]).unwrap();
+        assert!(head >= 700, "head {head}");
+        let rows = &by_cursor[&650];
+        assert_eq!(rows.first().unwrap().0, 651);
+        assert_eq!(rows.last().unwrap().0, head);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
