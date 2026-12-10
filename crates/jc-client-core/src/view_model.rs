@@ -158,6 +158,21 @@ pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
     out
 }
 
+/// 최근 이벤트 중 마지막 `features.changed`(seq와 바뀐 뒤 깃발 값 전부). 다른 기기가 깃발을
+/// 바꾸면 이것으로 따라간다. 없으면 `None`.
+pub fn latest_features(s: &BoardSnapshot) -> Option<(u64, jc_proto::features::FeatureSet)> {
+    s.recent
+        .iter()
+        .rev()
+        .find(|e| e.kind == "features.changed")
+        .map(|e| {
+            (
+                e.seq,
+                jc_proto::features::FeatureSet::from_json(&e.body["features"]),
+            )
+        })
+}
+
 /// 받은편지함 한 줄.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InboxItem {
@@ -1373,6 +1388,33 @@ pub fn bot_svg(key: &str, color: u32, mood: Mood) -> String {
     }
     s.push_str("</svg>");
     s
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn latest_feature_event_wins() {
+        let e = |seq, body| EventRow {
+            seq,
+            ts: 0,
+            topic: "global".into(),
+            kind: "features.changed".into(),
+            body,
+        };
+        let mut s = BoardSnapshot::default();
+        assert!(latest_features(&s).is_none());
+        s.recent.push(e(3, json!({"features": {"fan_out": true}})));
+        s.recent.push(e(
+            7,
+            json!({"features": {"fan_out": false, "pr_links": true}}),
+        ));
+        let (seq, f) = latest_features(&s).unwrap();
+        assert_eq!(seq, 7);
+        assert!(!f.on("fan_out") && f.on("pr_links"));
+    }
 }
 
 #[cfg(test)]

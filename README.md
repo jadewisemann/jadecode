@@ -5,6 +5,7 @@
 - 무엇을 하는가: [`SPEC.md`](SPEC.md)
 - 무엇으로 만드는가: [`docs/architecture/`](docs/architecture/) (후보 비교, 스파이크 결과, 질문 목록)
 - 지금 어디까지: [`docs/implementation.md`](docs/implementation.md)
+- 하나씩 켜는 선택 기능(기능 깃발, 기본은 모두 꺼짐): [`docs/features.md`](docs/features.md)
 
 서버 · 네 에이전트 백엔드(Claude Code·OpenCode·omp·pi) · MCP 메시지 도구 · CLI · **nsh 데스크톱 앱(macOS·리눅스)과 휴대폰 앱(Android·iOS)**까지 들어 있다.
 

@@ -58,6 +58,7 @@ pub const CAPABILITIES: &[&str] = &[
     "cas",
     "permission.first_wins",
     "preview",
+    "features",
 ];
 
 /// `server.hello` 응답.

@@ -205,6 +205,14 @@ pub enum Action {
         card: String,
         stage: String,
     },
+    /// 기능 깃발을 읽는다(모든 연결). 결과는 [`Outcome::Features`].
+    LoadFeatures,
+    /// 기능 깃발 하나를 켜거나 끈다(관리자). 결과는 [`Outcome::Features`], 실패하면
+    /// [`FEATURE_SET_FAILED`]로 시작하는 [`Outcome::Error`].
+    SetFeature {
+        id: String,
+        on: bool,
+    },
     /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
     CheckUpdate(bool),
     /// 함께 설치된 `jadecode update`로 갈아 끼운다.
@@ -234,12 +242,17 @@ pub enum Outcome {
     Pairing(PairingOffer),
     /// 이 주소를 시스템 브라우저로 연다(미리보기).
     OpenUrl(String),
+    /// 기능 깃발 값 전부(서버가 가진 것).
+    Features(jc_proto::features::FeatureSet),
     /// 새 판(태그). 없으면 None.
     Update {
         latest: Option<String>,
         manual: bool,
     },
 }
+
+/// [`Action::SetFeature`]가 실패했을 때 오류 글의 머리. 화면은 이것을 보고 값을 다시 읽는다.
+pub const FEATURE_SET_FAILED: &str = "기능 설정을 바꾸지 못했습니다";
 
 /// 구독 스레드와 화면이 나누는 상태.
 pub struct Live {
@@ -394,6 +407,9 @@ fn admin_only(scope: &str, a: &Action) -> Option<Outcome> {
         | Action::AddProject { .. } => Some(Outcome::Error(
             "이 연결로는 할 수 없습니다(서버 머신의 앱이나 CLI에서 하세요)".into(),
         )),
+        Action::SetFeature { .. } => Some(Outcome::Error(format!(
+            "{FEATURE_SET_FAILED}: 이 연결로는 바꿀 수 없습니다(서버 머신의 앱이나 CLI에서 하세요)"
+        ))),
         _ => None,
     }
 }
@@ -646,6 +662,14 @@ fn run_action(
                 manual,
             },
         },
+        Action::LoadFeatures => match rt.block_on(b.features()) {
+            Ok(f) => Outcome::Features(f),
+            Err(e) => fail("기능 설정 읽기 실패", e),
+        },
+        Action::SetFeature { id, on } => match rt.block_on(b.set_feature(&id, on)) {
+            Ok(f) => Outcome::Features(f),
+            Err(e) => fail(FEATURE_SET_FAILED, e),
+        },
         Action::RunUpdate => host.run_update(),
         Action::OpenFolder { card, terminal } => host.open_folder(ws, card.as_deref(), terminal),
     }
@@ -719,6 +743,19 @@ mod tests {
             Some(Outcome::Error(_))
         ));
         assert!(admin_only("act", &Action::LoadIntake).is_none());
+        assert!(admin_only("read", &Action::LoadFeatures).is_none());
+        assert!(matches!(
+            admin_only("act", &Action::SetFeature { id: "fan_out".into(), on: true }),
+            Some(Outcome::Error(e)) if e.starts_with(FEATURE_SET_FAILED)
+        ));
+        assert!(admin_only(
+            "admin",
+            &Action::SetFeature {
+                id: "fan_out".into(),
+                on: true
+            }
+        )
+        .is_none());
         assert!(admin_only("read", &Action::DismissInbox(3)).is_none());
     }
 }

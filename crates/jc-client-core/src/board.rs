@@ -1293,6 +1293,30 @@ impl Board {
             .collect())
     }
 
+    /// 기능 깃발 값. 옛 서버(`features` 능력이 없음)면 모두 꺼짐.
+    pub async fn features(&mut self) -> Result<jc_proto::features::FeatureSet> {
+        if !self.has_capability("features") {
+            return Ok(Default::default());
+        }
+        let v = self.call("features.get", json!({})).await?;
+        Ok(jc_proto::features::FeatureSet::from_json(&v["features"]))
+    }
+
+    /// 기능 깃발 하나를 켜거나 끈다(관리자). 바뀐 뒤 값 전부를 돌려준다.
+    pub async fn set_feature(
+        &mut self,
+        id: &str,
+        on: bool,
+    ) -> Result<jc_proto::features::FeatureSet> {
+        if !self.has_capability("features") {
+            anyhow::bail!("이 서버는 기능 설정을 모릅니다(서버를 업데이트하세요)");
+        }
+        let v = self
+            .call("features.set", json!({"id": id, "on": on}))
+            .await?;
+        Ok(jc_proto::features::FeatureSet::from_json(&v["features"]))
+    }
+
     /// 짝지은 기기(해지한 것 포함). 관리자 연결에서만 된다.
     pub async fn devices(&mut self) -> Result<Vec<DeviceInfo>> {
         let v = self.call("devices.list", json!({})).await?;

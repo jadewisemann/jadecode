@@ -8,6 +8,7 @@
 
 pub mod card;
 pub mod event;
+pub mod features;
 pub mod index;
 pub mod scaffold;
 pub mod store;

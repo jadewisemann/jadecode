@@ -164,6 +164,11 @@ args = { message_id = "{id}", text = "{text}" }
 
 RPC: `intake.add|list|get|triage|close|reply|sync_github`, `connectors.list|presets|save|remove|sync|test`.
 
+## 기능 깃발
+
+선택 기능은 깃발로 하나씩 켠다(기본은 모두 꺼짐). 목록은 `jc-proto/src/features.rs`, 값은 `.jadecode/features.json`,
+RPC는 `features.get`·`features.set`(관리자), 앱은 설정 › 기능. 자세한 것은 [`features.md`](features.md)에 있다.
+
 ## 명세 대비 남은 것
 
 - **단계 종료 조건·경로 검사·사람 절차 강제** — 지금 `card.advance`는 경로만 따라간다. 종료 조건(명령 검사·봇 판정·사람 승인)과 `policy`의 사람 절차 검사는 다음 단계.

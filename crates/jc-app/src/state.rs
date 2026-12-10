@@ -11,9 +11,10 @@ use jc_client_core::board::{
     AgentInfo, BoardSnapshot, BotInfo, CardDetail, ConnectorInfo, DeviceInfo, EventRow, IntakeItem,
     PairingOffer,
 };
-use jc_client_core::controller::{Action, Outcome};
+use jc_client_core::controller::{Action, FEATURE_SET_FAILED, Outcome};
 use jc_client_core::prefs;
 use jc_client_core::view_model::{self as vm, InboxItem};
+use jc_proto::features::FeatureSet;
 use nsh_core::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -65,6 +66,8 @@ pub enum SettingsTab {
     /// 짝지은 휴대폰과 짝짓기 QR(관리자).
     Devices,
     Agents,
+    /// 기능 깃발(하나씩 켜는 선택 기능).
+    Features,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +186,8 @@ pub struct AppState {
     pub notify_inbox: Signal<bool>,
     /// 카드가 끝나면 알린다.
     pub notify_done: Signal<bool>,
+    /// 기능 깃발(서버가 가진 값). 읽을 때는 [`AppState::feature`]를 쓴다.
+    pub features: Signal<FeatureSet>,
 
     // 화면에 보이지 않는 장부(untracked로만 읽는다).
     seen_version: Signal<u64>,
@@ -191,6 +196,8 @@ pub struct AppState {
     notified: Signal<Option<HashSet<u64>>>,
     last_done_seq: Signal<u64>,
     toast_seq: Signal<u64>,
+    /// 마지막으로 반영한 `features.changed`의 seq.
+    features_seq: Signal<u64>,
 }
 
 fn never<T: 'static>(v: T) -> Signal<T> {
@@ -226,6 +233,7 @@ impl AppState {
             .filter(|p| snap0.projects.iter().any(|x| &x.slug == p))
             .or_else(|| snap0.projects.first().map(|p| p.slug.clone()));
         let last_done_seq = snap0.head_seq;
+        let (features_seq, features0) = vm::latest_features(&snap0).unwrap_or_default();
 
         let s = Self {
             snap: never(snap0),
@@ -271,15 +279,18 @@ impl AppState {
             inbox_first: signal(inbox_first),
             notify_inbox: signal(prefs::get_bool("notify_inbox", true)),
             notify_done: signal(prefs::get_bool("notify_done", false)),
+            features: signal(features0),
             seen_version: signal(0),
             last_intake_seq: signal(0),
             notified: signal(None),
             last_done_seq: signal(last_done_seq),
             toast_seq: signal(0),
+            features_seq: signal(features_seq),
         };
         s.send(Action::LoadAgents);
         s.send(Action::LoadIntake);
         s.send(Action::LoadConnectors);
+        s.send(Action::LoadFeatures);
         if !jc_proto::version::is_dev_build() {
             s.send(Action::CheckUpdate(false));
         }
@@ -301,6 +312,27 @@ impl AppState {
     /// 관리자 연결인가(구독하며 읽는다). 짝지은 휴대폰·원격 TCP는 아니다: 커넥터·새 프로젝트를 숨긴다.
     pub fn is_admin(&self) -> bool {
         self.snap.with(|x| x.is_admin())
+    }
+
+    /// 기능 깃발이 켜져 있는가(구독하며 읽는다: 화면 어디서든 `when(move || s.feature(ids::X), ..)`).
+    /// 모르는 이름은 꺼짐이다. 이름은 `jc_proto::features::ids`의 상수를 쓴다.
+    pub fn feature(&self, id: &str) -> bool {
+        self.features.with(|f| f.on(id))
+    }
+
+    /// 기능 깃발을 켜거나 끈다. 화면에는 바로 반영하고 서버에 보낸다(관리자). 서버가
+    /// 거절하면 값을 다시 읽어 되돌린다.
+    pub fn set_feature(&self, id: &str, on: bool) {
+        if !jc_proto::features::is_known(id) || self.features.with_untracked(|f| f.on(id)) == on {
+            return;
+        }
+        self.features.update(|f| {
+            f.set(id, on);
+        });
+        self.send(Action::SetFeature {
+            id: id.to_string(),
+            on,
+        });
     }
 
     /// 서버 쪽 동작을 보낸다. 연결이 없으면(시험) 버린다.
@@ -818,6 +850,9 @@ impl AppState {
                 if m.starts_with("업데이트") {
                     self.updating.set(false);
                 }
+                if m.starts_with(FEATURE_SET_FAILED) {
+                    self.send(Action::LoadFeatures);
+                }
                 self.toast(m, true)
             }
             Outcome::OpenUrl(url) => {
@@ -848,6 +883,7 @@ impl AppState {
                 self.bots.set(b);
             }),
             Outcome::Intake(v) => self.intake.set(v),
+            Outcome::Features(f) => self.features.set(f),
             Outcome::Connectors(v) => self.connectors.update(|x| *x = v),
             Outcome::Devices(v) => self.devices.update(|x| *x = v),
             Outcome::Pairing(p) => {
@@ -877,6 +913,10 @@ impl AppState {
         connected: bool,
         notify: &dyn Fn(&str, &str),
     ) {
+        // 다시 붙었으면 그동안 바뀐 기능 깃발을 다시 읽는다.
+        if connected && !self.connected.get_untracked() {
+            self.send(Action::LoadFeatures);
+        }
         if version == self.seen_version.get_untracked() {
             self.connected.set(connected);
             return;
@@ -886,6 +926,13 @@ impl AppState {
             self.snap.set(snap.clone());
             self.connected.set(connected);
         });
+        // 다른 기기(또는 이 앱)가 깃발을 바꾸면 `features.changed`로 따라간다.
+        if let Some((seq, f)) = vm::latest_features(&snap)
+            && seq > self.features_seq.get_untracked()
+        {
+            self.features_seq.set(seq);
+            self.features.set(f);
+        }
         self.notify_new_inbox(&snap, notify);
         self.notify_finished(&snap, notify);
         // 수집함·카드 상태가 바뀌었으면 수집함을 다시 읽는다.

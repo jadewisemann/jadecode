@@ -9,6 +9,7 @@ pub mod access;
 pub mod auth;
 pub mod connectors;
 pub mod diff;
+pub mod features;
 pub mod hello;
 pub mod inbox;
 pub mod instances;
@@ -22,6 +23,7 @@ pub mod state;
 pub mod tailnet;
 pub mod worktree;
 
+pub use features::Features;
 pub use instances::{InstanceInfo, InstanceManager, InstanceSpec, Role};
 pub use rpc::{error_codes, Method, Scope};
 pub use server::{serve, serve_unix, Cmd, ServerConfig, Shared};

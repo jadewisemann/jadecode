@@ -4,6 +4,7 @@
 //! - 연결: 연결된 출처(동기화·시험·지우기)와 Slack 채널 연결 양식.
 //! - 기기: 휴대폰 짝짓기 QR, 휴대폰 접속 허용(로컬 백엔드), 짝지은 기기의 이름 바꾸기·해지.
 //! - 에이전트·봇: 설치된 에이전트, 새 일에 쓸 에이전트, 봇, 실행 중인 봇.
+//! - 기능: 하나씩 켜는 선택 기능(기능 깃발). 모두 꺼진 채로 시작한다(`docs/features.md`).
 //!
 //! GPUI에서 사이드바 아래(새 판 알림)와 메뉴(업데이트 확인·정보·로그 폴더)에 있던 것은
 //! 메뉴가 없는 휴대폰에서도 닿도록 일반 탭에 모았다.
@@ -41,6 +42,7 @@ pub fn page() -> impl IntoElement {
     let form = SlackForm::new();
     let tab_item = move |t: SettingsTab, label: &'static str| {
         seg_item(label, move || s.settings_tab.get() == t)
+            .test_id(&format!("settings-tab-{}", tab_name(t)))
             .role(AccessibilityRole::Tab)
             .on_press(move || s.set_settings_tab(t))
     };
@@ -58,7 +60,8 @@ pub fn page() -> impl IntoElement {
             move || s.is_admin(),
             move || tab_item(SettingsTab::Devices, "기기"),
         ))
-        .child(tab_item(SettingsTab::Agents, "에이전트·봇"));
+        .child(tab_item(SettingsTab::Agents, "에이전트·봇"))
+        .child(tab_item(SettingsTab::Features, "기능"));
     view()
         .flex_1()
         .flex_col()
@@ -79,6 +82,7 @@ pub fn page() -> impl IntoElement {
                 SettingsTab::Connectors => connectors_page(s, form).into_element(),
                 SettingsTab::Devices => devices_page(s).into_element(),
                 SettingsTab::Agents => agents_page(s).into_element(),
+                SettingsTab::Features => features_page(s).into_element(),
             },
         ))
 }
@@ -98,6 +102,18 @@ fn tab_key(t: SettingsTab) -> u8 {
         SettingsTab::Connectors => 1,
         SettingsTab::Devices => 2,
         SettingsTab::Agents => 3,
+        SettingsTab::Features => 4,
+    }
+}
+
+/// 탭 이름(`settings-tab-<이름>` 시험 id).
+fn tab_name(t: SettingsTab) -> &'static str {
+    match t {
+        SettingsTab::General => "general",
+        SettingsTab::Connectors => "connectors",
+        SettingsTab::Devices => "devices",
+        SettingsTab::Agents => "agents",
+        SettingsTab::Features => "features",
     }
 }
 
@@ -109,6 +125,7 @@ impl AppState {
             SettingsTab::Connectors => self.send(Action::LoadConnectors),
             SettingsTab::Agents => self.send(Action::LoadAgents),
             SettingsTab::Devices => self.send(Action::LoadDevices),
+            SettingsTab::Features => self.send(Action::LoadFeatures),
             SettingsTab::General => {}
         }
     }
@@ -420,6 +437,85 @@ fn scroll_body(id: &str, content: View) -> impl IntoElement {
 /// 좁은 화면(휴대폰)인가.
 fn compact() -> bool {
     horizontal_size_class() == SizeClass::Compact
+}
+
+// ---------- 기능 ----------
+
+/// 기능 탭: 두 묶음(Cursor Projects 풍, 다른 ADE에서 온 기능)의 깃발마다 스위치 한 줄.
+/// 관리자가 아닌 연결(휴대폰)은 값만 보고 바꾸지 못한다.
+fn features_page(s: AppState) -> impl IntoElement {
+    use jc_proto::features::{self as reg, Group};
+    let admin = untracked(|| s.is_admin());
+    let mut intro = block(section_head(
+        "하나씩 켜는 기능",
+        Some(
+            "모두 꺼진 채로 시작합니다. 필요한 것만 하나씩 켜세요. 값은 서버에 두므로 휴대폰과 데스크톱이 같이 씁니다."
+                .into(),
+        ),
+    ));
+    if !admin {
+        intro = intro.child(empty_tile(
+            "이 기기에서는 볼 수만 있습니다. 서버 머신의 앱에서 바꾸세요.",
+        ));
+    }
+    let group = |g: Group| {
+        let on_count = move || reg::in_group(g).filter(|f| s.feature(f.id)).count();
+        reg::in_group(g).fold(
+            block(head_with(g.title(), count_badge(on_count, || false))),
+            |b, f| b.child(feature_row(s, f, admin)),
+        )
+    };
+    let column = || {
+        view()
+            .flex_1()
+            .flex_col()
+            .min_w(px(0.))
+            .gap(px(SECTION_GAP))
+    };
+    let cols = if compact() {
+        view().flex_col().gap(px(SECTION_GAP))
+    } else {
+        view().flex_row().items_start().gap(px(28.))
+    };
+    scroll_body(
+        "features",
+        view().flex_col().gap(px(SECTION_GAP)).child(intro).child(
+            cols.child(column().child(group(Group::Projects)))
+                .child(column().child(group(Group::Ade))),
+        ),
+    )
+}
+
+/// 깃발 한 줄(`feature-<id>`). 스위치는 앱 상태의 깃발 값을 따라가므로 다른 기기가 바꿔도 맞춰진다.
+fn feature_row(s: AppState, f: &'static jc_proto::features::Feature, admin: bool) -> View {
+    let id = f.id;
+    let on = signal(untracked(|| s.feature(id)));
+    effect(move || {
+        let v = s.feature(id);
+        if on.get_untracked() != v {
+            on.set(v);
+        }
+    });
+    let row = if admin {
+        switch_tile(f.name, f.desc, on, move |v| s.set_feature(id, v))
+    } else {
+        tile()
+            .py(px(14.))
+            .role(AccessibilityRole::Switch)
+            .label(f.name)
+            .accessibility_state(move || AccessibilityState {
+                checked: Some(if on.get() {
+                    Checked::True
+                } else {
+                    Checked::False
+                }),
+                disabled: true,
+                ..Default::default()
+            })
+            .child(tile_text(f.name, f.desc))
+            .child(view().opacity(0.5).child(switch(move || on.get())))
+    };
+    row.test_id(&format!("feature-{id}"))
 }
 
 // ---------- 일반 ----------

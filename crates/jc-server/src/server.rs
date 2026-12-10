@@ -79,6 +79,8 @@ pub struct Shared {
     pub tcp_addr: Mutex<Option<std::net::SocketAddr>>,
     /// 개발 서버 미리보기.
     pub previews: crate::preview::Previews,
+    /// 기능 깃발(`.jadecode/features.json`). 기능 코드는 `sh.features.on(ids::X)`로 가른다.
+    pub features: crate::features::Features,
 }
 
 /// 연결 하나의 신원.
@@ -560,6 +562,7 @@ where
             _ => None,
         }),
         previews,
+        features: crate::features::Features::for_root(&root),
     });
     shared.previews.restore().await;
 
@@ -1284,6 +1287,19 @@ where
                     .map(|v| rpc::ok(&id, v))
                     .unwrap_or_else(|e| rpc::err(&id, e));
                 let _ = out.send(resp).await;
+            }
+            Method::FeaturesGet => {
+                let _ = out.send(rpc::ok(&id, features_get(&sh))).await;
+            }
+            Method::FeaturesSet => {
+                let sh2 = sh.clone();
+                access::spawn_as(actor.clone(), async move {
+                    let resp = match features_set(&sh2, &params).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
             }
             Method::PolicyGet => {
                 let sh2 = sh.clone();
@@ -2267,6 +2283,62 @@ fn bots_list(sh: &Shared) -> Result<Value, Error> {
         }
     }
     Ok(json!({"bots": out}))
+}
+
+/// `features.get` — 깃발 값 전부(`{id: bool}`)와 정의 목록.
+fn features_get(sh: &Shared) -> Value {
+    json!({
+        "features": sh.features.get().to_json(),
+        "registry": jc_core::features::registry_json(),
+    })
+}
+
+/// `features.set` — `{id, on}` 하나 또는 `{features: {id: bool}}` 여럿을 바꾼다.
+/// 파일에 쓰고 `global`에 `features.changed`(바뀐 뒤 값 전부)를 남겨 다른 기기가 따라오게 한다.
+async fn features_set(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let mut changes: Vec<(String, bool)> = vec![];
+    if let Some(id) = params.get("id").and_then(|v| v.as_str()) {
+        let on = params
+            .get("on")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| Error::invalid_params("on (bool) is required"))?;
+        changes.push((id.to_string(), on));
+    }
+    if let Some(m) = params.get("features").and_then(|v| v.as_object()) {
+        for (k, v) in m {
+            let on = v
+                .as_bool()
+                .ok_or_else(|| Error::invalid_params(format!("features.{k} must be a bool")))?;
+            changes.push((k.clone(), on));
+        }
+    }
+    if changes.is_empty() {
+        return Err(Error::invalid_params("id+on or features is required"));
+    }
+    if let Some((bad, _)) = changes
+        .iter()
+        .find(|(id, _)| !jc_core::features::is_known(id))
+    {
+        return Err(Error::invalid_params(format!("unknown feature {bad:?}")));
+    }
+    let before = sh.features.get();
+    let after = sh.features.set_many(&changes).map_err(blocking_err)?;
+    let changed: serde_json::Map<String, Value> = changes
+        .iter()
+        .filter(|(id, _)| before.on(id) != after.on(id))
+        .map(|(id, _)| (id.clone(), Value::Bool(after.on(id))))
+        .collect();
+    let mut seqs = vec![];
+    if !changed.is_empty() {
+        seqs = sh
+            .append(vec![NewEvent::new(
+                "global",
+                "features.changed",
+                json!({"features": after.to_json(), "changed": changed}),
+            )])
+            .await?;
+    }
+    Ok(json!({"features": after.to_json(), "changed": changed, "seqs": seqs}))
 }
 
 /// `policy.get` — 사람이 정한 값(봇 수 상한·예산·사람 절차·권한 시간 상한).

@@ -772,3 +772,109 @@ fn paired_phone_has_no_devices_tab() {
     let app = open(snap);
     assert!(!app.ui.screen().matches("label:기기").unwrap());
 }
+
+/// 기능 탭에서 받은 `SetFeature`만 골라 (이름, 켬) 목록으로.
+fn feature_sets(sent: &[Action]) -> Vec<(String, bool)> {
+    sent.iter()
+        .filter_map(|a| match a {
+            Action::SetFeature { id, on } => Some((id.clone(), *on)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn features_tab_toggles_flags_and_follows_the_server() {
+    let _g = lock();
+    let mut app = open(fixture());
+    app.ui.press("id:settings-tab-features").unwrap();
+    app.ui.wait_for("Cursor Projects 풍").unwrap();
+    assert!(app.ui.screen().shows("다른 ADE에서 온 기능"));
+    assert!(app.ui.screen().shows(
+        "모두 꺼진 채로 시작합니다. 필요한 것만 하나씩 켜세요. 값은 서버에 두므로 휴대폰과 데스크톱이 같이 씁니다."
+    ));
+    assert!(
+        app.ui
+            .screen()
+            .selected("id:settings-tab-features")
+            .unwrap()
+    );
+    let sent = app.sent();
+    assert!(
+        sent.iter().any(|a| matches!(a, Action::LoadFeatures)),
+        "{sent:?}"
+    );
+    // 깃발마다 한 줄, 모두 꺼짐.
+    for f in jc_proto::features::ALL {
+        assert!(
+            !checked(&app, &format!("id:feature-{}", f.id)),
+            "{} 꺼짐",
+            f.id
+        );
+    }
+
+    // 켜면 상태가 바뀌고 서버에 보낸다. 다시 누르면 끈다(상태가 켜짐이었으니 보낼 것이 있다).
+    app.ui.press("id:feature-fan_out").unwrap();
+    app.ui.settle();
+    assert!(checked(&app, "id:feature-fan_out"));
+    assert_eq!(feature_sets(&app.sent()), vec![("fan_out".into(), true)]);
+    app.ui.press("id:feature-fan_out").unwrap();
+    app.ui.settle();
+    assert!(!checked(&app, "id:feature-fan_out"));
+    assert_eq!(feature_sets(&app.sent()), vec![("fan_out".into(), false)]);
+
+    // 서버가 준 값(다른 기기에서 바꿈)을 따라간다.
+    let mut on = jc_proto::features::FeatureSet::new();
+    on.set("pr_links", true);
+    on.set("keyboard_nav", true);
+    feed(&mut app, Outcome::Features(on));
+    assert!(checked(&app, "id:feature-pr_links"));
+    assert!(checked(&app, "id:feature-keyboard_nav"));
+    assert!(!checked(&app, "id:feature-fan_out"));
+
+    // 실시간 `features.changed` 이벤트도 따라간다.
+    let mut snap = fixture();
+    snap.recent.push(ev(
+        50,
+        "global",
+        "features.changed",
+        serde_json::json!({"features": {"pr_links": false, "split_view": true}}),
+    ));
+    app.live.replace(snap);
+    std::thread::sleep(Duration::from_millis(30));
+    app.ui.settle();
+    assert!(!checked(&app, "id:feature-pr_links"));
+    assert!(checked(&app, "id:feature-split_view"));
+
+    // 서버가 거절하면 값을 다시 읽는다.
+    let _ = app.sent();
+    feed(
+        &mut app,
+        Outcome::Error(format!(
+            "{}: 거절",
+            jc_client_core::controller::FEATURE_SET_FAILED
+        )),
+    );
+    let sent = app.sent();
+    assert!(
+        sent.iter().any(|a| matches!(a, Action::LoadFeatures)),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn features_are_read_only_on_a_paired_phone_connection() {
+    let _g = lock();
+    let mut snap = fixture();
+    snap.scope = "act".into();
+    let mut app = open(snap);
+    app.ui.press("id:settings-tab-features").unwrap();
+    app.ui
+        .wait_for("이 기기에서는 볼 수만 있습니다. 서버 머신의 앱에서 바꾸세요.")
+        .unwrap();
+    let _ = app.sent();
+    let _ = app.ui.press("id:feature-fan_out");
+    app.ui.settle();
+    assert!(!checked(&app, "id:feature-fan_out"));
+    assert!(feature_sets(&app.sent()).is_empty());
+}

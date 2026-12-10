@@ -11,6 +11,7 @@ pub fn server_owned_kind(kind: &str) -> bool {
         || kind.starts_with("instance.")
         || kind.starts_with("device.")
         || kind.starts_with("pairing.")
+        || kind.starts_with("features.")
         || kind == "card.status_changed"
         || kind == "card.stage_changed"
         || kind == "card.created"
@@ -272,6 +273,7 @@ mod tests {
         assert!(server_owned_kind("permission.resolved"));
         assert!(server_owned_kind("card.status_changed"));
         assert!(server_owned_kind("instance.started"));
+        assert!(server_owned_kind("features.changed"));
         assert!(!server_owned_kind("msg.report"));
         assert!(!server_owned_kind("card.note"));
     }

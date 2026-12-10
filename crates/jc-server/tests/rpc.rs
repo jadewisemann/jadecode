@@ -648,3 +648,111 @@ async fn project_with_repo_path_gives_cards_a_worktree() {
     assert!(wt.join("README").exists());
     h.client.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn features_get_set_persist_and_announce() {
+    let (h, _cards) = setup(&["refine"]).await;
+    let mut ws = connect(&h.socket).await;
+
+    // 처음에는 모두 꺼져 있고 정의 목록이 같이 온다.
+    let g = call(&mut ws, 1, "features.get", json!({})).await;
+    let all = g["result"]["features"].as_object().unwrap();
+    assert_eq!(all.len(), jc_core::features::ALL.len());
+    assert!(all.values().all(|v| v == false), "{g}");
+    assert_eq!(
+        g["result"]["registry"].as_array().unwrap().len(),
+        jc_core::features::ALL.len()
+    );
+
+    // 하나 켜기.
+    let s = call(
+        &mut ws,
+        2,
+        "features.set",
+        json!({"id": "fan_out", "on": true}),
+    )
+    .await;
+    assert_eq!(s["result"]["features"]["fan_out"], true, "{s}");
+    assert_eq!(s["result"]["changed"]["fan_out"], true);
+    // 여럿 한 번에.
+    let s = call(
+        &mut ws,
+        3,
+        "features.set",
+        json!({"features": {"pr_links": true, "split_view": true}}),
+    )
+    .await;
+    assert_eq!(s["result"]["features"]["pr_links"], true, "{s}");
+
+    let g = call(&mut ws, 4, "features.get", json!({})).await;
+    assert_eq!(g["result"]["features"]["fan_out"], true);
+    assert_eq!(g["result"]["features"]["split_view"], true);
+    assert_eq!(g["result"]["features"]["best_of_n"], false);
+
+    // 파일에 남는다(서버를 다시 띄워도 같은 값).
+    let on = jc_core::features::load(&h.dir);
+    assert_eq!(on.enabled(), vec!["fan_out", "pr_links", "split_view"]);
+
+    // 바뀐 값은 global 일지에 남아 다른 기기가 따라온다.
+    let t = call(
+        &mut ws,
+        5,
+        "events.tail",
+        json!({"topics": ["global"], "limit": 10}),
+    )
+    .await;
+    let evs: Vec<&Value> = t["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "features.changed")
+        .collect();
+    assert_eq!(evs.len(), 2, "{t}");
+    assert_eq!(evs[1]["body"]["features"]["split_view"], true);
+
+    // 끄기. 같은 값으로 다시 보내면 이벤트를 남기지 않는다.
+    let s = call(
+        &mut ws,
+        6,
+        "features.set",
+        json!({"id": "fan_out", "on": false}),
+    )
+    .await;
+    assert_eq!(s["result"]["features"]["fan_out"], false);
+    let s = call(
+        &mut ws,
+        7,
+        "features.set",
+        json!({"id": "fan_out", "on": false}),
+    )
+    .await;
+    assert!(
+        s["result"]["changed"].as_object().unwrap().is_empty(),
+        "{s}"
+    );
+    assert!(!jc_core::features::load(&h.dir).on("fan_out"));
+
+    // 모르는 이름·빠진 값은 거절하고 아무것도 바꾸지 않는다.
+    let bad = call(
+        &mut ws,
+        8,
+        "features.set",
+        json!({"features": {"pr_links": false, "nope": true}}),
+    )
+    .await;
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    assert!(jc_core::features::load(&h.dir).on("pr_links"));
+    let bad = call(&mut ws, 9, "features.set", json!({"id": "pr_links"})).await;
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+
+    // 에이전트가 깃발 이벤트를 꾸며 쓸 수 없다.
+    let forged = call(
+        &mut ws,
+        10,
+        "events.append",
+        json!({"topic": "global", "kind": "features.changed", "body": {"features": {}}}),
+    )
+    .await;
+    assert!(forged.get("error").is_some(), "{forged}");
+    h.client.abort();
+}

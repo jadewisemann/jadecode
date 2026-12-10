@@ -12,6 +12,7 @@
 //!                 [--preview-base <port>] [--preview-host <ip>]
 //!                 [--tailscale-socket <path>] [--no-tailscale]
 //! jadecode tail [--topics a,b] [--limit 20]
+//! jadecode features [on|off <id>]
 //! jadecode check
 //! ```
 
@@ -62,6 +63,7 @@ fn usage() -> &'static str {
   permission allow <request_seq> [msg]   승인
   permission deny <request_seq> [msg]    거절
   policy                                 사람이 정한 값 보기
+  features [on|off <id>]                 기능 깃발 보기·켜기·끄기(기본은 모두 꺼짐)
   top                                    보드(카드 목록)
   run [--ws <dir>] [--open]              앱용: 워크스페이스 준비 + 서버를 백그라운드로
                                          (이미 떠 있으면 그대로 쓴다. --open 이면 .app 열기)
@@ -754,6 +756,58 @@ fn main() -> Result<()> {
             let sock = socket_path(&ws, &args);
             let out = rt().block_on(rpc_call(&sock, "policy.get", json!({})))?;
             println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("features") => {
+            let ws = open_ws()?;
+            let sock = socket_path(&ws, &args);
+            let change = match (args.get(1).map(|s| s.as_str()), args.get(2)) {
+                (None, _) => None,
+                (Some("on"), Some(id)) => Some((id.clone(), true)),
+                (Some("off"), Some(id)) => Some((id.clone(), false)),
+                _ => bail!("사용법: jadecode features [on|off <id>]"),
+            };
+            if let Some((id, _)) = &change {
+                if !jc_core::features::is_known(id) {
+                    bail!("모르는 기능: {id}");
+                }
+            }
+            // 서버가 떠 있으면 서버에(다른 기기가 바로 따라온다), 아니면 파일에 바로 쓴다.
+            let set = match &change {
+                Some((id, on)) => {
+                    match rt().block_on(rpc_call(
+                        &sock,
+                        "features.set",
+                        json!({"id": id, "on": on}),
+                    )) {
+                        Ok(v) => jc_core::features::FeatureSet::from_json(&v["features"]),
+                        Err(_) => {
+                            let mut f = jc_core::features::load(&ws.root);
+                            f.set(id, *on);
+                            jc_core::features::save(&ws.root, &f)?;
+                            f
+                        }
+                    }
+                }
+                None => match rt().block_on(rpc_call(&sock, "features.get", json!({}))) {
+                    Ok(v) => jc_core::features::FeatureSet::from_json(&v["features"]),
+                    Err(_) => jc_core::features::load(&ws.root),
+                },
+            };
+            for g in [
+                jc_core::features::Group::Projects,
+                jc_core::features::Group::Ade,
+            ] {
+                println!("[{}]", g.title());
+                for f in jc_core::features::in_group(g) {
+                    println!(
+                        "  {} {:<20} {}",
+                        if set.on(f.id) { "on " } else { "off" },
+                        f.id,
+                        f.name
+                    );
+                }
+            }
             Ok(())
         }
         Some("top") => {

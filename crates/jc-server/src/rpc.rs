@@ -139,6 +139,9 @@ pub enum Method {
     PreviewRegister,
     PreviewRemove,
     PreviewOpen,
+    /// 기능 깃발 읽기(모두)·바꾸기(관리자).
+    FeaturesGet,
+    FeaturesSet,
     /// 수집함·커넥터(외부 사이클) 메서드. 이름을 그대로 들고 있다.
     Ext(&'static str),
 }
@@ -204,6 +207,8 @@ impl Method {
             "preview.register" => Method::PreviewRegister,
             "preview.remove" => Method::PreviewRemove,
             "preview.open" => Method::PreviewOpen,
+            "features.get" => Method::FeaturesGet,
+            "features.set" => Method::FeaturesSet,
             other => Method::Ext(EXT_METHODS.iter().find(|m| **m == other)?),
         })
     }
@@ -228,7 +233,8 @@ impl Method {
             | Method::InboxList
             | Method::SyncState
             | Method::SyncChanges
-            | Method::PreviewList => Scope::Read,
+            | Method::PreviewList
+            | Method::FeaturesGet => Scope::Read,
             Method::CardSetStatus
             | Method::CardAdvance
             | Method::CardAdd
@@ -250,7 +256,8 @@ impl Method {
             | Method::PairingCreate
             | Method::DevicesList
             | Method::DevicesRename
-            | Method::DevicesRevoke => Scope::Admin,
+            | Method::DevicesRevoke
+            | Method::FeaturesSet => Scope::Admin,
             Method::Ext(name) => match *name {
                 "intake.list" | "intake.get" => Scope::Read,
                 "intake.add" | "intake.triage" | "intake.close" | "intake.reply" => Scope::Act,
@@ -303,6 +310,8 @@ impl Method {
             "preview.register",
             "preview.remove",
             "preview.open",
+            "features.get",
+            "features.set",
         ];
         v.extend_from_slice(EXT_METHODS);
         v
@@ -333,6 +342,8 @@ mod tests {
         assert_eq!(sc("intake.reply"), Scope::Act);
         assert_eq!(sc("preview.open"), Scope::Act);
         assert_eq!(sc("preview.list"), Scope::Read);
+        assert_eq!(sc("features.get"), Scope::Read);
+        assert_eq!(sc("features.set"), Scope::Admin);
         assert!(Scope::Admin > Scope::Act && Scope::Act > Scope::Read);
     }
 }
