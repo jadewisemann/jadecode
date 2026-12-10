@@ -67,4 +67,9 @@ jobs:
           git add docs/screenshots/latest
           if git diff --cached --quiet; then echo "변화 없음"; exit 0; fi
           git commit -m "chore: screenshots for ${GITHUB_SHA::7}"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          # Android·iOS 워크플로도 같은 브랜치에 올리므로 받아서 다시 얹는다.
+          for i in 1 2 3; do
+            git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && exit 0
+            sleep 10
+          done
+          exit 1
