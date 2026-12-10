@@ -96,9 +96,11 @@ pub fn notify(method: &str, params: Value) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     ServerInfo,
+    ServerHello,
     ServerStats,
     EventsAppend,
     EventsSubscribe,
+    EventsUnsubscribe,
     EventsHead,
     EventsTail,
     CardsList,
@@ -144,9 +146,11 @@ impl Method {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "server.info" => Method::ServerInfo,
+            "server.hello" => Method::ServerHello,
             "server.stats" => Method::ServerStats,
             "events.append" => Method::EventsAppend,
             "events.subscribe" => Method::EventsSubscribe,
+            "events.unsubscribe" => Method::EventsUnsubscribe,
             "events.head" => Method::EventsHead,
             "events.tail" => Method::EventsTail,
             "cards.list" => Method::CardsList,
@@ -175,7 +179,9 @@ impl Method {
     pub fn scope(&self) -> Scope {
         match self {
             Method::ServerInfo
+            | Method::ServerHello
             | Method::EventsSubscribe
+            | Method::EventsUnsubscribe
             | Method::EventsHead
             | Method::EventsTail
             | Method::CardsList
@@ -210,9 +216,11 @@ impl Method {
     pub fn names() -> Vec<&'static str> {
         let mut v: Vec<&'static str> = vec![
             "server.info",
+            "server.hello",
             "server.stats",
             "events.append",
             "events.subscribe",
+            "events.unsubscribe",
             "events.head",
             "events.tail",
             "cards.list",

@@ -18,3 +18,8 @@ pub const CHAT_KINDS: &[&str] = &[
     "msg.error",
     "permission.requested",
 ];
+
+/// 서버·클라이언트 프로토콜 판(`server.hello`). 서버는 판 N과 N-1을 받는다.
+pub const PROTOCOL: u32 = 2;
+/// 이 서버가 받는 가장 낮은 클라이언트 프로토콜 판.
+pub const MIN_CLIENT_PROTOCOL: u32 = 1;

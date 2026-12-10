@@ -1395,14 +1395,16 @@ async fn decide_permission_task(
         name == tool && (needle.is_empty() || blob.contains(needle))
     });
 
+    let timeout = Duration::from_secs(timeout_min.max(1) * 60);
+    let mut req_body = json!({"instance":instance,"tool":tool,"tool_use_id":tool_use_id,"input":input,
+                              "mode": if auto {"auto_allow"} else {"ask_human"}});
+    if !auto {
+        // 사람이 답할 수 있는 마감(휴대폰이 "n분 남음"을 보이고, 지나면 시간 초과로 거부된다).
+        req_body["deadline_ts"] = json!(jc_core::event::now_ms() + timeout.as_millis() as u64);
+    }
     let seqs = emit(
         &store_cmd,
-        NewEvent::new(
-            topic.clone(),
-            "permission.requested",
-            json!({"instance":instance,"tool":tool,"tool_use_id":tool_use_id,"input":input,
-                   "mode": if auto {"auto_allow"} else {"ask_human"}}),
-        ),
+        NewEvent::new(topic.clone(), "permission.requested", req_body),
     )
     .await;
     let seq = *seqs.first().unwrap_or(&0);
@@ -1435,12 +1437,12 @@ async fn decide_permission_task(
     }
     let (tx, rx) = oneshot::channel();
     pending.lock().unwrap().insert(seq, tx);
-    let timeout = Duration::from_secs(timeout_min.max(1) * 60);
     let answered = tokio::time::timeout(timeout, rx).await;
     pending.lock().unwrap().remove(&seq);
-    let (allow, message) = match answered {
-        Ok(Ok((a, m))) => (a, m),
-        _ => (false, "사람 응답 시간 초과".to_string()),
+    // 아무도 답하지 않아 닫힌 것은 `source:"timeout"`으로 남긴다(사람이 거부한 것과 구별).
+    let (allow, message, source) = match answered {
+        Ok(Ok((a, m))) => (a, m, "human"),
+        _ => (false, "사람 응답 시간 초과".to_string(), "timeout"),
     };
     let _ = emit(
         &store_cmd,
@@ -1448,7 +1450,7 @@ async fn decide_permission_task(
             topic,
             "permission.resolved",
             json!({"instance":instance,"tool":tool,"decision": if allow {"allow"} else {"deny"},
-                   "source":"human","request_seq":seq,"message":message}),
+                   "source":source,"request_seq":seq,"message":message}),
         ),
     )
     .await;

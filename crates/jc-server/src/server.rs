@@ -64,6 +64,8 @@ pub struct Shared {
     pub instances: crate::instances::InstanceManager,
     /// 백엔드별 실행 파일 경로(설정에서 온 것).
     pub agent_bins: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// `op` 멱등성(다시 보낸 바꾸기 요청에 처음 결과를 준다).
+    pub ops: crate::ops::Ops,
 }
 
 impl Shared {
@@ -381,6 +383,24 @@ where
         st.append(reconcile)?;
         let _ = head_tx.send(st.last_seq());
     }
+    // 지난 실행에서 답을 못 받은 권한 요청은 기다리던 쪽이 사라졌으므로 닫는다.
+    let stale = open_permission_requests(&root);
+    if !stale.is_empty() {
+        let closes = stale
+            .into_iter()
+            .map(|(seq, topic, body)| {
+                NewEvent::new(
+                    topic,
+                    "permission.resolved",
+                    json!({"instance": body["instance"], "tool": body["tool"], "decision": "deny",
+                           "source": "server_restart", "request_seq": seq,
+                           "message": "서버가 다시 시작되어 요청이 닫혔습니다"}),
+                )
+            })
+            .collect();
+        st.append(closes)?;
+        let _ = head_tx.send(st.last_seq());
+    }
     std::thread::spawn(move || writer_thread(st, cmd_rx, head_tx));
     if config.watch {
         start_watcher(root.clone(), cmd_tx.clone(), config.debounce)?;
@@ -448,6 +468,7 @@ where
         sent: AtomicU64::new(0),
         instances,
         agent_bins: std::sync::Mutex::new(config.bins.clone()),
+        ops: Default::default(),
     });
 
     if std::env::var("JADECODE_NO_CONNECTORS").is_err() {
@@ -531,6 +552,42 @@ async fn accept_tcp(
             }
         });
     }
+}
+
+/// 답이 없는 `ask_human` 권한 요청(seq, 주제, 본문). 최근 50000개 이벤트 안에서 찾는다.
+fn open_permission_requests(root: &std::path::Path) -> Vec<(u64, String, Value)> {
+    let Ok(c) = index::open_index_ro(root) else {
+        return vec![];
+    };
+    let sql = "SELECT q.seq, q.topic, q.line FROM events q \
+         WHERE q.seq > (SELECT COALESCE(MAX(seq), 0) - 50000 FROM events) \
+           AND q.kind = 'permission.requested' \
+           AND json_extract(q.line, '$.body.mode') = 'ask_human' \
+           AND NOT EXISTS (SELECT 1 FROM events r WHERE r.seq > q.seq \
+               AND r.kind = 'permission.resolved' \
+               AND json_extract(r.line, '$.body.request_seq') = q.seq) \
+         ORDER BY q.seq";
+    let Ok(mut st) = c.prepare(sql) else {
+        return vec![];
+    };
+    st.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)? as u64,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })
+    .map(|rows| {
+        rows.filter_map(|r| r.ok())
+            .map(|(seq, topic, line)| {
+                let body = serde_json::from_str::<Value>(&line)
+                    .map(|v| v["body"].clone())
+                    .unwrap_or(Value::Null);
+                (seq, topic, body)
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// 어디에 붙을지.
@@ -619,12 +676,30 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut stream) = ws.split();
-    // 연결당 보내기 줄 하나. 작게 묶어 느린 클라이언트가 서버 메모리를 키우지 않게 한다(TCP 역압).
+    // 연결당 보내기 줄 둘: 응답 줄과 이벤트 줄. 응답을 먼저 뺀다(재생 이벤트 수백 개 뒤에
+    // "허용" 응답이 줄 서지 않게). 둘 다 작게 묶어 느린 클라이언트가 서버 메모리를 키우지 않게
+    // 한다(TCP 역압).
     let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<String>(256);
     // 관리자가 아닌 연결에는 서버 머신의 절대 경로를 가려 보낸다.
     let redact_root = (scope < Scope::Admin).then(|| sh.root.clone());
+    // 원격(TCP) 연결은 20초마다 Ping, 60초 동안 아무것도 오지 않으면 닫는다.
+    let keepalive = scope < Scope::Admin;
     let sender = tokio::spawn(async move {
-        while let Some(s) = out_rx.recv().await {
+        let mut ping = tokio::time::interval(Duration::from_secs(20));
+        ping.tick().await;
+        loop {
+            let s = tokio::select! {
+                biased;
+                m = out_rx.recv() => match m { Some(s) => s, None => break },
+                m = ev_rx.recv() => match m { Some(s) => s, None => continue },
+                _ = ping.tick(), if keepalive => {
+                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let s = match &redact_root {
                 Some(root) => access::redact_line(s, root),
                 None => s,
@@ -635,9 +710,18 @@ where
         }
     });
 
-    let mut subs: Vec<tokio::task::JoinHandle<()>> = vec![];
+    let mut subs: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut next_sub = 1u64;
-    while let Some(msg) = stream.next().await {
+    loop {
+        let next = if keepalive {
+            match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
+                Ok(n) => n,
+                Err(_) => break,
+            }
+        } else {
+            stream.next().await
+        };
+        let Some(msg) = next else { break };
         let msg = msg?;
         let Message::Text(t) = msg else {
             if let Message::Close(_) = msg {
@@ -690,9 +774,79 @@ where
         let id = req.id.clone();
         let params = req.params.clone();
         let sh2 = sh.clone();
-        let out = out_tx.clone();
+        // 바꾸는 요청에 `op`가 있으면 처음 결과를 기억하고, 다시 오면 그것을 준다.
+        let op_key = params
+            .get("op")
+            .and_then(|v| v.as_str())
+            .filter(|op| !op.is_empty() && method.scope() >= Scope::Act)
+            .map(|op| format!("{}:{op}", req.method));
+        let out = match &op_key {
+            None => out_tx.clone(),
+            Some(k) => match sh.ops.begin(k) {
+                crate::ops::Begin::Done(v) => {
+                    let _ = out_tx.send(rpc::ok(&id, crate::ops::replayed(v))).await;
+                    continue;
+                }
+                crate::ops::Begin::Wait(mut rx) => {
+                    let out = out_tx.clone();
+                    tokio::spawn(async move {
+                        let got = tokio::time::timeout(Duration::from_secs(120), rx.changed())
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .and_then(|_| rx.borrow().clone());
+                        let resp = match got {
+                            Some(v) => rpc::ok(&id, crate::ops::replayed(v)),
+                            None => rpc::err(
+                                &id,
+                                Error::refused(
+                                    "the first request with this op failed",
+                                    "op_failed",
+                                ),
+                            ),
+                        };
+                        let _ = out.send(resp).await;
+                    });
+                    continue;
+                }
+                crate::ops::Begin::New => {
+                    let (tx, mut rx) = mpsc::channel::<String>(1);
+                    let out = out_tx.clone();
+                    let sh3 = sh.clone();
+                    let k = k.clone();
+                    tokio::spawn(async move {
+                        match rx.recv().await {
+                            Some(line) => {
+                                let result = serde_json::from_str::<Value>(&line)
+                                    .ok()
+                                    .and_then(|v| v.get("result").cloned());
+                                sh3.ops.finish(&k, result);
+                                let _ = out.send(line).await;
+                            }
+                            None => sh3.ops.finish(&k, None),
+                        }
+                    });
+                    tx
+                }
+            },
+        };
 
         match method {
+            Method::ServerHello => {
+                let head = *sh.head.borrow();
+                let resp = match crate::hello::hello(&sh.root, &params, head, scope) {
+                    Ok(v) => rpc::ok(&id, v),
+                    Err(e) => rpc::err(&id, e),
+                };
+                let _ = out.send(resp).await;
+            }
+            Method::EventsUnsubscribe => {
+                let sid = params["subscription"].as_u64().unwrap_or(0);
+                let found = subs.remove(&sid).map(|h| h.abort()).is_some();
+                let _ = out
+                    .send(rpc::ok(&id, json!({"subscription": sid, "found": found})))
+                    .await;
+            }
             Method::EventsSubscribe => {
                 let topics: Vec<String> = params["topics"]
                     .as_array()
@@ -721,11 +875,15 @@ where
                         json!({"subscription": sid, "head_seq": head, "from_seq": from_seq}),
                     ))
                     .await;
-                subs.push(tokio::spawn(async move {
-                    if let Err(e) = subscription(sh2, sid, topics, from_seq, out).await {
-                        eprintln!("sub {sid} end: {e}");
-                    }
-                }));
+                let ev = ev_tx.clone();
+                subs.insert(
+                    sid,
+                    tokio::spawn(async move {
+                        if let Err(e) = subscription(sh2, sid, topics, from_seq, ev).await {
+                            eprintln!("sub {sid} end: {e}");
+                        }
+                    }),
+                );
             }
             Method::EventsAppend => {
                 let topic = params["topic"].as_str().unwrap_or("").to_string();
@@ -833,8 +991,9 @@ where
             Method::InstancesList => {
                 let sh2 = sh.clone();
                 tokio::spawn(async move {
+                    let head = *sh2.head.borrow();
                     let mut v = json!({"instances": sh2.instances.list().await});
-                    v["head_seq"] = json!(*sh2.head.borrow());
+                    v["head_seq"] = json!(head);
                     let _ = out.send(rpc::ok(&id, v)).await;
                 });
             }
@@ -893,7 +1052,33 @@ where
                     let msg = params["message"].as_str().unwrap_or("").to_string();
                     let resp = match sh2.instances.resolve_permission(seq, allow, &msg).await {
                         Ok(()) => rpc::ok(&id, json!({"request_seq": seq, "allow": allow})),
-                        Err(e) => rpc::err(&id, Error::refused(e.to_string(), "permission")),
+                        Err(e) => match earlier_resolution(&sh2, seq).await {
+                            // 먼저 답한 쪽이 이긴다. 같은 답이면 성공으로 본다(다시 보낸 요청).
+                            Some(r)
+                                if r["decision"].as_str()
+                                    == Some(if allow { "allow" } else { "deny" }) =>
+                            {
+                                rpc::ok(
+                                    &id,
+                                    json!({"request_seq": seq, "allow": allow, "already": true,
+                                                    "source": r["source"], "actor": r["actor"]}),
+                                )
+                            }
+                            Some(r) => {
+                                let mut err = Error::refused(
+                                    format!(
+                                        "permission {seq} was already resolved: {}",
+                                        r["decision"]
+                                    ),
+                                    "already_resolved",
+                                );
+                                if let Some(d) = err.data.as_mut() {
+                                    d["resolution"] = r;
+                                }
+                                rpc::err(&id, err)
+                            }
+                            None => rpc::err(&id, Error::refused(e.to_string(), "not_pending")),
+                        },
                     };
                     let _ = out.send(resp).await;
                 });
@@ -982,7 +1167,7 @@ where
             }
         }
     }
-    for s in subs {
+    for (_, s) in subs {
         s.abort();
     }
     sender.abort();
@@ -1121,6 +1306,9 @@ fn card_rows(sh: &Shared) -> Result<Vec<CardRow>, Error> {
 }
 
 fn cards_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    // head를 행보다 먼저 읽는다: 그 사이에 들어온 이벤트는 구독이 다시 주므로(두 번 적용될 수는
+    // 있어도) 빠지지 않는다. 클라이언트 리듀서는 seq로 멱등이다.
+    let head = *sh.head.borrow();
     let project = params.get("project").and_then(|v| v.as_str());
     let stage = params.get("stage").and_then(|v| v.as_str());
     let conn = index::open_index_ro(&sh.root).ok();
@@ -1142,10 +1330,11 @@ fn cards_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
                    "stage":r.stage,"status":r.status,"last":last})
         })
         .collect();
-    Ok(json!({"cards": rows, "head_seq": *sh.head.borrow()}))
+    Ok(json!({"cards": rows, "head_seq": head}))
 }
 
 fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let head = *sh.head.borrow();
     let needle = require_str(params, "card")?;
     let rel = resolve_card(sh, &needle)?;
     let content = std::fs::read_to_string(sh.root.join(&rel).join("task.md"))
@@ -1162,7 +1351,7 @@ fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
         "status": cs.front.status,
         "indexed": row.map(|r| json!({"stage":r.stage,"status":r.status,"file_hash":r.file_hash})),
         "markdown": content,
-        "head_seq": *sh.head.borrow(),
+        "head_seq": head,
     }))
 }
 
@@ -1251,6 +1440,14 @@ async fn card_set_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
         .map_err(|e| Error::internal(e.to_string()))?;
     let cs = card_state(&content).map_err(|e| Error::internal(e.to_string()))?;
     let from = cs.front.status.clone();
+    if let Some(expect) = params.get("expect_status").and_then(|v| v.as_str()) {
+        if expect != from {
+            return Err(stale(
+                format!("status is {from}, not {expect}"),
+                json!({"status": from}),
+            ));
+        }
+    }
     let mut front = cs.front.clone();
     front.status = status.clone();
     let seqs = set_front_cmd(
@@ -1264,6 +1461,44 @@ async fn card_set_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
     Ok(json!({"path": rel, "status": status, "seqs": seqs}))
 }
 
+/// 이미 닫힌 권한 요청의 `permission.resolved` 본문. 닫힘 이벤트는 대기 맵에서 빠진 뒤에
+/// 써지므로 잠깐 기다렸다 한 번 더 본다.
+async fn earlier_resolution(sh: &Shared, request_seq: u64) -> Option<Value> {
+    for attempt in 0..2 {
+        let root = sh.root.clone();
+        let found = tokio::task::spawn_blocking(move || -> Option<Value> {
+            let c = index::open_index_ro(&root).ok()?;
+            let line: String = c
+                .query_row(
+                    "SELECT line FROM events WHERE seq > ?1 AND kind = 'permission.resolved' \
+                     AND json_extract(line, '$.body.request_seq') = ?1 ORDER BY seq LIMIT 1",
+                    [request_seq as i64],
+                    |r| r.get(0),
+                )
+                .ok()?;
+            let v: Value = serde_json::from_str(&line).ok()?;
+            Some(v["body"].clone())
+        })
+        .await
+        .ok()
+        .flatten();
+        if found.is_some() || attempt == 1 {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    None
+}
+
+/// 비교 후 바꾸기가 어긋났다: `REFUSED reason:"stale"` + 지금 상태.
+fn stale(message: String, now: Value) -> Error {
+    let mut e = Error::refused(message, "stale");
+    if let Some(d) = e.data.as_mut() {
+        d["now"] = now;
+    }
+    e
+}
+
 /// 다음 단계로 옮긴다. 경로 끝이면 거절한다(완료는 별도 사람 절차).
 async fn card_advance(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let needle = require_str(params, "card")?;
@@ -1271,6 +1506,14 @@ async fn card_advance(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let content = std::fs::read_to_string(sh.root.join(&rel).join("task.md"))
         .map_err(|e| Error::internal(e.to_string()))?;
     let cs = card_state(&content).map_err(|e| Error::internal(e.to_string()))?;
+    if let Some(expect) = params.get("expect_stage").and_then(|v| v.as_str()) {
+        if expect != cs.front.stage {
+            return Err(stale(
+                format!("stage is {}, not {expect}", cs.front.stage),
+                json!({"stage": cs.front.stage}),
+            ));
+        }
+    }
     // `to`가 있으면 경로 안의 그 단계로 바로 옮긴다(칸반 끌어 놓기). 없으면 다음 단계.
     let (index, next) = match params.get("to").and_then(|v| v.as_str()) {
         Some(to) => match cs.front.path.iter().position(|s| s == to) {

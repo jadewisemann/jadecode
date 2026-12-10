@@ -8,8 +8,10 @@
 pub mod access;
 pub mod connectors;
 pub mod diff;
+pub mod hello;
 pub mod instances;
 pub mod intake;
+pub mod ops;
 pub mod rpc;
 pub mod server;
 pub mod worktree;

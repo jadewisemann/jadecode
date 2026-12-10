@@ -14,5 +14,6 @@ notify.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
+jc-proto.workspace = true
 jc-core.workspace = true
 jc-driver.workspace = true

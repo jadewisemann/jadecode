@@ -1,0 +1,207 @@
+//! 프로토콜 정비: server.hello, op 멱등성, 비교 후 바꾸기, 구독 해제, 재시작 때 권한 닫기.
+
+use futures_util::{SinkExt, StreamExt};
+use jc_core::workspace::Workspace;
+use jc_server::{serve, server::Bind, ServerConfig};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
+
+fn workspace(tag: &str) -> PathBuf {
+    let dir = jc_core::short_temp_root(tag);
+    let (mut ws, _) = Workspace::init(&dir, "test").unwrap();
+    ws.add_project("p1", None).unwrap();
+    ws.add_card(jc_core::NewCard {
+        project: "p1".into(),
+        title: "c".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    dir
+}
+
+async fn start(dir: &Path) -> Ws {
+    let sock = dir.join(".jadecode/s.sock");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let root = dir.to_path_buf();
+    let s2 = sock.clone();
+    tokio::spawn(async move {
+        let mut tx = Some(tx);
+        let _ = serve(root, Bind::Unix(s2), ServerConfig::default(), move |_| {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        })
+        .await;
+    });
+    tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    tokio_tungstenite::client_async("ws://localhost/jadecode", stream)
+        .await
+        .unwrap()
+        .0
+}
+
+async fn call(ws: &mut Ws, id: u64, method: &str, params: Value) -> Value {
+    ws.send(Message::text(
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Text(t) = m {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["id"] == json!(id) {
+                return v;
+            }
+        }
+    }
+}
+
+async fn card_path(ws: &mut Ws) -> String {
+    let r = call(ws, 90, "cards.list", json!({})).await;
+    r["result"]["cards"][0]["path"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn hello_and_resume() {
+    let dir = workspace("jph");
+    let mut ws = start(&dir).await;
+    let h = call(&mut ws, 1, "server.hello", json!({"protocol": 2})).await;
+    let r = &h["result"];
+    assert_eq!(r["protocol"], 2);
+    assert_eq!(r["scope"], "admin");
+    assert_eq!(r["resume_ok"], false);
+    let id = r["workspace_id"].as_str().unwrap().to_string();
+    assert!(r["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c == "op"));
+    let h2 = call(
+        &mut ws,
+        2,
+        "server.hello",
+        json!({"protocol": 2, "resume": {"workspace_id": id, "epoch": 1, "last_seq": 0}}),
+    )
+    .await;
+    assert_eq!(h2["result"]["resume_ok"], true);
+    assert_eq!(h2["result"]["workspace_id"], json!(id));
+}
+
+#[tokio::test]
+async fn op_replays_without_second_event() {
+    let dir = workspace("jpo");
+    let mut ws = start(&dir).await;
+    let card = card_path(&mut ws).await;
+    let p = json!({"card": card, "status": "blocked", "op": "op-1"});
+    let a = call(&mut ws, 1, "card.set_status", p.clone()).await;
+    let seqs_a = a["result"]["seqs"].clone();
+    assert!(!seqs_a.as_array().unwrap().is_empty(), "{a}");
+    let b = call(&mut ws, 2, "card.set_status", p).await;
+    assert_eq!(b["result"]["replayed"], true, "{b}");
+    assert_eq!(b["result"]["seqs"], seqs_a);
+    let head = call(&mut ws, 3, "events.head", json!({})).await;
+    assert_eq!(
+        head["result"]["seq"],
+        *seqs_a.as_array().unwrap().last().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn cas_refuses_stale() {
+    let dir = workspace("jpc");
+    let mut ws = start(&dir).await;
+    let card = card_path(&mut ws).await;
+    let r = call(
+        &mut ws,
+        1,
+        "card.set_status",
+        json!({"card": card, "status": "done", "expect_status": "working"}),
+    )
+    .await;
+    assert_eq!(r["error"]["data"]["reason"], "stale", "{r}");
+    assert_eq!(r["error"]["data"]["now"]["status"], "idle");
+    let r = call(
+        &mut ws,
+        2,
+        "card.advance",
+        json!({"card": card, "expect_stage": "nope"}),
+    )
+    .await;
+    assert_eq!(r["error"]["data"]["reason"], "stale", "{r}");
+}
+
+#[tokio::test]
+async fn unsubscribe_stops_events() {
+    let dir = workspace("jpu");
+    let mut ws = start(&dir).await;
+    let s = call(
+        &mut ws,
+        1,
+        "events.subscribe",
+        json!({"topics": [], "from_seq": 0}),
+    )
+    .await;
+    let sid = s["result"]["subscription"].as_u64().unwrap();
+    let u = call(
+        &mut ws,
+        2,
+        "events.unsubscribe",
+        json!({"subscription": sid}),
+    )
+    .await;
+    assert_eq!(u["result"]["found"], true);
+    let u = call(
+        &mut ws,
+        3,
+        "events.unsubscribe",
+        json!({"subscription": sid}),
+    )
+    .await;
+    assert_eq!(u["result"]["found"], false);
+}
+
+#[tokio::test]
+async fn restart_closes_open_permission_requests() {
+    let dir = workspace("jpr");
+    {
+        let (mut st, _, _) =
+            jc_core::store::Store::open(&dir, jc_core::store::Fsync::Batch).unwrap();
+        st.append(vec![jc_core::NewEvent::new(
+            "project/p1",
+            "permission.requested",
+            json!({"instance": "w-1", "tool": "Bash", "mode": "ask_human"}),
+        )])
+        .unwrap();
+    }
+    let mut ws = start(&dir).await;
+    let t = call(
+        &mut ws,
+        1,
+        "events.tail",
+        json!({"topics": ["project/p1"], "limit": 10}),
+    )
+    .await;
+    let evs = t["result"]["events"].as_array().unwrap().clone();
+    let closed = evs
+        .iter()
+        .find(|e| e["kind"] == "permission.resolved")
+        .unwrap_or_else(|| panic!("{evs:?}"));
+    assert_eq!(closed["body"]["source"], "server_restart");
+    assert_eq!(closed["body"]["decision"], "deny");
+}

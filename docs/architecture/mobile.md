@@ -283,6 +283,8 @@ JSON-RPC 2.0 over WebSocket은 그대로다(`questions.md:69-70`). 항목 끝의
 
 ### 6.3 동기화: seq·따라잡기·페이지
 
+> **반영(2026-12-10)**: `server.hello`(`crates/jc-server/src/hello.rs`, `workspace_id`는 `.jadecode/workspace_id`, `epoch` 1, `resume_ok` 판정, `capabilities`), head 경합 수정(`cards.list`·`card.get`·`instances.list`가 head를 먼저 읽음), `events.unsubscribe`, 응답·이벤트 두 줄 큐(응답 우선), 원격 연결 20초 Ping·60초 무응답 닫기, `op` 멱등성(`ops.rs`, 지금은 메모리 24시간), `card.set_status{expect_status}`·`card.advance{expect_stage}` 비교 후 바꾸기(`REFUSED reason:"stale"` + `data.now`), `permission.resolve` 먼저 답한 쪽이 이김(`already`·`already_resolved`), 시간 초과 `source:"timeout"`과 `deadline_ts`, 재시작 때 열린 요청을 `source:"server_restart"`로 닫기, `card.diff`. 시험은 `crates/jc-server/tests/protocol.rs`·`access.rs`. 남은 것: 종류 필터·프로필, `sync.state`·`sync.changes`·`inbox.list`·`inbox.answer`, slim, 최상위 `actor`, `state.sqlite`(ops 영속, devices·pairings).
+
 seq는 전역·빈틈없고 재시작과 색인 재생성 뒤에도 이어진다(각 일지 줄이 seq를 가짐). 그래서 `(workspace_id, epoch)`가 캐시 열쇠, seq가 커서다. 지금은 다른 워크스페이스의 캐시인지 알 길이 없고 `from_seq > head` 오류뿐이다(`server.rs:618-626`).
 
 - **`server.hello`** [지금, 결정 MD7]: 모든 연결의 첫 호출. 요청 `{protocol: 2, client{kind: desktop|mobile|cli, app_version, device_label}, resume?{workspace_id, epoch, last_seq}}`, 응답 `{protocol, min_client_protocol, server_version, workspace_id, workspace_label, epoch, head_seq, resume_ok, capabilities[], device?{id, name, scopes}, limits{max_frame, tail_max}}`. `server.info`는 CLI용으로 남기되 비`admin`에게서 절대 경로를 뺀다. **충돌 해결**: 이름은 `session.hello`가 아니라 `server.hello`(`대상.동사` 관례, `questions.md` Q3).
