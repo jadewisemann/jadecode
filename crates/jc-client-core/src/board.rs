@@ -160,6 +160,18 @@ pub struct CardDetail {
     pub stages: Vec<String>,
     /// "레포 · 브랜치"
     pub repos: Vec<String>,
+    /// 이 카드에 등록된 개발 서버 미리보기(서버가 `preview`를 알 때만).
+    pub previews: Vec<PreviewLink>,
+}
+
+/// 카드에 딸린 개발 서버 미리보기 하나(`preview.list`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PreviewLink {
+    pub name: String,
+    /// 머신 안의 개발 서버 포트.
+    pub target_port: u16,
+    /// 서버가 바깥에 연 포트.
+    pub listen_port: u16,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1020,12 +1032,37 @@ impl Board {
                     .collect()
             })
             .unwrap_or_default();
+        let previews = if self.has_capability("preview") {
+            self.previews_of(card).await.unwrap_or_default()
+        } else {
+            vec![]
+        };
         Ok(CardDetail {
             path: v["path"].as_str().unwrap_or(card).to_string(),
             markdown: v["markdown"].as_str().unwrap_or("").to_string(),
             stages,
             repos,
+            previews,
         })
+    }
+
+    /// 카드의 개발 서버 미리보기.
+    pub async fn previews_of(&mut self, card: &str) -> Result<Vec<PreviewLink>> {
+        let v = self.call("preview.list", json!({"card": card})).await?;
+        Ok(v["previews"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        Some(PreviewLink {
+                            name: p["name"].as_str()?.to_string(),
+                            target_port: p["target_port"].as_u64().unwrap_or(0) as u16,
+                            listen_port: p["listen_port"].as_u64().unwrap_or(0) as u16,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// 주제의 지난 이벤트(오래된 것부터).

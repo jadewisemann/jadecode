@@ -770,6 +770,11 @@ impl AppState {
                 }
                 self.toast(m, true)
             }
+            Outcome::OpenUrl(url) => {
+                // 휴대폰은 Chrome, 데스크톱은 기본 브라우저. 입장권은 한 번만 쓰인다.
+                drop(nsh_core::element::open_url(url));
+                self.toast("브라우저에서 미리보기를 엽니다", false);
+            }
             Outcome::Card(d) => self.details.update(|m| {
                 m.insert(d.path.clone(), d);
             }),

@@ -307,6 +307,36 @@ fn actions(pn: Pane, path: String) -> impl IntoElement {
             s.bot_menu.get(),
         )
     });
+    // 이 카드의 개발 서버 미리보기(카드 상세가 들고 온다).
+    let p = path.clone();
+    let previews = computed(move || {
+        s.details.with(|d| {
+            d.get(&p)
+                .map(|d| {
+                    d.previews
+                        .iter()
+                        .map(|x| x.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+    // 에이전트가 미리보기를 등록·삭제하면 카드 상세를 다시 읽는다.
+    let p = path.clone();
+    let preview_events = computed(move || {
+        s.card_events(&p)
+            .iter()
+            .filter(|e| e.kind.starts_with("preview."))
+            .count()
+    });
+    let p = path.clone();
+    let seen = std::cell::Cell::new(None::<usize>);
+    effect(move || {
+        let n = preview_events.get();
+        if seen.replace(Some(n)).is_some_and(|old| old != n) {
+            s.send(Action::LoadCard(p.clone()));
+        }
+    });
     dynamic(move || {
         let (live, done, extra, menu) = key.get();
         let mut row = view().flex_row().flex_wrap().items_center().gap(px(6.));
@@ -330,8 +360,17 @@ fn actions(pn: Pane, path: String) -> impl IntoElement {
             );
         }
         let (c_pr, c_dir, c_term) = (path.clone(), path.clone(), path.clone());
+        row = row.child(view().flex_1());
+        // 미리보기: 서버가 1회용 주소를 주고 시스템 브라우저가 연다(휴대폰도 같다).
+        for name in previews.get() {
+            let n = name.clone();
+            row = row.child(
+                btn_sm(format!("미리보기 · {name}"), Btn::Secondary)
+                    .test_id(&format!("preview:{name}"))
+                    .on_press(move || s.send(Action::OpenPreview(n.clone()))),
+            );
+        }
         row = row
-            .child(view().flex_1())
             .child(btn_sm("PR", Btn::Ghost).on_press(move || {
                 s.card_tab.set(CardTab::Thread);
                 s.say_to_card(&c_pr, None, PR_PROMPT.to_string());

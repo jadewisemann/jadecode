@@ -131,6 +131,8 @@ pub enum Action {
     },
     /// 답하지 않고 질문을 닫는다.
     DismissInbox(u64),
+    /// 개발 서버 미리보기를 브라우저로 연다(1회용 입장권 주소를 받는다).
+    OpenPreview(String),
     LoadCard(String),
     LoadHistory {
         key: String,
@@ -217,6 +219,8 @@ pub enum Outcome {
     Agents(Vec<AgentInfo>, Vec<BotInfo>),
     Intake(Vec<IntakeItem>),
     Connectors(Vec<ConnectorInfo>),
+    /// 이 주소를 시스템 브라우저로 연다(미리보기).
+    OpenUrl(String),
     /// 새 판(태그). 없으면 None.
     Update {
         latest: Option<String>,
@@ -448,6 +452,10 @@ fn run_action(
                 Err(e) => fail("닫기 실패", e),
             }
         }
+        Action::OpenPreview(name) => match rt.block_on(b.preview_open(&name)) {
+            Ok(url) => Outcome::OpenUrl(url),
+            Err(e) => fail("미리보기 열기 실패", e),
+        },
         Action::SendInstance { instance, text } => {
             match rt.block_on(b.send_to_instance(&instance, &text)) {
                 Ok(()) => Outcome::Info("보냈습니다".into()),

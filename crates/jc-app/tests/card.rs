@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use jc_app::Boot;
 use jc_app::pages::card::PR_PROMPT;
-use jc_client_core::board::{BoardSnapshot, BotInfo, CardDetail, Instance};
+use jc_client_core::board::{BoardSnapshot, BotInfo, CardDetail, Instance, PreviewLink};
 use jc_client_core::controller::{Action, Live, Outcome};
 use nsh_core::element::desktop::window;
 use nsh_core::prelude::*;
@@ -448,6 +448,7 @@ fn goal_tab_shows_card_markdown_and_its_stages() {
             markdown: "---\nid: c1\ntitle: 쿠폰 중복 적용 버그\n---\n\n# 쿠폰 버그\n\n쿠폰은 **한 번만** 적용된다.".into(),
             stages: vec!["refine".into(), "작업 중".into(), "review-x".into()],
             repos: vec![],
+            previews: vec![],
         }))
         .unwrap();
     app.ui.wait_for("쿠폰 버그").unwrap();
@@ -498,4 +499,34 @@ fn removed_card_and_live_status() {
     s.cards.retain(|c| c.id != "c3");
     app.live.replace(s);
     app.ui.wait_for("카드를 찾을 수 없습니다").unwrap();
+}
+
+#[test]
+fn preview_button_opens_the_dev_server() {
+    let mut app = open(card_fixture(), "c1", "쿠폰 중복 적용 버그");
+    assert!(!app.ui.screen().matches("id:preview:c1-web").unwrap());
+    app.outcomes
+        .send(Outcome::Card(CardDetail {
+            path: C1.into(),
+            markdown: String::new(),
+            stages: vec![],
+            repos: vec![],
+            previews: vec![PreviewLink {
+                name: "c1-web".into(),
+                target_port: 5173,
+                listen_port: 4800,
+            }],
+        }))
+        .unwrap();
+    app.ui.wait_for("id:preview:c1-web").unwrap();
+    app.sent();
+    app.ui.press("id:preview:c1-web").unwrap();
+    let sent = app.sent();
+    assert!(
+        has(
+            &sent,
+            |a| matches!(a, Action::OpenPreview(n) if n == "c1-web")
+        ),
+        "{sent:?}"
+    );
 }

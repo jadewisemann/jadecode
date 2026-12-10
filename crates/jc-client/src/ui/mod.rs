@@ -974,6 +974,10 @@ impl Workspace {
                 }
                 Outcome::Intake(v) => self.intake = v,
                 Outcome::Connectors(v) => self.connectors = v,
+                Outcome::OpenUrl(url) => {
+                    cx.open_url(&url);
+                    self.toast("브라우저에서 미리보기를 엽니다", false)
+                }
                 Outcome::Update { latest, manual } => {
                     if manual {
                         match &latest {

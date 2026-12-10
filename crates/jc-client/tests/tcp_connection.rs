@@ -93,6 +93,46 @@ fn core_client_works_over_tcp() {
         ))
         .unwrap();
     assert!(fresh.get("replayed").is_none(), "{fresh}");
+
+    // 원격 연결의 스냅숏은 범위를 들고 있다: 관리자 전용 동작은 서버에 가지 않는다.
+    assert_eq!(client.live.snapshot().scope, "act");
+    assert!(!client.live.snapshot().is_admin());
+    client.send(Action::LoadConnectors);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(o) = client.try_recv() {
+            assert!(
+                matches!(&o, Outcome::Connectors(v) if v.is_empty()),
+                "{o:?}"
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 개발 서버 미리보기: 카드 상세가 목록을 들고, 연 주소는 붙은 호스트를 쓴다.
+    let dev = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dev_port = dev.local_addr().unwrap().port();
+    let card_path = card["path"].as_str().unwrap().to_string();
+    let reg = rt
+        .block_on(b.call(
+            "preview.register",
+            serde_json::json!({"name": "t-web", "port": dev_port, "card": card_path}),
+        ))
+        .unwrap();
+    let detail = rt.block_on(b.card_detail(&card_path)).unwrap();
+    assert_eq!(detail.previews.len(), 1, "{reg}");
+    assert_eq!(detail.previews[0].name, "t-web");
+    assert_eq!(detail.previews[0].target_port, dev_port);
+    let url = rt.block_on(b.preview_open("t-web")).unwrap();
+    assert!(
+        url.starts_with(&format!(
+            "http://127.0.0.1:{}/__jc/enter?t=",
+            detail.previews[0].listen_port
+        )),
+        "{url}"
+    );
     let _ = std::fs::remove_dir_all(&ws);
 }
 

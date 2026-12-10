@@ -452,7 +452,8 @@ seq는 전역·빈틈없고 재시작과 색인 재생성 뒤에도 이어진다
   - RPC: `preview.list`(read), `preview.register {name, port, card?, project?}`·`preview.remove {name}`·`preview.open {name}`(act). 등록·삭제는 카드 주제에 `preview.registered`·`preview.removed`를 남긴다. `hello.capabilities`에 `preview`.
   - 브라우저 인증: `preview.open`이 2분짜리 1회용 입장권 주소(`/__jc/enter?t=…`)를 준다. 입장하면 미리보기마다 다른 비밀을 `HttpOnly; SameSite=Lax` 쿠키(`jc_pv_<포트>`)로 심고 원래 경로로 보낸다. 쿠키가 없거나 틀리면 401이다. 개발 서버로 넘길 때 `jc_pv_` 쿠키는 모두 빼고 `Host`를 `localhost:<port>`로 바꾼다(Vite `allowedHosts` 통과). 웹소켓 업그레이드도 그대로 잇는다. 기기를 해지하면 모든 비밀을 바꾼다.
   - 에이전트: MCP 도구 `preview {port, name?, card?, remove?}`(이름 기본 `<카드>-web`). 사람: `jadecode preview [add|rm|open]`, `open`은 QR도 찍는다. 클라이언트: `Board::preview_open(name)`이 자기가 붙은 호스트로 주소를 만든다.
-  - 남은 일: 앱 카드 상세의 "미리보기 열기" 버튼, Tailscale `serve`로 HTTPS를 얹는 선택지.
+  - 앱: 카드 상세에 등록된 미리보기마다 "미리보기 · <이름>" 버튼이 있다. 누르면 `preview.open`으로 입장권을 받아, 앱이 접속한 서버 주소로 바꾼 뒤 브라우저에서 연다. 카드에 `preview.*` 이벤트가 쌓이면 목록을 다시 읽는다. 원격 기기(`act` 이하)에서는 관리자 전용 화면(연결 설정, 프로젝트 추가, 지금 동기화)을 숨긴다.
+  - 남은 일: Tailscale `serve`로 HTTPS를 얹는 선택지.
 
 `questions.md` 라운드 B 형식을 따른다. 추천안을 맨 앞에 둔다.
 
