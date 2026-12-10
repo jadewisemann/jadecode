@@ -319,8 +319,9 @@ fn bot_row(instance: &str, bot: &str, ts: u64, entries: Vec<vm::ChatEntry>, cx: 
         .child(txt(FS_SM, TEXT, look.name.clone()).font_weight(W_SEMI))
         .child(rtxt(12., FAINT, cx.ago(ts)));
     if instance.chars().count() > 2 {
-        head = head
-            .child(txt(11., LINE2, instance.chars().take(6).collect::<String>()).font_family(MONO));
+        head = head.child(
+            txt(11., LINE2, instance.chars().take(6).collect::<String>()).font_family(MONO_FAMILY),
+        );
     }
     let mut body = view()
         .flex_col()
@@ -447,7 +448,7 @@ fn tools(first_seq: u64, lines: Vec<String>) -> View {
             move || !open.get(),
             move || {
                 txt(11.5, FAINT, last.clone())
-                    .font_family(MONO)
+                    .font_family(MONO_FAMILY)
                     .truncate()
                     .min_w(px(0.))
             },
@@ -473,7 +474,7 @@ fn tools(first_seq: u64, lines: Vec<String>) -> View {
                 for l in &lines {
                     list = list.child(
                         txt(11.5, MUTED, format!("› {l}"))
-                            .font_family(MONO)
+                            .font_family(MONO_FAMILY)
                             .truncate(),
                     );
                 }
@@ -521,7 +522,7 @@ fn notice(seq: u64, kind: String, head: String, t: String, tone: &'static str, c
             .bg(rgb(BG))
             .border_1()
             .border_color(rgb(LINE))
-            .child(txt(12., TEXT, t).font_family(MONO).selectable(true))
+            .child(txt(12., TEXT, t).font_family(MONO_FAMILY).selectable(true))
             .into_element()
     } else {
         md(t).into_element()

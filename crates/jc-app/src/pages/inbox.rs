@@ -293,7 +293,11 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>) -> View {
                         .bg(rgb(BG))
                         .border_1()
                         .border_color(rgb(LINE))
-                        .child(txt(13., TEXT, body).font_family(MONO).selectable(true)),
+                        .child(
+                            txt(13., TEXT, body)
+                                .font_family(MONO_FAMILY)
+                                .selectable(true),
+                        ),
                 )
                 .child(
                     view()

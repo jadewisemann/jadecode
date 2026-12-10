@@ -51,6 +51,9 @@ pub const WHITE: u32 = 0xffffff;
 pub const HUMAN_BUBBLE: u32 = 0x262046;
 
 pub const MONO: &str = "Menlo";
+/// nsh 화면의 고정폭 글꼴 목록(CSS처럼 앞에서부터 찾는다). macOS는 Menlo, 그 밖(Linux의
+/// fontconfig `monospace`, Android)은 시스템 고정폭 글꼴. GPUI는 목록을 읽지 못하므로 `MONO`를 쓴다.
+pub const MONO_FAMILY: &str = "Menlo, ui-monospace";
 
 /// `0xRRGGBB` 색에 투명도(0~1)를 붙여 `rgba()`에 넘길 값으로 만든다.
 pub const fn alpha(color: u32, a: f32) -> u32 {

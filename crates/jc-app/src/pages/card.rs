@@ -172,7 +172,7 @@ fn head(pn: Pane, path: String) -> View {
             project_label(&s.snap.get(), &project)
         }))
         .child(txt(FS_SUB, FAINT, "·"))
-        .child(txt(12., FAINT, format!("jc/{slug}")).font_family(MONO));
+        .child(txt(12., FAINT, format!("jc/{slug}")).font_family(MONO_FAMILY));
 
     // 단계: 카드가 정한 경로, 없으면 프로젝트의 열 순서.
     let p = path.clone();
@@ -769,7 +769,11 @@ fn diff_loaded(s: AppState, card: &str, text: &str) -> View {
             extra = extra.child(txt(FS_XS, FAINT, "git에 아직 없는 새 파일"));
             // 많으면 앞의 몇 개만(diff 보기를 밀어내지 않게).
             for f in parts.untracked.iter().take(UNTRACKED_SHOWN) {
-                extra = extra.child(txt(12., MUTED, f.clone()).font_family(MONO).truncate());
+                extra = extra.child(
+                    txt(12., MUTED, f.clone())
+                        .font_family(MONO_FAMILY)
+                        .truncate(),
+                );
             }
             if parts.untracked.len() > UNTRACKED_SHOWN {
                 let more = parts.untracked.len() - UNTRACKED_SHOWN;
@@ -784,7 +788,7 @@ fn diff_loaded(s: AppState, card: &str, text: &str) -> View {
     if parts.patch.trim().is_empty() {
         return out.child(view().flex_1());
     }
-    // 파일 머리: 경로와 +/−. 누르면 그 파일을 접고 편다. 글꼴은 테마의 고정폭(MONO는 macOS 글꼴).
+    // 파일 머리: 경로와 +/−. 누르면 그 파일을 접고 편다. 글꼴은 테마의 고정폭 목록(MONO_FAMILY).
     let dv = component_ref::<DiffView>();
     out.child(
         view().flex_1().min_h(px(0.)).test_id("diff").child(

@@ -1093,14 +1093,14 @@ fn pairing_panel(s: AppState) -> View {
         .child(txt(FS_SUB, FAINT, "코드"))
         .child(
             txt(22., TEXT, p.display.clone())
-                .font_family(MONO)
+                .font_family(MONO_FAMILY)
                 .font_weight(W_SEMI)
                 .test_id("pair-code"),
         )
         .child(txt(FS_SUB, MUTED, expiry))
         .child(
             txt(FS_XS, FAINT, p.uri.clone())
-                .font_family(MONO)
+                .font_family(MONO_FAMILY)
                 .test_id("pair-uri"),
         );
     if p.listening.is_none() {
