@@ -151,10 +151,11 @@ crates/
   jc-core           jc-proto에 의존하고 다시 내보냄(서버 코드가 흔들리지 않게)
   jc-server         jc-proto에 의존
   jc-client-core/   새로. 휴대폰에 필요한 전부. GPUI·jc-server·jc-core·rusqlite·libc·std::process 없음
-  jc-mobile-ffi/    새로(휴대폰 단계). UniFFI 겉면 → Swift/Kotlin 바인딩
+  jc-mobile-ffi/    (취소: nsh 전면 결정으로 불필요. 10절 U1 답)
+  jc-app/           새로. nsh 앱 하나로 Linux·macOS 데스크톱과 Android·iOS 휴대폰
   jc-client/        데스크톱 GPUI = jc-client-core + ui + 데스크톱 접착
                     기능: ui, embed(내장 jc-server), desktop-os
-apps/ios/, apps/android/   (휴대폰 단계) 네이티브 셸
+apps/ios/, apps/android/   (취소: jc-app이 대신함)
 ```
 
 - `jc-client-core` 의존성 예산: `serde`, `serde_json`, `tokio`(`rt, net, time, sync, macros`만), `tokio-tungstenite`(rustls, `tailscale serve`의 `wss://`용), `futures-util`, `jc-proto`, `thiserror`.
@@ -429,6 +430,7 @@ seq는 전역·빈틈없고 재시작과 색인 재생성 뒤에도 이어진다
 | C7·U2 휴대폰 범위 | **전부**(칸반 드래그, diff 전체, 터미널 포함). 더해서 서버 머신에서 띄운 개발 서버(브라우저로 보는 화면)를 휴대폰에서 열 수 있으면 좋다. Vercel `portless`처럼 이름 붙은 주소 | 3절 "하지 않는 일"의 칸반·diff·터미널 제외를 거둔다. 개발 서버 미리보기를 새 항목으로 둔다(아래) |
 | C3 상시 서버 | 1차: 예. **2차: 워커 없이 앱 하나**(orca, herdr, T3 Code처럼). Linux는 화면 있는 PC용 앱(서버 포함)과 서버용(서버 + CLI)으로 나눈다 | MD4를 바꾼다(6.1 「서버 수명」). LaunchAgent를 쓰지 않는다. 앱이 메뉴 막대·트레이에 남아 서버를 계속 돌린다. 배포물은 Mac 앱, Linux 데스크톱 묶음(`jadecode-client` + `jadecode` + `jadecode-mcp`), Linux 서버 묶음(`jadecode` + `jadecode-mcp` + systemd 유닛, GPU·X11 의존 없음)의 셋이다. 지금 Linux tarball은 이 넷을 한 묶음에 넣는다(`.github/workflows/release.yml:51-52`) |
 | C4~C6 푸시 | 1차: 되면 좋다. **2차: 우선 하지 않는다** | M3(푸시)과 S16을 첫 모바일 릴리스에서 뺀다. 첫 모바일 릴리스는 M2만이다. 휴대폰은 앞 화면일 때만 실시간으로 받는다. 나중에 넣을 때 Android 후보는 FCM과 UnifiedPush(ntfy)다 |
+| U1 데스크톱 툴킷 | **nsh 전면**("걍 nsh로 하자") | 데스크톱(macOS·Linux)도 nsh로 옮긴다(`ui-framework.md` 7-1절 결정). 휴대폰과 데스크톱이 한 nsh 크레이트 `crates/jc-app`을 쓰므로 4.1의 `jc-mobile-ffi`(UniFFI)와 `apps/ios`·`apps/android` 네이티브 셸은 만들지 않는다. 휴대폰 빌드는 `jc-app`의 Android 대상이다 |
 | C11 berth·S10 | 질문 뜻을 물음 | 다시 설명하고 묻는다. 개발 서버 미리보기는 berth의 `berth run`(이름 붙여 노출)과 같은 기능이라, berth는 "참고만"이 아니라 그 기능을 jadecode로 옮기는 쪽으로 다시 추천한다 |
 
 **개발 서버 미리보기** [새, 라운드 C 답에서]
