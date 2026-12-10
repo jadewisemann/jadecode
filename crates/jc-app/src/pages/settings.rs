@@ -31,7 +31,14 @@ pub fn page() -> impl IntoElement {
     let tabs = seg()
         .role(AccessibilityRole::Tablist)
         .child(tab_item(SettingsTab::General, "일반"))
-        .child(tab_item(SettingsTab::Connectors, "연결"))
+        // 커넥터는 관리자 연결에서만 다룬다(원격 기기는 서버가 거절한다).
+        .child(dynamic(move || {
+            if s.is_admin() {
+                tab_item(SettingsTab::Connectors, "연결").into_element()
+            } else {
+                view().into_element()
+            }
+        }))
         .child(tab_item(SettingsTab::Agents, "에이전트·봇"));
     view()
         .flex_1()
@@ -51,7 +58,8 @@ pub fn page() -> impl IntoElement {
                 .min_h(px(0.))
                 .child(dynamic(move || match s.settings_tab.get() {
                     SettingsTab::General => general_page(s).into_element(),
-                    SettingsTab::Connectors => connectors_page(s).into_element(),
+                    SettingsTab::Connectors if s.is_admin() => connectors_page(s).into_element(),
+                    SettingsTab::Connectors => general_page(s).into_element(),
                     SettingsTab::Agents => agents_page(s).into_element(),
                 })),
         )

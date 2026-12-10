@@ -65,6 +65,9 @@ pub struct BoardSnapshot {
     /// 최근 이벤트 전부(카드 스레드·오케스트레이터 대화가 이력 뒤에 이어 붙인다).
     #[serde(default)]
     pub recent: Vec<EventRow>,
+    /// 이 연결의 권한 범위(`server.hello`의 `scope`). 비었으면 모른다(옛 서버·시험): 관리자로 본다.
+    #[serde(default)]
+    pub scope: String,
 }
 
 /// `recent`에 남기는 최대 이벤트 수.
@@ -99,6 +102,11 @@ impl std::ops::Deref for SnapshotHandle {
 }
 
 impl BoardSnapshot {
+    /// 관리자 연결인가(커넥터·GitHub 동기화처럼 관리자만 부를 수 있는 화면을 보일지).
+    pub fn is_admin(&self) -> bool {
+        self.scope.is_empty() || self.scope == "admin"
+    }
+
     /// 단계 목록(보드 열). 프로젝트별로 다를 수 있으므로 등장 순서를 보존한다.
     pub fn stages(&self, project: Option<&str>) -> Vec<String> {
         let mut out: Vec<String> = vec![];
@@ -665,6 +673,7 @@ impl Board {
             messages,
             pending_permissions: pending,
             recent,
+            scope: self.scope().to_string(),
         };
         Ok(())
     }

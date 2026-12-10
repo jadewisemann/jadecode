@@ -109,6 +109,7 @@ pub fn fixture() -> BoardSnapshot {
             json!({"tool": "Bash", "input": {"command": "cargo test"}, "actor": {"bot": "worker", "instance": "w-1"}}),
         )],
         recent,
+        scope: String::new(),
     }
 }
 

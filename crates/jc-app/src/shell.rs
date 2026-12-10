@@ -410,7 +410,11 @@ fn projects() -> View {
                 .child(section("프로젝트")),
         )
         .child(view().flex_1())
-        .child(
+        // 프로젝트 만들기는 관리자 범위다(짝지은 휴대폰에서는 숨긴다).
+        .child(dynamic(move || {
+            if !s.is_admin() {
+                return view().into_element();
+            }
             view()
                 .mt(px(10.))
                 .px(px(8.))
@@ -421,8 +425,9 @@ fn projects() -> View {
                 .label("새 프로젝트")
                 .accessibility_state(opens(s, Modal::NewProject))
                 .on_press(move || s.open_modal(Modal::NewProject))
-                .child(txt(15., FAINT, "+")),
-        );
+                .child(txt(15., FAINT, "+"))
+                .into_element()
+        }));
     // 줄은 프로젝트(이름·카드 수)가 바뀔 때만 다시 만든다. 기다리는 수는 줄마다 따로 구독한다.
     let rows = computed(move || {
         s.snap.with(|snap| {

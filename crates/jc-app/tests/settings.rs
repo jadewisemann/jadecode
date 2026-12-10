@@ -535,3 +535,33 @@ fn save_button_keeps_composing_text() {
     assert_eq!(fields.0["channel_id"], "채널하");
     assert_eq!(fields.1, "p1");
 }
+
+#[test]
+fn paired_phone_does_not_see_admin_only_controls() {
+    let _l = lock();
+    let mut snap = fixture();
+    snap.scope = "act".into();
+    let mut app = open(snap);
+    let screen = app.ui.screen();
+    assert!(screen.shows("일반"));
+    assert!(
+        !screen.matches("label:연결").unwrap(),
+        "{:?}",
+        screen.texts()
+    );
+    assert!(screen.shows("에이전트·봇"));
+    assert!(!screen.matches("label:새 프로젝트").unwrap());
+    // 관리자 연결이면 보인다.
+    app.ui.press("label:보드").unwrap();
+    app.ui.wait_for("id:kanban").unwrap();
+    assert!(!app.ui.screen().matches("label:지금 동기화").unwrap());
+}
+
+#[test]
+fn admin_connection_sees_connectors() {
+    let _l = lock();
+    let app = open(fixture());
+    let screen = app.ui.screen();
+    assert!(screen.matches("label:연결").unwrap());
+    assert!(screen.matches("label:새 프로젝트").unwrap());
+}

@@ -128,7 +128,7 @@ pub fn ordered_stages(s: &BoardSnapshot, project: Option<&str>) -> Vec<String> {
     out
 }
 
-/// 사람의 답을 기다리는 질문·올림·오류(뒤에 사람 말이나 답이 없는 것).
+/// 사람의 답을 기다리는 질문·올림·오류(뒤에 그 질문을 닫는 사람 말·답·닫기가 없는 것).
 pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
     let mut out: Vec<EventRow> = vec![];
     let mut all: Vec<&EventRow> = s.messages.iter().chain(s.recent.iter()).collect();
@@ -139,8 +139,14 @@ pub fn open_questions(s: &BoardSnapshot) -> Vec<EventRow> {
             "msg.ask" | "msg.escalation" | "msg.error" | "msg.propose" => {
                 out.push((*e).clone());
             }
-            "msg.human" | "msg.reply" | "msg.instruction" => {
-                out.retain(|q| q.topic != e.topic);
+            // 서버 `inbox::compute`와 같은 규칙: `reply_to`가 있으면 그 질문 하나만 닫고,
+            // 없는 사람 말은 같은 주제의 질문을 모두 닫는다. `msg.dismissed`는 늘 하나만.
+            "msg.human" | "msg.reply" | "msg.instruction" | "msg.dismissed" => {
+                match e.body["reply_to"].as_u64() {
+                    Some(q) => out.retain(|x| x.seq != q),
+                    None if e.kind != "msg.dismissed" => out.retain(|q| q.topic != e.topic),
+                    None => {}
+                }
             }
             // 카드가 끝났으면 질문도 닫힌 것으로 본다.
             "card.status_changed" if e.body["to"].as_str() == Some("done") => {
@@ -1363,6 +1369,40 @@ mod tests {
         assert_eq!(goal_summary(md), "내보내기 버튼이 Safari에서 동작한다.");
         assert_eq!(goal_summary("# 제목만\n"), "제목만");
         assert_eq!(goal_summary("첫 문단\n"), "첫 문단");
+    }
+
+    #[test]
+    fn questions_close_like_the_server_inbox() {
+        let e = |seq: u64, topic: &str, kind: &str, body: serde_json::Value| EventRow {
+            seq,
+            ts: 0,
+            topic: topic.into(),
+            kind: kind.into(),
+            body,
+        };
+        let c = "project/p/card/c";
+        let mut s = BoardSnapshot {
+            recent: vec![
+                e(1, c, "msg.ask", json!({"question": "a"})),
+                e(2, c, "msg.ask", json!({"question": "b"})),
+                e(3, "project/p", "msg.ask", json!({"question": "o"})),
+            ],
+            ..Default::default()
+        };
+        let open = |s: &BoardSnapshot| open_questions(s).iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(open(&s), vec![1, 2, 3]);
+        // `reply_to`가 있는 답은 그 질문 하나만 닫는다.
+        s.recent
+            .push(e(4, c, "msg.human", json!({"text": "A", "reply_to": 1})));
+        assert_eq!(open(&s), vec![2, 3]);
+        // 닫기도 하나만.
+        s.recent
+            .push(e(5, "project/p", "msg.dismissed", json!({"reply_to": 3})));
+        assert_eq!(open(&s), vec![2]);
+        // `reply_to` 없는 사람 말은 그 주제의 질문을 모두 닫는다.
+        s.recent
+            .push(e(6, c, "msg.human", json!({"text": "다 됐어"})));
+        assert!(open(&s).is_empty());
     }
 
     #[test]

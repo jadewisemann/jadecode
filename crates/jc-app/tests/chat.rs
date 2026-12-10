@@ -180,9 +180,15 @@ fn question_options_answer_the_orchestrator() {
     app.ui.wait_for("label:쿠폰 먼저").unwrap();
     assert!(app.ui.screen().shows("아래 칸에 적어 답할 수도 있습니다"));
     app.ui.press("label:쿠폰 먼저").unwrap();
+    // 서버(`inbox.answer`)가 물은 오케스트레이터에게 전하고 질문을 닫는다.
     let sent = app.sent();
-    assert_eq!(orchestrator_texts(&sent), vec!["쿠폰 먼저".to_string()]);
-    app.ui.wait_for("답을 보냈습니다").unwrap();
+    assert!(
+        sent.iter().any(|a| matches!(
+            a,
+            Action::AnswerInbox { reply_to: 14, text } if text == "쿠폰 먼저"
+        )),
+        "{sent:?}"
+    );
 }
 
 #[test]

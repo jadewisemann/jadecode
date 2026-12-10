@@ -332,6 +332,12 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>) -> View {
                         ib.answer.focus();
                     }),
             );
+            // 답이 필요 없어진 질문을 닫는다(서버가 `msg.dismissed`를 남겨 다른 기기에서도 닫힌다).
+            btns = btns.child(
+                btn_sm("답 없이 닫기", Btn::Ghost)
+                    .test_id(&format!("inbox-dismiss-{seq}"))
+                    .on_press(move || s.dismiss(seq)),
+            );
             v = v.child(md(body)).child(btns);
         }
     }

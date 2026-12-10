@@ -358,6 +358,25 @@ pub fn spawn_action_thread(
         .ok();
 }
 
+/// 관리자 범위가 필요한 동작을 관리자가 아닌 연결(짝지은 휴대폰·원격 TCP)에서 부르면
+/// 서버에 보내지 않고 답을 정한다: 커넥터 목록은 빈 것, 나머지는 안내.
+fn admin_only(scope: &str, a: &Action) -> Option<Outcome> {
+    if scope == "admin" {
+        return None;
+    }
+    match a {
+        Action::LoadConnectors => Some(Outcome::Connectors(vec![])),
+        Action::SaveConnector { .. }
+        | Action::RemoveConnector(_)
+        | Action::SyncConnectors(_)
+        | Action::TestConnector(_)
+        | Action::AddProject { .. } => Some(Outcome::Error(
+            "이 연결로는 할 수 없습니다(서버 머신의 앱이나 CLI에서 하세요)".into(),
+        )),
+        _ => None,
+    }
+}
+
 fn run_action(
     rt: &tokio::runtime::Runtime,
     b: &mut Board,
@@ -366,6 +385,9 @@ fn run_action(
     a: Action,
 ) -> Outcome {
     let fail = |what: &str, e: anyhow::Error| Outcome::Error(format!("{what}: {e:#}"));
+    if let Some(o) = admin_only(b.scope(), &a) {
+        return o;
+    }
     match a {
         Action::Advance(card) => match rt.block_on(b.advance(&card)) {
             Ok(stage) => Outcome::Info(format!("다음 단계로: {}", format::stage_label(&stage))),
@@ -625,4 +647,24 @@ pub fn spawn_subscription_thread(board: Board, conn: Connection, live: Arc<Live>
             });
         })
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_connections_skip_admin_actions() {
+        assert!(admin_only("admin", &Action::LoadConnectors).is_none());
+        assert!(matches!(
+            admin_only("act", &Action::LoadConnectors),
+            Some(Outcome::Connectors(v)) if v.is_empty()
+        ));
+        assert!(matches!(
+            admin_only("act", &Action::SyncConnectors(None)),
+            Some(Outcome::Error(_))
+        ));
+        assert!(admin_only("act", &Action::LoadIntake).is_none());
+        assert!(admin_only("read", &Action::DismissInbox(3)).is_none());
+    }
 }

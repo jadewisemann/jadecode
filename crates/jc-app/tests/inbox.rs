@@ -173,16 +173,15 @@ fn question_options_answer_the_bot() {
     );
     app.ui.press("label:v2로").unwrap();
     app.ui.settle();
-    // 물은 워커(w-1)가 떠 있으니 그 인스턴스로 바로 보낸다.
+    // 서버(`inbox.answer`)가 물은 워커(w-1)를 찾아 전한다.
     let sent = app.sent();
     assert!(
         sent.iter().any(|a| matches!(
             a,
-            Action::SendInstance { instance, text } if instance == "w-1" && text == "v2로"
+            Action::AnswerInbox { reply_to: 6, text } if text == "v2로"
         )),
         "{sent:?}"
     );
-    app.ui.wait_for("답을 보냈습니다").unwrap();
 }
 
 #[test]
@@ -193,13 +192,12 @@ fn enter_answers_the_selected_question_and_clears() {
         .unwrap();
     app.ui.submit("id:inbox-answer").unwrap();
     app.ui.settle();
-    // c2의 워커(w-2)는 떠 있지 않으니 깨워서 그 말을 첫 지시로 보낸다.
+    // c2의 질문(seq 4). 워커가 쉬고 있으면 서버가 깨워 전한다.
     let sent = app.sent();
     assert!(
         sent.iter().any(|a| matches!(
             a,
-            Action::StartWorker { card, then_send: Some(t), .. }
-                if card == "work/p1/c2" && t == "네, 지원해 주세요"
+            Action::AnswerInbox { reply_to: 4, text } if text == "네, 지원해 주세요"
         )),
         "{sent:?}"
     );
@@ -213,9 +211,7 @@ fn enter_answers_the_selected_question_and_clears() {
     app.ui.settle();
     let sent = app.sent();
     assert!(
-        !sent
-            .iter()
-            .any(|a| matches!(a, Action::StartWorker { .. } | Action::SendInstance { .. })),
+        !sent.iter().any(|a| matches!(a, Action::AnswerInbox { .. })),
         "{sent:?}"
     );
 }
@@ -357,7 +353,7 @@ fn orchestrator_question_has_no_card() {
     // 오케스트레이터 대화의 최근 줄.
     assert!(screen.shows("결제 버그 고쳐 줘"));
     assert!(screen.shows("나"));
-    // 답은 오케스트레이터에게.
+    // 답은 서버가 오케스트레이터에게 전한다.
     app.ui.type_text("id:inbox-answer", "아니요").unwrap();
     app.ui.submit("id:inbox-answer").unwrap();
     app.ui.settle();
@@ -365,9 +361,17 @@ fn orchestrator_question_has_no_card() {
     assert!(
         sent.iter().any(|a| matches!(
             a,
-            Action::SendOrchestrator { project, text } if project == "p1" && text == "아니요"
+            Action::AnswerInbox { reply_to: 7, text } if text == "아니요"
         )),
         "{sent:?}"
+    );
+    // 답 없이 닫기.
+    app.ui.press("id:inbox-dismiss-7").unwrap();
+    app.ui.settle();
+    assert!(
+        app.sent()
+            .iter()
+            .any(|a| matches!(a, Action::DismissInbox(7)))
     );
 }
 

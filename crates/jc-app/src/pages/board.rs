@@ -772,8 +772,12 @@ fn intake_column(b: Board, incoming: bool) -> View {
             move |it, _| intake_tile(b, it, incoming),
         ));
     if incoming {
-        let hot = signal(false);
-        body = body.child(
+        // 동기화는 커넥터(관리자 범위)를 부르므로 원격 기기에서는 숨긴다.
+        body = body.child(dynamic(move || {
+            if !s.is_admin() {
+                return view().into_element();
+            }
+            let hot = signal(false);
             view()
                 .px(px(6.))
                 .pt(px(2.))
@@ -791,8 +795,9 @@ fn intake_column(b: Board, incoming: bool) -> View {
                     text("지금 동기화")
                         .text_size(px(12.))
                         .text_color(move || if hot.get() { rgb(TEXT) } else { rgb(FAINT) }),
-                ),
-        );
+                )
+                .into_element()
+        }));
     }
     view()
         .flex_none()

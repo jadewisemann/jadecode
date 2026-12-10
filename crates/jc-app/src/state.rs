@@ -275,6 +275,11 @@ impl AppState {
         self.snap.get_untracked()
     }
 
+    /// 관리자 연결인가(구독하며 읽는다). 짝지은 휴대폰·원격 TCP는 아니다: 커넥터·새 프로젝트를 숨긴다.
+    pub fn is_admin(&self) -> bool {
+        self.snap.with(|x| x.is_admin())
+    }
+
     /// 서버 쪽 동작을 보낸다. 연결이 없으면(시험) 버린다.
     pub fn send(&self, a: Action) {
         self.tx.with_untracked(|tx| {
@@ -584,38 +589,23 @@ impl AppState {
 
     // ---------- 확인 요청 ----------
 
-    /// 확인 요청(질문)에 답한다: 물은 봇에게 돌려준다.
+    /// 확인 요청(질문)에 답한다. 서버(`inbox.answer`)가 물은 봇을 찾아(쉬고 있으면 깨워) 전하고
+    /// `reply_to`를 단 사람 말을 남긴다. 그래서 휴대폰·다른 창에서도 같은 질문이 닫힌다.
+    /// 결과 알림은 컨트롤러가 띄운다.
     pub fn answer(&self, e: &EventRow, text: String) {
-        let snap = self.snap_now();
-        match vm::answer_target(e, &snap.instances) {
-            Some(vm::AnswerTo::Card {
-                instance: Some(inst),
-                ..
-            }) => self.send(Action::SendInstance {
-                instance: inst,
-                text,
-            }),
-            Some(vm::AnswerTo::Card {
-                card,
-                instance: None,
-            }) => {
-                let bot = vm::bot_of(e, &vm::bot_map(&[], &snap.instances));
-                let bot = if bot.is_empty() || bot == "orchestrator" {
-                    None
-                } else {
-                    Some(bot)
-                };
-                self.say_to_card(&card, bot, text);
-            }
-            Some(vm::AnswerTo::Orchestrator { project }) => {
-                self.send(Action::SendOrchestrator { project, text })
-            }
-            None => {
-                self.toast("답을 보낼 곳을 찾지 못했습니다", true);
-                return;
-            }
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
         }
-        self.toast("답을 보냈습니다", false);
+        self.send(Action::AnswerInbox {
+            reply_to: e.seq,
+            text,
+        });
+    }
+
+    /// 답하지 않고 질문을 닫는다.
+    pub fn dismiss(&self, seq: u64) {
+        self.send(Action::DismissInbox(seq));
     }
 
     /// 확인 요청 목록(오래 기다린 순). 구독하며 읽는다.
