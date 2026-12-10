@@ -2753,6 +2753,10 @@ async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, 
         "memory.list" => crate::files::rpc_memory_list(sh).await,
         "memory.get" => crate::files::rpc_memory_get(sh, params).await,
         "memory.put" => crate::files::rpc_memory_put(sh, params).await,
+        "card.raw" => crate::insight::rpc_card_raw(sh, params).await,
+        "usage.get" => crate::insight::rpc_usage(sh, params).await,
+        "issues.list" => crate::insight::rpc_issues_list(sh, params).await,
+        "issues.start" => crate::insight::rpc_issues_start(sh, params).await,
         "connectors.presets" => Ok(json!({"presets": connectors::presets()})),
         "connectors.list" => {
             let list = connectors::load(&sh.root).map_err(internal)?;

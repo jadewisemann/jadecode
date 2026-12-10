@@ -45,6 +45,7 @@ pub fn install(s: AppState) {
     global_keys(s);
     inbox_keys(s);
     escape_key(s);
+    crate::insight::nav_keys(s);
     effect(move || set_application_menu(app_menu(s)));
     install_tray(s, shown);
     ask_notifications(s);

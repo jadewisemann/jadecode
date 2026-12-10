@@ -189,6 +189,7 @@ impl PiDriver {
         extension: &Path,
         stderr_path: PathBuf,
         extra_args: &[String],
+        raw_log: Option<PathBuf>,
     ) -> Result<Self> {
         let mut cmd = tokio::process::Command::new(bin);
         cmd.arg("--mode")
@@ -222,6 +223,7 @@ impl PiDriver {
         let last_text = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let lt = last_text.clone();
         let tx_reader = tx.clone();
+        let mut raw = crate::raw::RawTee::open(raw_log.as_deref());
         let reader = tokio::spawn(async move {
             let tx = tx_reader;
             let mut lines = BufReader::new(stdout).lines();
@@ -230,6 +232,7 @@ impl PiDriver {
                 if line.trim().is_empty() {
                     continue;
                 }
+                raw.line(&line);
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };

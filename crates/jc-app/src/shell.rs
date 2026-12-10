@@ -1050,6 +1050,7 @@ pub(crate) fn bottom() -> View {
         .pt(sp(SP_2))
         .border_t_1()
         .border_color(rgb(LINE))
+        .child(crate::insight::usage_chip(s))
         .child(nav_row("설정", Nav::Settings).child(kbd(key_label("mod+,"))))
         .child(pressable(
             view()

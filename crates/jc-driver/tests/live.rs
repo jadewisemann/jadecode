@@ -57,6 +57,7 @@ fn setup(name: &str) -> (PathBuf, DriverConfig) {
         state_dir: Some(root.join("inst")),
         max_turns: Some(4),
         extra_args: vec![],
+        raw_log: None,
     };
     (root, cfg)
 }

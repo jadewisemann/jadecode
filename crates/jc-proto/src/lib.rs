@@ -110,6 +110,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "worktrees.auto",
     "attach.put",
     "memory.put",
+    "issues.start",
 ];
 
 /// 서버·클라이언트 프로토콜 판(`server.hello`). 서버는 판 N과 N-1을 받는다.

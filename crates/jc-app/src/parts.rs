@@ -1622,6 +1622,10 @@ pub enum Icon {
     File,
     /// 클립(파일 첨부).
     Clip,
+    /// 바늘 계기(사용량).
+    Gauge,
+    /// 나란히 놓은 두 칸(나란히 보기).
+    Columns,
 }
 
 impl Icon {
@@ -1682,6 +1686,12 @@ impl Icon {
             }
             Icon::Clip => {
                 r##"<path d="M15.5 8.5l-6 6a2 2 0 0 0 2.8 2.8l6.2-6.2a3.8 3.8 0 0 0-5.4-5.4L6.9 11.9a5.6 5.6 0 0 0 7.9 7.9l4.7-4.7"/>"##
+            }
+            Icon::Gauge => {
+                r##"<path d="M4.5 16.5a7.5 7.5 0 1 1 15 0"/><path d="M12 16.5l3.5-4.5"/><circle cx="12" cy="16.5" r="1"/>"##
+            }
+            Icon::Columns => {
+                r##"<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M12 5v14"/>"##
             }
         }
     }

@@ -97,6 +97,10 @@ pub enum Modal {
     Automations,
     /// 다른 프로젝트 오케스트레이터의 메시지(`coordinator_mail` 깃발): 읽기 전용 실.
     Mail,
+    /// 열린 이슈에서 카드 만들기(`issue_import` 깃발).
+    Issues,
+    /// 토큰·비용·시간(`usage_meter` 깃발).
+    Usage,
 }
 
 /// 잠깐 떴다 사라지는 알림.
@@ -271,6 +275,8 @@ pub struct AppState {
     pub(crate) ops_seq: Signal<u64>,
     /// 파일 보기·첨부·워크트리 정리·봇 기억(`filetools`, 켜진 깃발의 것만 차 있다).
     pub files: crate::filetools::FileSignals,
+    /// 원본 출력·사용량·키보드 탐색·나란히 보기·이슈(`insight`, 켜진 깃발의 것만 차 있다).
+    pub insight: crate::insight::InsightSignals,
     /// 담당자·PR·자동 실행·메시지를 마지막으로 다시 읽게 한 이벤트의 seq.
     team_seq: Signal<u64>,
 }
@@ -382,6 +388,7 @@ impl AppState {
             run_logs: never(HashMap::new()),
             ops_seq: signal(snap0_head),
             files: crate::filetools::FileSignals::new(snap0_head),
+            insight: crate::insight::InsightSignals::new(snap0_head),
             ade_seq: signal(snap0_head),
             note_seq: signal(0),
             seen_version: signal(0),
@@ -397,6 +404,7 @@ impl AppState {
         s.send(Action::LoadIntake);
         s.send(Action::LoadConnectors);
         s.send(Action::LoadFeatures);
+        s.insight_started();
         if !jc_proto::version::is_dev_build() {
             s.send(Action::CheckUpdate(false));
         }
@@ -669,6 +677,20 @@ impl AppState {
                 Some(p) => self.send(Action::LoadMail(p)),
                 None => return,
             }
+        }
+        if m == Modal::Issues {
+            match self.current_or_first_project() {
+                Some(p) if self.features.with_untracked(|f| f.on(ids::ISSUE_IMPORT)) => {
+                    self.open_issues(p)
+                }
+                _ => return,
+            }
+        }
+        if m == Modal::Usage {
+            if !self.features.with_untracked(|f| f.on(ids::USAGE_METER)) {
+                return;
+            }
+            self.send(Action::LoadUsage);
         }
         batch(|| {
             if m == Modal::Palette {
@@ -1139,6 +1161,10 @@ impl AppState {
             | Outcome::Worktrees { .. }
             | Outcome::Memory { .. }
             | Outcome::MemoryFile { .. }) => self.apply_files(o),
+            o @ (Outcome::Raw { .. }
+            | Outcome::Usage(_)
+            | Outcome::Issues { .. }
+            | Outcome::IssueCard { .. }) => self.apply_insight(o),
             Outcome::Connectors(v) => self.connectors.update(|x| *x = v),
             Outcome::Devices(v) => self.devices.update(|x| *x = v),
             Outcome::Pairing(p) => {
@@ -1211,6 +1237,7 @@ impl AppState {
         self.follow_ade(&snap);
         self.follow_ops(&snap);
         self.follow_files(&snap);
+        self.follow_insight(&snap);
         self.notify_new_inbox(&snap, notify);
         self.notify_finished(&snap, notify);
         // 수집함·카드 상태가 바뀌었으면 수집함을 다시 읽는다.
@@ -1313,6 +1340,7 @@ impl AppState {
         self.ade_flags_changed(&f);
         self.ops_flags_changed(&f);
         self.files_flags_changed(&f);
+        self.insight_flags_changed(&f);
         let fan_before = self.features.with_untracked(|x| x.on(ids::FAN_OUT));
         let fan_now = f.on(ids::FAN_OUT);
         let meta_before = self

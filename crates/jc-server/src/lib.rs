@@ -18,6 +18,7 @@ pub mod files;
 pub mod gitwork;
 pub mod hello;
 pub mod inbox;
+pub mod insight;
 pub mod instances;
 pub mod intake;
 pub mod mail;

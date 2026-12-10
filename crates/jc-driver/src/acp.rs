@@ -62,6 +62,7 @@ pub struct AcpDriver {
 
 impl AcpDriver {
     /// 띄우고 `initialize` + `session/new`까지 끝낸다.
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         bin: &str,
         args: &[String],
@@ -70,6 +71,7 @@ impl AcpDriver {
         host: AcpHost,
         mcp_servers: Value,
         stderr_path: PathBuf,
+        raw_log: Option<PathBuf>,
     ) -> Result<Self> {
         let mut cmd = tokio::process::Command::new(bin);
         cmd.args(args)
@@ -120,12 +122,14 @@ impl AcpDriver {
         let ev_tx2 = ev_tx.clone();
 
         let req_tx2 = req_tx.clone();
+        let mut raw = crate::raw::RawTee::open(raw_log.as_deref());
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.trim().is_empty() {
                     continue;
                 }
+                raw.line(&line);
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };

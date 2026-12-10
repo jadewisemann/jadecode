@@ -14,6 +14,7 @@ pub mod agent;
 pub mod any;
 pub mod pi;
 pub mod proc;
+pub mod raw;
 pub mod spec;
 pub mod stream;
 
@@ -22,5 +23,6 @@ pub use agent::{AgentKind, Protocol};
 pub use any::{resolve_bin, AgentDriver, SpawnHooks};
 pub use pi::PiDriver;
 pub use proc::{Driver, DriverConfig, DriverState, TurnOutcome};
+pub use raw::RawTee;
 pub use spec::{BotSpec, Isolation};
 pub use stream::{AssistantBlock, DriverEvent, Usage};

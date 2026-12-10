@@ -249,6 +249,21 @@ impl AppState {
                 PaletteRun::Modal(Modal::Mail),
             ));
         }
+        // 이슈에서 시작·사용량(깃발이 켜져 있을 때, 찾을 때만 보인다).
+        if self.feature(jc_proto::features::ids::ISSUE_IMPORT) && !snap.projects.is_empty() {
+            v.push(item(
+                "이슈에서 카드 만들기",
+                "GitHub · Linear",
+                PaletteRun::Modal(Modal::Issues),
+            ));
+        }
+        if self.feature(jc_proto::features::ids::USAGE_METER) {
+            v.push(item(
+                "사용량",
+                "토큰 · 비용 · 시간",
+                PaletteRun::Modal(Modal::Usage),
+            ));
+        }
         if q.trim().is_empty() {
             v.truncate(10 + snap.projects.len().min(4));
             return v;
@@ -491,6 +506,8 @@ fn dialog(s: AppState, d: Drafts, m: Modal) -> AnyElement {
         Modal::Context => crate::projects::context_dialog(s).into_element(),
         Modal::Automations => crate::team::automations_dialog(s).into_element(),
         Modal::Mail => crate::team::mail_dialog(s).into_element(),
+        Modal::Issues => crate::insight::issues_dialog(s).into_element(),
+        Modal::Usage => crate::insight::usage_dialog(s).into_element(),
     }
 }
 
@@ -841,6 +858,8 @@ fn palette_lead(run: &PaletteRun) -> View {
         PaletteRun::Modal(Modal::Context) => Icon::Folder,
         PaletteRun::Modal(Modal::Automations) => Icon::Clock,
         PaletteRun::Modal(Modal::Mail) => Icon::Chat,
+        PaletteRun::Modal(Modal::Issues) => Icon::Link,
+        PaletteRun::Modal(Modal::Usage) => Icon::Gauge,
         PaletteRun::ToggleWaiting => Icon::Check,
         PaletteRun::Project(slug) => return dot(8., 3., project_color(slug)),
         PaletteRun::Card(_) => return dot(6., 3., FAINT),
@@ -1151,7 +1170,8 @@ fn new_card(s: AppState, d: Drafts) -> impl IntoElement {
                         .child(body),
                 )
                 .child(start)
-                .child(agents),
+                .child(agents)
+                .child(crate::insight::new_card_link(s)),
         )
         .child(dialog_foot(
             Some(view().child(txt(

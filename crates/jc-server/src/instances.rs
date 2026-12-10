@@ -547,6 +547,9 @@ impl Manager {
             state_dir: Some(dir.clone()),
             max_turns: None,
             extra_args: spec.extra_args.clone(),
+            // 원본 출력 보기(`raw_output`)가 켜져 있을 때만 stdout을 그대로 남긴다.
+            raw_log: crate::features::is_on(&self.root, jc_core::features::ids::RAW_OUTPUT)
+                .then(|| crate::insight::raw_path(&dir)),
             agent: spec.agent,
             socket: self.socket.clone(),
             instance_id: spec.id.clone(),
@@ -993,6 +996,8 @@ async fn run_instance(
     let mut turns: u64 = 0;
     let mut restarts = 0u32;
     let mut stopping = false;
+    // 이번 턴을 넣은 때(사용량 `usage_meter`가 켜져 있으면 턴 끝에 걸린 시간을 남긴다).
+    let mut turn_t0: Option<std::time::Instant> = None;
     let mut last_report_in_turn = false;
     let mut saw_tool_in_turn = false;
     let mut last_text: Option<String> = None;
@@ -1050,6 +1055,7 @@ async fn run_instance(
     if !brief.is_empty() {
         match driver.prompt(&brief).await {
             Ok(()) => {
+                turn_t0 = Some(std::time::Instant::now());
                 set_info(&info, |i| i.state = "busy".into());
                 emit(
                     &store_cmd,
@@ -1084,6 +1090,7 @@ async fn run_instance(
                     Some(InstMsg::Prompt { text, reply }) => {
                         match driver.prompt(&text).await {
                             Ok(_) => {
+                                turn_t0.get_or_insert_with(std::time::Instant::now);
                                 set_info(&info, |i| i.state = "busy".into());
                                 last_report_in_turn = false;
                                 saw_tool_in_turn = false;
@@ -1205,12 +1212,17 @@ async fn run_instance(
                                     i.turns = turns;
                                 });
                                 let summary = text.clone().or_else(|| last_text.clone());
-                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_end",
-                                    json!({"instance":spec.id,"turn":turns,"num_turns":num_turns,
+                                let mut end = json!({"instance":spec.id,"turn":turns,"num_turns":num_turns,
                                             "is_error":is_error,"usage":{"input":usage.input_tokens,"output":usage.output_tokens,
                                                 "cache_create":usage.cache_creation_input_tokens,"cache_read":usage.cache_read_input_tokens,
                                                 "cost_usd":usage.cost_usd,"model":usage.model},
-                                            "text":summary}))]);
+                                            "text":summary});
+                                // 사용량(`usage_meter`): 이 턴에 걸린 시간. 꺼져 있으면 예전과 같은 몸통이다.
+                                let took = turn_t0.take().map(|t| t.elapsed().as_millis() as u64);
+                                if let Some(ms) = took.filter(|_| crate::features::is_on(&root, jc_core::features::ids::USAGE_METER)) {
+                                    end["duration_ms"] = json!(ms);
+                                }
+                                emit(&store_cmd, vec![NewEvent::new(topic.clone(), "instance.turn_end", end)]);
                                 // 도구 없는 턴은 "알겠다/기다리겠다"일 수 있다. 자동 보고는 깨우지 않는다(S3 규칙 1).
                                 if !last_report_in_turn && !saw_tool_in_turn {
                                     _idle_turns_without_report += 1;
@@ -1471,6 +1483,7 @@ pub fn build_spec(
             state_dir: None,
             max_turns: None,
             extra_args: vec![],
+            raw_log: None,
             agent,
             socket: PathBuf::new(),
             instance_id: String::new(),

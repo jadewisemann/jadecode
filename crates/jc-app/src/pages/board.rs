@@ -694,25 +694,32 @@ fn page_with(sheet: bool) -> impl IntoElement {
     });
     // 수집함이 새로 오면 처리된 항목의 바쁨 표시를 지운다.
     effect(move || s.intake.with(|v| b.busy.forget_settled(v)));
+    // 나란히 보기(`split_view`)의 고정 칸: 기본 배치는 칸반과 카드 패널 사이, 집중형은 왼쪽.
+    // 워크트리형은 배치가 따로 둔다(보드 화면에는 두지 않는다).
+    let split = matches!(
+        crate::appearance::layout_untracked(),
+        jc_client_core::look::Layout::Classic | jc_client_core::look::Layout::Focus
+    );
+    let mut row = view().flex_1().flex_row().min_h(px(0.));
+    if split && sheet {
+        row = row.child(crate::insight::split_slot(s, true));
+    }
+    row = row.child(
+        view()
+            .flex_1()
+            .min_w(px(0.))
+            .child(keyed(move || s.project.get(), move || kanban(b))),
+    );
+    if split && !sheet {
+        row = row.child(crate::insight::split_slot(s, false));
+    }
     view()
         .flex_1()
         .flex_col()
         .min_w(px(0.))
         .min_h(px(0.))
         .child(head(b))
-        .child(
-            view()
-                .flex_1()
-                .flex_row()
-                .min_h(px(0.))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(keyed(move || s.project.get(), move || kanban(b))),
-                )
-                .child(side(b)),
-        )
+        .child(row.child(side(b)))
 }
 
 fn head(b: Board) -> View {
@@ -758,6 +765,7 @@ fn head(b: Board) -> View {
         )
         .child(view().flex_1())
         .child(crate::team::mine_toggle(s))
+        .child(crate::insight::issues_button(s))
         .child(waiting_toggle(
             s.only_waiting,
             move || counts.with(|c| c.2),
@@ -1268,6 +1276,8 @@ fn card_tile(b: Board, card: ReadSignal<Card>) -> View {
                 })
             })),
     );
+    // 키보드 탐색(`keyboard_nav`)으로 고른 타일의 고리.
+    let t = t.child(crate::insight::kb_ring(s, path.clone(), R_LG + 1.));
     let t = draggable(t, b, lifted, move || {
         card.with_untracked(|c| Drag::Card {
             path: c.path.clone(),

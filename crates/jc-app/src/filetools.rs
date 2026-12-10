@@ -1049,6 +1049,32 @@ pub fn composer_slot(
     compact: bool,
     on_send: Rc<dyn Fn(String)>,
 ) -> AnyElement {
+    composer_slot_focus(
+        s,
+        key,
+        card,
+        project,
+        draft,
+        placeholder,
+        compact,
+        on_send,
+        s.focus_composer,
+    )
+}
+
+/// [`composer_slot`]과 같되, 포커스 요청 시그널을 따로 받는다(나란히 보기의 고정 칸).
+#[allow(clippy::too_many_arguments)]
+pub fn composer_slot_focus(
+    s: AppState,
+    key: String,
+    card: Option<String>,
+    project: Rc<dyn Fn() -> Option<String>>,
+    draft: Signal<String>,
+    placeholder: Rc<dyn Fn() -> String>,
+    compact: bool,
+    on_send: Rc<dyn Fn(String)>,
+    focus: Signal<u64>,
+) -> AnyElement {
     let on = computed(move || s.feature(ids::ATTACHMENTS));
     dynamic(move || {
         let attach = on.get();
@@ -1060,21 +1086,14 @@ pub fn composer_slot(
                 composer_full(
                     draft,
                     move || ph(),
-                    s.focus_composer,
+                    focus,
                     compact,
                     Some(extra),
                     move |t| send(take_attachments(s, &key, t)),
                 )
                 .into_element()
             } else {
-                composer_with(
-                    draft,
-                    move || ph(),
-                    s.focus_composer,
-                    compact,
-                    move |t| send(t),
-                )
-                .into_element()
+                composer_with(draft, move || ph(), focus, compact, move |t| send(t)).into_element()
             }
         })
     })

@@ -76,6 +76,8 @@ pub struct DriverConfig {
     pub max_turns: Option<u64>,
     /// 추가 CLI 인자(계약 테스트·실험용).
     pub extra_args: Vec<String>,
+    /// 에이전트 stdout 원본을 덧붙일 파일(`raw_output` 깃발이 켜져 있을 때만). 없으면 적지 않는다.
+    pub raw_log: Option<PathBuf>,
 }
 
 impl DriverConfig {
@@ -283,12 +285,14 @@ impl Driver {
         let stderr = child.stderr.take();
 
         let (tx, rx) = mpsc::channel::<DriverEvent>(256);
+        let mut raw = crate::raw::RawTee::open(config.raw_log.as_deref());
         let reader_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.trim().is_empty() {
                     continue;
                 }
+                raw.line(&line);
                 match stream::parse_line(&line) {
                     Some(ev) => {
                         if tx.send(ev).await.is_err() {
@@ -495,6 +499,7 @@ mod tests {
             state_dir: Some(tmp.join("state")),
             max_turns: None,
             extra_args: vec![],
+            raw_log: None,
         }
     }
 

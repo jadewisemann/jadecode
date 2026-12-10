@@ -65,6 +65,7 @@ pub fn worktree() -> View {
                         .child(tab_strip(s))
                         .child(page_area_in(Route::Worktree)),
                 )
+                .child(crate::insight::split_slot(s, false))
                 .child(review_column(s)),
         )
         .child(status_bar(s))
@@ -79,6 +80,7 @@ pub fn project() -> View {
         .min_w(px(0.))
         .child(projects_column(s))
         .child(page_area_in(Route::Project))
+        .child(crate::insight::split_slot(s, false))
         .child(tasks_column(s))
 }
 
@@ -209,6 +211,17 @@ fn rail(projects: bool) -> View {
             .accessibility_state(opens(s, Modal::Palette))
             .on_press(move || s.open_modal(Modal::Palette)),
         )
+        .child(when(
+            move || s.feature(jc_proto::features::ids::USAGE_METER),
+            move || {
+                rail_btn("사용량", Icon::Gauge, move || {
+                    s.modal.get() == Some(Modal::Usage)
+                })
+                .test_id("rail-usage")
+                .accessibility_state(opens(s, Modal::Usage))
+                .on_press(move || s.open_modal(Modal::Usage))
+            },
+        ))
         .child(
             rail_btn("설정", Icon::Settings, move || {
                 s.nav.get() == Nav::Settings
@@ -400,6 +413,7 @@ fn status_bar(s: AppState) -> View {
                     .eased_colors(MS_STATE),
             ),
         )
+        .child(crate::insight::status_usage(s))
         .child(view().flex_1())
         .child(
             item()
@@ -485,7 +499,7 @@ fn animate_rows<T: PartialEq + Clone + 'static>(rows: Memo<T>) {
 
 /// 나무의 줄: 프로젝트 머리 또는 카드.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TreeRow {
+pub(crate) enum TreeRow {
     Project(String),
     Card(String),
 }
@@ -498,7 +512,7 @@ fn card_matches(q: &str, c: &Card) -> bool {
 
 /// 나무의 줄 목록: 프로젝트마다 머리, 그 아래 카드(고정한 카드가 위). 거르는 중이면 맞는 카드가 없는
 /// 프로젝트는 뺀다.
-fn tree_rows(snap: &BoardSnapshot, q: &str, pins: &[String]) -> Vec<TreeRow> {
+pub(crate) fn tree_rows(snap: &BoardSnapshot, q: &str, pins: &[String]) -> Vec<TreeRow> {
     let q = q.trim().to_lowercase();
     let mut out = vec![];
     for p in &snap.projects {
@@ -722,6 +736,7 @@ fn tree_card(s: AppState, att: Memo<HashMap<String, Attention>>, path: String) -
         RAISED,
     );
     row.test_id(&format!("tree-card:{path}"))
+        .child(crate::insight::kb_ring(s, path.clone(), R_SM + 1.))
         .child(accent_bar(on3).left(px(-8.)).top(px(6.)).bottom(px(6.)))
         .child(state_dot(a))
         .child(
@@ -1262,6 +1277,7 @@ fn tasks_view(s: AppState) -> View {
                 ),
         )
         .child(crate::team::mine_toggle(s))
+        .child(crate::insight::issues_button(s))
         .child(
             btn_sm("+ 작업", Btn::Secondary)
                 .test_id("task-new")
@@ -1374,6 +1390,7 @@ fn task_row(s: AppState, att: Memo<HashMap<String, Attention>>, path: String) ->
     pressable(
         view()
             .flex_none()
+            .relative()
             .flex_row()
             .items_center()
             .gap(px(10.))
@@ -1396,6 +1413,7 @@ fn task_row(s: AppState, att: Memo<HashMap<String, Attention>>, path: String) ->
         RAISED,
     )
     .test_id(&format!("task:{path}"))
+    .child(crate::insight::kb_ring(s, path.clone(), R_MD + 1.))
     .child(
         view()
             .flex_none()

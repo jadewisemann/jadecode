@@ -378,6 +378,7 @@ fn head(pn: Pane, path: String) -> View {
         .child(crate::team::card_extras(s, path.clone()))
         .child(crate::ade::card_extras(s, path.clone()))
         .child(crate::agentops::card_extras(s, path.clone()))
+        .child(crate::insight::card_extras(s, path.clone()))
         .child(presence(
             move || s.extra_bots.get() && s.bot_menu.get(),
             drop_in(),
@@ -986,17 +987,127 @@ fn thread_body(pn: Pane, path: String) -> View {
     let s = pn.s;
     let p = path.clone();
     let events = move || s.card_events(&p);
+    let scope_path = path.clone();
     // 빈 대화에서도 목록을 미리 만들어 두어, 첫 말이 떠오르며 들어온다.
-    view()
-        .flex_1()
-        .flex_col()
-        .min_h(px(0.))
-        .child(chat_view_or(events, Scope::Card(path), || {
+    let chat = move || {
+        chat_view_or(events.clone(), Scope::Card(scope_path.clone()), || {
             empty(
                 "아직 대화가 없습니다",
                 "아래 칸에 할 일을 적어 보내면 워커가 이 카드의 작업 공간에서 일을 시작합니다.",
             )
-        }))
+        })
+        .into_element()
+    };
+    // 원본 출력(`raw_output`)이 켜져 있으면 위에 "대화 | 원본"이 붙고, 원본이면 로그를 보인다.
+    view()
+        .flex_1()
+        .flex_col()
+        .min_h(px(0.))
+        .child(crate::insight::raw_bar(s, path.clone()))
+        .child(crate::insight::raw_or(s, path, chat))
+}
+
+/// 나란히 보기(`split_view`)의 고정 칸: 머리(제목 · 상태 · 바꾸기 · 닫기), 대화, 컴포저.
+/// 컴포저는 고정한 카드의 봇에게 말한다(가운데 카드와 따로).
+pub fn pinned(s: AppState, path: String) -> View {
+    let p = path.clone();
+    let exists = computed(move || s.snap.with(|x| x.card_by_path(&p).is_some()));
+    let topic = vm::card_topic(&path);
+    if !s.histories.with_untracked(|h| h.contains_key(&topic)) {
+        s.send(Action::LoadHistory {
+            key: topic.clone(),
+            topics: vec![topic],
+            limit: 600,
+        });
+    }
+    view().flex_1().flex_col().min_h(px(0.)).child(when(
+        move || exists.get(),
+        move || {
+            let pn = make_pane(s, &path);
+            let card = pn.card;
+            let key = format!("split:{path}");
+            let draft = s.draft(key.clone());
+            let focus = signal(0u64);
+            let to = path.clone();
+            let status = computed(move || (card.with(|c| c.status.clone()), pn.att.get()));
+            let first = Cell::new(true);
+            let head = view()
+                .flex_none()
+                .flex_col()
+                .gap(px(6.))
+                .px(sp(SP_4))
+                .pt(sp(SP_3))
+                .pb(sp(SP_2))
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(sp(SP_2))
+                        .child(icon(Icon::Pin, 14., ACCENT))
+                        .child(
+                            rtxt(FS_UI, TEXT, move || card.with(|c| c.title.clone()))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .font_weight(W_SEMI)
+                                .truncate(),
+                        )
+                        .child(crate::insight::split_buttons(s, path.clone())),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(dynamic(move || {
+                            let (st, a) = status.get();
+                            let p = if a == Some(Attention::Running) {
+                                pill_live("일하는 중")
+                            } else {
+                                status_pill(&st, a == Some(Attention::NeedsYou))
+                            };
+                            if first.replace(false) {
+                                p
+                            } else {
+                                p.bind_motion(&motion().entering(swap_in()))
+                            }
+                        }))
+                        .child(rtxt(FS_SUB, FAINT, move || {
+                            let project = card.with(|c| c.project.clone());
+                            project_label(&s.snap.get(), &project)
+                        })),
+                );
+            let placeholder = move || {
+                let (bot, _) = pn.target.get();
+                format!("{}에게 말하기", vm::bot_look(&bot).name)
+            };
+            view()
+                .flex_1()
+                .flex_col()
+                .min_h(px(0.))
+                .child(head)
+                .child(thread_body(pn, path.clone()))
+                .child(
+                    view()
+                        .flex_none()
+                        .px(sp(SP_3))
+                        .pt(sp(SP_2))
+                        .pb(sp(SP_3))
+                        .child(crate::filetools::composer_slot_focus(
+                            s,
+                            key,
+                            Some(path.clone()),
+                            Rc::new(move || Some(card.with_untracked(|c| c.project.clone()))),
+                            draft,
+                            Rc::new(placeholder),
+                            true,
+                            Rc::new(move |t| s.say_to_card(&to, None, t)),
+                            focus,
+                        )),
+                )
+        },
+    ))
 }
 
 /// 대화 탭 아래 입력. 말을 받을 봇이 쉬고 있으면 깨워서 전한다.

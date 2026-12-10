@@ -431,6 +431,21 @@ pub enum Action {
         file: String,
         text: String,
     },
+    /// 카드의 원본 출력(`raw_output`). 결과는 [`Outcome::Raw`].
+    LoadRaw(String),
+    /// 사용량(`usage_meter`). 결과는 [`Outcome::Usage`].
+    LoadUsage,
+    /// 프로젝트의 열린 이슈(`issue_import`). 결과는 [`Outcome::Issues`].
+    LoadIssues(String),
+    /// 이슈로 카드를 만든다(`start`면 워커도 붙인다). 결과는 [`Outcome::IssueCard`].
+    StartFromIssue {
+        project: String,
+        issue: crate::insight::Issue,
+        title: String,
+        body: String,
+        start: bool,
+        agent: Option<String>,
+    },
     /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
     CheckUpdate(bool),
     /// 함께 설치된 `jadecode update`로 갈아 끼운다.
@@ -605,6 +620,24 @@ pub enum Outcome {
         file: String,
         text: String,
         note: Option<String>,
+    },
+    /// 카드 하나의 원본 출력.
+    Raw {
+        card: String,
+        log: Box<crate::insight::RawLog>,
+    },
+    /// 사용량 전부.
+    Usage(Box<crate::insight::UsageReport>),
+    /// 프로젝트의 열린 이슈와 가져온 곳들(실패한 곳은 `error`).
+    Issues {
+        project: String,
+        issues: Vec<crate::insight::Issue>,
+        sources: Vec<crate::insight::IssueSource>,
+    },
+    /// 이슈로 만든(또는 이미 있던) 카드.
+    IssueCard {
+        card: String,
+        note: String,
     },
     /// 새 판(태그). 없으면 None.
     Update {
@@ -1238,6 +1271,10 @@ fn run_action(
         | Action::LoadMemory
         | Action::ReadMemory { .. }
         | Action::SaveMemory { .. }) => crate::filetools::run(rt, b, a),
+        a @ (Action::LoadRaw(_)
+        | Action::LoadUsage
+        | Action::LoadIssues(_)
+        | Action::StartFromIssue { .. }) => crate::insight::run(rt, b, a),
         Action::CheckUpdate(manual) => match host.latest_release_tag() {
             Ok(tag) => Outcome::Update {
                 latest: jc_proto::version::is_newer(&tag, jc_proto::version::VERSION)

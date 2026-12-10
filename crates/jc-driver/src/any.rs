@@ -82,7 +82,8 @@ impl AgentDriver {
                     events,
                 };
                 let mcp = isolation_mcp_servers(&socket, &instance, &card, &project);
-                let d = AcpDriver::spawn(&bin, &args, &cwd, &env, host, mcp, stderr).await?;
+                let raw = config.raw_log.clone();
+                let d = AcpDriver::spawn(&bin, &args, &cwd, &env, host, mcp, stderr, raw).await?;
                 config.bin = Some(bin);
                 Ok(AgentDriver::Acp(Box::new(d)))
             }
@@ -117,7 +118,8 @@ impl AgentDriver {
                 let env = config.env();
                 let stderr = files.dir.join("stderr.log");
                 let extra = config.extra_args.clone();
-                let d = PiDriver::spawn(&bin, &config.cwd, &env, &ext, stderr, &extra).await?;
+                let raw = config.raw_log.clone();
+                let d = PiDriver::spawn(&bin, &config.cwd, &env, &ext, stderr, &extra, raw).await?;
                 config.bin = Some(bin);
                 Ok(AgentDriver::Pi(Box::new(d)))
             }

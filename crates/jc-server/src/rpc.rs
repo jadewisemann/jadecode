@@ -220,6 +220,10 @@ pub const EXT_METHODS: &[&str] = &[
     "memory.list",
     "memory.get",
     "memory.put",
+    "card.raw",
+    "usage.get",
+    "issues.list",
+    "issues.start",
 ];
 
 impl Method {
@@ -349,6 +353,9 @@ impl Method {
                     "worktrees.list" | "files.list" | "files.read" | "memory.list"
                     | "memory.get" => Scope::Read,
                     "worktrees.clean" | "attach.put" | "memory.put" => Scope::Act,
+                    "card.raw" | "usage.get" => Scope::Read,
+                    // 이슈 목록은 `gh`·커넥터를 돌리고, 시작은 카드를 만든다(관리자가 정한 것만 돈다).
+                    "issues.list" | "issues.start" => Scope::Act,
                     // 자동 정리 날수는 서버 머신에서 무엇이 지워질지를 정한다.
                     "worktrees.auto" => Scope::Admin,
                     // 오케스트레이터끼리 메시지는 봇(관리자 소켓의 MCP)만 보낸다.
@@ -472,6 +479,10 @@ mod tests {
         assert_eq!(sc("attach.put"), Scope::Act);
         assert_eq!(sc("memory.list"), Scope::Read);
         assert_eq!(sc("memory.put"), Scope::Act);
+        assert_eq!(sc("card.raw"), Scope::Read);
+        assert_eq!(sc("usage.get"), Scope::Read);
+        assert_eq!(sc("issues.list"), Scope::Act);
+        assert_eq!(sc("issues.start"), Scope::Act);
         assert!(Scope::Admin > Scope::Act && Scope::Act > Scope::Read);
     }
 }
