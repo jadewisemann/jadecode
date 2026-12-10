@@ -30,7 +30,12 @@ mod android {
         match found {
             Ok(class) => {
                 let _ = VAULT.set(class);
-                jc_app::mobile::set_vault(jc_app::mobile::Vault { seal, open });
+                // 짝을 끊으면 파일만 지운다. Keystore 키는 남겨 다음 짝에 다시 쓴다.
+                jc_app::mobile::set_vault(jc_app::mobile::Vault {
+                    seal,
+                    open,
+                    forget: || {},
+                });
             }
             Err(e) => {
                 // 찾지 못하면 예전처럼 앱 전용 폴더의 파일(0600)에 둔다.

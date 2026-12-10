@@ -71,6 +71,8 @@ pub struct Vault {
     /// `Ok(None)`: 이 값은 다시는 열리지 않는다(키가 바뀌었거나 사라짐, 값이 깨짐).
     /// `Err`: 저장소가 지금 답하지 않는다(나중에 다시 해 볼 만하다).
     pub open: fn(&[u8]) -> Opened,
+    /// 짝을 끊을 때 저장소에 남은 것을 지운다(키 하나로 봉인만 하는 저장소는 할 일이 없다).
+    pub forget: fn(),
 }
 
 static VAULT: OnceLock<Vault> = OnceLock::new();
@@ -212,6 +214,9 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 pub fn forget() {
     if let Some(p) = store_path() {
         let _ = std::fs::remove_file(p);
+    }
+    if let Some(v) = VAULT.get() {
+        (v.forget)();
     }
     global::<Gate>().set(Gate::Pairing);
 }
@@ -677,6 +682,7 @@ mod tests {
         let vault = Vault {
             seal: fake_seal,
             open: fake_open,
+            forget: || {},
         };
         save_with(&path, &p, Some(&vault)).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -693,6 +699,7 @@ mod tests {
         let other = Vault {
             seal: fake_seal,
             open: wrong_key,
+            forget: || {},
         };
         assert!(matches!(
             load_with(&path, Some(&other)),
@@ -702,6 +709,7 @@ mod tests {
         let flaky = Vault {
             seal: fake_seal,
             open: busy,
+            forget: || {},
         };
         assert!(matches!(
             load_with(&path, Some(&flaky)),
@@ -712,6 +720,7 @@ mod tests {
         let failing = Vault {
             seal: broken,
             open: busy,
+            forget: || {},
         };
         save_with(&path, &p, Some(&failing)).unwrap();
         assert!(

@@ -37,7 +37,7 @@ mod keychain {
     const NOT_FOUND: i32 = -25300;
 
     pub fn install() {
-        set_vault(Vault { seal, open });
+        set_vault(Vault { seal, open, forget });
     }
 
     fn seal(plain: &[u8]) -> Result<Vec<u8>, String> {
@@ -53,6 +53,11 @@ mod keychain {
         set_generic_password_options(plain, options)
             .map_err(|e| format!("Keychain에 넣지 못했다({}): {e}", e.code()))?;
         Ok(MARK.to_vec())
+    }
+
+    /// 짝을 끊으면 Keychain 항목도 지운다(없어도 된다).
+    fn forget() {
+        let _ = delete_generic_password(SERVICE, ACCOUNT);
     }
 
     /// 항목이 없거나 표시가 다르면 다시는 열 수 없다(`Ok(None)`, 짝짓기로 돌아감).
