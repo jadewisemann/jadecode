@@ -401,7 +401,7 @@ async fn attachments_store_files_for_the_agent() {
     let path = PathBuf::from(f["path"].as_str().unwrap());
     assert!(path.is_absolute());
     assert!(
-        path.starts_with(s.dir.join(c).join("attachments")),
+        path.starts_with(s.dir.canonicalize().unwrap().join(c).join("attachments")),
         "{}",
         path.display()
     );
@@ -415,7 +415,10 @@ async fn attachments_store_files_for_the_agent() {
     )
     .await;
     let path = PathBuf::from(r["result"]["file"]["path"].as_str().unwrap());
-    assert!(path.starts_with(s.dir.join("work/p1/attachments")), "{r}");
+    assert!(
+        path.starts_with(s.dir.canonicalize().unwrap().join("work/p1/attachments")),
+        "{r}"
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
     // 틀린 base64, 너무 큰 파일.
     let r = call(
@@ -607,12 +610,12 @@ async fn worktree_cleanup_lists_cleans_and_auto_cleans() {
     assert_eq!(r["result"]["auto_days"], 7, "{r}");
     assert!(r["result"]["removed"].as_array().unwrap().is_empty(), "{r}");
     assert!(s.dir.join(&other_rel).exists());
-    let st = Command::new("touch")
-        .args(["-d", "10 days ago"])
-        .arg(s.dir.join(&other_rel))
-        .status()
+    // `touch -d`는 GNU에만 있으므로 수정 시각을 직접 열흘 전으로 돌린다(macOS도 같다).
+    let ten_days_ago = std::time::SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
+    std::fs::File::open(s.dir.join(&other_rel))
+        .unwrap()
+        .set_modified(ten_days_ago)
         .unwrap();
-    assert!(st.success());
     let r = call(&mut ws, 11, "worktrees.auto", json!({"days": 7})).await;
     assert_eq!(r["result"]["removed"], json!([other_rel]), "{r}");
     assert!(!s.dir.join(&other_rel).exists());
