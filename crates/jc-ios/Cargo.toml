@@ -15,5 +15,7 @@ path = "src/main.rs"
 [target.'cfg(target_os = "ios")'.dependencies]
 jc-app = { path = "../jc-app" }
 nsh-ios = { package = "nsh-platform-ios", version = "=0.9.0", default-features = false, features = ["svg", "term", "editor", "highlight"] }
+# 경고·오류를 통합 로그(`log show`, Console)로 보낸다. nsh의 `run_app`은 로거를 깔지 않는다.
+nsh-platform-apple = "=0.9.0"
 security-framework = "3"
 log = "0.4"

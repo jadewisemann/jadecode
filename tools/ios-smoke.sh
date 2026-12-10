@@ -32,9 +32,24 @@ shot() {
 }
 
 finish() {
+  local code=$?
   if [ -n "${udid:-}" ]; then
     timeout 60 xcrun simctl spawn "$udid" log show --last 10m --style compact \
       --predicate 'process == "jadecode"' > "$out/app-log.txt" 2>/dev/null || true
+  fi
+  # 실패하면 까닭을 작업 로그에 바로 찍는다(아티팩트를 받지 않고도 보이게).
+  if [ "$code" != 0 ]; then
+    echo "::group::앱 로그(끝 80줄)"
+    tail -n 80 "$out/app-log.txt" 2>/dev/null || true
+    echo "::endgroup::"
+    echo "::group::서버 로그(끝 40줄)"
+    tail -n 40 "$out/server.log" 2>/dev/null || true
+    echo "::endgroup::"
+    if [ -n "${udid:-}" ]; then
+      echo "::group::앱 데이터 폴더"
+      d=$(s get_app_container "$udid" "$bundle" data 2>/dev/null) && find "$d" -maxdepth 6 | sed "s|^$d|<data>|" | head -60
+      echo "::endgroup::"
+    fi
   fi
   [ -n "${server_pid:-}" ] && kill "$server_pid" 2>/dev/null || true
 }
@@ -78,7 +93,7 @@ step "시뮬레이터 $udid 부팅"
 s boot "$udid" 2>/dev/null || true
 s bootstatus "$udid" -b > /dev/null
 # 상태 표시줄을 고정해 스크린샷이 실행마다 달라지지 않게 한다.
-s status_bar "$udid" override --time 09:00 --dataNetwork wifi --wifiBars 3 \
+s status_bar "$udid" override --time "2026-01-01T09:00:00+00:00" --dataNetwork wifi --wifiBars 3 \
   --batteryState charged --batteryLevel 100 || true
 
 # 3. 앱을 깔고 연다: 짝짓기 화면.
@@ -95,9 +110,16 @@ step "짝짓기 코드"
 uri=$(cd "$ws" && timeout 30 "$jc" pair --host 127.0.0.1 < /dev/null 2>&1 | grep -o "jadecode://pair[^ ]*" | head -1)
 step "짝짓기 주소: ${uri%%#*}#code=…"
 s openurl "$udid" "$uri"
-sleep 8
+# 짝짓기가 끝나 서버 기기 목록에 휴대폰이 생길 때까지 기다린다(최대 30초).
+for _ in $(seq 1 30); do
+  (cd "$ws" && timeout 30 "$jc" devices < /dev/null) > "$out/devices.txt" 2>&1 || true
+  grep -qi "ios" "$out/devices.txt" && break
+  sleep 1
+done
+sleep 2
 shot 2-paired
-(cd "$ws" && timeout 30 "$jc" devices < /dev/null) | tee "$out/devices.txt"
+step "서버의 기기 목록"
+cat "$out/devices.txt"
 
 # 5. 저장한 짝: 토큰이 Keychain에 들어갔으면 파일에는 표시만 있다.
 step "저장한 짝 확인"

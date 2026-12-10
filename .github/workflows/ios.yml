@@ -75,11 +75,15 @@ jobs:
           path: build/ios/jadecode.app
           retention-days: 14
       - name: 스크린샷 커밋
-        if: success() && github.event_name == 'push' && startsWith(github.ref_name, 'claude/')
+        # 실패해도 올린다: 이 브랜치에서 일하는 세션은 아티팩트를 받을 수 없어 화면으로 까닭을 본다.
+        if: (success() || failure()) && github.event_name == 'push' && startsWith(github.ref_name, 'claude/')
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          shots=(smoke-out/*.png)
+          [ ${#shots[@]} -gt 0 ] || { echo "스크린샷 없음"; exit 0; }
           mkdir -p docs/screenshots/ios
-          cp smoke-out/*.png docs/screenshots/ios/
+          cp "${shots[@]}" docs/screenshots/ios/
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/screenshots/ios

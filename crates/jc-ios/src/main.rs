@@ -6,6 +6,8 @@
 
 #[cfg(target_os = "ios")]
 fn main() {
+    // 짝짓기·저장 실패 같은 경고를 통합 로그에 남긴다(번들 id 아래, `log show`로 본다).
+    nsh_platform_apple::unified_log::install(nsh_platform_apple::unified_log::Options::default());
     keychain::install();
     nsh_ios::run_app(
         nsh_ios::AppSource::Rust(jc_app::mobile::root()),
