@@ -54,6 +54,23 @@ pub fn profile_kinds(name: &str) -> Option<Vec<&'static str>> {
     }
 }
 
+/// 바꾸는 RPC(같은 `op`로 다시 보내면 서버가 처음 결과를 준다). 클라이언트가 `op`를 붙인다.
+pub const MUTATING_METHODS: &[&str] = &[
+    "card.set_status",
+    "card.advance",
+    "card.add",
+    "instance.start",
+    "instance.send",
+    "instance.stop",
+    "permission.resolve",
+    "inbox.answer",
+    "inbox.dismiss",
+    "intake.add",
+    "intake.triage",
+    "intake.close",
+    "intake.reply",
+];
+
 /// 서버·클라이언트 프로토콜 판(`server.hello`). 서버는 판 N과 N-1을 받는다.
 pub const PROTOCOL: u32 = 2;
 /// 이 서버가 받는 가장 낮은 클라이언트 프로토콜 판.

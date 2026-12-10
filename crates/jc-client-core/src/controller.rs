@@ -306,7 +306,7 @@ pub fn spawn_action_thread(
             while let Ok(a) = rx.recv() {
                 // 연결이 끊겼으면 다시 연다.
                 if board.as_ref().map(|b| !b.is_connected()).unwrap_or(true) {
-                    board = match rt.block_on(conn.open()) {
+                    board = match rt.block_on(conn.open_rpc()) {
                         Ok(b) => Some(b),
                         Err(e) => {
                             let _ = out

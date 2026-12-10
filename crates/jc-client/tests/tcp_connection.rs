@@ -35,6 +35,7 @@ fn core_client_works_over_tcp() {
         .expect("TCP 리스너");
 
     let conn = Connection::tcp(format!("ws://{addr}/jadecode"), None);
+    let conn2 = conn.clone();
     assert_eq!(conn.socket(), None);
     let client = Client::connect(conn, Arc::new(NoHost)).expect("TCP로 연결");
     assert!(client.live.is_connected());
@@ -67,5 +68,30 @@ fn core_client_works_over_tcp() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
+    // 원격 연결은 인사에서 `act` 범위를 받고, 바꾸는 요청에는 `op`가 붙어 다시 보내도 한 번만 돈다.
+    let mut b = rt.block_on(conn2.open_rpc()).expect("RPC 연결");
+    assert_eq!(b.scope(), "act");
+    assert!(b.has_capability("op"));
+    let card = rt
+        .block_on(b.call(
+            "card.add",
+            serde_json::json!({"project": "p1", "title": "t", "op": "fixed-op"}),
+        ))
+        .unwrap();
+    let again = rt
+        .block_on(b.call(
+            "card.add",
+            serde_json::json!({"project": "p1", "title": "t", "op": "fixed-op"}),
+        ))
+        .unwrap();
+    assert_eq!(again["replayed"], true, "{again}");
+    assert_eq!(again["path"], card["path"]);
+    let fresh = rt
+        .block_on(b.call(
+            "card.add",
+            serde_json::json!({"project": "p1", "title": "u"}),
+        ))
+        .unwrap();
+    assert!(fresh.get("replayed").is_none(), "{fresh}");
     let _ = std::fs::remove_dir_all(&ws);
 }

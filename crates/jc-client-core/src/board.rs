@@ -327,15 +327,24 @@ impl Connection {
 
     /// 스냅숏 + 구독. 돌려주는 `Board`가 이벤트를 받아 스냅숏을 갱신한다.
     pub async fn open(&self) -> Result<Board> {
+        let mut board = self.open_rpc().await?;
+        board.refresh().await?;
+        board.subscribe().await?;
+        Ok(board)
+    }
+
+    /// 구독 없이 RPC만 하는 연결(동작 스레드용). 읽지 않을 이벤트를 받지 않는다.
+    pub async fn open_rpc(&self) -> Result<Board> {
         let ws = self.connect_ws().await?;
         let mut board = Board {
             conn: self.clone(),
             snapshot: BoardSnapshot::default(),
             ws: Some(ws),
             next_id: 100,
+            hello: Value::Null,
+            subscribed: false,
         };
-        board.refresh().await?;
-        board.subscribe().await?;
+        board.hello().await;
         Ok(board)
     }
 }
@@ -374,6 +383,29 @@ pub struct Board {
     pub snapshot: BoardSnapshot,
     ws: Option<Ws>,
     next_id: u64,
+    /// `server.hello` 응답(옛 서버면 Null).
+    hello: Value,
+    subscribed: bool,
+}
+
+/// RPC 한 번의 결과: 서버가 답했거나(성공·오류), 연결이 끊겼다.
+enum Sent {
+    Answer(Result<Value>),
+    Lost(anyhow::Error),
+}
+
+fn new_op() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{t:x}-{:x}-{:x}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 impl Board {
@@ -384,7 +416,34 @@ impl Board {
             snapshot: BoardSnapshot::default(),
             ws: None,
             next_id: 0,
+            hello: Value::Null,
+            subscribed: false,
         }
+    }
+
+    /// 첫 인사(`server.hello`). 옛 서버는 이 메서드가 없으므로 실패해도 넘어간다.
+    async fn hello(&mut self) {
+        let p = json!({
+            "protocol": jc_proto::PROTOCOL,
+            "client": {"kind": "desktop", "app_version": jc_proto::version::VERSION},
+        });
+        self.hello = match self.call_once("server.hello", p).await {
+            Sent::Answer(Ok(v)) => v,
+            _ => Value::Null,
+        };
+    }
+
+    /// 이 연결의 권한 범위(`read`·`act`·`admin`). 옛 서버는 유닉스 소켓만 있었으므로 `admin`.
+    pub fn scope(&self) -> &str {
+        self.hello["scope"].as_str().unwrap_or("admin")
+    }
+
+    /// 서버가 이 기능을 아는가(`op`, `inbox` …).
+    pub fn has_capability(&self, name: &str) -> bool {
+        self.hello["capabilities"]
+            .as_array()
+            .map(|a| a.iter().any(|c| c == name))
+            .unwrap_or(false)
     }
 
     pub fn snapshot(&self) -> &BoardSnapshot {
@@ -397,29 +456,71 @@ impl Board {
     }
 
     /// RPC 한 번. 요청 id로 응답을 고른다(구독 알림은 무시).
-    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    ///
+    /// 바꾸는 메서드에는 `op`를 붙인다. 서버가 `op`를 알고 이 연결이 구독 중이 아니면,
+    /// 응답 전에 연결이 끊겼을 때 다시 붙어 같은 `op`로 한 번 더 보낸다(두 번 실행되지 않는다).
+    pub async fn call(&mut self, method: &str, mut params: Value) -> Result<Value> {
+        let mutating = jc_proto::MUTATING_METHODS.contains(&method);
+        if mutating {
+            if let Some(o) = params.as_object_mut() {
+                o.entry("op").or_insert_with(|| Value::String(new_op()));
+            }
+        }
+        match self.call_once(method, params.clone()).await {
+            Sent::Answer(r) => r,
+            Sent::Lost(e) => {
+                self.ws = None;
+                if !(mutating && !self.subscribed && self.has_capability("op")) {
+                    return Err(e);
+                }
+                self.ws = Some(self.conn.connect_ws().await.context(e)?);
+                self.hello().await;
+                match self.call_once(method, params).await {
+                    Sent::Answer(r) => r,
+                    Sent::Lost(e) => {
+                        self.ws = None;
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn call_once(&mut self, method: &str, params: Value) -> Sent {
         let id = self.next_id().await;
-        let ws = self.ws.as_mut().context("연결 없음")?;
-        ws.send(Message::text(
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
-        ))
-        .await?;
+        let Some(ws) = self.ws.as_mut() else {
+            return Sent::Lost(anyhow::anyhow!("연결 없음"));
+        };
+        if let Err(e) = ws
+            .send(Message::text(
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
+            ))
+            .await
+        {
+            return Sent::Lost(anyhow::anyhow!("연결 닫힘: {e}"));
+        }
         loop {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(30), ws.next())
-                .await
-                .context("응답 시간 초과")?
-                .context("연결 닫힘")??;
+            let msg =
+                match tokio::time::timeout(std::time::Duration::from_secs(30), ws.next()).await {
+                    Err(_) => return Sent::Lost(anyhow::anyhow!("응답 시간 초과")),
+                    Ok(None) => return Sent::Lost(anyhow::anyhow!("연결 닫힘")),
+                    Ok(Some(Err(e))) => return Sent::Lost(anyhow::anyhow!("연결 닫힘: {e}")),
+                    Ok(Some(Ok(m))) => m,
+                };
             let Message::Text(t) = msg else { continue };
-            let v: Value = serde_json::from_str(&t)?;
+            let v: Value = match serde_json::from_str(&t) {
+                Ok(v) => v,
+                Err(e) => return Sent::Answer(Err(e.into())),
+            };
             if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
                 if let Some(e) = v.get("error") {
-                    anyhow::bail!(
+                    return Sent::Answer(Err(anyhow::anyhow!(
                         "{}: {}",
                         e["code"],
                         e["message"].as_str().unwrap_or("error")
-                    );
+                    )));
                 }
-                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                return Sent::Answer(Ok(v.get("result").cloned().unwrap_or(Value::Null)));
             }
         }
     }
@@ -533,6 +634,7 @@ impl Board {
         let head = self.snapshot.head_seq;
         self.call("events.subscribe", json!({"from_seq": head, "topics": []}))
             .await?;
+        self.subscribed = true;
         Ok(())
     }
 
@@ -1161,6 +1263,8 @@ mod tests {
             snapshot: BoardSnapshot::default(),
             ws: None,
             next_id: 0,
+            hello: Value::Null,
+            subscribed: false,
         }
     }
 
