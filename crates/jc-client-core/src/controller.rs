@@ -5,8 +5,8 @@
 //! 업데이트)은 [`Host`]가 맡는다.
 
 use crate::board::{
-    AgentInfo, Board, BoardSnapshot, BotInfo, CardDetail, Connection, ConnectorInfo, EventRow,
-    IntakeItem,
+    AgentInfo, Board, BoardSnapshot, BotInfo, CardDetail, Connection, ConnectorInfo, DeviceInfo,
+    EventRow, IntakeItem, PairingOffer,
 };
 use crate::format;
 use crate::view_model as vm;
@@ -189,6 +189,17 @@ pub enum Action {
     RemoveConnector(String),
     SyncConnectors(Option<String>),
     TestConnector(String),
+    /// 짝지은 기기 목록(관리자).
+    LoadDevices,
+    RenameDevice {
+        id: String,
+        name: String,
+    },
+    RevokeDevice(String),
+    /// 휴대폰 짝짓기 코드를 만든다(관리자).
+    CreatePairing {
+        label: String,
+    },
     /// 칸반에서 끌어 놓아 단계를 옮긴다.
     MoveStage {
         card: String,
@@ -219,6 +230,8 @@ pub enum Outcome {
     Agents(Vec<AgentInfo>, Vec<BotInfo>),
     Intake(Vec<IntakeItem>),
     Connectors(Vec<ConnectorInfo>),
+    Devices(Vec<DeviceInfo>),
+    Pairing(PairingOffer),
     /// 이 주소를 시스템 브라우저로 연다(미리보기).
     OpenUrl(String),
     /// 새 판(태그). 없으면 None.
@@ -370,7 +383,11 @@ fn admin_only(scope: &str, a: &Action) -> Option<Outcome> {
     }
     match a {
         Action::LoadConnectors => Some(Outcome::Connectors(vec![])),
+        Action::LoadDevices => Some(Outcome::Devices(vec![])),
         Action::SaveConnector { .. }
+        | Action::RenameDevice { .. }
+        | Action::RevokeDevice(_)
+        | Action::CreatePairing { .. }
         | Action::RemoveConnector(_)
         | Action::SyncConnectors(_)
         | Action::TestConnector(_)
@@ -595,6 +612,22 @@ fn run_action(
             Ok(tools) => Outcome::Info(format!("{name} 정상 · 도구 {}개", tools.len())),
             Err(e) => fail("연결 시험 실패", e),
         },
+        Action::LoadDevices => match rt.block_on(b.devices()) {
+            Ok(v) => Outcome::Devices(v),
+            Err(e) => fail("기기 목록 읽기 실패", e),
+        },
+        Action::RenameDevice { id, name } => match rt.block_on(b.device_rename(&id, &name)) {
+            Ok(()) => Outcome::Info(format!("기기 이름을 {name}(으)로 바꿨습니다")),
+            Err(e) => fail("기기 이름 바꾸기 실패", e),
+        },
+        Action::RevokeDevice(id) => match rt.block_on(b.device_revoke(&id)) {
+            Ok(()) => Outcome::Info("기기 연결을 해지했습니다".into()),
+            Err(e) => fail("기기 해지 실패", e),
+        },
+        Action::CreatePairing { label } => match rt.block_on(b.pairing_create(&label)) {
+            Ok(p) => Outcome::Pairing(p),
+            Err(e) => fail("짝짓기 코드 만들기 실패", e),
+        },
         Action::MoveStage { card, stage } => match rt.block_on(b.move_to_stage(&card, &stage)) {
             Ok(stage) => {
                 Outcome::Info(format!("{} 단계로 옮겼습니다", format::stage_label(&stage)))
@@ -664,6 +697,19 @@ mod tests {
     #[test]
     fn remote_connections_skip_admin_actions() {
         assert!(admin_only("admin", &Action::LoadConnectors).is_none());
+        assert!(admin_only("admin", &Action::LoadDevices).is_none());
+        assert!(matches!(
+            admin_only("act", &Action::LoadDevices),
+            Some(Outcome::Devices(v)) if v.is_empty()
+        ));
+        assert!(matches!(
+            admin_only("read", &Action::CreatePairing { label: "x".into() }),
+            Some(Outcome::Error(_))
+        ));
+        assert!(matches!(
+            admin_only("act", &Action::RevokeDevice("dev_1".into())),
+            Some(Outcome::Error(_))
+        ));
         assert!(matches!(
             admin_only("act", &Action::LoadConnectors),
             Some(Outcome::Connectors(v)) if v.is_empty()

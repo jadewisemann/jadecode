@@ -974,6 +974,8 @@ impl Workspace {
                 }
                 Outcome::Intake(v) => self.intake = v,
                 Outcome::Connectors(v) => self.connectors = v,
+                // 기기·짝짓기 화면은 nsh 앱에만 있다(GPUI는 CLI `jadecode pair`로).
+                Outcome::Devices(_) | Outcome::Pairing(_) => {}
                 Outcome::OpenUrl(url) => {
                     cx.open_url(&url);
                     self.toast("브라우저에서 미리보기를 엽니다", false)

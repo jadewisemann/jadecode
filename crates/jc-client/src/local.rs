@@ -13,6 +13,10 @@
 //! 4. 안 붙으면 백그라운드 스레드에서 `jc_server::serve`를 돌리고, 준비되면 그 소켓을 돌려준다.
 //!
 //! `JADECODE_NO_EMBED=1`이면 4번을 하지 않고 연결 오류를 낸다(외부 서버만 쓰고 싶을 때).
+//!
+//! 휴대폰 접속([`phone_listen`])을 켜 두면 로컬 백엔드는 그 TCP 주소로도 연다. 토큰 없는 TCP
+//! 연결은 짝짓기만 할 수 있고, 짝지은 기기는 제 토큰으로 붙는다. 관리자·MCP 연결은 늘 같은
+//! Unix 소켓으로 붙는다.
 
 use crate::board::{find_workspace, Connection};
 use anyhow::{anyhow, Context, Result};
@@ -142,6 +146,44 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
     })
 }
 
+/// 휴대폰이 붙을 TCP 주소: `JADECODE_LISTEN` → 설정의 `phone_listen`. 둘 다 없으면 `None`.
+pub fn phone_listen() -> Option<(String, u16)> {
+    std::env::var("JADECODE_LISTEN")
+        .ok()
+        .or_else(crate::prefs::phone_listen)
+        .and_then(|a| parse_listen(&a))
+}
+
+/// `host:port`(IPv6는 `[::]:7810`)를 나눈다.
+pub fn parse_listen(addr: &str) -> Option<(String, u16)> {
+    let (host, port) = addr.trim().rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = port.parse().ok().filter(|p| *p != 0)?;
+    (!host.is_empty()).then(|| (host.to_string(), port))
+}
+
+/// 로컬 백엔드를 열 자리. 휴대폰 접속이 켜져 있고 그 포트가 비어 있으면 TCP와 Unix 소켓을
+/// 함께 열고, 아니면 Unix 소켓만 연다(포트가 막혀도 앱은 뜬다).
+fn embedded_bind(sock: PathBuf) -> (jc_server::server::Bind, jc_server::ServerConfig) {
+    use jc_server::server::Bind;
+    if let Some((host, port)) = phone_listen() {
+        match std::net::TcpListener::bind((host.as_str(), port)) {
+            Ok(probe) => {
+                drop(probe);
+                let config = jc_server::ServerConfig {
+                    also_unix: Some(sock),
+                    ..Default::default()
+                };
+                return (Bind::Tcp(host, port), config);
+            }
+            Err(e) => {
+                eprintln!("휴대폰 접속 주소 {host}:{port}를 열 수 없어 이 컴퓨터에서만 엽니다: {e}")
+            }
+        }
+    }
+    (Bind::Unix(sock), jc_server::ServerConfig::default())
+}
+
 /// 로컬 백엔드를 백그라운드 스레드에서 띄우고, 소켓이 준비될 때까지 기다린다.
 /// 백엔드는 프로세스가 끝날 때 함께 끝난다.
 pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
@@ -164,18 +206,15 @@ pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
                 }
             };
             let ready = tx.clone();
-            let r = rt.block_on(jc_server::serve(
-                root,
-                jc_server::server::Bind::Unix(sock),
-                jc_server::ServerConfig::default(),
-                move |b| {
-                    let p = match b {
-                        jc_server::server::Bound::Unix { path, .. } => path.clone(),
-                        _ => PathBuf::new(),
-                    };
-                    let _ = ready.send(Ok(p));
-                },
-            ));
+            let (bind, config) = embedded_bind(sock);
+            let r = rt.block_on(jc_server::serve(root, bind, config, move |b| {
+                // TCP로 열었으면 함께 연 Unix 소켓(`socket`)에 붙는다.
+                let p = match b {
+                    jc_server::server::Bound::Unix { path, .. } => path.clone(),
+                    _ => PathBuf::new(),
+                };
+                let _ = ready.send(Ok(p));
+            }));
             // 준비 전에 끝났으면 오류를 알린다(준비 뒤라면 받는 쪽이 이미 없다).
             let msg = match r {
                 Ok(()) => "로컬 백엔드가 끝났다".to_string(),
@@ -260,4 +299,46 @@ fn login_shell_path() -> Option<String> {
     }
     let _ = child.kill();
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_listen, start_embedded};
+
+    /// 휴대폰 접속을 켜면 로컬 백엔드가 TCP와 Unix 소켓을 함께 연다.
+    #[test]
+    fn embedded_backend_opens_tcp_when_asked() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dir = std::env::temp_dir().join(format!("jc-embed-{}-{port}", std::process::id()));
+        let ws = dir.join("ws");
+        jc_core::workspace::Workspace::init(&ws, "ws").unwrap();
+        // 이 시험만 환경 변수를 쓴다.
+        unsafe { std::env::set_var("JADECODE_LISTEN", format!("127.0.0.1:{port}")) };
+        let sock = ws.join(".jadecode/jadecode.sock");
+        let got = start_embedded(&ws, sock.clone()).unwrap();
+        unsafe { std::env::remove_var("JADECODE_LISTEN") };
+        assert_eq!(got, sock);
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let json = std::fs::read_to_string(ws.join(".jadecode/server.json")).unwrap();
+        assert!(json.contains("jadecode.sock"), "{json}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn listen_addresses() {
+        assert_eq!(parse_listen("0.0.0.0:7810"), Some(("0.0.0.0".into(), 7810)));
+        assert_eq!(parse_listen(" [::]:7810 "), Some(("::".into(), 7810)));
+        assert_eq!(
+            parse_listen("100.64.1.2:80"),
+            Some(("100.64.1.2".into(), 80))
+        );
+        assert_eq!(parse_listen("7810"), None);
+        assert_eq!(parse_listen(":7810"), None);
+        assert_eq!(parse_listen("host:0"), None);
+        assert_eq!(parse_listen("host:x"), None);
+    }
 }

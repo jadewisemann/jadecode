@@ -120,6 +120,11 @@ pub fn empty() -> BoardSnapshot {
 
 /// 앱을 띄운다. 창 크기는 데스크톱(1280x820).
 pub fn start(snap: BoardSnapshot) -> App {
+    start_with(snap, |_| {})
+}
+
+/// `start`와 같되, 띄우기 전에 시작 데이터를 고친다(앱 안 로컬 백엔드처럼 보이기 등).
+pub fn start_with(snap: BoardSnapshot, tweak: impl FnOnce(&mut Boot)) -> App {
     let prefs = tempfile::tempdir().unwrap();
     let _g = START.lock().unwrap_or_else(|e| e.into_inner());
     // 설정 파일을 시험마다 따로 둔다(사용자 설정을 건드리지 않는다).
@@ -127,7 +132,8 @@ pub fn start(snap: BoardSnapshot) -> App {
         std::env::set_var("XDG_CONFIG_HOME", prefs.path());
         std::env::set_var("HOME", prefs.path());
     }
-    let (boot, actions, outcomes) = Boot::offline(snap);
+    let (mut boot, actions, outcomes) = Boot::offline(snap);
+    tweak(&mut boot);
     let live = boot.live.clone();
     jc_app::install(boot);
     // 헤드리스의 기본은 iOS 휴대폰이다. 데스크톱 화면을 보는 시험이니 Linux 데스크톱으로 띄운다.

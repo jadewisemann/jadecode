@@ -3577,6 +3577,7 @@ dependencies = [
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-testing",
+ "qrcode",
  "serde_json",
  "tempfile",
  "tokio",

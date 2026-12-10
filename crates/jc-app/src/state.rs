@@ -8,7 +8,8 @@
 //! 엔진 스레드로 넘겨 `apply_outcome`·`on_snapshot`이 시그널에 반영한다.
 
 use jc_client_core::board::{
-    AgentInfo, BoardSnapshot, BotInfo, CardDetail, ConnectorInfo, EventRow, IntakeItem,
+    AgentInfo, BoardSnapshot, BotInfo, CardDetail, ConnectorInfo, DeviceInfo, EventRow, IntakeItem,
+    PairingOffer,
 };
 use jc_client_core::controller::{Action, Outcome};
 use jc_client_core::prefs;
@@ -61,6 +62,8 @@ pub enum Side {
 pub enum SettingsTab {
     General,
     Connectors,
+    /// 짝지은 휴대폰과 짝짓기 QR(관리자).
+    Devices,
     Agents,
 }
 
@@ -132,6 +135,12 @@ pub struct AppState {
     pub bots: Signal<Vec<BotInfo>>,
     pub intake: Signal<Vec<IntakeItem>>,
     pub connectors: Signal<Vec<ConnectorInfo>>,
+    /// 짝지은 기기(관리자 연결에서만 채워진다).
+    pub devices: Signal<Vec<DeviceInfo>>,
+    /// 방금 만든 짝짓기 코드(QR로 보인다).
+    pub pairing: Signal<Option<PairingOffer>>,
+    /// 이름을 고치는 중인 기기 id.
+    pub renaming: Signal<Option<String>>,
     /// 연결 설정에서 고른 프로젝트.
     pub conn_project: Signal<Option<String>>,
 
@@ -232,6 +241,9 @@ impl AppState {
             bots: never(vec![]),
             intake: never(vec![]),
             connectors: never(vec![]),
+            devices: never(vec![]),
+            pairing: signal(None),
+            renaming: signal(None),
             conn_project: signal(None),
             update_available: signal(None),
             updating: signal(false),
@@ -802,6 +814,11 @@ impl AppState {
             }),
             Outcome::Intake(v) => self.intake.set(v),
             Outcome::Connectors(v) => self.connectors.set(v),
+            Outcome::Devices(v) => self.devices.set(v),
+            Outcome::Pairing(p) => {
+                self.pairing.set(Some(p));
+                self.send(Action::LoadDevices);
+            }
             Outcome::Update { latest, manual } => {
                 if manual {
                     match &latest {

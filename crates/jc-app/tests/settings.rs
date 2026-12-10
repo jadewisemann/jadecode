@@ -1,7 +1,7 @@
-//! 설정 화면: 탭, 시작 화면, 스위치(설정 파일에 남는다), 업데이트, 로그, 에이전트·봇, 연결.
+//! 설정 화면: 탭, 시작 화면, 스위치(설정 파일에 남는다), 업데이트, 로그, 에이전트·봇, 연결, 기기.
 mod common;
 use common::*;
-use jc_client_core::board::{AgentInfo, BotInfo, ConnectorInfo, Project};
+use jc_client_core::board::{AgentInfo, BotInfo, ConnectorInfo, DeviceInfo, PairingOffer, Project};
 use jc_client_core::controller::{Action, Outcome};
 use jc_client_core::prefs;
 use nsh_core::{Checked, Command};
@@ -564,4 +564,168 @@ fn admin_connection_sees_connectors() {
     let screen = app.ui.screen();
     assert!(screen.matches("label:연결").unwrap());
     assert!(screen.matches("label:새 프로젝트").unwrap());
+}
+
+fn devices() -> Outcome {
+    Outcome::Devices(vec![
+        DeviceInfo {
+            id: "dev_a".into(),
+            name: "내 폰".into(),
+            platform: "android".into(),
+            scopes: vec!["read".into(), "act".into()],
+            last_seen_ms: 1,
+            node: "pixel-8".into(),
+            ..Default::default()
+        },
+        DeviceInfo {
+            id: "dev_b".into(),
+            name: "옛 폰".into(),
+            platform: "ios".into(),
+            revoked: true,
+            ..Default::default()
+        },
+    ])
+}
+
+fn offer(listening: Option<&str>) -> Outcome {
+    Outcome::Pairing(PairingOffer {
+        display: "ABCD-EFGH".into(),
+        uri: "jadecode://pair?host=100.64.0.9&port=7810&ws=ws_1&v=2#code=ABCDEFGH".into(),
+        expires_ms: jc_app::state::now_ms() + 300_000,
+        listening: listening.map(String::from),
+    })
+}
+
+#[test]
+fn devices_tab_lists_renames_and_revokes() {
+    let _g = lock();
+    let mut app = open(fixture());
+    tab(&mut app, "기기");
+    let sent = app.sent();
+    assert!(matches!(&sent[..], [Action::LoadDevices]), "{sent:?}");
+    app.ui
+        .wait_for("text:/^아직 짝지은 기기가 없습니다/")
+        .unwrap();
+
+    feed(&mut app, devices());
+    app.ui.wait_for("id:device:dev_a").unwrap();
+    let s = app.ui.screen();
+    assert!(s.shows("짝지은 기기 1"), "{:?}", s.texts());
+    assert!(s.shows("사용 중"));
+    assert!(s.shows("해지됨"));
+    assert!(
+        s.texts()
+            .iter()
+            .any(|t| t.contains("android") && t.contains("tailnet pixel-8"))
+    );
+    // 해지한 기기에는 단추가 없다.
+    assert!(!s.matches("label:옛 폰 해지").unwrap());
+
+    app.ui.press("label:내 폰 해지").unwrap();
+    let sent = app.sent();
+    assert!(
+        matches!(&sent[..], [Action::RevokeDevice(id), Action::LoadDevices] if id == "dev_a"),
+        "{sent:?}"
+    );
+
+    app.ui
+        .press("id:device:dev_a >> label:이름 바꾸기")
+        .unwrap();
+    app.ui.wait_for("id:device-name").unwrap();
+    app.ui.type_text("id:device-name", " 2").unwrap();
+    app.ui.submit("id:device-name").unwrap();
+    let sent = app.sent();
+    assert!(
+        matches!(&sent[..], [Action::RenameDevice { id, name }, Action::LoadDevices]
+            if id == "dev_a" && name == "내 폰 2"),
+        "{sent:?}"
+    );
+    app.ui.settle();
+    assert!(!app.ui.screen().matches("id:device-name").unwrap());
+}
+
+#[test]
+fn pairing_shows_a_qr_and_warns_when_unreachable() {
+    let _g = lock();
+    let mut app = open(fixture());
+    tab(&mut app, "기기");
+    let _ = app.sent();
+    // 따로 떠 있는 서버에서는 휴대폰 접속 스위치가 없다.
+    assert!(!app.ui.screen().matches("id:phone-listen").unwrap());
+
+    app.ui.press("id:pair-create").unwrap();
+    let sent = app.sent();
+    assert!(
+        matches!(&sent[..], [Action::CreatePairing { .. }]),
+        "{sent:?}"
+    );
+
+    feed(&mut app, offer(None));
+    app.ui.wait_for("id:pair-qr").unwrap();
+    let s = app.ui.screen();
+    assert!(s.shows("ABCD-EFGH"));
+    assert!(s.shows("5분 안에 쓰세요"), "{:?}", s.texts());
+    assert!(s.matches("id:pair-unreachable").unwrap());
+    assert!(
+        s.texts()
+            .iter()
+            .any(|t| t.contains("jadecode server --port"))
+    );
+    // 짝짓기 코드를 받으면 목록도 다시 읽는다.
+    let sent = app.sent();
+    assert!(matches!(&sent[..], [Action::LoadDevices]), "{sent:?}");
+
+    feed(&mut app, offer(Some("0.0.0.0:7810")));
+    app.ui.settle();
+    assert!(!app.ui.screen().matches("id:pair-unreachable").unwrap());
+
+    app.ui.press("id:pairing >> label:닫기").unwrap();
+    app.ui.wait_for("id:pair-create").unwrap();
+}
+
+#[test]
+fn embedded_backend_can_take_phones() {
+    let _g = lock();
+    let mut app = start_with(fixture(), |b| b.backend.embedded = true);
+    app.ui.press("label:설정").unwrap();
+    app.ui.wait_for("앱을 열면 먼저 볼 화면").unwrap();
+    tab(&mut app, "기기");
+    app.ui.wait_for("id:phone-listen").unwrap();
+    assert!(!checked(&app, "id:phone-listen"));
+    assert_eq!(prefs::phone_listen(), None);
+
+    app.ui.press("id:phone-listen").unwrap();
+    app.ui.settle();
+    assert!(checked(&app, "id:phone-listen"));
+    assert_eq!(
+        prefs::phone_listen().as_deref(),
+        Some(prefs::PHONE_LISTEN_DEFAULT)
+    );
+    app.ui
+        .wait_for("text:/^앱을 다시 열면 휴대폰 접속을 받습니다/")
+        .unwrap();
+
+    // 로컬 백엔드에서 닿지 않으면 스위치를 켜라고 안내한다.
+    feed(&mut app, offer(None));
+    app.ui.wait_for("id:pair-unreachable").unwrap();
+    assert!(
+        app.ui
+            .screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("휴대폰 접속을 켜고"))
+    );
+
+    app.ui.press("id:phone-listen").unwrap();
+    app.ui.settle();
+    assert_eq!(prefs::phone_listen(), None);
+}
+
+#[test]
+fn paired_phone_has_no_devices_tab() {
+    let _l = lock();
+    let mut snap = fixture();
+    snap.scope = "act".into();
+    let app = open(snap);
+    assert!(!app.ui.screen().matches("label:기기").unwrap());
 }

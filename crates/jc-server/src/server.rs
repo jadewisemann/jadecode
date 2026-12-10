@@ -476,7 +476,10 @@ where
     let _ = std::fs::write(
         root.join(".jadecode/server.json"),
         json!({"pid": std::process::id(), "endpoint": bound.endpoint(), "started": jc_core::event::now_ms(),
-               "socket": match &bound { Bound::Unix{path,..} => path.display().to_string(), _ => String::new() }})
+               "socket": match (&bound, &extra_unix) {
+                   (Bound::Unix{path,..}, _) | (_, Some(Bound::Unix{path,..})) => path.display().to_string(),
+                   _ => String::new(),
+               }})
             .to_string(),
     );
 
@@ -2927,7 +2930,7 @@ async fn pairing_create(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let host = params["host"]
         .as_str()
         .map(String::from)
-        .or_else(|| addr.map(|a| a.ip().to_string()));
+        .or_else(|| addr.and_then(reachable_host));
     let (ws_id, _) = crate::hello::workspace_identity(&sh.root);
     let uri = crate::auth::pair_uri(host.as_deref(), addr.map(|a| a.port()), &ws_id, &code);
     let _ = sh
@@ -2945,6 +2948,36 @@ async fn pairing_create(sh: &Shared, params: &Value) -> Result<Value, Error> {
         "expires_ms": expires,
         "listening": addr.map(|a| a.to_string()),
     }))
+}
+
+/// 짝짓기 주소에 적을 이 기계의 주소. 모든 주소(`0.0.0.0`·`::`)로 열었으면 휴대폰이 닿을
+/// 주소를 고른다: tailnet 주소(100.64.0.0/10)가 있으면 그것, 없으면 기본 경로의 LAN 주소.
+/// UDP `connect`는 패킷을 보내지 않고 경로만 고른다.
+fn reachable_host(addr: std::net::SocketAddr) -> Option<String> {
+    if !addr.ip().is_unspecified() {
+        return Some(addr.ip().to_string());
+    }
+    let local_via = |target: &str| -> Option<std::net::IpAddr> {
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        sock.connect(target).ok()?;
+        let ip = sock.local_addr().ok()?.ip();
+        (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+    };
+    if let Some(ip) = local_via("100.100.100.100:53").filter(is_tailnet) {
+        return Some(ip.to_string());
+    }
+    local_via("192.0.2.1:9").map(|ip| ip.to_string())
+}
+
+/// Tailscale이 기기에 주는 CGNAT 범위(100.64.0.0/10)인가.
+fn is_tailnet(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 100 && (64..128).contains(&b)
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
 }
 
 /// `pairing.exchange {code, device{name, platform, app_version}}` → `{device_id, token, scopes}`.
@@ -3144,4 +3177,37 @@ fn preview_open(sh: &Shared, params: &Value) -> Result<Value, Error> {
         .open(&name)
         .ok_or_else(|| Error::invalid_params(format!("no preview {name}")))?;
     Ok(serde_json::to_value(opened).unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+mod pair_host_tests {
+    use super::{is_tailnet, reachable_host};
+
+    #[test]
+    fn a_specific_address_is_kept() {
+        let a: std::net::SocketAddr = "100.101.102.103:7810".parse().unwrap();
+        assert_eq!(reachable_host(a).as_deref(), Some("100.101.102.103"));
+    }
+
+    #[test]
+    fn any_address_never_shows_up_in_the_uri() {
+        let a: std::net::SocketAddr = "0.0.0.0:7810".parse().unwrap();
+        if let Some(h) = reachable_host(a) {
+            assert_ne!(h, "0.0.0.0");
+            assert!(!h.starts_with("127."));
+        }
+    }
+
+    #[test]
+    fn tailnet_range() {
+        for (ip, want) in [
+            ("100.64.0.1", true),
+            ("100.127.255.254", true),
+            ("100.128.0.1", false),
+            ("100.63.0.1", false),
+            ("192.168.0.2", false),
+        ] {
+            assert_eq!(is_tailnet(&ip.parse().unwrap()), want, "{ip}");
+        }
+    }
 }

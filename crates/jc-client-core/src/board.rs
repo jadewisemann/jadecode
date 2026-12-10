@@ -231,6 +231,74 @@ pub struct ConnectorInfo {
     pub status: Option<(bool, String)>,
 }
 
+/// 짝지은 기기 한 줄(`devices.list`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub app_version: String,
+    pub scopes: Vec<String>,
+    /// 마지막으로 붙은 주소.
+    pub peer: String,
+    pub created_ms: u64,
+    pub last_seen_ms: u64,
+    pub revoked: bool,
+    /// 묶인 tailnet 노드 이름(없으면 빈 것).
+    pub node: String,
+}
+
+impl DeviceInfo {
+    pub fn list_from(v: &Value) -> Vec<Self> {
+        let s = |d: &Value, k: &str| d[k].as_str().unwrap_or("").to_string();
+        v["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| DeviceInfo {
+                id: s(d, "id"),
+                name: s(d, "name"),
+                platform: s(d, "platform"),
+                app_version: s(d, "app_version"),
+                scopes: d["scopes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect(),
+                peer: s(d, "peer"),
+                created_ms: d["created_ms"].as_u64().unwrap_or(0),
+                last_seen_ms: d["last_seen_ms"].as_u64().unwrap_or(0),
+                revoked: !d["revoked_ms"].is_null(),
+                node: s(d, "node"),
+            })
+            .collect()
+    }
+}
+
+/// `pairing.create`가 준 1회용 코드.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PairingOffer {
+    /// 사람이 읽고 칠 코드(`ABCD-EFGH` 꼴).
+    pub display: String,
+    /// QR에 담을 `jadecode://pair?…#code=…`.
+    pub uri: String,
+    pub expires_ms: u64,
+    /// 서버가 TCP로 연 주소. 없으면 휴대폰이 닿을 수 없다.
+    pub listening: Option<String>,
+}
+
+impl PairingOffer {
+    pub fn from_json(v: &Value) -> Self {
+        Self {
+            display: v["display"].as_str().unwrap_or("").to_string(),
+            uri: v["uri"].as_str().unwrap_or("").to_string(),
+            expires_ms: v["expires_ms"].as_u64().unwrap_or(0),
+            listening: v["listening"].as_str().map(String::from),
+        }
+    }
+}
+
 /// 서버에 닿는 길.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
@@ -1225,6 +1293,30 @@ impl Board {
             .collect())
     }
 
+    /// 짝지은 기기(해지한 것 포함). 관리자 연결에서만 된다.
+    pub async fn devices(&mut self) -> Result<Vec<DeviceInfo>> {
+        let v = self.call("devices.list", json!({})).await?;
+        Ok(DeviceInfo::list_from(&v))
+    }
+
+    pub async fn device_rename(&mut self, id: &str, name: &str) -> Result<()> {
+        self.call("devices.rename", json!({"id": id, "name": name}))
+            .await?;
+        Ok(())
+    }
+
+    /// 기기 토큰을 못 쓰게 한다(그 기기의 연결도 끊긴다).
+    pub async fn device_revoke(&mut self, id: &str) -> Result<()> {
+        self.call("devices.revoke", json!({"id": id})).await?;
+        Ok(())
+    }
+
+    /// 휴대폰이 읽을 1회용 짝짓기 코드를 만든다.
+    pub async fn pairing_create(&mut self, label: &str) -> Result<PairingOffer> {
+        let v = self.call("pairing.create", json!({"label": label})).await?;
+        Ok(PairingOffer::from_json(&v))
+    }
+
     pub async fn connector_save(
         &mut self,
         name: &str,
@@ -1376,6 +1468,30 @@ pub fn card_path_from_topic(topic: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devices_and_pairing_parse() {
+        let v = json!({"devices": [
+            {"id": "dev_1", "name": "폰", "platform": "android", "app_version": "0.1",
+             "scopes": ["read", "act"], "peer": "100.64.0.2:5000", "created_ms": 5,
+             "last_seen_ms": 9, "revoked_ms": null, "node": "pixel"},
+            {"id": "dev_2", "name": "옛 폰", "platform": "ios", "scopes": [],
+             "revoked_ms": 7}
+        ]});
+        let d = DeviceInfo::list_from(&v);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].scopes, vec!["read", "act"]);
+        assert!(!d[0].revoked && d[1].revoked);
+        assert_eq!(d[0].node, "pixel");
+        assert!(DeviceInfo::list_from(&json!({})).is_empty());
+
+        let p = PairingOffer::from_json(&json!({"display": "ABCD-EFGH",
+            "uri": "jadecode://pair?host=h#code=x", "expires_ms": 10, "listening": null}));
+        assert_eq!(p.display, "ABCD-EFGH");
+        assert_eq!(p.listening, None);
+        let p = PairingOffer::from_json(&json!({"listening": "0.0.0.0:7810"}));
+        assert_eq!(p.listening.as_deref(), Some("0.0.0.0:7810"));
+    }
 
     #[test]
     fn korean_stage_names_share_the_english_columns() {

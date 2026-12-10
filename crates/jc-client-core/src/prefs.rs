@@ -52,6 +52,24 @@ pub fn set_str(key: &str, value: &str) {
     save_key(key, serde_json::Value::String(value.to_string()));
 }
 
+/// 휴대폰 접속을 켤 때 앱 안 로컬 백엔드가 여는 주소(모든 주소의 7810번).
+pub const PHONE_LISTEN_DEFAULT: &str = "0.0.0.0:7810";
+
+/// 앱 안 로컬 백엔드가 휴대폰을 받을 TCP 주소(`host:port`). 꺼져 있으면 `None`.
+pub fn phone_listen() -> Option<String> {
+    get_str("phone_listen").filter(|a| !a.trim().is_empty())
+}
+
+/// 휴대폰 접속 주소를 정한다(`None`이면 끈다). 다음에 로컬 백엔드를 띄울 때 적용된다.
+pub fn set_phone_listen(addr: Option<&str>) {
+    save_key(
+        "phone_listen",
+        addr.map_or(serde_json::Value::Null, |a| {
+            serde_json::Value::String(a.into())
+        }),
+    );
+}
+
 /// 리뷰어·리서처 같은 추가 봇을 쓰는가(기본 꺼짐).
 pub fn load_extra_bots() -> bool {
     get_bool("extra_bots", false)

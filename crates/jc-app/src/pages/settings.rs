@@ -2,13 +2,14 @@
 //!
 //! - 일반: 시작 화면, 확인 요청부터 열기, 알림, 추가 봇, 판·업데이트, 백엔드, 로그 폴더.
 //! - 연결: 연결된 출처(동기화·시험·지우기)와 Slack 채널 연결 양식.
+//! - 기기: 휴대폰 짝짓기 QR, 휴대폰 접속 허용(로컬 백엔드), 짝지은 기기의 이름 바꾸기·해지.
 //! - 에이전트·봇: 설치된 에이전트, 새 일에 쓸 에이전트, 봇, 실행 중인 봇.
 //!
 //! GPUI에서 사이드바 아래(새 판 알림)와 메뉴(업데이트 확인·정보·로그 폴더)에 있던 것은
 //! 메뉴가 없는 휴대폰에서도 닿도록 일반 탭에 모았다.
 
 use crate::parts::*;
-use crate::state::{AppState, SettingsTab, st};
+use crate::state::{AppState, SettingsTab, now_ms, st};
 use jc_client_core::board::AgentInfo;
 use jc_client_core::controller::Action;
 use jc_client_core::format;
@@ -39,6 +40,14 @@ pub fn page() -> impl IntoElement {
                 view().into_element()
             }
         }))
+        // 기기 목록과 짝짓기도 관리자 범위다.
+        .child(dynamic(move || {
+            if s.is_admin() {
+                tab_item(SettingsTab::Devices, "기기").into_element()
+            } else {
+                view().into_element()
+            }
+        }))
         .child(tab_item(SettingsTab::Agents, "에이전트·봇"));
     view()
         .flex_1()
@@ -60,6 +69,8 @@ pub fn page() -> impl IntoElement {
                     SettingsTab::General => general_page(s).into_element(),
                     SettingsTab::Connectors if s.is_admin() => connectors_page(s).into_element(),
                     SettingsTab::Connectors => general_page(s).into_element(),
+                    SettingsTab::Devices if s.is_admin() => devices_page(s).into_element(),
+                    SettingsTab::Devices => general_page(s).into_element(),
                     SettingsTab::Agents => agents_page(s).into_element(),
                 })),
         )
@@ -72,6 +83,7 @@ impl AppState {
         match t {
             SettingsTab::Connectors => self.send(Action::LoadConnectors),
             SettingsTab::Agents => self.send(Action::LoadAgents),
+            SettingsTab::Devices => self.send(Action::LoadDevices),
             SettingsTab::General => {}
         }
     }
@@ -970,4 +982,290 @@ fn slack_form(s: AppState) -> View {
                 .flex_row()
                 .child(btn("저장하고 연결", Btn::Primary).on_press(save)),
         )
+}
+
+// ---------- 기기 ----------
+
+fn devices_page(s: AppState) -> impl IntoElement {
+    let col = view()
+        .flex_col()
+        .gap(px(10.))
+        .px(px(32.))
+        .py(px(24.))
+        .max_w(px(860.))
+        .child(heading("휴대폰 연결"))
+        .child(note(
+            "휴대폰 앱으로 QR을 찍으면 이 서버에 붙습니다. 코드는 한 번만 쓸 수 있고 5분 뒤에 사라집니다. 짝지은 휴대폰은 보드를 보고 일을 맡길 수 있지만, 설정과 커넥터는 바꾸지 못합니다.",
+        ))
+        .child(when(move || s.backend.with(|b| b.embedded), move || phone_listen_tile(s)))
+        .child(dynamic(move || pairing_panel(s).into_element()))
+        .child(dynamic(move || {
+            heading(format!("짝지은 기기 {}", s.devices.with(|d| d.iter().filter(|x| !x.revoked).count())))
+                .pt(px(16.))
+                .into_element()
+        }))
+        .child(dynamic(move || device_list(s).into_element()));
+    scroll_body("devices", col)
+}
+
+/// 앱 안 로컬 백엔드가 휴대폰을 받을지(다음에 앱을 열 때 적용).
+fn phone_listen_tile(s: AppState) -> View {
+    let on = signal(prefs::phone_listen().is_some());
+    tile()
+        .py(px(14.))
+        .cursor_pointer()
+        .hover(|x| x.border_color(rgb(LINE2)))
+        .test_id("phone-listen")
+        .role(AccessibilityRole::Switch)
+        .label("휴대폰 접속 허용")
+        .accessibility_state(move || AccessibilityState {
+            checked: Some(if on.get() { Checked::True } else { Checked::False }),
+            ..Default::default()
+        })
+        .on_press(move || {
+            let v = !on.get_untracked();
+            on.set(v);
+            prefs::set_phone_listen(v.then_some(prefs::PHONE_LISTEN_DEFAULT));
+            s.toast(
+                if v {
+                    "앱을 다시 열면 휴대폰 접속을 받습니다"
+                } else {
+                    "앱을 다시 열면 이 컴퓨터 안에서만 엽니다"
+                },
+                false,
+            );
+        })
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(txt(FS_BODY, TEXT, "휴대폰 접속 허용").font_weight(W_MEDIUM))
+                .child(rtxt(FS_SUB, FAINT, move || {
+                    if on.get() {
+                        format!(
+                            "로컬 백엔드를 {}에서도 엽니다. 짝짓지 않은 연결은 짝짓기만 할 수 있습니다. 앱을 다시 열면 적용됩니다",
+                            prefs::phone_listen().unwrap_or_else(|| prefs::PHONE_LISTEN_DEFAULT.into())
+                        )
+                    } else {
+                        "꺼져 있으면 로컬 백엔드는 이 컴퓨터 안에서만 열립니다".to_string()
+                    }
+                })),
+        )
+        .child(switch(move || on.get()))
+}
+
+/// 짝짓기 코드를 만들고 QR로 보인다.
+fn pairing_panel(s: AppState) -> View {
+    let create = move || {
+        s.send(Action::CreatePairing {
+            label: "휴대폰".into(),
+        })
+    };
+    let Some(p) = s.pairing.get() else {
+        return view().flex_row().child(
+            btn("QR 만들기", Btn::Primary)
+                .test_id("pair-create")
+                .on_press(create),
+        );
+    };
+    let left = p.expires_ms.saturating_sub(now_ms());
+    let expiry = if left == 0 {
+        "만료되었습니다. 새 코드를 만드세요".to_string()
+    } else {
+        format!("{}분 안에 쓰세요", left.div_ceil(60_000))
+    };
+    let qr = match crate::qr::svg_markup(&p.uri) {
+        Some(m) => svg(nsh_core::element::ImageSrc::svg_markup(&m))
+            .test_id("pair-qr")
+            .label("짝짓기 QR")
+            .w(px(200.))
+            .h(px(200.))
+            .into_element(),
+        None => txt(FS_SM, FAINT, "QR을 그리지 못했습니다").into_element(),
+    };
+    let mut info = view()
+        .flex_1()
+        .flex_col()
+        .min_w(px(0.))
+        .gap(px(8.))
+        .child(txt(FS_SUB, FAINT, "코드"))
+        .child(
+            txt(22., TEXT, p.display.clone())
+                .font_family(MONO)
+                .font_weight(W_SEMI)
+                .test_id("pair-code"),
+        )
+        .child(txt(FS_SUB, MUTED, expiry))
+        .child(
+            txt(FS_XS, FAINT, p.uri.clone())
+                .font_family(MONO)
+                .test_id("pair-uri"),
+        );
+    if p.listening.is_none() {
+        let how = if s.backend.with(|b| b.embedded) {
+            "이 서버는 이 컴퓨터 안에서만 열려 있어서 휴대폰이 닿지 않습니다. 위에서 휴대폰 접속을 켜고 앱을 다시 여세요."
+        } else {
+            "이 서버는 이 컴퓨터 안에서만 열려 있어서 휴대폰이 닿지 않습니다. jadecode server --port 7810 --host 0.0.0.0 으로 띄우세요."
+        };
+        info = info.child(
+            view()
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(10.))
+                .bg(rgba_of(AMBER, 0.12))
+                .test_id("pair-unreachable")
+                .child(txt(FS_SUB, TEXT, how)),
+        );
+    }
+    info = info.child(
+        view()
+            .flex_row()
+            .gap(px(8.))
+            .pt(px(4.))
+            .child(btn_sm("새 코드", Btn::Secondary).on_press(create))
+            .child(btn_sm("닫기", Btn::Ghost).on_press(move || s.pairing.set(None))),
+    );
+    view()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(20.))
+        .p(px(16.))
+        .rounded(px(12.))
+        .bg(rgb(SURF))
+        .border_1()
+        .border_color(rgb(LINE))
+        .test_id("pairing")
+        .child(
+            view()
+                .flex_none()
+                .p(px(8.))
+                .rounded(px(8.))
+                .bg(rgb(WHITE))
+                .child(qr),
+        )
+        .child(info)
+}
+
+fn device_list(s: AppState) -> View {
+    let list = s.devices.get();
+    let mut v = view().flex_col().gap(px(10.));
+    if list.is_empty() {
+        return v.child(
+            view()
+                .px(px(16.))
+                .py(px(14.))
+                .rounded(px(12.))
+                .border_1()
+                .border_dashed()
+                .border_color(rgb(LINE2))
+                .child(txt(
+                    FS_SM,
+                    FAINT,
+                    "아직 짝지은 기기가 없습니다. 위에서 QR을 만들어 휴대폰으로 찍으세요.",
+                )),
+        );
+    }
+    let now = now_ms();
+    for d in list {
+        let mut sub = vec![
+            if d.platform.is_empty() {
+                "기기".to_string()
+            } else {
+                d.platform.clone()
+            },
+            d.scopes.join("·"),
+        ];
+        if d.last_seen_ms > 0 {
+            sub.push(format!("마지막 접속 {}", format::ago(now, d.last_seen_ms)));
+        }
+        if !d.node.is_empty() {
+            sub.push(format!("tailnet {}", d.node));
+        }
+        let mut row = tile()
+            .test_id(&format!("device:{}", d.id))
+            .opacity(if d.revoked { 0.55 } else { 1. });
+        let id = d.id.clone();
+        if s.renaming.get().as_deref() == Some(id.as_str()) {
+            row = row.child(rename_form(s, id, d.name.clone()));
+        } else {
+            row = row.child(
+                view()
+                    .flex_1()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .gap(px(2.))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                txt(FS_BODY, TEXT, d.name.clone())
+                                    .font_weight(W_MEDIUM)
+                                    .truncate(),
+                            )
+                            .child(if d.revoked {
+                                pill("해지됨", Tone::Idle)
+                            } else {
+                                pill("사용 중", Tone::Done)
+                            }),
+                    )
+                    .child(txt(FS_SUB, FAINT, sub.join(" · ")).truncate()),
+            );
+            if !d.revoked {
+                let (id1, id2) = (id.clone(), id.clone());
+                row = row
+                    .child(
+                        btn_sm("이름 바꾸기", Btn::Ghost)
+                            .on_press(move || s.renaming.set(Some(id1.clone()))),
+                    )
+                    .child(
+                        btn_sm("해지", Btn::Danger)
+                            .label(format!("{} 해지", d.name))
+                            .on_press(move || {
+                                s.send(Action::RevokeDevice(id2.clone()));
+                                s.send(Action::LoadDevices);
+                            }),
+                    );
+            }
+        }
+        v = v.child(row);
+    }
+    v
+}
+
+/// 기기 이름을 고치는 칸. Enter나 "저장"이 보내고, Esc나 "취소"가 닫는다.
+fn rename_form(s: AppState, id: String, current: String) -> View {
+    let field = Field::new();
+    field.draft.set(current);
+    let save = move || {
+        let name = field.text().trim().to_string();
+        if name.is_empty() {
+            s.toast("이름을 적으세요", true);
+            return;
+        }
+        s.renaming.set(None);
+        s.send(Action::RenameDevice {
+            id: id.clone(),
+            name,
+        });
+        s.send(Action::LoadDevices);
+    };
+    let save2 = save.clone();
+    after_focus(field);
+    view()
+        .flex_1()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(field.input("device-name", "기기 이름", false, save))
+        .child(btn_sm("저장", Btn::Primary).on_press(save2))
+        .child(btn_sm("취소", Btn::Ghost).on_press(move || s.renaming.set(None)))
+}
+
+/// 새로 그린 입력칸에 포커스를 준다(데스크톱에서는 `auto_focus`만으로 옮겨 가지 않는다).
+fn after_focus(field: Field) {
+    nsh_core::element::after_render(move || field.el.focus());
 }
