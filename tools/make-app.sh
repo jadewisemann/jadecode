@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# jadecode-client 바이너리로 macOS 앱 번들(jadecode.app)을 만든다.
+# jadecode-app(nsh 앱) 바이너리로 macOS 앱 번들(jadecode.app)을 만든다.
 #
 # 사용:
-#   tools/make-app.sh                          # target/release/jadecode-client → dist/jadecode.app
+#   tools/make-app.sh                          # target/release/jadecode-app → dist/jadecode.app
 #   tools/make-app.sh <바이너리> <출력 폴더>
 #   tools/make-app.sh --check <jadecode.app>   # 만든 번들의 구조·plist만 검사(맥이 없어도 된다)
 #
@@ -20,7 +20,7 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 APP_NAME="jadecode.app"
-EXECUTABLE="jadecode-client"
+EXECUTABLE="jadecode-app"
 MIN_MACOS="${MIN_MACOS:-14.0}"   # README·릴리즈 노트의 "macOS 14 이상"과 맞춘다.
 
 usage() {
@@ -28,7 +28,7 @@ usage() {
 usage: tools/make-app.sh [바이너리] [출력 폴더]
        tools/make-app.sh --check <jadecode.app>
 
-  바이너리   기본 target/release/jadecode-client
+  바이너리   기본 target/release/jadecode-app
   출력 폴더  기본 dist   (그 안에 jadecode.app 을 만든다)
   --check    기존 번들의 필수 경로·실행 권한·Info.plist 를 검사한다.
 EOS
@@ -171,9 +171,8 @@ esac
 if [ ! -f "$BIN" ]; then
   cat >&2 <<EOS
 바이너리가 없다: $BIN
-GPUI(화면)를 포함해 먼저 빌드하라:
-  cargo build --release -p jc-client --features ui --bins
-(--features ui 없이 빌드한 바이너리는 창을 열지 못한다. 데이터 계층만이라면 --dump)
+먼저 빌드하라:
+  cargo build --release -p jc-app -p jadecode-cli -p jc-mcp --bins
 EOS
   exit 3
 fi

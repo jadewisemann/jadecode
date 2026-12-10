@@ -330,7 +330,7 @@ fn main() -> Result<()> {
                     .unwrap_or(std::path::Path::new("/usr/local/bin"))
                     .to_path_buf();
                 let mut replaced = 0;
-                for b in ["jadecode", "jadecode-mcp", "jadecode-client", "jc-bench"] {
+                for b in ["jadecode", "jadecode-mcp", "jadecode-app", "jc-bench"] {
                     let s = src.join(b);
                     if !s.exists() {
                         continue;
@@ -462,7 +462,7 @@ fn main() -> Result<()> {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    println!("앱 자동 열기는 macOS 에서만 된다: jadecode-client 를 직접 실행하라");
+                    println!("앱 자동 열기는 macOS 에서만 된다: jadecode-app 를 직접 실행하라");
                 }
             }
             println!("워크스페이스: {}", ws.root.display());

@@ -131,6 +131,9 @@ pub struct AppState {
     pub selected_card: Signal<Option<String>>,
 
     pub details: Signal<HashMap<String, CardDetail>>,
+    /// 쓰다 만 글(키: `orch:<프로젝트>`, `card:<카드 경로>`, `intake:<id>`). 화면·프로젝트·카드를
+    /// 옮겨도 남는다(GPUI는 입력칸 하나를 계속 썼다). 아무도 구독하지 않는 보관함이다.
+    drafts: Signal<HashMap<String, String>>,
     pub histories: Signal<HashMap<String, Vec<EventRow>>>,
     pub diffs: Signal<HashMap<String, String>>,
     pub agents: Signal<Vec<AgentInfo>>,
@@ -170,6 +173,8 @@ pub struct AppState {
     pub palette_sel: Signal<usize>,
     /// 컴포저에 포커스를 달라는 요청(오를 때마다 해당 화면이 포커스를 옮긴다).
     pub focus_composer: Signal<u64>,
+    /// 사람이 말을 보낼 때마다 오른다. 대화 목록이 이걸 보고 맨 아래(새 말)로 내려간다.
+    pub chat_to_end: Signal<u64>,
 
     pub start_screen: Signal<prefs::StartScreen>,
     /// 기다리는 일이 있으면 시작 화면보다 확인 요청을 먼저 연다.
@@ -237,6 +242,7 @@ impl AppState {
             project: signal(project.clone()),
             selected_card: signal(None),
             details: never(HashMap::new()),
+            drafts: never(HashMap::new()),
             histories: never(HashMap::new()),
             diffs: signal(HashMap::new()),
             agents: never(vec![]),
@@ -260,6 +266,7 @@ impl AppState {
             inbox_sel: signal(0),
             palette_sel: signal(0),
             focus_composer: signal(0),
+            chat_to_end: signal(0),
             start_screen: signal(start_screen),
             inbox_first: signal(inbox_first),
             notify_inbox: signal(prefs::get_bool("notify_inbox", true)),
@@ -409,6 +416,29 @@ impl AppState {
             self.selected_card.set(None);
             self.side.set(Side::Intake(id));
         });
+    }
+
+    /// `key`의 쓰다 만 글을 담은 입력 시그널. 바뀔 때마다 보관함에 적고, 비우면(보냄) 지운다.
+    /// 컴포넌트 안에서 부른다.
+    pub fn draft(&self, key: String) -> Signal<String> {
+        let drafts = self.drafts;
+        let start = drafts.with_untracked(|d| d.get(&key).cloned().unwrap_or_default());
+        let draft = signal(start);
+        effect(move || {
+            let t = draft.get();
+            let same = drafts.with_untracked(|d| d.get(&key).map(String::as_str) == Some(t.as_str()));
+            if same || (t.is_empty() && drafts.with_untracked(|d| !d.contains_key(&key))) {
+                return;
+            }
+            drafts.update(|d| {
+                if t.is_empty() {
+                    d.remove(&key);
+                } else {
+                    d.insert(key.clone(), t);
+                }
+            });
+        });
+        draft
     }
 
     pub fn close_side(&self) {
@@ -589,6 +619,7 @@ impl AppState {
     /// 카드 패널 컴포저에서 보낸 말.
     pub fn send_from_composer(&self, text: String) {
         if let Some(card) = self.selected_card.get_untracked() {
+            self.chat_to_end.update(|n| *n += 1);
             self.say_to_card(&card, None, text);
         }
     }
@@ -601,6 +632,7 @@ impl AppState {
         if self.project.get_untracked().is_none() {
             self.set_project(Some(project.clone()));
         }
+        self.chat_to_end.update(|n| *n += 1);
         self.send(Action::SendOrchestrator { project, text });
     }
 

@@ -81,6 +81,9 @@ pub fn init() -> Option<PathBuf> {
     Some(path)
 }
 
+/// 패닉이 앱 전체를 멈추는 스레드: 플랫폼 이벤트 고리와 nsh 엔진.
+const UI_THREADS: [&str; 2] = ["main", "nsh-engine"];
+
 /// 패닉을 로그에 남기고, 창이 없어도 보이게 대화상자로 알린다.
 pub fn install_panic_hook() {
     let default = std::panic::take_hook();
@@ -89,8 +92,9 @@ pub fn install_panic_hook() {
         let _ = std::io::stderr().flush();
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("?");
-        // 화면 스레드가 아닌 곳의 패닉은 그 동작만 실패한다. 대화상자는 화면 스레드(main)일 때만 띄운다.
-        if name == "main" {
+        // 화면 스레드가 아닌 곳의 패닉은 그 동작만 실패한다. 대화상자는 화면 스레드일 때만 띄운다:
+        // 플랫폼 스레드(main)와 nsh가 화면 코드를 돌리는 엔진 스레드(nsh-engine).
+        if UI_THREADS.contains(&name) {
             let msg = info
                 .payload()
                 .downcast_ref::<&str>()

@@ -19,6 +19,7 @@ pub mod parts;
 pub mod qr;
 pub mod shell;
 pub mod state;
+pub mod tour;
 
 pub use bridge::{Boot, install};
 pub use state::{AppState, BackendInfo};
@@ -31,11 +32,14 @@ use nsh_core::prelude::*;
 pub fn App() -> impl IntoElement {
     let s = bridge::mount();
     desktop::install(s);
+    tour::install(s);
     let shown = desktop::shown();
     window()
         .id("main")
         .title(move || s.window_title())
-        .default_size(size(px(1280.), px(820.)))
+        .default_size(desktop::initial_size())
+        // 닫을 때의 자리·크기로 다시 연다. 화면 둘러보기는 늘 같은 크기로 찍는다.
+        .restore_bounds(!tour::active())
         .attributes(desktop::window_attributes())
         .open(shown)
         .on_open_change(move |e| {

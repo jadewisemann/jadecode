@@ -23,7 +23,7 @@ die() { printf '오류: %s\n' "$*" >&2; exit 1; }
 [ -d "$APP" ] || die "앱을 찾을 수 없다: $APP
   Applications 로 옮겼는지 확인하거나 JADECODE_APP 으로 경로를 지정하라."
 
-EXE="$APP/Contents/MacOS/jadecode-client"
+EXE="$APP/Contents/MacOS/jadecode-app"
 [ -f "$EXE" ] || die "앱 안에 실행 파일이 없다: $EXE"
 
 say "대상: $APP"
@@ -31,7 +31,7 @@ say "대상: $APP"
 # 1) 격리 표시 제거 (앱 전체 + 설치된 CLI 바이너리)
 say "[1/4] 격리 표시 제거"
 xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
-for b in jadecode jadecode-mcp jadecode-client jc-bench; do
+for b in jadecode jadecode-mcp jadecode-app jc-bench; do
   p="$HOME/.local/bin/$b"
   [ -f "$p" ] && xattr -dr com.apple.quarantine "$p" 2>/dev/null || true
 done

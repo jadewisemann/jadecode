@@ -157,6 +157,17 @@ pub fn chat_view(
     let wide = scope.wide();
     let cx = Ctx { clock, events: evs };
     let at = move |i: usize| items.with(|v| v.get(v.len().wrapping_sub(1 + i)).cloned());
+    // 말을 보내면 위로 올려 읽던 중이어도 맨 아래(방금 보낸 말)로 내려간다.
+    let lref = element_ref();
+    let sent = s.chat_to_end;
+    let seen = signal(untracked(|| sent.get()));
+    effect(move || {
+        let n = sent.get();
+        if n != seen.get_untracked() {
+            seen.set(n);
+            lref.scroll_to_end(true);
+        }
+    });
 
     list(
         move || items.with(|v| v.len()),
@@ -209,6 +220,7 @@ pub fn chat_view(
         },
     )
     .inverted()
+    .element_ref(&lref)
     .keys(move || items.with(|v| v.iter().rev().map(Item::key).collect::<Vec<_>>()))
     .estimated_item_size(px(72.))
     .row_gap(px(18.))

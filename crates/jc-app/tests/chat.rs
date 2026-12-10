@@ -334,7 +334,7 @@ fn escape_blurs_and_focus_request_refocuses() {
     app.ui.settle();
     let sent = app.sent();
     assert!(orchestrator_texts(&sent).is_empty(), "{sent:?}");
-    // 다른 화면에 갔다 오면(초점 요청) 다시 컴포저가 초점을 잡는다.
+    // 다른 화면에 갔다 오면(초점 요청) 다시 컴포저가 초점을 잡는다. 쓰다 만 글도 남아 있다.
     app.ui.press("label:보드").unwrap();
     app.ui.settle();
     app.ui.press("label:오케스트레이터").unwrap();
@@ -343,11 +343,20 @@ fn escape_blurs_and_focus_request_refocuses() {
     app.ui.settle();
     assert_eq!(
         app.ui.screen().input_text("id:composer").unwrap(),
-        Some("x")
+        Some("가x")
     );
     app.ui.press_key("enter").unwrap();
     app.ui.settle();
-    assert_eq!(orchestrator_texts(&app.sent()), vec!["x".to_string()]);
+    assert_eq!(orchestrator_texts(&app.sent()), vec!["가x".to_string()]);
+    // 보낸 글은 보관함에서도 지워져 다시 오면 비어 있다.
+    app.ui.press("label:보드").unwrap();
+    app.ui.settle();
+    app.ui.press("label:오케스트레이터").unwrap();
+    app.ui.settle();
+    assert_eq!(
+        app.ui.screen().input_text("id:composer").unwrap(),
+        Some("")
+    );
 }
 
 #[test]

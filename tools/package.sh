@@ -34,9 +34,9 @@ if [ -n "$TARGET" ]; then
   PLATFORM="${os}-${arch}"
 fi
 
-BINS="jadecode jadecode-mcp jadecode-client jc-bench"
+BINS="jadecode jadecode-mcp jadecode-app jc-bench"
 for b in $BINS; do
-  [ -x "target/release/$b" ] || { echo "target/release/$b 없음. cargo build --release --workspace --features jc-client/ui --bins 먼저" >&2; exit 3; }
+  [ -x "target/release/$b" ] || { echo "target/release/$b 없음. cargo build --release --workspace --bins 먼저" >&2; exit 3; }
 done
 
 DIR="jadecode-${TAG}-${PLATFORM}"
@@ -48,7 +48,7 @@ cp -r docs "dist/$DIR/"
 
 # macOS 에서 돌면 앱 번들도 넣는다(리눅스에서는 건너뛴다). release.yml 과 같은 경로.
 if [ "$(uname -s)" = "Darwin" ]; then
-  VERSION="${TAG#v}" ./tools/make-app.sh "target/release/jadecode-client" "dist/$DIR"
+  VERSION="${TAG#v}" ./tools/make-app.sh "target/release/jadecode-app" "dist/$DIR"
 else
   echo "macOS 가 아니다: .app 번들은 만들지 않는다(리눅스 빌드에서는 건너뜀)"
 fi
@@ -61,7 +61,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 DEST="${JADECODE_PREFIX:-$HOME/.local/bin}"
 mkdir -p "$DEST"
-for b in jadecode jadecode-mcp jadecode-client jc-bench; do
+for b in jadecode jadecode-mcp jadecode-app jc-bench; do
   cp "$HERE/$b" "$DEST/$b"
   chmod +x "$DEST/$b"
   echo "installed $DEST/$b"
@@ -75,14 +75,14 @@ if [ -d "$HERE/jadecode.app" ]; then
   fi
 fi
 echo
-echo "다음: jadecode-client (또는 open /Applications/jadecode.app). 서버가 없으면 앱이 로컬 백엔드를 띄운다"
+echo "다음: jadecode-app (또는 open /Applications/jadecode.app). 서버가 없으면 앱이 로컬 백엔드를 띄운다"
 EOS
 
 chmod +x "dist/$DIR/install.sh"
 
 # 실행에 필요한 공유 라이브러리(리눅스만).
 if command -v ldd >/dev/null 2>&1; then
-  { ldd "target/release/jadecode-client" 2>/dev/null | awk '{print $1}' | sort -u || true; } > "dist/$DIR/REQUIRES.txt"
+  { ldd "target/release/jadecode-app" 2>/dev/null | awk '{print $1}' | sort -u || true; } > "dist/$DIR/REQUIRES.txt"
 fi
 
 ( cd dist && tar -czf "${DIR}.tar.gz" "$DIR" )

@@ -47,6 +47,21 @@ pub fn install(s: AppState) {
     escape_key(s);
     effect(move || set_application_menu(app_menu(s)));
     install_tray(s, shown);
+    ask_notifications(s);
+}
+
+/// 알림을 켜 둔 사용자에게 한 번 묻는다. macOS는 허락 없이는 알림을 보이지 않는다
+/// (Linux는 처음부터 허락된 것으로 답한다). 거절했으면 다시 묻지 않는다(시스템 설정에서만 바뀐다).
+fn ask_notifications(s: AppState) {
+    if !(s.notify_inbox.get_untracked() || s.notify_done.get_untracked()) {
+        return;
+    }
+    spawn(async move {
+        use nsh_core::notifications::NotificationPermission as P;
+        if notification_permission().await == P::Default {
+            let _ = request_notification_permission().await;
+        }
+    });
 }
 
 /// 주 창이 열려 있는가(lib.rs의 `window().open(..)`에 쓴다).
@@ -61,6 +76,31 @@ pub fn bind_window() {
     let w = current_window();
     WINDOW.with(|x| *x.borrow_mut() = Some(w));
     cleanup(|| WINDOW.with(|x| *x.borrow_mut() = None));
+}
+
+/// 바라는 첫 창 크기(GPUI와 같다).
+pub const DEFAULT_W: f32 = 1280.;
+pub const DEFAULT_H: f32 = 820.;
+
+/// 첫 창 크기: 기본 크기를 주 화면의 쓸 수 있는 영역(메뉴 막대·Dock·작업 표시줄 뺀 곳)의
+/// 90% 안으로 줄이되 최소 크기보다 작게는 하지 않는다. 화면을 모르면 기본 크기.
+pub fn initial_size() -> Size<Points> {
+    let area = untracked(nsh_core::element::desktop::displays)
+        .into_iter()
+        .find(|d| d.primary)
+        .map(|d| (d.visible_bounds.size.width.0, d.visible_bounds.size.height.0));
+    let (w, h) = fit(area);
+    size(px(w), px(h))
+}
+
+fn fit(area: Option<(f32, f32)>) -> (f32, f32) {
+    let Some((aw, ah)) = area.filter(|(w, h)| *w > 0. && *h > 0.) else {
+        return (DEFAULT_W, DEFAULT_H);
+    };
+    (
+        DEFAULT_W.min(aw * 0.9).max(MIN_W),
+        DEFAULT_H.min(ah * 0.9).max(MIN_H),
+    )
 }
 
 /// 주 창의 속성: 최소 크기.
@@ -134,6 +174,7 @@ fn global_keys(s: AppState) {
     app_key("mod+shift+w", move || s.toggle_waiting());
     app_key("mod+r", move || s.refresh());
     app_key("mod+l", move || s.focus_composer_here());
+    // mod+q(종료)는 nsh가 모든 플랫폼에서 직접 받는다(묶으려 하면 패닉한다).
 }
 
 /// 확인 요청 화면에서만: J/↓ 다음, K/↑ 앞, A 승인, D 거절. 입력칸에 쓰는 중이면 받지 않는다.
@@ -152,19 +193,27 @@ fn inbox_keys(s: AppState) {
 }
 
 /// Esc: 모달 → 오른쪽 칸 순서로 닫는다. 닫을 것이 있을 때만 키를 잡는다(아니면 입력칸 등이 받는다).
+/// 모달은 입력칸에 쓰는 중에도 닫지만, 오른쪽 칸은 입력칸 밖에서만 닫는다(카드에 쓰던 답이
+/// Esc 한 번에 칸째 사라지지 않게. GPUI에서도 Esc는 먼저 입력칸을 벗어났다).
 fn escape_key(s: AppState) {
     let open = computed(move || {
-        s.modal.get().is_some() || s.side.with(|x| *x != crate::state::Side::None)
+        if s.modal.get().is_some() {
+            Some(When::Always)
+        } else if s.side.with(|x| *x != crate::state::Side::None) {
+            Some(When::NotEditing)
+        } else {
+            None
+        }
     });
     effect(move || {
-        if !open.get() {
+        let Some(when) = open.get() else {
             return;
-        }
+        };
         on_key_with(
             "escape",
             KeyOptions {
                 scope: KeyScope::App,
-                when: When::Always,
+                when,
                 ..KeyOptions::default()
             },
             move |_| s.escape(),
@@ -330,11 +379,42 @@ fn install_tray(s: AppState, shown: Signal<bool>) {
 // ---------- 알림 ----------
 
 /// 시스템 알림. 실패해도 조용히 넘어간다.
+/// macOS에서 시스템이 알림을 받지 않으면(허락하지 않음, `.app` 밖에서 돌아 번들 id가 없음)
+/// `osascript`의 `display notification`으로 보인다(GPUI 클라이언트가 쓰던 길: 허락이 필요 없다).
 pub fn notify(title: &str, body: &str) {
     let id = format!("jc-{}", crate::state::now_ms());
-    drop(show_notification(
-        nsh_core::notifications::Notification::new(id, title, body),
-    ));
+    let shown = show_notification(nsh_core::notifications::Notification::new(id, title, body));
+    #[cfg(target_os = "macos")]
+    {
+        let (title, body) = (title.to_string(), body.to_string());
+        spawn(async move {
+            if !shown.await {
+                osascript_notify(title, body);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    drop(shown);
+}
+
+#[cfg(target_os = "macos")]
+fn osascript_notify(title: String, body: String) {
+    std::thread::spawn(move || {
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            applescript_escape(&body),
+            applescript_escape(&title)
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output();
+    });
+}
+
+/// AppleScript 문자열 안에 넣을 수 있게 `\`와 `"`를 막는다.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn applescript_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 // ---------- 실행 ----------
@@ -388,4 +468,24 @@ pub fn run() -> anyhow::Result<()> {
     };
     let _ = run_app(AppSource::Rust(Root::of::<crate::App>()), options);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_applescript_strings() {
+        assert_eq!(applescript_escape(r#"a "b" \c"#), r#"a \"b\" \\c"#);
+    }
+
+    #[test]
+    fn first_window_fits_small_screens() {
+        assert_eq!(fit(None), (DEFAULT_W, DEFAULT_H));
+        assert_eq!(fit(Some((2560., 1415.))), (DEFAULT_W, DEFAULT_H));
+        // 13인치 노트북(1280x800, 메뉴 막대·Dock 뺀 영역).
+        assert_eq!(fit(Some((1280., 775.))), (1152., 697.5));
+        // 아주 작은 화면이라도 최소 크기는 지킨다.
+        assert_eq!(fit(Some((800., 500.))), (MIN_W, MIN_H));
+    }
 }

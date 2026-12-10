@@ -1,6 +1,7 @@
 name: Screenshots
 
-# macOS 러너에서 앱을 데모 데이터로 띄우고 화면마다 스크린샷을 찍는다.
+# macOS 러너에서 nsh 앱(jadecode-app)을 데모 데이터로 띄우고 화면마다 스크린샷을 찍는다
+# (앱의 JADECODE_SHOTS 순회, crates/jc-app/src/tour.rs).
 # 결과는 docs/screenshots/latest/ 로 같은 브랜치에 커밋한다(사람이 실제 픽셀을 보려고).
 on:
   workflow_dispatch:
@@ -25,7 +26,7 @@ jobs:
         with:
           key: shots
       - name: build
-        run: cargo build --release --workspace --features jc-client/ui --bins
+        run: cargo build --release -p jc-app -p jadecode-cli --bins
       - name: demo workspace
         run: |
           set -euo pipefail
@@ -48,11 +49,14 @@ jobs:
           EMPTY="$RUNNER_TEMP/jcw/empty"
           ./target/release/jadecode init "$EMPTY" --name empty
           JADECODE_SHOTS="$RUNNER_TEMP/empty-shots" JADECODE_NO_CONNECTORS=1 \
-            perl -e 'alarm shift; exec @ARGV' 120 ./target/release/jadecode-client "$EMPTY" || true
+            perl -e 'alarm shift; exec @ARGV' 120 ./target/release/jadecode-app "$EMPTY" || true
           cp "$RUNNER_TEMP/empty-shots/01-orchestrator.png" "$OUT/00-welcome.png" || true
           # 데모 워크스페이스(떠 있는 서버에 붙는다)
-          JADECODE_SHOTS="$OUT" perl -e 'alarm shift; exec @ARGV' 180 ./target/release/jadecode-client "$WS" || true
+          JADECODE_SHOTS="$OUT" perl -e 'alarm shift; exec @ARGV' 180 ./target/release/jadecode-app "$WS" || true
           ls -la "$OUT"
+          # 순회가 끝까지 돌았는지(앱이 macOS에서 실제로 떠서 그렸는지) 확인한다.
+          n=$(ls "$OUT"/*.png 2>/dev/null | wc -l)
+          [ "$n" -ge 15 ] || { echo "스크린샷이 $n장뿐이다" >&2; exit 1; }
           kill "$(cat "$RUNNER_TEMP/server.pid")" || true
           tail -50 "$RUNNER_TEMP/server.log" || true
       - name: commit

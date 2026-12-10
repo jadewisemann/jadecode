@@ -64,7 +64,7 @@ fn orchestrator(s: AppState, project: String) -> View {
     let events = move || s.orch_events(&p);
     let ev2 = events.clone();
     let empty_thread = computed(move || ev2().is_empty());
-    let draft = signal(String::new());
+    let draft = s.draft(format!("orch:{project}"));
 
     // 본문: 대화가 없고 오케스트레이터가 쉬면 첫 화면, 아니면 대화.
     let p = project.clone();

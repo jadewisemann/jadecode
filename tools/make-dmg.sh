@@ -154,7 +154,7 @@ check_dmg "$OUT"
 # DMG 안에 앱과 바로가기가 실제로 들어갔는지 확인한다.
 MNT=$(mktemp -d "${TMPDIR:-/tmp}/jadecode-mnt.XXXXXX")
 if hdiutil attach "$OUT" -mountpoint "$MNT" -nobrowse -readonly >/dev/null 2>&1; then
-  [ -x "$MNT/$APP_NAME/Contents/MacOS/jadecode-client" ] \
+  [ -x "$MNT/$APP_NAME/Contents/MacOS/jadecode-app" ] \
     && info "ok   DMG 안 $APP_NAME 실행 파일" \
     || { hdiutil detach "$MNT" -quiet || true; rmdir "$MNT"; die "DMG 안 앱이 깨졌다"; }
   [ -L "$MNT/Applications" ] && info "ok   DMG 안 /Applications 바로가기" \

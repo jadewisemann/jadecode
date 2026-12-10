@@ -138,7 +138,7 @@ fn reply_body(s: AppState, it: &IntakeItem, src: &str) -> View {
     let can_reply = s
         .connectors
         .with_untracked(|v| v.iter().any(|c| c.name == it.connector && c.can_reply));
-    let draft = signal(String::new());
+    let draft = s.draft(format!("intake:{}", it.id));
     // 리눅스·윈도우에서는 조합 중인 음절이 on_change에 오지 않는다. 보내기 단추를 누르면
     // 그 음절이 사라지므로 따로 들고 있다가 함께 보낸다.
     let composing = signal(String::new());

@@ -107,8 +107,8 @@ fn pane(s: AppState, path: String) -> View {
         members,
         target,
     };
-    // 입력 중인 글은 탭을 옮겨도 남는다(GPUI는 컴포저 하나를 계속 썼다).
-    let draft = signal(String::new());
+    // 입력 중인 글은 탭·카드·화면을 옮겨도 남는다(GPUI는 컴포저 하나를 계속 썼다).
+    let draft = s.draft(format!("card:{path}"));
 
     let body_path = path.clone();
     let body = view()
