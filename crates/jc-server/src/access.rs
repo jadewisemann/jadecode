@@ -150,6 +150,78 @@ fn redact_str(s: &str, key: Option<&str>, root: &str) -> Option<String> {
     None
 }
 
+// --- 주체(actor) ---------------------------------------------------------------
+//
+// 일지에 남는 사건마다 "누가 했나"를 서버가 찍는다. 요청 하나를 처리하는 태스크에
+// 주체를 태스크 지역 값으로 두고, 이벤트를 쓰기 스레드로 넘기기 직전에 붙인다.
+
+tokio::task_local! {
+    static ACTOR: String;
+}
+
+/// 지금 처리 중인 요청의 주체(요청 태스크 밖이면 없음).
+pub fn current_actor() -> Option<String> {
+    ACTOR.try_with(|a| a.clone()).ok()
+}
+
+/// 지금 요청의 주체를 아직 주체가 없는 이벤트에 붙인다.
+pub fn stamp(events: Vec<jc_core::event::NewEvent>) -> Vec<jc_core::event::NewEvent> {
+    match current_actor() {
+        Some(a) => events
+            .into_iter()
+            .map(|e| e.with_actor(a.clone()))
+            .collect(),
+        None => events,
+    }
+}
+
+/// 쓰기 스레드의 마지막 기본값: 본문에 인스턴스가 있으면 그 인스턴스, 아니면 서버 자신.
+pub fn default_actor(e: jc_core::event::NewEvent) -> jc_core::event::NewEvent {
+    if e.actor.is_some() {
+        return e;
+    }
+    let who = match e.body.get("instance").and_then(|v| v.as_str()) {
+        Some(i) if valid_instance_id(i) => format!("instance:{i}"),
+        _ => "system".to_string(),
+    };
+    e.with_actor(who)
+}
+
+/// 주체를 정해 요청 태스크를 띄운다.
+pub fn spawn_as<F>(actor: String, f: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(ACTOR.scope(actor, f))
+}
+
+fn valid_instance_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// 요청의 주체. 유닉스 소켓(관리자)은 `_actor: "instance:<id>"`로 인스턴스를 대신할 수 있다
+/// (MCP 다리가 그렇게 부른다). 원격 연결은 주장할 수 없다.
+pub fn request_actor(scope: Scope, params: &Value) -> String {
+    if scope == Scope::Admin {
+        if let Some(id) = params
+            .get("_actor")
+            .and_then(|v| v.as_str())
+            .and_then(|a| a.strip_prefix("instance:"))
+            .filter(|id| valid_instance_id(id))
+        {
+            return format!("instance:{id}");
+        }
+        "human:local".to_string()
+    } else {
+        "human:remote".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +296,18 @@ mod tests {
         // 경로가 없는 줄은 손대지 않는다.
         let plain = json!({"a": 1}).to_string();
         assert_eq!(redact_line(plain.clone(), root), plain);
+    }
+
+    #[test]
+    fn actor_rules() {
+        let p = serde_json::json!({"_actor": "instance:w-1"});
+        assert_eq!(request_actor(Scope::Admin, &p), "instance:w-1");
+        assert_eq!(request_actor(Scope::Act, &p), "human:remote");
+        let bad = serde_json::json!({"_actor": "human:ceo"});
+        assert_eq!(request_actor(Scope::Admin, &bad), "human:local");
+        let e = jc_core::event::NewEvent::new("x", "k", serde_json::json!({"instance": "w-2"}));
+        assert_eq!(default_actor(e).actor.as_deref(), Some("instance:w-2"));
+        let e = jc_core::event::NewEvent::new("x", "k", serde_json::json!({}));
+        assert_eq!(default_actor(e).actor.as_deref(), Some("system"));
     }
 }

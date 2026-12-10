@@ -10,6 +10,10 @@ pub struct Event {
     pub topic: String,
     pub kind: String,
     pub body: serde_json::Value,
+    /// 이 사건을 일으킨 주체(`human:local`, `instance:w-1`, `system:timeout` …).
+    /// 서버가 연결 정보로 찍는다. 본문의 `from` 같은 칸은 보내는 쪽 주장일 뿐이다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -17,6 +21,7 @@ pub struct NewEvent {
     pub topic: String,
     pub kind: String,
     pub body: serde_json::Value,
+    pub actor: Option<String>,
 }
 
 impl NewEvent {
@@ -25,7 +30,16 @@ impl NewEvent {
             topic: topic.into(),
             kind: kind.into(),
             body,
+            actor: None,
         }
+    }
+
+    /// 주체를 붙인다(이미 있으면 그대로 둔다: 먼저 찍은 쪽이 더 구체적이다).
+    pub fn with_actor(mut self, actor: impl Into<String>) -> Self {
+        if self.actor.is_none() {
+            self.actor = Some(actor.into());
+        }
+        self
     }
 }
 

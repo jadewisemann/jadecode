@@ -115,11 +115,21 @@ async fn op_replays_without_second_event() {
     let b = call(&mut ws, 2, "card.set_status", p).await;
     assert_eq!(b["result"]["replayed"], true, "{b}");
     assert_eq!(b["result"]["seqs"], seqs_a);
-    let head = call(&mut ws, 3, "events.head", json!({})).await;
-    assert_eq!(
-        head["result"]["seq"],
-        *seqs_a.as_array().unwrap().last().unwrap()
-    );
+    // 다시 보낸 요청은 사건을 새로 남기지 않는다(파일 감시기가 남기는 다른 사건은 셈에서 뺀다).
+    let t = call(
+        &mut ws,
+        3,
+        "events.tail",
+        json!({"topics": [jc_core::topic::card_topic(&card)], "limit": 50}),
+    )
+    .await;
+    let n = t["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "card.status_changed")
+        .count();
+    assert_eq!(n, 1, "{t}");
 }
 
 #[tokio::test]
@@ -204,4 +214,43 @@ async fn restart_closes_open_permission_requests() {
         .unwrap_or_else(|| panic!("{evs:?}"));
     assert_eq!(closed["body"]["source"], "server_restart");
     assert_eq!(closed["body"]["decision"], "deny");
+}
+
+#[tokio::test]
+async fn actor_is_stamped_by_server() {
+    let dir = workspace("jpa");
+    let mut ws = start(&dir).await;
+    let card = card_path(&mut ws).await;
+    let topic = jc_core::topic::card_topic(&card);
+    call(
+        &mut ws,
+        1,
+        "card.set_status",
+        json!({"card": card, "status": "blocked"}),
+    )
+    .await;
+    // 유닉스 소켓 연결은 MCP 다리처럼 인스턴스를 대신할 수 있다.
+    call(
+        &mut ws,
+        2,
+        "card.append_event",
+        json!({"card": card, "kind": "msg.note", "body": {"text": "x"}, "_actor": "instance:w-9"}),
+    )
+    .await;
+    let t = call(
+        &mut ws,
+        3,
+        "events.tail",
+        json!({"topics": [topic], "limit": 10}),
+    )
+    .await;
+    let evs = t["result"]["events"].as_array().unwrap().clone();
+    let by_kind = |k: &str| {
+        evs.iter()
+            .find(|e| e["kind"] == k)
+            .unwrap_or_else(|| panic!("{k} missing in {evs:?}"))
+            .clone()
+    };
+    assert_eq!(by_kind("card.status_changed")["actor"], "human:local");
+    assert_eq!(by_kind("msg.note")["actor"], "instance:w-9");
 }

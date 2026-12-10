@@ -420,9 +420,13 @@ impl Store {
         for e in &evs {
             let seq = self.next_seq;
             let j = journal_for_topic(&e.topic)?;
-            let mut line = serde_json::to_string(&serde_json::json!({
+            let mut v = serde_json::json!({
                 "seq": seq, "ts": ts, "topic": e.topic, "kind": e.kind, "body": e.body
-            }))?;
+            });
+            if let Some(a) = &e.actor {
+                v["actor"] = serde_json::Value::String(a.clone());
+            }
+            let mut line = serde_json::to_string(&v)?;
             line.push('\n');
             let fsync = self.fsync;
             let f = self.file(&j)?;
@@ -500,6 +504,18 @@ impl Store {
         kind: &str,
         body: serde_json::Value,
     ) -> Result<Vec<u64>> {
+        self.set_front_as(card, f, kind, body, None)
+    }
+
+    /// `set_front`와 같고, 남는 사건에 주체(`actor`)를 붙인다.
+    pub fn set_front_as(
+        &mut self,
+        card: &str,
+        f: &crate::taskmd::Front,
+        kind: &str,
+        body: serde_json::Value,
+        actor: Option<String>,
+    ) -> Result<Vec<u64>> {
         let path = self.root.join(card).join("task.md");
         let mut seqs = vec![];
         for _attempt in 0..20 {
@@ -513,7 +529,9 @@ impl Store {
                 continue;
             }
             self.known.insert(card.to_string(), cs.clone());
-            seqs.extend(self.append(vec![NewEvent::new(card_topic(card), kind, body)])?);
+            let mut ev = NewEvent::new(card_topic(card), kind, body);
+            ev.actor = actor;
+            seqs.extend(self.append(vec![ev])?);
             self.upsert_card(card, &cs)?;
             return Ok(seqs);
         }

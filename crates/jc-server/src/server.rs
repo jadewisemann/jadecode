@@ -31,6 +31,7 @@ pub enum Cmd {
         front: Box<Front>,
         kind: String,
         body: Value,
+        actor: Option<String>,
         reply: oneshot::Sender<Result<Vec<u64>, String>>,
     },
     CheckCard {
@@ -71,6 +72,7 @@ pub struct Shared {
 impl Shared {
     /// 이벤트를 일지에 넣는다(관리자·RPC 공통 경로).
     pub async fn append(&self, events: Vec<NewEvent>) -> Result<Vec<u64>, Error> {
+        let events = access::stamp(events);
         let (tx, rx) = oneshot::channel();
         self.cmd
             .send(Cmd::Append { events, reply: tx })
@@ -180,7 +182,7 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
         for c in cmds {
             match c {
                 Cmd::Append { events, reply } => {
-                    pend.extend(events);
+                    pend.extend(events.into_iter().map(access::default_actor));
                     pend_reply.push(reply);
                 }
                 Cmd::SetFront {
@@ -188,6 +190,7 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                     front,
                     kind,
                     body,
+                    actor,
                     reply,
                 } => {
                     flush(
@@ -198,7 +201,7 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
                         &mut appended,
                     );
                     let r = st
-                        .set_front(&card, &front, &kind, body)
+                        .set_front_as(&card, &front, &kind, body, actor)
                         .map_err(|e| e.to_string());
                     let _ = reply.send(r);
                 }
@@ -396,6 +399,7 @@ where
                            "source": "server_restart", "request_seq": seq,
                            "message": "서버가 다시 시작되어 요청이 닫혔습니다"}),
                 )
+                .with_actor("system:restart")
             })
             .collect();
         st.append(closes)?;
@@ -831,6 +835,7 @@ where
             },
         };
 
+        let actor = access::request_actor(scope, &params);
         match method {
             Method::ServerHello => {
                 let head = *sh.head.borrow();
@@ -878,7 +883,7 @@ where
                 let ev = ev_tx.clone();
                 subs.insert(
                     sid,
-                    tokio::spawn(async move {
+                    access::spawn_as(actor.clone(), async move {
                         if let Err(e) = subscription(sh2, sid, topics, from_seq, ev).await {
                             eprintln!("sub {sid} end: {e}");
                         }
@@ -900,7 +905,7 @@ where
                         .await;
                     continue;
                 }
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match append(sh2, vec![NewEvent::new(topic, kind, body)]).await {
                         Ok(seqs) => rpc::ok(&id, json!({"seqs": seqs, "seq": seqs.last()})),
                         Err(e) => rpc::err(&id, e),
@@ -915,7 +920,7 @@ where
             }
             Method::EventsTail => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match events_tail(&sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -939,7 +944,7 @@ where
                     .await;
             }
             Method::ServerStats => {
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let (tx, rx) = oneshot::channel();
                     let _ = sh2.cmd.send(Cmd::Stats { reply: tx }).await;
                     let mut v = rx.await.unwrap_or(json!({}));
@@ -950,7 +955,7 @@ where
             }
             Method::CardDiff => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match card_diff(sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -960,7 +965,7 @@ where
             }
             Method::CardAdd => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match card_add(sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -970,7 +975,7 @@ where
             }
             Method::Ext(name) => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match ext_call(sh2, name, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -980,7 +985,7 @@ where
             }
             Method::ProjectAdd => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match project_add(sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -990,7 +995,7 @@ where
             }
             Method::InstancesList => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let head = *sh2.head.borrow();
                     let mut v = json!({"instances": sh2.instances.list().await});
                     v["head_seq"] = json!(head);
@@ -999,7 +1004,7 @@ where
             }
             Method::InstanceStart => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match instance_start(sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1009,7 +1014,7 @@ where
             }
             Method::InstanceSend => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match instance_send(&sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1019,7 +1024,7 @@ where
             }
             Method::InstanceStop => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let inst = match require_str(&params, "instance") {
                         Ok(x) => x,
                         Err(e) => {
@@ -1036,7 +1041,7 @@ where
             }
             Method::PermissionRequest => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match permission_request(sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1046,11 +1051,20 @@ where
             }
             Method::PermissionResolve => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let seq = params["request_seq"].as_u64().unwrap_or(0);
                     let allow = params["allow"].as_bool().unwrap_or(false);
                     let msg = params["message"].as_str().unwrap_or("").to_string();
-                    let resp = match sh2.instances.resolve_permission(seq, allow, &msg).await {
+                    let resp = match sh2
+                        .instances
+                        .resolve_permission(
+                            seq,
+                            allow,
+                            &msg,
+                            &access::current_actor().unwrap_or_else(|| "human".into()),
+                        )
+                        .await
+                    {
                         Ok(()) => rpc::ok(&id, json!({"request_seq": seq, "allow": allow})),
                         Err(e) => match earlier_resolution(&sh2, seq).await {
                             // 먼저 답한 쪽이 이긴다. 같은 답이면 성공으로 본다(다시 보낸 요청).
@@ -1107,7 +1121,7 @@ where
             }
             Method::ProjectsList => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match projects_list(&sh2) {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1117,7 +1131,7 @@ where
             }
             Method::CardsList => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match cards_list(&sh2, &params) {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1127,7 +1141,7 @@ where
             }
             Method::CardGet => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match card_get(&sh2, &params) {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1137,7 +1151,7 @@ where
             }
             Method::CardAppendEvent => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match card_append(sh2.clone(), &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1147,7 +1161,7 @@ where
             }
             Method::CardSetStatus => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match card_set_status(&sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1157,7 +1171,7 @@ where
             }
             Method::CardAdvance => {
                 let sh2 = sh.clone();
-                tokio::spawn(async move {
+                access::spawn_as(actor.clone(), async move {
                     let resp = match card_advance(&sh2, &params).await {
                         Ok(v) => rpc::ok(&id, v),
                         Err(e) => rpc::err(&id, e),
@@ -1196,11 +1210,17 @@ fn set_front_raw(
             front.path_index = i;
         }
     }
-    st.set_front(card, &front, kind, body)
+    // 인스턴스 관리자가 부르는 길이다: 본문의 인스턴스가 주체다.
+    let actor = body["instance"]
+        .as_str()
+        .map(|i| format!("instance:{i}"))
+        .or(Some("system".to_string()));
+    st.set_front_as(card, &front, kind, body, actor)
 }
 
 /// 쓰기 스레드에 이벤트를 넣고 커밋을 기다린다(승인 시점 = 돌려준 seq).
 async fn append(sh: Arc<Shared>, events: Vec<NewEvent>) -> Result<Vec<u64>, Error> {
+    let events = access::stamp(events);
     let (tx, rx) = oneshot::channel();
     sh.cmd
         .send(Cmd::Append { events, reply: tx })
@@ -1410,6 +1430,7 @@ async fn set_front_cmd(
             front: Box::new(front),
             kind: kind.to_string(),
             body,
+            actor: access::current_actor(),
             reply: tx,
         })
         .await

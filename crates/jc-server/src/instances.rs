@@ -146,6 +146,7 @@ pub enum ManagerMsg {
         request_seq: u64,
         allow: bool,
         message: String,
+        actor: String,
         reply: oneshot::Sender<Result<()>>,
     },
     Stats {
@@ -274,13 +275,20 @@ impl InstanceManager {
         })
     }
 
-    pub async fn resolve_permission(&self, seq: u64, allow: bool, message: &str) -> Result<()> {
+    pub async fn resolve_permission(
+        &self,
+        seq: u64,
+        allow: bool,
+        message: &str,
+        actor: &str,
+    ) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(ManagerMsg::ResolvePermission {
                 request_seq: seq,
                 allow,
                 message: message.to_string(),
+                actor: actor.to_string(),
                 reply: tx,
             })
             .await
@@ -298,7 +306,8 @@ impl InstanceManager {
 }
 
 /// 권한 대기자들: 요청 seq → 답을 기다리는 송신자.
-type PendingPerms = Arc<Mutex<HashMap<u64, oneshot::Sender<(bool, String)>>>>;
+/// 답을 기다리는 권한 요청: (허용, 메시지, 답한 주체).
+type PendingPerms = Arc<Mutex<HashMap<u64, oneshot::Sender<(bool, String, String)>>>>;
 
 struct Manager {
     root: PathBuf,
@@ -432,12 +441,13 @@ impl Manager {
                 request_seq,
                 allow,
                 message,
+                actor,
                 reply,
             } => {
                 let taken = self.pending_perms.lock().unwrap().remove(&request_seq);
                 let r = match taken {
                     Some(tx) => tx
-                        .send((allow, message))
+                        .send((allow, message, actor))
                         .map_err(|_| anyhow::anyhow!("waiter gone")),
                     None => Err(anyhow::anyhow!("no pending permission {request_seq}")),
                 };
@@ -1415,7 +1425,8 @@ async fn decide_permission_task(
                 topic,
                 "permission.resolved",
                 json!({"instance":instance,"tool":tool,"decision":"allow","source":"policy","request_seq":seq}),
-            ),
+            )
+            .with_actor("system:policy"),
         )
         .await;
         return PermissionDecision {
@@ -1440,9 +1451,14 @@ async fn decide_permission_task(
     let answered = tokio::time::timeout(timeout, rx).await;
     pending.lock().unwrap().remove(&seq);
     // 아무도 답하지 않아 닫힌 것은 `source:"timeout"`으로 남긴다(사람이 거부한 것과 구별).
-    let (allow, message, source) = match answered {
-        Ok(Ok((a, m))) => (a, m, "human"),
-        _ => (false, "사람 응답 시간 초과".to_string(), "timeout"),
+    let (allow, message, source, actor) = match answered {
+        Ok(Ok((a, m, who))) => (a, m, "human", who),
+        _ => (
+            false,
+            "사람 응답 시간 초과".to_string(),
+            "timeout",
+            "system:timeout".to_string(),
+        ),
     };
     let _ = emit(
         &store_cmd,
@@ -1451,7 +1467,8 @@ async fn decide_permission_task(
             "permission.resolved",
             json!({"instance":instance,"tool":tool,"decision": if allow {"allow"} else {"deny"},
                    "source":source,"request_seq":seq,"message":message}),
-        ),
+        )
+        .with_actor(actor),
     )
     .await;
     if let Some(card) = &info.card {

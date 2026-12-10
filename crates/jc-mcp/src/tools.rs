@@ -261,7 +261,14 @@ impl Tools {
     }
 
     /// 서버 호출 한 번. 연결은 호출마다 새로 연다.
-    fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+    fn rpc(&self, method: &str, mut params: Value) -> Result<Value> {
+        // 서버가 일지에 "이 인스턴스가 했다"고 찍게 한다(유닉스 소켓에서만 받아들인다).
+        if let Some(o) = params.as_object_mut() {
+            o.insert(
+                "_actor".into(),
+                Value::String(format!("instance:{}", self.handle.instance_id)),
+            );
+        }
         rpc_client::call(&self.handle.socket, method, params)
     }
 
