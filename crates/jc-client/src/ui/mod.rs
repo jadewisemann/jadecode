@@ -3354,9 +3354,15 @@ impl Workspace {
                 "22-settings-remote",
                 "15-narrow",
             ];
-            // 수집함에 데모 항목을 넣는다.
+            // 수집함에 데모 항목을 넣는다(사용자 설정에 기대지 않고 webapp을 고른다).
             let _ = this.update(cx, |this, cx| {
-                if let Some(project) = this.current_or_first_project() {
+                let demo = this
+                    .snap()
+                    .projects
+                    .iter()
+                    .find(|p| p.slug == "webapp")
+                    .map(|p| p.slug.clone());
+                if let Some(project) = demo.or_else(|| this.current_or_first_project()) {
                     for t in [
                         "로그인 페이지가 사파리에서 깨져요 - 고객 문의: iOS 17 사파리에서 로그인 버튼이 눌리지 않는다고 합니다.",
                         "다음 주 배포 전에 의존성 업데이트 - 보안 공지가 두 건 올라왔습니다.",
