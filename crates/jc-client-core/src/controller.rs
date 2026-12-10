@@ -324,6 +324,67 @@ pub enum Action {
         k: u32,
     },
     CancelBestOf(String),
+    /// 실행 프로필로 워커를 띄운다(`launch_profiles`). 프로필이 없으면 화면은 [`Action::StartWorker`]를 쓴다.
+    StartWorkerProfile {
+        project: String,
+        card: String,
+        bot: String,
+        agent: Option<String>,
+        profile: String,
+        then_send: Option<String>,
+    },
+    /// 카드의 일시정지·봇·자동 승인·실행 상태(`card.ops`). 결과는 [`Outcome::CardOps`].
+    LoadCardOps(String),
+    /// 봇을 멈추고 하던 변경을 커밋으로 남긴다(`pause_resume`).
+    PauseCard {
+        card: String,
+        note: String,
+    },
+    /// 일시정지된 카드에 워커를 다시 띄운다.
+    ResumeCard(String),
+    /// 다른 에이전트(또는 프로필)로 바꿔 넘긴다(`agent_switch`).
+    SwitchAgent {
+        card: String,
+        agent: Option<String>,
+        profile: Option<String>,
+        note: String,
+    },
+    /// 카드의 자동 승인(`auto_approve`). `None`이면 프로젝트를 따른다.
+    SetCardAutoApprove {
+        card: String,
+        on: Option<bool>,
+    },
+    /// 자동 승인 설정 전부. 결과는 [`Outcome::AutoApprove`].
+    LoadAutoApprove,
+    SetProjectAutoApprove {
+        project: String,
+        on: bool,
+    },
+    /// 막을 목록을 바꾼다(`None`이면 기본값). 관리자.
+    SetDenyList(Option<Vec<String>>),
+    /// 실행 프로필 목록. 결과는 [`Outcome::Profiles`].
+    LoadProfiles,
+    /// 프로필을 저장한다(같은 이름은 바꾼다). 관리자.
+    SaveProfile(crate::agentops::ProfileEdit),
+    RemoveProfile(String),
+    /// 프로젝트의 준비·실행 스크립트(`run_scripts`). 결과는 [`Outcome::Scripts`].
+    LoadScripts(String),
+    /// 스크립트를 저장한다. 관리자.
+    SaveScripts {
+        project: String,
+        setup: String,
+        run: String,
+    },
+    /// 카드 워크트리에서 준비 스크립트를 다시 돌린다.
+    RerunSetup(String),
+    /// 실행 스크립트를 띄운다·멈춘다. 결과는 [`Outcome::CardOps`].
+    StartRun(String),
+    StopRun(String),
+    /// 실행 로그(`after`는 이미 받은 줄 수). 결과는 [`Outcome::RunLog`].
+    LoadRunLog {
+        card: String,
+        after: u64,
+    },
     /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
     CheckUpdate(bool),
     /// 함께 설치된 `jadecode update`로 갈아 끼운다.
@@ -433,6 +494,36 @@ pub enum Outcome {
         card: String,
         run: Option<BestOfRun>,
         note: Option<String>,
+    },
+    /// 카드의 일시정지·봇·자동 승인·실행 상태. `note`가 있으면 알림.
+    CardOps {
+        card: String,
+        ops: Box<crate::agentops::CardOps>,
+        note: Option<String>,
+    },
+    /// 자동 승인 설정 전부.
+    AutoApprove {
+        cfg: crate::agentops::AutoApprove,
+        note: Option<String>,
+    },
+    /// 실행 프로필 목록.
+    Profiles {
+        list: Vec<crate::agentops::Profile>,
+        note: Option<String>,
+    },
+    /// 프로젝트의 준비·실행 스크립트.
+    Scripts {
+        project: String,
+        scripts: crate::agentops::Scripts,
+        note: Option<String>,
+    },
+    /// 실행 로그 조각(`first`는 서버가 들고 있는 첫 줄 번호, `next`는 다음 번호).
+    RunLog {
+        card: String,
+        lines: Vec<String>,
+        next: u64,
+        first: u64,
+        running: bool,
     },
     /// 새 판(태그). 없으면 None.
     Update {
@@ -615,6 +706,12 @@ fn admin_only(scope: &str, a: &Action) -> Option<Outcome> {
         | Action::TestConnector(_)
         | Action::AddProject { .. } => Some(Outcome::Error(
             "이 연결로는 할 수 없습니다(서버 머신의 앱이나 CLI에서 하세요)".into(),
+        )),
+        Action::SaveProfile(_)
+        | Action::RemoveProfile(_)
+        | Action::SaveScripts { .. }
+        | Action::SetDenyList(_) => Some(Outcome::Error(
+            "이 연결로는 바꿀 수 없습니다(서버 머신의 앱에서 하세요)".into(),
         )),
         Action::SetFeature { .. } => Some(Outcome::Error(format!(
             "{FEATURE_SET_FAILED}: 이 연결로는 바꿀 수 없습니다(서버 머신의 앱이나 CLI에서 하세요)"
@@ -1032,6 +1129,24 @@ fn run_action(
             },
             Err(e) => fail("그만두기 실패", e),
         },
+        a @ (Action::StartWorkerProfile { .. }
+        | Action::LoadCardOps(_)
+        | Action::PauseCard { .. }
+        | Action::ResumeCard(_)
+        | Action::SwitchAgent { .. }
+        | Action::SetCardAutoApprove { .. }
+        | Action::LoadAutoApprove
+        | Action::SetProjectAutoApprove { .. }
+        | Action::SetDenyList(_)
+        | Action::LoadProfiles
+        | Action::SaveProfile(_)
+        | Action::RemoveProfile(_)
+        | Action::LoadScripts(_)
+        | Action::SaveScripts { .. }
+        | Action::RerunSetup(_)
+        | Action::StartRun(_)
+        | Action::StopRun(_)
+        | Action::LoadRunLog { .. }) => crate::agentops::run(rt, b, a),
         Action::CheckUpdate(manual) => match host.latest_release_tag() {
             Ok(tag) => Outcome::Update {
                 latest: jc_proto::version::is_newer(&tag, jc_proto::version::VERSION)
@@ -1299,5 +1414,41 @@ mod tests {
         )
         .is_none());
         assert!(admin_only("read", &Action::DismissInbox(3)).is_none());
+    }
+
+    #[test]
+    fn agentops_admin_only() {
+        // 서버 머신에서 무엇이 돌지 정하는 것(프로필·스크립트·막을 목록)은 관리자만.
+        for a in [
+            Action::SaveProfile(Default::default()),
+            Action::RemoveProfile("a".into()),
+            Action::SaveScripts {
+                project: "p".into(),
+                setup: String::new(),
+                run: String::new(),
+            },
+            Action::SetDenyList(None),
+        ] {
+            assert!(
+                matches!(admin_only("act", &a), Some(Outcome::Error(_))),
+                "{a:?}"
+            );
+            assert!(admin_only("admin", &a).is_none());
+        }
+        // 나머지는 휴대폰도 한다.
+        for a in [
+            Action::PauseCard {
+                card: "c".into(),
+                note: String::new(),
+            },
+            Action::StartRun("c".into()),
+            Action::SetCardAutoApprove {
+                card: "c".into(),
+                on: Some(true),
+            },
+            Action::LoadProfiles,
+        ] {
+            assert!(admin_only("act", &a).is_none(), "{a:?}");
+        }
     }
 }

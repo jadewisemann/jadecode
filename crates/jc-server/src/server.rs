@@ -2135,6 +2135,35 @@ async fn subscription(
 
 /// `instance.start {role, project, card?, bot, model?, id?}`
 pub(crate) async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
+    instance_start_with(sh, params, String::new()).await
+}
+
+/// 워커·오케스트레이터를 띄운다. `extra_brief`는 첫 브리프 끝에 붙는다(인수인계 요약 같은 것).
+///
+/// 깃발이 켜져 있을 때만 더 하는 일: `profile`(실행 프로필)의 에이전트·모델·봇·인자·환경을 쓰고,
+/// 일시정지된 카드면 이어서 하는 브리프를 붙이며, 워크트리를 새로 만들었으면 준비 스크립트가 끝날
+/// 때까지 첫 브리프를 미룬다.
+pub(crate) async fn instance_start_with(
+    sh: Arc<Shared>,
+    params: &Value,
+    extra_brief: String,
+) -> Result<Value, Error> {
+    use jc_core::features::ids;
+    let profile = match params
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => {
+            crate::projects::need(&sh, ids::LAUNCH_PROFILES)?;
+            Some(
+                crate::agentops::profile(&sh.root, name)
+                    .ok_or_else(|| Error::invalid_params(format!("no profile {name}")))?,
+            )
+        }
+        None => None,
+    };
+    let nonempty = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(String::from);
     let role = crate::instances::Role::parse(
         params
             .get("role")
@@ -2142,23 +2171,43 @@ pub(crate) async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Va
             .unwrap_or("worker"),
     );
     let project = require_str(params, "project")?;
-    let bot = params
-        .get("bot")
-        .and_then(|v| v.as_str())
-        .unwrap_or("worker")
-        .to_string();
-    if !access::valid_bot_name(&bot) || !sh.root.join("bots").join(&bot).is_dir() {
-        return Err(Error::invalid_params(format!("no such bot: {bot}")));
-    }
     let card = match role {
         crate::instances::Role::Worker => Some(resolve_card(&sh, &require_str(params, "card")?)?),
         crate::instances::Role::Orchestrator => None,
     };
-    let model = params
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let agent_override = params.get("agent").and_then(|v| v.as_str());
+    // 일시정지된 카드: 기록을 꺼내 봇·에이전트·모델을 채우고 이어서 하는 브리프를 붙인다.
+    let resumed = match &card {
+        Some(c) if sh.features.on(ids::PAUSE_RESUME) => {
+            crate::agentops::resume_on_start(&sh.root, c)
+        }
+        _ => None,
+    };
+    let rec = resumed.as_ref().map(|(r, _)| r);
+    // 부르는 쪽이 준 값이 먼저다(빈 글이어도 예전처럼 그대로 쓴다). 그다음 프로필, 일시정지 기록.
+    let given = |key: &str| params.get(key).and_then(|v| v.as_str()).map(String::from);
+    let bot = given("bot")
+        .or_else(|| nonempty(profile.as_ref().map(|p| p.bot.as_str())))
+        .or_else(|| rec.map(|r| r.bot.clone()).filter(|b| !b.is_empty()))
+        .unwrap_or_else(|| "worker".to_string());
+    if !access::valid_bot_name(&bot) || !sh.root.join("bots").join(&bot).is_dir() {
+        return Err(Error::invalid_params(format!("no such bot: {bot}")));
+    }
+    let model = given("model").or_else(|| {
+        nonempty(profile.as_ref().map(|p| p.model.as_str()))
+            .or_else(|| rec.and_then(|r| r.model.clone()))
+    });
+    let agent_owned = given("agent").or_else(|| {
+        nonempty(profile.as_ref().map(|p| p.agent.as_str()))
+            .or_else(|| rec.map(|r| r.agent.clone()).filter(|a| !a.is_empty()))
+    });
+    let agent_override = agent_owned.as_deref();
+    // 준비 스크립트: 이번에 새로 만들 워크트리(만들기 전에 본다).
+    let fresh = match &card {
+        Some(c) if sh.features.on(ids::RUN_SCRIPTS) => {
+            crate::agentops::missing_worktrees(&sh.root, c)
+        }
+        _ => vec![],
+    };
     let id = params
         .get("id")
         .and_then(|v| v.as_str())
@@ -2170,8 +2219,28 @@ pub(crate) async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Va
             };
             format!("{tag}-{}", jc_core::ulid::new_id().to_lowercase())
         });
-    let mut spec = crate::instances::build_spec(&sh.root, id, role, project, card, &bot, model)
-        .map_err(|e| Error::invalid_params(e.to_string()))?;
+    let mut spec =
+        crate::instances::build_spec(&sh.root, id, role, project, card.clone(), &bot, model)
+            .map_err(|e| Error::invalid_params(e.to_string()))?;
+    if let Some((_, b)) = &resumed {
+        spec.extra_brief.push_str(b);
+    }
+    spec.extra_brief.push_str(&extra_brief);
+    if let Some(p) = &profile {
+        spec.extra_args = p.args.clone();
+        spec.extra_env = p.env.clone();
+        spec.profile = Some(p.name.clone());
+    }
+    if let (Some(c), false) = (&card, fresh.is_empty()) {
+        let made: Vec<(String, std::path::PathBuf)> = fresh
+            .iter()
+            .map(|r| (r.clone(), sh.root.join(c).join(r)))
+            .filter(|(_, d)| crate::worktree::is_git_repo(d))
+            .collect();
+        if let Some(rx) = crate::agentops::spawn_setup(sh.clone(), c, made) {
+            spec.setup_gate = Some(Arc::new(Mutex::new(Some(rx))));
+        }
+    }
     // 조정만 하는 오케스트레이터: 파일 쓰기를 정책에서 뺀다.
     if role == crate::instances::Role::Orchestrator
         && sh.features.on(jc_core::features::ids::STRICT_COORDINATOR)
@@ -2187,6 +2256,10 @@ pub(crate) async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Va
         .start(spec)
         .await
         .map_err(|e| Error::internal(e.to_string()))?;
+    let info = serde_json::to_value(&info).unwrap_or(Value::Null);
+    if let (Some((rec, _)), Some(c)) = (&resumed, &card) {
+        crate::agentops::after_resume(&sh, c, rec, &info).await;
+    }
     Ok(json!({"instance": info}))
 }
 
@@ -2653,6 +2726,22 @@ async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, 
         "bestof.get" => crate::bestof::rpc_get(&sh, params).await,
         "bestof.pick" => crate::bestof::rpc_pick(sh, params).await,
         "bestof.cancel" => crate::bestof::rpc_cancel(sh, params).await,
+        "card.ops" => crate::agentops::rpc_card_ops(sh, params).await,
+        "autoapprove.get" => crate::agentops::rpc_auto_get(&sh),
+        "autoapprove.set" => crate::agentops::rpc_auto_set(sh, params).await,
+        "autoapprove.deny" => crate::agentops::rpc_auto_deny(sh, params).await,
+        "profiles.list" => crate::agentops::rpc_profiles_list(&sh),
+        "profiles.save" => crate::agentops::rpc_profiles_save(sh, params).await,
+        "profiles.remove" => crate::agentops::rpc_profiles_remove(sh, params).await,
+        "card.pause" => crate::agentops::rpc_pause(sh, params).await,
+        "card.resume" => crate::agentops::rpc_resume(sh, params).await,
+        "card.switch_agent" => crate::agentops::rpc_switch(sh, params).await,
+        "scripts.get" => crate::agentops::rpc_scripts_get(&sh, params),
+        "scripts.save" => crate::agentops::rpc_scripts_save(sh, params).await,
+        "scripts.setup" => crate::agentops::rpc_setup_now(sh, params).await,
+        "run.start" => crate::agentops::rpc_run_start(sh, params).await,
+        "run.stop" => crate::agentops::rpc_run_stop(sh, params).await,
+        "run.log" => crate::agentops::rpc_run_log(&sh, params),
         "connectors.presets" => Ok(json!({"presets": connectors::presets()})),
         "connectors.list" => {
             let list = connectors::load(&sh.root).map_err(internal)?;

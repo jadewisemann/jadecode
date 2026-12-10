@@ -2,6 +2,7 @@
 //!
 //! 화면 도구와 무관한 클라이언트 계층이다. 데스크톱과 휴대폰의 nsh 화면이 같이 쓴다.
 //!
+//! - [`agentops`]: 에이전트를 부리는 일(자동 승인·실행 프로필·일시정지/재개·에이전트 바꿔 넘기기·준비/실행 스크립트)의 모양과 RPC
 //! - [`ade`]: 다른 ADE에서 온 기능(변경 줄 메모·커밋/푸시/PR·CI 되먹임·체크포인트·여러 에이전트 비교)의 모양과 RPC
 //! - [`board`]: 서버 연결(유닉스 소켓 또는 TCP), 스냅숏, 구독, RPC 묶음
 //! - [`controller`]: 화면이 보내는 동작과 받는 결과, 실시간 스냅숏, 플랫폼 훅([`controller::Host`])
@@ -13,6 +14,7 @@
 //! - [`pair`]: QR 주소로 원격 서버와 짝짓기(기기 토큰 받기)
 
 pub mod ade;
+pub mod agentops;
 pub mod board;
 pub mod controller;
 pub mod format;

@@ -75,7 +75,16 @@ pub struct InstanceSpec {
     pub hooks: SpawnHooks,
     /// 첫 브리프 끝에 덧붙이는 글(여러 에이전트 비교의 "너는 시도 k다" 같은 것). 보통 비어 있다.
     pub extra_brief: String,
+    /// 실행 프로필(`launch_profiles`)이 준 추가 CLI 인자·환경 변수와 그 이름. 보통 비어 있다.
+    pub extra_args: Vec<String>,
+    pub extra_env: BTreeMap<String, String>,
+    pub profile: Option<String>,
+    /// 준비 스크립트(`run_scripts`)가 끝날 때까지 첫 브리프를 미룬다. 받은 글은 브리프 끝에 붙는다.
+    pub setup_gate: Option<SetupGate>,
 }
+
+/// 준비 스크립트가 끝나면 브리프에 붙일 글을 보내는 수신자(한 번만 꺼낸다).
+pub type SetupGate = Arc<Mutex<Option<oneshot::Receiver<String>>>>;
 
 impl InstanceSpec {
     pub fn journal_topic(&self) -> String {
@@ -524,7 +533,8 @@ impl Manager {
                 }
             })
             .collect(),
-            mcp_env: BTreeMap::new(),
+            // 실행 프로필의 환경 변수(없으면 빈 것 — 예전과 같다).
+            mcp_env: spec.extra_env.clone(),
             add_dirs: spec.add_dirs.clone(),
             resume: false,
             bin: spec.bin.clone().or_else(|| {
@@ -536,7 +546,7 @@ impl Manager {
             }),
             state_dir: Some(dir.clone()),
             max_turns: None,
-            extra_args: vec![],
+            extra_args: spec.extra_args.clone(),
             agent: spec.agent,
             socket: self.socket.clone(),
             instance_id: spec.id.clone(),
@@ -573,23 +583,30 @@ impl Manager {
                 info: info.clone(),
             },
         );
+        let mut started = json!({
+            "instance": spec.id,
+            "role": spec.role.as_str(),
+            "bot": spec.bot.name,
+            "bot_model": spec.bot.model,
+            "session_id": spec.session_id,
+            "pid": driver.pid(),
+            "agent": spec.agent.as_str(),
+            "protocol": spec.agent.protocol().as_str(),
+            "cwd": spec.cwd_label(),
+            "card": spec.card,
+            "policy": spec.policy.default_mode,
+        });
+        if let Some(p) = &spec.profile {
+            started["profile"] = json!(p);
+        }
+        if spec.setup_gate.is_some() {
+            started["preparing"] = json!(true);
+        }
         let seqs = self
             .emit(vec![NewEvent::new(
                 spec.journal_topic(),
                 "instance.started",
-                json!({
-                    "instance": spec.id,
-                    "role": spec.role.as_str(),
-                    "bot": spec.bot.name,
-                    "bot_model": spec.bot.model,
-                    "session_id": spec.session_id,
-                    "pid": driver.pid(),
-                    "agent": spec.agent.as_str(),
-                    "protocol": spec.agent.protocol().as_str(),
-                    "cwd": spec.cwd_label(),
-                    "card": spec.card,
-                    "policy": spec.policy.default_mode,
-                }),
+                started,
             )])
             .await?;
         let started_seq = seqs.first().copied().unwrap_or(0);
@@ -991,8 +1008,45 @@ async fn run_instance(
     }
 
     let topic = spec.journal_topic();
+    // 준비 스크립트를 기다린다(`run_scripts`가 워크트리를 새로 만들었을 때만). 그동안 온 지시는
+    // 받아 두었다가 브리프 뒤에 넣는다. 관리자 루프는 막지 않는다(지시에는 바로 답한다).
+    let gate = spec
+        .setup_gate
+        .as_ref()
+        .and_then(|g| g.lock().ok().and_then(|mut x| x.take()));
+    let mut queued: Vec<String> = vec![];
+    let mut setup_note = String::new();
+    if let Some(mut gate) = gate {
+        set_info(&info, |i| i.state = "preparing".into());
+        loop {
+            tokio::select! {
+                r = &mut gate => {
+                    setup_note = r.unwrap_or_default();
+                    break;
+                }
+                msg = rx.recv() => match msg {
+                    Some(InstMsg::Prompt { text, reply }) => {
+                        queued.push(text);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Some(InstMsg::Stop { reply }) => {
+                        let r = driver.terminate().await;
+                        let _ = reply.send(r);
+                        set_info(&info, |i| i.state = "exited".into());
+                        return;
+                    }
+                    None => {
+                        let _ = driver.terminate().await;
+                        set_info(&info, |i| i.state = "exited".into());
+                        return;
+                    }
+                },
+            }
+        }
+    }
     // 첫 브리프를 넣는다. 이 턴이 init을 만들고 작업을 시작한다.
-    let brief = build_brief(&spec);
+    let mut brief = build_brief(&spec);
+    brief.push_str(&setup_note);
     if !brief.is_empty() {
         match driver.prompt(&brief).await {
             Ok(()) => {
@@ -1005,6 +1059,9 @@ async fn run_instance(
                         json!({"instance":spec.id,"chars":brief.len()}),
                     )],
                 );
+                for q in queued.drain(..) {
+                    let _ = driver.prompt(&q).await;
+                }
             }
             Err(e) => {
                 emit(
@@ -1308,6 +1365,9 @@ fn feature_brief(spec: &InstanceSpec, orchestrator: bool) -> String {
     if !orchestrator && (f.on(ids::DIFF_NOTES) || f.on(ids::CI_FEEDBACK)) {
         s.push_str(crate::gitwork::brief());
     }
+    if f.on(ids::PAUSE_RESUME) {
+        s.push_str(&crate::agentops::brief(root, orchestrator));
+    }
     s
 }
 
@@ -1407,6 +1467,10 @@ pub fn build_spec(
         },
         hooks: SpawnHooks::default(),
         extra_brief: String::new(),
+        extra_args: vec![],
+        extra_env: BTreeMap::new(),
+        profile: None,
+        setup_gate: None,
     })
 }
 
@@ -1505,6 +1569,44 @@ async fn decide_permission_task(
         name == tool && (needle.is_empty() || blob.contains(needle))
     });
 
+    // 자동 승인: 켜진 프로젝트·카드면 묻지 않고 허용한다. 막을 목록에 걸리면 사람에게 묻는다.
+    let auto_approve = if !auto
+        && !coordinator_deny
+        && crate::features::is_on(&root, jc_core::features::ids::AUTO_APPROVE)
+    {
+        crate::agentops::auto_decide(&root, &info.project, info.card.as_deref(), &tool, &input)
+    } else {
+        crate::agentops::AutoDecision::Off
+    };
+    if auto_approve == crate::agentops::AutoDecision::Approve {
+        let seqs = emit(
+            &store_cmd,
+            NewEvent::new(
+                topic.clone(),
+                "permission.requested",
+                json!({"instance":instance,"tool":tool,"tool_use_id":tool_use_id,"input":input,
+                       "mode":"auto_approve"}),
+            ),
+        )
+        .await;
+        let seq = *seqs.first().unwrap_or(&0);
+        let _ = emit(
+            &store_cmd,
+            NewEvent::new(
+                topic,
+                "permission.resolved",
+                json!({"instance":instance,"tool":tool,"decision":"allow","source":"auto_approve",
+                       "request_seq":seq}),
+            )
+            .with_actor("system:auto_approve"),
+        )
+        .await;
+        return PermissionDecision {
+            allow: true,
+            message: "auto approve".into(),
+            seq: Some(seq),
+        };
+    }
     if coordinator_deny {
         let seqs = emit(
             &store_cmd,
@@ -1540,6 +1642,9 @@ async fn decide_permission_task(
     if !auto {
         // 사람이 답할 수 있는 마감(휴대폰이 "n분 남음"을 보이고, 지나면 시간 초과로 거부된다).
         req_body["deadline_ts"] = json!(jc_core::event::now_ms() + timeout.as_millis() as u64);
+    }
+    if let crate::agentops::AutoDecision::Denied(d) = &auto_approve {
+        req_body["deny_match"] = json!(d);
     }
     let seqs = emit(
         &store_cmd,

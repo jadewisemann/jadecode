@@ -343,7 +343,20 @@ pub fn is_thread_event(kind: &str) -> bool {
                 | "card.owner_changed"
                 | "card.pr_linked"
                 | "automation.fired"
+                | "card.paused"
+                | "card.resumed"
+                | "card.agent_switched"
+                | "instance.stopped"
+                | "card.setup_ran"
+                | "card.run_started"
+                | "card.run_stopped"
         )
+}
+
+/// 스레드에 넣지 않는 이벤트: 자동 보고, 자동 승인의 "승인됨" 줄(요청 줄이 이미 "자동 승인"이다).
+fn hidden_in_thread(e: &EventRow) -> bool {
+    (e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true))
+        || (e.kind == "permission.resolved" && e.body["source"] == "auto_approve")
 }
 
 /// 여러 주제를 정확히 맞춰 모은 스레드(오케스트레이터 대화: 프로젝트 주제 + 들어온 일 주제).
@@ -353,7 +366,7 @@ pub fn thread_topics(
     topics: &[String],
 ) -> Vec<EventRow> {
     let hit = |e: &EventRow| topics.iter().any(|t| t == &e.topic) && is_thread_event(&e.kind);
-    let auto = |e: &EventRow| e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true);
+    let auto = hidden_in_thread;
     let last = history.iter().map(|e| e.seq).max().unwrap_or(0);
     let mut out: Vec<EventRow> = history
         .iter()
@@ -398,15 +411,11 @@ pub fn thread(
     let mut out: Vec<EventRow> = history
         .iter()
         .filter(|e| matches(e) && is_thread_event(&e.kind))
-        .filter(|e| !(e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true)))
+        .filter(|e| !hidden_in_thread(e))
         .cloned()
         .collect();
     for e in recent {
-        if e.seq > last
-            && matches(e)
-            && is_thread_event(&e.kind)
-            && !(e.kind == "msg.report" && e.body["auto"].as_bool() == Some(true))
-        {
+        if e.seq > last && matches(e) && is_thread_event(&e.kind) && !hidden_in_thread(e) {
             out.push(e.clone());
         }
     }
@@ -657,6 +666,95 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
                 "info"
             },
         ),
+        "card.paused" => {
+            let n = b["commits"]
+                .as_array()
+                .map(|a| a.iter().filter(|c| c.get("sha").is_some()).count())
+                .unwrap_or(0);
+            let mut t = "일시정지했습니다".to_string();
+            if n > 0 {
+                t.push_str(&format!(" · 하던 변경을 커밋 {n}개로 남김"));
+            }
+            if !txt("note").is_empty() {
+                t.push_str(&format!(" · {}", txt("note")));
+            }
+            (Bubble::System, String::new(), t, "warn")
+        }
+        "card.resumed" => (
+            Bubble::System,
+            String::new(),
+            format!(
+                "이어서 합니다 · {}",
+                crate::format::agent_label(b["agent"].as_str().unwrap_or("claude"))
+            ),
+            "info",
+        ),
+        "card.agent_switched" => {
+            let label = |v: &serde_json::Value| {
+                v["agent"]
+                    .as_str()
+                    .filter(|a| !a.is_empty())
+                    .map(crate::format::agent_label)
+                    .unwrap_or_default()
+            };
+            let from = label(&b["from"]);
+            let to = match b["to"]["profile"].as_str() {
+                Some(p) => format!("{} (프로필 {p})", label(&b["to"])),
+                None => label(&b["to"]),
+            };
+            let mut t = if from.is_empty() {
+                format!("{to}에게 넘겼습니다")
+            } else {
+                format!("{from} → {to} 넘겼습니다")
+            };
+            if !txt("note").is_empty() {
+                t.push_str(&format!(" · {}", txt("note")));
+            }
+            (Bubble::System, String::new(), t, "info")
+        }
+        "instance.stopped" => (
+            Bubble::System,
+            String::new(),
+            match b["reason"].as_str() {
+                Some("paused") => "봇을 멈췄습니다(일시정지)".to_string(),
+                Some("switched") => "봇을 멈췄습니다(바꿔 넘김)".to_string(),
+                _ => "봇을 멈췄습니다".to_string(),
+            },
+            "muted",
+        ),
+        "card.setup_ran" => {
+            let ok = b["ok"].as_bool() == Some(true);
+            (
+                Bubble::System,
+                String::new(),
+                if ok {
+                    "준비 스크립트 끝남".to_string()
+                } else {
+                    let last = b["tail"]
+                        .as_array()
+                        .and_then(|a| a.iter().rev().find_map(|l| l.as_str()))
+                        .unwrap_or("");
+                    format!("준비 스크립트 실패 · {}", short(last, 120))
+                },
+                if ok { "ok" } else { "err" },
+            )
+        }
+        "card.run_started" => (
+            Bubble::System,
+            String::new(),
+            format!("실행 · 포트 {}", b["port"].as_u64().unwrap_or(0)),
+            "info",
+        ),
+        "card.run_stopped" => (
+            Bubble::System,
+            String::new(),
+            match (b["by"].as_str(), b["code"].as_i64()) {
+                (Some("stop"), _) => "실행을 멈췄습니다".to_string(),
+                (_, Some(c)) => format!("실행이 끝났습니다 · 코드 {c}"),
+                _ => "실행이 끝났습니다".to_string(),
+            },
+            "muted",
+        ),
         "card.stage_changed" => (
             Bubble::System,
             String::new(),
@@ -676,10 +774,21 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
             ),
             "muted",
         ),
+        // 자동 승인(`auto_approve`)이 묻지 않고 허용한 것.
+        "permission.requested" if b["mode"] == "auto_approve" => (
+            Bubble::System,
+            String::new(),
+            format!("자동 승인 · {}", crate::format::permission_line(e)),
+            "muted",
+        ),
         "permission.requested" => (
             Bubble::Notice,
             "권한 요청".to_string(),
-            crate::format::permission_line(e),
+            match b["deny_match"].as_str() {
+                // 자동 승인이 켜져 있지만 막을 목록에 걸려 사람에게 묻는다.
+                Some(d) => format!("{} · 막을 목록: {d}", crate::format::permission_line(e)),
+                None => crate::format::permission_line(e),
+            },
             "warn",
         ),
         "permission.resolved" => (
@@ -2104,5 +2213,59 @@ mod tests {
         assert!(!is_mine(&meta, "work/a/e"));
         assert_eq!(initial(" minji"), "M");
         assert_eq!(initial(""), "");
+    }
+
+    #[test]
+    fn agentops_lines_and_auto_approve_hidden() {
+        let t = "project/a/card/c";
+        let mk = |seq: u64, kind: &str, body: serde_json::Value| ev(seq, t, kind, body);
+        let rows = vec![
+            mk(
+                1,
+                "permission.requested",
+                serde_json::json!({"tool": "Bash", "input": {"command": "cargo test"}, "mode": "auto_approve"}),
+            ),
+            mk(
+                2,
+                "permission.resolved",
+                serde_json::json!({"request_seq": 1, "source": "auto_approve", "decision": "allow"}),
+            ),
+            mk(
+                3,
+                "permission.requested",
+                serde_json::json!({"tool": "Bash", "input": {"command": "rm -rf x"}, "mode": "ask_human", "deny_match": "rm -rf"}),
+            ),
+            mk(
+                4,
+                "card.paused",
+                serde_json::json!({"commits": [{"repo": "api", "sha": "abc"}], "note": "점심"}),
+            ),
+            mk(
+                5,
+                "card.agent_switched",
+                serde_json::json!({"from": {"agent": "claude"}, "to": {"agent": "codex", "profile": null}, "note": ""}),
+            ),
+            mk(
+                6,
+                "card.setup_ran",
+                serde_json::json!({"ok": false, "tail": ["a", "boom"]}),
+            ),
+        ];
+        let th = thread(&rows, &[], t, true);
+        // 자동 승인의 "승인됨" 줄은 빠진다.
+        assert!(th.iter().all(|e| e.seq != 2), "{th:?}");
+        assert_eq!(th.len(), 5);
+        let it = |seq: u64| thread_item(rows.iter().find(|e| e.seq == seq).unwrap());
+        assert_eq!(it(1).bubble, Bubble::System);
+        assert_eq!(it(1).text, "자동 승인 · #1 Bash: cargo test");
+        assert_eq!(it(3).bubble, Bubble::Notice);
+        assert!(it(3).text.ends_with("막을 목록: rm -rf"), "{}", it(3).text);
+        assert_eq!(
+            it(4).text,
+            "일시정지했습니다 · 하던 변경을 커밋 1개로 남김 · 점심"
+        );
+        assert!(it(5).text.contains("→"), "{}", it(5).text);
+        assert_eq!(it(6).tone, "err");
+        assert!(it(6).text.ends_with("boom"));
     }
 }

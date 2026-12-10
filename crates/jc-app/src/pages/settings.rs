@@ -929,7 +929,12 @@ fn agents_page(s: AppState) -> impl IntoElement {
                 count_badge(move || running.with(|r| r.len()), || false),
             ))
             .child(instances(s, running)),
-        );
+        )
+        // 실행 프로필 · 자동 승인 · 준비·실행 스크립트(깃발이 켜져 있을 때만).
+        .child(when(
+            move || crate::agentops::settings_shown(s),
+            move || crate::agentops::settings_blocks(s),
+        ));
     scroll_body("agents", col)
 }
 

@@ -195,6 +195,22 @@ pub const EXT_METHODS: &[&str] = &[
     "bestof.get",
     "bestof.pick",
     "bestof.cancel",
+    "card.ops",
+    "autoapprove.get",
+    "autoapprove.set",
+    "autoapprove.deny",
+    "profiles.list",
+    "profiles.save",
+    "profiles.remove",
+    "card.pause",
+    "card.resume",
+    "card.switch_agent",
+    "scripts.get",
+    "scripts.save",
+    "scripts.setup",
+    "run.start",
+    "run.stop",
+    "run.log",
 ];
 
 impl Method {
@@ -312,6 +328,15 @@ impl Method {
                 | "bestof.start"
                 | "bestof.pick"
                 | "bestof.cancel" => Scope::Act,
+                "card.ops" | "autoapprove.get" | "profiles.list" | "scripts.get" | "run.log" => {
+                    Scope::Read
+                }
+                "autoapprove.set" | "card.pause" | "card.resume" | "card.switch_agent"
+                | "scripts.setup" | "run.start" | "run.stop" => Scope::Act,
+                // 막을 목록·프로필(인자·환경)·스크립트는 서버 머신에서 무엇이 돌지를 정한다.
+                "autoapprove.deny" | "profiles.save" | "profiles.remove" | "scripts.save" => {
+                    Scope::Admin
+                }
                 // 오케스트레이터끼리 메시지는 봇(관리자 소켓의 MCP)만 보낸다.
                 "mail.send" => Scope::Admin,
                 "intake.add" | "intake.triage" | "intake.close" | "intake.reply" => Scope::Act,
@@ -415,6 +440,15 @@ mod tests {
         assert_eq!(sc("checkpoints.restore"), Scope::Act);
         assert_eq!(sc("bestof.get"), Scope::Read);
         assert_eq!(sc("card.notes_send"), Scope::Act);
+        assert_eq!(sc("card.ops"), Scope::Read);
+        assert_eq!(sc("run.log"), Scope::Read);
+        assert_eq!(sc("card.pause"), Scope::Act);
+        assert_eq!(sc("card.switch_agent"), Scope::Act);
+        assert_eq!(sc("run.start"), Scope::Act);
+        assert_eq!(sc("autoapprove.set"), Scope::Act);
+        assert_eq!(sc("autoapprove.deny"), Scope::Admin);
+        assert_eq!(sc("profiles.save"), Scope::Admin);
+        assert_eq!(sc("scripts.save"), Scope::Admin);
         assert!(Scope::Admin > Scope::Act && Scope::Act > Scope::Read);
     }
 }

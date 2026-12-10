@@ -679,7 +679,7 @@ pub fn draft_message(title: &str, repos: &[(String, Vec<Changed>)]) -> String {
     s.trim_end().to_string()
 }
 
-fn card_title(root: &Path, rel: &str) -> String {
+pub(crate) fn card_title(root: &Path, rel: &str) -> String {
     std::fs::read_to_string(root.join(rel).join("task.md"))
         .ok()
         .and_then(|c| card_state(&c).ok())
@@ -774,7 +774,7 @@ pub async fn rpc_git_draft(sh: Arc<Shared>, params: &Value) -> Result<Value, Err
 }
 
 /// 커밋한다. 바뀐 것이 없으면 `None`. 사람 이름이 설정돼 있지 않으면 jadecode 이름을 쓴다.
-fn commit_repo(dir: &Path, message: &str) -> Result<Option<(String, usize)>, String> {
+pub(crate) fn commit_repo(dir: &Path, message: &str) -> Result<Option<(String, usize)>, String> {
     let files = git(dir, &["status", "--porcelain"])?
         .lines()
         .filter(|l| !l.trim().is_empty())

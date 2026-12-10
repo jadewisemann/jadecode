@@ -865,7 +865,11 @@ impl Board {
             }
         }
         for r in &rows {
-            if r.kind == "permission.requested" && !resolved.contains(&r.seq) {
+            // 자동 승인(`auto_approve`)이 허용한 것은 사람이 볼 요청이 아니다.
+            if r.kind == "permission.requested"
+                && !resolved.contains(&r.seq)
+                && r.body["mode"] != "auto_approve"
+            {
                 pending.push(r.clone());
             }
         }
@@ -1054,7 +1058,8 @@ impl Board {
                     turns: 0,
                 });
             }
-            "instance.exited" => {
+            // `instance.stopped`는 일시정지·에이전트 바꾸기가 봇을 멈췄을 때 남는다.
+            "instance.exited" | "instance.stopped" => {
                 if let Some(id) = ev.body["instance"].as_str() {
                     self.snapshot.instances.retain(|i| i.id != id);
                 }
@@ -1075,7 +1080,9 @@ impl Board {
                 }
             }
             "permission.requested" => {
-                self.snapshot.pending_permissions.push(ev.clone());
+                if ev.body["mode"] != "auto_approve" {
+                    self.snapshot.pending_permissions.push(ev.clone());
+                }
             }
             "permission.resolved" => {
                 if let Some(s) = ev.body["request_seq"].as_u64() {
@@ -2039,6 +2046,33 @@ mod tests {
             json!({"request_seq":10,"decision":"allow"}),
         ));
         assert!(b.snapshot.pending_permissions.is_empty());
+    }
+
+    #[test]
+    fn auto_approved_requests_are_not_pending() {
+        let mut b = board();
+        b.apply(&ev(
+            10,
+            "project/api/card/c1",
+            "permission.requested",
+            json!({"instance":"i1","tool":"Bash","input":{"command":"ls"},"mode":"auto_approve"}),
+        ));
+        assert!(b.snapshot.pending_permissions.is_empty());
+        // 멈춘 봇(`instance.stopped`)은 목록에서 빠진다.
+        b.apply(&ev(
+            11,
+            "instance/i9",
+            "instance.started",
+            json!({"instance":"i9","bot":"worker","card":"work/api/c1"}),
+        ));
+        let n = b.snapshot.instances.len();
+        b.apply(&ev(
+            12,
+            "project/api/card/c1",
+            "instance.stopped",
+            json!({"instance":"i9","reason":"paused"}),
+        ));
+        assert_eq!(b.snapshot.instances.len(), n.saturating_sub(1));
     }
 
     #[test]

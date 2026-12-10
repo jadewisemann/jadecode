@@ -110,6 +110,8 @@ jadecode에는 하나씩 켜고 끄는 선택 기능이 있다. **모든 깃발�
 `mail`·`cardmeta`와 화면의 `jc_app::team`에 있다. 다른 ADE에서 온 다섯(메모·git·CI·체크포인트·
 비교)은 서버의 `jc_server::gitwork`·`bestof`, 클라이언트의 `jc_client_core::ade`, 화면의 `jc_app::ade`에
 있다. 이 다섯은 카드 워크트리(`work/<p>/<card>/<레포>`, git 워크트리)가 있는 레포에만 쓴다.
+에이전트를 부리는 다섯(자동 승인·실행 프로필·일시정지/재개·바꿔 넘기기·준비/실행 스크립트)은 서버의
+`jc_server::agentops`, 클라이언트의 `jc_client_core::agentops`, 화면의 `jc_app::agentops`에 있다.
 
 ### `project_context` — 프로젝트 맥락 파일
 
@@ -296,3 +298,75 @@ jadecode에는 하나씩 켜고 끄는 선택 기능이 있다. **모든 깃발�
 - 앱: 카드 머리의 "비교" 줄("여러 에이전트로" → 몇 개 · 시도마다 에이전트 · 맡길 일). 시도 중이면
   "비교 보기"가 변경사항 자리에 시도들의 diff를 나란히 보인다(좁은 화면은 위 탭으로 하나씩).
   "이것으로"(두 번 누름)로 고르고, "그만두기"로 모두 지운다.
+
+### `auto_approve` — 자동 승인
+
+- 설정은 `.jadecode/auto_approve.json`(`{projects: {p: bool}, cards: {카드: bool}, deny?: [..]}`)에 둔다.
+  카드 값이 있으면 그것을, 없으면 프로젝트 값을 쓴다.
+- 봇의 권한 요청(`permission.request`) 중 봇 정책(`policy/permissions/<봇>.toml`의 `auto_allow`)이 허용하지
+  않은 것에 이 값을 본다. 켜져 있으면 사람에게 묻지
+  않고 허용하고, `permission.requested {mode: "auto_approve"}`와 `permission.resolved {source:
+  "auto_approve"}`(행위자 `system:auto_approve`)를 남긴다. 조정만 하는 오케스트레이터가 막는 쓰기는
+  자동 승인하지 않는다.
+- 막을 목록: 셸 명령·입력 글(작은 글자, 빈칸 하나로 줄인 것)에 조각이 있으면 사람에게 묻는다.
+  기본값은 `rm -rf`, `git push --force`, `git push -f`, `git reset --hard`, `git clean -f`, `sudo `,
+  `| sh`, `drop table` 같은 것이다. `tool:이름`은 그 도구를 통째로 막는다. 걸린 요청에는 `deny_match`가
+  붙고 대화에 "막을 목록: …"으로 보인다.
+- RPC: `autoapprove.get`(읽기) → `{projects, cards, deny, default_deny, custom}`,
+  `autoapprove.set {project, on}` 또는 `{card, on: bool|null}`(행동 범위, null은 프로젝트대로),
+  `autoapprove.deny {deny: [..]|null}`(관리자, null은 기본값으로). 바꾸면 `autoapprove.changed`가 남는다.
+- 앱: 카드 머리의 "승인" 줄(프로젝트대로 · 자동 · 묻기, 켜져 있으면 "자동 승인" 알약), 설정 › 에이전트·봇의
+  "자동 승인" 구역(프로젝트마다 스위치, 막을 목록 칸 · 저장 · 기본값). 자동으로 허용한 요청은 대화에 흐린
+  한 줄("자동 승인 · #n Bash: …")로만 남고 확인 요청함에는 오지 않는다.
+
+### `launch_profiles` — 실행 프로필
+
+- `.jadecode/launch_profiles.json`에 이름 붙인 설정 `{name, agent, model, bot, args, env}`를 30개까지 둔다.
+  `agent`·`model`·`bot`을 비우면 봇이 정한 것을 쓴다. `args`는 에이전트 CLI 끝에 붙고, `env`는 에이전트
+  프로세스의 환경 변수가 된다.
+- `instance.start {.., profile}`이 그 프로필로 워커를 띄운다. 부르는 쪽이 준 `bot`·`agent`·`model`이
+  프로필보다 먼저다. `instance.started`에 `profile`이 붙는다.
+- RPC: `profiles.list`(읽기, 환경 변수는 이름만 준다), `profiles.save {profile}`·`profiles.remove {name}`
+  (관리자: 서버 머신에서 무엇이 돌지를 정한다). 저장할 때 값이 빈 환경 변수는 원래 값을 둔다.
+- 앱: 카드 머리의 "프로필" 줄(떠 있는 봇이 없을 때 "프로필로 시작" 단추들), 설정 › 에이전트·봇의
+  "실행 프로필" 구역(목록 · 고치기 · 지우기, 이름 · 에이전트 · 모델 · 봇 · 추가 인자 · `KEY=값` 줄 양식).
+  `agent_switch`가 켜져 있으면 바꿔 넘기기 상자에서도 프로필을 고른다.
+
+### `pause_resume` — 일시정지·재개
+
+- `card.pause {card, note?}`(행동 범위)는 카드의 봇을 멈추고(`instance.stopped {reason: "paused"}`, 오케스트레이터를
+  깨우지 않는다) 카드 워크트리마다 하던 변경을 `wip(jadecode): 일시정지 · <제목>` 커밋으로 남긴다. 봇 ·
+  에이전트 · 모델 · 커밋 · 메모를 `.jadecode/paused.json`에 적고, 카드를 대기로 두며 `card.paused`를 남긴다.
+- 일시정지된 카드에 워커를 띄우면(`card.resume {card, note?}` 또는 그냥 `instance.start`) 같은 봇 · 에이전트 ·
+  모델로 띄우고, 첫 브리프에 "이어서 하기"(남긴 커밋, 사람 메모, 카드 대화 요약 — 사람 말 · 봇 말 · 보고 ·
+  질문 · 도구 사용을 오래된 것부터 6000자까지)를 붙인다. 뜨면 기록을 지우고 카드를 일하는 중으로 두며
+  `card.resumed`를 남긴다. 오케스트레이터 브리프에는 "일시정지된 카드에는 워커를 붙이지 마라"가 붙는다.
+- RPC: `card.ops {card}`(읽기)가 `paused`·`live`(떠 있는 봇)를 준다.
+- 앱: 카드 머리의 "봇" 줄(봇 · 에이전트 · 모델, "일시정지" → "일시정지" 알약 · 남긴 커밋 수 · 메모 ·
+  "이어서 하기").
+
+### `agent_switch` — 에이전트 바꿔 넘기기
+
+- `card.switch_agent {card, agent? | profile?, model?, bot?, note?}`(행동 범위)는 지금 봇을 멈추고
+  (`instance.stopped {reason: "switched"}`) 다른 에이전트(또는 실행 프로필)로 워커를 띄운다. 첫 브리프에
+  "이어서 하기"(앞선 봇, 넘길 말, 대화 요약)를 붙인다. 일시정지된 카드였으면 그 커밋 · 메모도 넘기고
+  일시정지를 푼다. 카드 주제에 `card.agent_switched {from, to, note, summary_lines}`가 남는다. 프로필로
+  바꾸는 것은 `launch_profiles`도 켜져 있어야 한다.
+- 앱: 카드 머리의 "봇" 줄 "바꿔 넘기기" → 설치된 에이전트(와 프로필) 고르기 · 넘길 말 · "넘기기".
+
+### `run_scripts` — 준비·실행 스크립트
+
+- 프로젝트마다 `.jadecode/scripts/<p>.json`에 `{setup, run}`(각 8KB까지)을 둔다. 둘 다 `sh -c`로 돌고
+  `JADECODE_CARD`·`JADECODE_PROJECT`·`JADECODE_WORKTREE`를 받는다.
+- 준비: 워커를 띄울 때 카드 워크트리를 새로 만들었으면 레포마다 그 안에서 준비 스크립트를 돌린다(15분까지).
+  그동안 봇은 "준비 중"이고 첫 브리프를 미룬다(그사이 온 지시는 브리프 뒤에 넣는다). 끝나면
+  `card.setup_ran {ok, results, tail, log}`를 남기고, 실패했으면 브리프에 실패와 로그 끝을 붙인다.
+  `scripts.setup {card}`(행동 범위)로 다시 돌릴 수 있다. 로그는 `.jadecode/scripts/logs/<p>/<card>/setup.log`.
+- 실행: `run.start {card}`(행동 범위)는 빈 포트를 하나 골라 `PORT`·`JADECODE_PORT`로 주고 실행 스크립트를
+  첫 카드 워크트리에서 띄운다. 그 포트를 미리보기(`run-<카드>`)로 등록하므로 카드의 "미리보기" 단추로
+  연다. `run.stop {card}`는 프로세스 묶음에 TERM을 보내고 3초 뒤 KILL한다. 끝나면 미리보기를 지우고
+  `card.run_stopped {code, by}`를 남긴다. 출력은 메모리에 2000줄, `run.log`에 전부 남고,
+  `run.log {card, after?}`(읽기) → `{lines, next, first, running}`로 읽는다.
+- RPC: `scripts.get {project}`(읽기), `scripts.save {project, setup?, run?}`(관리자).
+- 앱: 카드 머리의 "실행" 줄("실행"/"멈춤", 포트, 준비 결과, "로그"(열려 있으면 1초마다 새 줄), "준비 다시",
+  준비가 실패하면 로그 끝), 설정 › 에이전트·봇의 "준비·실행 스크립트" 구역(프로젝트 고르기, 두 칸, 저장).
