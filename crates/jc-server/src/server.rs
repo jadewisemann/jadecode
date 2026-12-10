@@ -139,10 +139,13 @@ pub struct ServerConfig {
     pub preview_host: Option<std::net::IpAddr>,
     /// 미리보기 포트 범위의 시작(`base..base+64`).
     pub preview_base: u16,
-    /// tailscaled LocalAPI 소켓. 없으면 흔한 자리에서 찾는다(`tailnet`). 기기 토큰을 노드에 묶는 데 쓴다.
+    /// tailscaled LocalAPI 소켓. 없으면 흔한 자리와 macOS Tailscale 앱에서 찾는다(`tailnet`).
+    /// 기기 토큰을 노드에 묶는 데 쓴다.
     pub tailscale_socket: Option<PathBuf>,
     /// tailscale whois를 쓰지 않는다(시험).
     pub no_tailscale: bool,
+    /// 미리 만든 LocalAPI 손잡이(시험). 있으면 `tailscale_socket`·`no_tailscale`보다 앞선다.
+    pub tailnet: Option<crate::tailnet::Tailnet>,
 }
 
 impl Default for ServerConfig {
@@ -162,6 +165,7 @@ impl Default for ServerConfig {
             preview_base: 4800,
             tailscale_socket: None,
             no_tailscale: false,
+            tailnet: None,
         }
     }
 }
@@ -544,10 +548,10 @@ where
         },
         state,
         pair_limit: Default::default(),
-        tailnet: if config.no_tailscale {
-            crate::tailnet::Tailnet::off()
-        } else {
-            crate::tailnet::Tailnet::new(config.tailscale_socket.clone())
+        tailnet: match &config.tailnet {
+            Some(t) => t.clone(),
+            None if config.no_tailscale => crate::tailnet::Tailnet::off(),
+            None => crate::tailnet::Tailnet::new(config.tailscale_socket.clone()),
         },
         revoked: tokio::sync::broadcast::channel(16).0,
         tcp_addr: Mutex::new(match &bound {

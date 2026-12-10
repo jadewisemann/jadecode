@@ -3689,6 +3689,7 @@ dependencies = [
  "jc-core",
  "jc-driver",
  "jc-proto",
+ "libc",
  "notify",
  "rand 0.9.5",
  "rusqlite",
