@@ -62,6 +62,8 @@ pub enum Side {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    /// 테마·강조색·촘촘함·글자 크기·모서리(이 기기에만 둔다).
+    Appearance,
     Connectors,
     /// 짝지은 휴대폰과 짝짓기 QR(관리자).
     Devices,

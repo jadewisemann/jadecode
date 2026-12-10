@@ -169,6 +169,12 @@ RPC: `intake.add|list|get|triage|close|reply|sync_github`, `connectors.list|pres
 선택 기능은 깃발로 하나씩 켠다(기본은 모두 꺼짐). 목록은 `jc-proto/src/features.rs`, 값은 `.jadecode/features.json`,
 RPC는 `features.get`·`features.set`(관리자), 앱은 설정 › 기능. 자세한 것은 [`features.md`](features.md)에 있다.
 
+## 외형
+
+테마 여덟(제이드·미드나이트·그래파이트·노르딕·더스크·라이트·페이퍼·고대비), 강조색, 촘촘함, 글자 크기, 모서리를
+설정 › 외형에서 고른다. 값은 기기마다 `prefs.json`에 둔다. 색 상수를 토큰으로 두고 그릴 때 지금 테마로 바꾼다
+(`jc_client_core::look`). 자세한 것은 [`appearance.md`](appearance.md)에 있다.
+
 ## 명세 대비 남은 것
 
 - **단계 종료 조건·경로 검사·사람 절차 강제** — 지금 `card.advance`는 경로만 따라간다. 종료 조건(명령 검사·봇 판정·사람 승인)과 `policy`의 사람 절차 검사는 다음 단계.

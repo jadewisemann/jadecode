@@ -10,6 +10,7 @@
 //! 서버와 이야기하는 일은 std 스레드의 tokio 런타임이 하고, 결과는 채널로 엔진 스레드에 넘긴다.
 
 use crate::bridge::{self, Boot};
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::shell;
 use crate::state::BackendInfo;
@@ -341,6 +342,7 @@ pub fn root() -> nsh_core::element::Root {
 /// 휴대폰 앱의 루트 컴포넌트.
 #[component]
 pub fn Phone() -> impl IntoElement {
+    crate::appearance::init();
     // 데스크톱(`jadecode-app --phone`)에서는 휴대폰 크기 창 하나에, 휴대폰에서는 화면 전체에 그린다.
     if nsh_core::element::os().is_desktop()
         && nsh_core::element::idiom() != nsh_core::platform::Idiom::Terminal
@@ -462,7 +464,11 @@ fn phone_body() -> impl IntoElement {
     view()
         .flex_1()
         .flex_col()
-        .bg(rgb(BG))
+        // 외형을 바꾸면 바탕도 새 테마로(셸은 스스로 다시 그린다).
+        .bg(move || {
+            crate::appearance::get();
+            rgb(BG)
+        })
         .child(dynamic(move || match gate.get() {
             Gate::Ready => {
                 bridge::mount();
@@ -492,7 +498,7 @@ fn frame() -> View {
         .justify_center()
         .pt(px(inset.top.0 + SP_6))
         .pb(px(inset.bottom.0 + SP_6))
-        .px(px(SP_5))
+        .px(sp(SP_5))
 }
 
 /// 단계 화면의 카드(대화상자와 같은 면). 단계가 바뀌어 새로 그려질 때 떠오르며 나타난다.
@@ -502,8 +508,8 @@ fn card() -> View {
         .max_w(px(420.))
         .flex_col()
         .gap(px(18.))
-        .p(px(SP_5))
-        .rounded(px(R_XL))
+        .p(sp(SP_5))
+        .rounded(rad(R_XL))
         .bg(rgb(OVERLAY))
         .border_1()
         .border_color(rgb(LINE))
@@ -539,9 +545,9 @@ fn error_box(e: String) -> View {
     view()
         .flex_row()
         .items_start()
-        .gap(px(SP_2))
+        .gap(sp(SP_2))
         .p(px(10.))
-        .rounded(px(R_MD))
+        .rounded(rad(R_MD))
         .bg(rgba_of(RED, 0.08))
         .border_1()
         .border_color(rgba_of(RED, 0.3))
@@ -591,7 +597,7 @@ fn pair_screen(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(SP_2))
+                .gap(sp(SP_2))
                 .child(field("pair-uri", uri, "jadecode://pair?host=…#code=…").flex_1())
                 .child(
                     btn_sm("붙여넣기", Btn::Secondary)
@@ -658,7 +664,7 @@ fn offline(error: String, retry: impl Fn() + Clone + 'static) -> impl IntoElemen
             .child(
                 view()
                     .flex_row()
-                    .gap(px(SP_2))
+                    .gap(sp(SP_2))
                     .child(
                         btn("다시 시도", Btn::Primary)
                             .test_id("retry")

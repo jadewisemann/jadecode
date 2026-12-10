@@ -4,6 +4,7 @@
 //! 차례: 큰 머리(봇 얼굴 · 환영 · 한 줄 설명) → 에이전트 상태 → 새 프로젝트(가장 중요한 단추) →
 //! 가는 선 → 시작 화면 고르기(선택 사항). 화면은 한 번(겹치지 않게 묶음마다 같은 때) 떠오르며 보인다.
 
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{Modal, st};
 use jc_client_core::board::AgentInfo;
@@ -65,11 +66,11 @@ fn install_row() -> View {
     view()
         .flex_row()
         .items_center()
-        .gap(px(SP_2))
-        .pl(px(SP_3))
-        .pr(px(SP_1))
-        .py(px(SP_1))
-        .rounded(px(R_MD))
+        .gap(sp(SP_2))
+        .pl(sp(SP_3))
+        .pr(sp(SP_1))
+        .py(sp(SP_1))
+        .rounded(rad(R_MD))
         .bg(rgb(BG))
         .border_1()
         .border_color(rgb(LINE))
@@ -99,10 +100,10 @@ pub fn page() -> impl IntoElement {
     let state = computed(move || line.with(|l| l.0));
     let agent = view()
         .flex_col()
-        .gap(px(SP_2))
+        .gap(sp(SP_2))
         .px(px(14.))
         .py(px(10.))
-        .rounded(px(R_INPUT))
+        .rounded(rad(R_INPUT))
         .border_1()
         .border_color(move || agent_colors(state.get()).0)
         .bg(move || agent_colors(state.get()).1)
@@ -152,23 +153,23 @@ pub fn page() -> impl IntoElement {
                 .flex_col()
                 .w(px(440.))
                 .max_w(relative(0.92))
-                .gap(px(SP_5))
+                .gap(sp(SP_5))
                 .child(
                     hero_head(
                         avatar_mood(&vm::bot_look("orchestrator"), vm::Mood::Talk, 48.),
                         "jadecode에 오신 것을 환영합니다",
                         "말 한마디로 일을 맡기면 봇이 카드와 워크트리를 만들어 일하고, 막히면 묻습니다.",
                     )
-                    .pb(px(SP_1)),
+                    .pb(sp(SP_1)),
                 )
                 .child(
                     view()
                         .flex_col()
-                        .gap(px(SP_3))
+                        .gap(sp(SP_3))
                         .bind_motion(&rising())
                         .child(agent)
                         .child(
-                            view().flex_row().justify_center().pt(px(SP_1)).child(
+                            view().flex_row().justify_center().pt(sp(SP_1)).child(
                                 btn("새 프로젝트", Btn::Primary)
                                     .test_id("welcome-new-project")
                                     .on_press(move || s.open_modal(Modal::NewProject)),
@@ -181,7 +182,7 @@ pub fn page() -> impl IntoElement {
                         .flex_col()
                         .items_center()
                         .bind_motion(&rising())
-                        .gap(px(SP_2))
+                        .gap(sp(SP_2))
                         .child(section("앱을 열면 먼저 볼 화면"))
                         .child(start),
                 ),

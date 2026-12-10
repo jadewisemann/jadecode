@@ -13,6 +13,7 @@
 //! 올라온다. 고른 요청이 바뀌면 맥락 칸이 살짝 떠오르며 갈아 끼워진다.
 
 use crate::chat::md;
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, CardTab, now_ms, st};
 use jc_client_core::board::BoardSnapshot;
@@ -210,8 +211,8 @@ fn body(s: AppState, items: Memo<Vec<InboxItem>>, animate: bool) -> View {
                 .self_center()
                 .w_full()
                 .max_w(px(LIST_W))
-                .gap(px(SP_3))
-                .p(px(SP_5))
+                .gap(sp(SP_3))
+                .p(sp(SP_5))
                 .child(rows),
         );
     view()
@@ -299,7 +300,7 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>, top: u64) -> View {
     let title = move || card_title(&s.snap.get(), &topic);
 
     // 무엇에 대한 요청인가: 카드 제목(굵게)과 그 아래 내용.
-    let mut what = view().flex_col().pt(px(SP_2)).child(
+    let mut what = view().flex_col().pt(sp(SP_2)).child(
         rtxt(FS_BODY + 1., TEXT, title)
             .font_weight(W_SEMI)
             .line_height(px(21.))
@@ -307,11 +308,11 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>, top: u64) -> View {
     );
     let actions = match it {
         InboxItem::Permission(_) => {
-            what = what.gap(px(SP_2)).child(
+            what = what.gap(sp(SP_2)).child(
                 view()
-                    .px(px(SP_3))
+                    .px(sp(SP_3))
                     .py(px(10.))
-                    .rounded(px(R_INPUT))
+                    .rounded(rad(R_INPUT))
                     .bg(rgb(BG))
                     .border_1()
                     .border_color(rgb(LINE))
@@ -323,7 +324,7 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>, top: u64) -> View {
             );
             view()
                 .flex_row()
-                .gap(px(SP_2))
+                .gap(sp(SP_2))
                 .child(
                     btn_sm("승인", Btn::Ok)
                         .test_id(&format!("inbox-ok-{seq}"))
@@ -340,9 +341,9 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>, top: u64) -> View {
         InboxItem::Question(_) => {
             // 본문은 제목보다 한 단계 옅게.
             what = what
-                .gap(px(SP_1))
+                .gap(sp(SP_1))
                 .child(view().opacity(0.88).child(md(body)));
-            let mut btns = view().flex_row().flex_wrap().gap(px(SP_2));
+            let mut btns = view().flex_row().flex_wrap().gap(sp(SP_2));
             for o in vm::ask_options(&e) {
                 let ev = e.clone();
                 let label = o.clone();
@@ -369,7 +370,7 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>, top: u64) -> View {
     };
 
     card_frame(move || on.get())
-        .p(px(SP_4))
+        .p(sp(SP_4))
         .active(|x| x.bg(rgb(RAISED)))
         .element_ref(&me)
         .test_id(&format!("inbox-{seq}"))
@@ -393,7 +394,7 @@ fn row(ib: Inbox, it: InboxItem, at: ReadSignal<usize>, top: u64) -> View {
                 .child(rtxt(FS_SUB, FAINT, waited).flex_none()),
         )
         .child(what)
-        .child(view().pt(px(SP_3)).child(actions))
+        .child(view().pt(sp(SP_3)).child(actions))
         // 좁은 화면: 고른 줄이 펼쳐져 답 칸과 카드 열기를 보인다(맥락 칸 대신).
         .child(when(
             move || ib.compact.get() && on.get(),
@@ -413,9 +414,9 @@ fn pick(ib: Inbox, at: usize) {
 fn inline_context(ib: Inbox) -> View {
     view()
         .flex_col()
-        .gap(px(SP_2))
-        .mt(px(SP_3))
-        .pt(px(SP_3))
+        .gap(sp(SP_2))
+        .mt(sp(SP_3))
+        .pt(sp(SP_3))
         .border_t_1()
         .border_color(rgb(LINE))
         .bind_motion(&rising())
@@ -463,7 +464,7 @@ fn answer_label(ib: Inbox) -> Text {
         }
         .to_string()
     })
-    .text_size(px(FS_XS))
+    .text_size(fs(FS_XS))
     .font_weight(W_SEMI)
     .text_color(rgb(FAINT))
 }
@@ -507,9 +508,9 @@ fn context(ib: Inbox) -> View {
     let head = view()
         .flex_none()
         .flex_col()
-        .gap(px(SP_2))
-        .px(px(SP_5))
-        .py(px(SP_4))
+        .gap(sp(SP_2))
+        .px(sp(SP_5))
+        .py(sp(SP_4))
         .border_b_1()
         .border_color(rgb(LINE))
         .child(section("맥락 · 선택한 요청의 카드"))
@@ -519,7 +520,7 @@ fn context(ib: Inbox) -> View {
                 dynamic(move || match info.get() {
                     Some(c) => view()
                         .flex_col()
-                        .gap(px(SP_3))
+                        .gap(sp(SP_3))
                         .child(
                             txt(15., TEXT, c.title)
                                 .font_weight(W_BOLD)
@@ -563,7 +564,7 @@ fn context(ib: Inbox) -> View {
             // 갈아 끼울 때 이미 있던 줄은 그대로, 그 뒤 새로 온 줄만 떠오른다.
             let known: Rc<HashSet<String>> =
                 Rc::new(recent.with_untracked(|v| v.iter().map(|l| l.key.clone()).collect()));
-            view().flex_col().gap(px(SP_3)).child(each(
+            view().flex_col().gap(sp(SP_3)).child(each(
                 move || recent.get(),
                 |l: &Line| l.key.clone(),
                 move |l, _| {
@@ -586,20 +587,20 @@ fn context(ib: Inbox) -> View {
             scroll().flex_1().min_h(px(0.)).child(
                 view()
                     .flex_col()
-                    .gap(px(SP_4))
-                    .px(px(SP_5))
-                    .py(px(SP_4))
+                    .gap(sp(SP_4))
+                    .px(sp(SP_5))
+                    .py(sp(SP_4))
                     .child(
                         view()
                             .flex_col()
-                            .gap(px(SP_3))
+                            .gap(sp(SP_3))
                             .child(section("최근 대화"))
                             .child(recent_list),
                     )
                     .child(
                         view()
                             .flex_col()
-                            .gap(px(SP_2))
+                            .gap(sp(SP_2))
                             .child(answer_label(ib))
                             .child(answer_box(ib)),
                     )
@@ -624,7 +625,7 @@ fn recent_row(l: ReadSignal<Line>) -> View {
     view()
         .flex_row()
         .items_start()
-        .gap(px(SP_2))
+        .gap(sp(SP_2))
         .child(
             view()
                 .flex_none()
@@ -724,14 +725,14 @@ fn answer_box(ib: Inbox) -> View {
         .min_w(px(0.))
         // 다섯 줄까지 늘고 그 뒤로는 칸 안에서 넘긴다.
         .max_h(px(5. * 20.))
-        .text_size(px(FS_SM))
+        .text_size(fs(FS_SM))
         .line_height(px(20.))
         .text_color(rgb(TEXT))
         .placeholder_color(rgb(FAINT))
         .caret_color(rgb(ACCENT));
     field_frame()
         .flex_row()
-        .px(px(SP_3))
+        .px(sp(SP_3))
         .py(px(10.))
         // 상자의 여백을 눌러도 입력칸에 초점이 간다.
         .on_press(move || field.focus())

@@ -9,6 +9,7 @@
 //! 칩·상태 알약은 다시 만들지 않고 색이 넘어간다. 행동 단추가 생기고 빠지면 옆 단추가 미끄러진다.
 
 use crate::chat::{Scope, chat_view_or, composer_with, md};
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, CardTab, project_label, st};
 use jc_client_core::board::{Card, Instance};
@@ -232,10 +233,10 @@ fn head(pn: Pane, path: String) -> View {
         .child(txt(FS_MICRO, FAINT, format!("jc/{slug}")).font_family(MONO_FAMILY));
 
     // 머리는 두 묶음이다: 이 카드가 무엇인가(제목·상태), 무엇을 할 수 있는가(단계·단추·봇).
-    let identity = view().flex_col().gap(px(SP_2)).child(title_row).child(meta);
+    let identity = view().flex_col().gap(sp(SP_2)).child(title_row).child(meta);
     let controls = view()
         .flex_col()
-        .gap(px(SP_3))
+        .gap(sp(SP_3))
         .pt(px(14.))
         .child(stage_row(pn, path.clone()))
         .child(actions(pn, path.clone()))
@@ -244,9 +245,9 @@ fn head(pn: Pane, path: String) -> View {
     view()
         .flex_none()
         .flex_col()
-        .px(px(SP_5))
-        .pt(px(SP_4))
-        .pb(px(SP_3))
+        .px(sp(SP_5))
+        .pt(sp(SP_4))
+        .pb(sp(SP_3))
         .border_b_1()
         .border_color(rgb(LINE))
         .child(identity)
@@ -255,7 +256,7 @@ fn head(pn: Pane, path: String) -> View {
             move || s.extra_bots.get() && s.bot_menu.get(),
             drop_in(),
             fade_out(),
-            move || view().pt(px(SP_3)).child(invite_menu(s, path.clone())),
+            move || view().pt(sp(SP_3)).child(invite_menu(s, path.clone())),
         ))
 }
 
@@ -390,7 +391,7 @@ fn stage_path(
                         view()
                             .absolute()
                             .inset(px(0.))
-                            .rounded(px(R_SM))
+                            .rounded(rad(R_SM))
                             .bg(rgb(HOVER))
                             .opacity(0.)
                             .group_hover(|x| x.opacity(1.))
@@ -407,7 +408,7 @@ fn stage_path(
             )
             .child(
                 text(l2)
-                    .text_size(px(FS_XS))
+                    .text_size(fs(FS_XS))
                     .font_weight(W_MEDIUM)
                     .text_color(fg)
                     .group_hover(|x| x.text_color(rgb(TEXT)))
@@ -694,8 +695,8 @@ fn invite_menu(s: AppState, path: String) -> View {
         .flex_wrap()
         .items_center()
         .gap(px(6.))
-        .p(px(SP_2))
-        .rounded(px(R_LG))
+        .p(sp(SP_2))
+        .rounded(rad(R_LG))
         .bg(rgb(SURF))
         .border_1()
         .border_color(rgb(LINE));
@@ -783,7 +784,7 @@ fn tabs(s: AppState, path: String) -> View {
         .flex_none()
         .relative()
         .flex_row()
-        .px(px(SP_5 - 10.))
+        .px(sp(SP_5 - 10.))
         .border_b_1()
         .border_color(rgb(LINE))
         .child(underline);
@@ -797,12 +798,12 @@ fn tabs(s: AppState, path: String) -> View {
             .gap(px(6.))
             .h(px(28.))
             .px(px(6.))
-            .rounded(px(R_SM))
+            .rounded(rad(R_SM))
             .group_hover(|x| x.bg(rgb(HOVER)))
             .eased()
             .child(
                 text(label)
-                    .text_size(px(FS_SM))
+                    .text_size(fs(FS_SM))
                     .font_weight(W_SEMI)
                     .text_color(move || if on() { rgb(TEXT) } else { rgb(MUTED) })
                     .group_hover(|x| x.text_color(rgb(TEXT)))
@@ -873,9 +874,9 @@ fn card_composer(pn: Pane, draft: Signal<String>) -> View {
     };
     view()
         .flex_none()
-        .px(px(SP_4))
-        .pt(px(SP_2))
-        .pb(px(SP_4))
+        .px(sp(SP_4))
+        .pt(sp(SP_2))
+        .pb(sp(SP_4))
         .child(composer_with(
             draft,
             placeholder,
@@ -921,7 +922,7 @@ fn goal_body(s: AppState, path: String) -> View {
                         .flex_1()
                         .min_h(px(0.))
                         .test_id("goal")
-                        .child(view().px(px(SP_5)).py(px(SP_4)).child(md(m))),
+                        .child(view().px(sp(SP_5)).py(sp(SP_4)).child(md(m))),
                 )
                 .into_element(),
             None => {
@@ -1010,7 +1011,7 @@ fn diff_loaded(
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .px(px(SP_5))
+        .px(sp(SP_5))
         .py(px(6.))
         .border_b_1()
         .border_color(rgb(LINE))
@@ -1050,8 +1051,8 @@ fn diff_loaded(
             .flex_none()
             .flex_col()
             .gap(px(2.))
-            .px(px(SP_5))
-            .py(px(SP_2))
+            .px(sp(SP_5))
+            .py(sp(SP_2))
             .border_b_1()
             .border_color(rgb(LINE));
         if !parts.untracked.is_empty() {
@@ -1114,7 +1115,7 @@ fn file_header(dv: ComponentRef<DiffView>, f: &DiffFile) -> View {
         .flex_row()
         .items_center()
         .gap(px(8.))
-        .px(px(SP_3))
+        .px(sp(SP_3))
         .bg(rgb(SURF))
         .border_b_1()
         .border_color(rgb(LINE))
@@ -1146,7 +1147,7 @@ fn file_header(dv: ComponentRef<DiffView>, f: &DiffFile) -> View {
 /// diff 보기의 접힌 줄 자리: 숨긴 줄 수(누르면 편다), 덩어리 머리(함수 이름)는 흐린 글,
 /// 이름 없는 머리는 가는 줄 하나(첫 덩어리 앞에 빈 띠가 생기지 않게).
 fn separator(dv: ComponentRef<DiffView>, sep: &DiffSeparator) -> View {
-    let row = view().size_full().flex_row().items_center().px(px(SP_3));
+    let row = view().size_full().flex_row().items_center().px(sp(SP_3));
     if sep.lines > 0 {
         let (gap, n) = (sep.gap, sep.lines);
         return pressable(row.gap(px(6.)), SURF, RAISED)
@@ -1176,10 +1177,6 @@ fn separator(dv: ComponentRef<DiffView>, sep: &DiffSeparator) -> View {
     }
 }
 
-fn hex(c: u32) -> String {
-    format!("#{c:06x}")
-}
-
 /// diff 보기의 색(GPUI diff 본문과 같은 어두운 색). 줄 번호는 읽을 수 있을 만큼만 흐리게.
 fn diff_classes() -> DiffViewClasses {
     let c = |s: String| Some(SharedString::from(s));
@@ -1205,11 +1202,6 @@ fn diff_classes() -> DiffViewClasses {
         hex(LINE)
     ));
     k
-}
-
-/// 0xRRGGBBAA → `#rrggbbaa`.
-fn hex8(c: u32) -> String {
-    format!("#{c:08x}")
 }
 
 /// diff 글을 diff 보기가 읽는 git patch와 나머지로 나눈 것.

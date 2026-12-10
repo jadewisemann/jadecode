@@ -8,6 +8,7 @@
 //! 움직임: 막은 모달이 하나라도 열려 있는 동안 떠 있다(모달끼리 넘어갈 때는 그대로). 대화상자는
 //! 열릴 때마다 위에서 살짝 내려앉고([`pop_in`]), 닫힐 때는 막과 함께 흐려진 **뒤에** 내린다([`linger`]).
 
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, CardTab, Modal, Nav, SettingsTab, Toast, project_label, st};
 use jc_client_core::format;
@@ -20,7 +21,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 /// 오류 토스트의 테두리.
-const TOAST_ERR_LINE: u32 = 0x5a2a2c;
+const TOAST_ERR_LINE: u32 = RED_LINE;
 /// 입력기 조합을 끝내라고 한 뒤 확정된 글이 들어올 때까지 기다리는 시간.
 const COMMIT_WAIT_MS: u64 = 150;
 /// 팔레트 한 줄의 높이.
@@ -115,6 +116,8 @@ pub enum PaletteRun {
     Card(String),
     Settings(SettingsTab),
     ToggleWaiting,
+    /// 다음 테마로(외형).
+    CycleTheme,
 }
 
 impl PaletteRun {
@@ -122,7 +125,7 @@ impl PaletteRun {
     fn group(&self) -> &'static str {
         match self {
             PaletteRun::Go(_) => "이동",
-            PaletteRun::Modal(_) | PaletteRun::ToggleWaiting => "명령",
+            PaletteRun::Modal(_) | PaletteRun::ToggleWaiting | PaletteRun::CycleTheme => "명령",
             PaletteRun::Settings(_) => "설정",
             PaletteRun::Project(_) => "프로젝트",
             PaletteRun::Card(_) => "카드",
@@ -197,6 +200,18 @@ impl AppState {
                 PaletteRun::Card(c.path.clone()),
             ));
         }
+        // 외형 명령은 찾을 때만 보인다(검색어 없는 목록은 그대로 둔다).
+        let now = crate::appearance::get_untracked().theme;
+        v.push(item(
+            "테마 바꾸기",
+            format!("{} → {}", now.name(), now.next().name()),
+            PaletteRun::CycleTheme,
+        ));
+        v.push(item(
+            "설정 · 외형",
+            "테마 · 글자 크기",
+            PaletteRun::Settings(SettingsTab::Appearance),
+        ));
         if q.trim().is_empty() {
             v.truncate(10 + snap.projects.len().min(4));
             return v;
@@ -237,6 +252,10 @@ impl AppState {
                     self.go(Nav::Settings);
                 }
                 PaletteRun::ToggleWaiting => self.toggle_waiting(),
+                PaletteRun::CycleTheme => {
+                    let t = crate::appearance::cycle_theme();
+                    self.toast(format!("테마: {}", t.name()), false);
+                }
             }
         });
     }
@@ -337,10 +356,10 @@ fn shake(m: Motion) {
 fn dialog_body() -> View {
     view()
         .flex_col()
-        .gap(px(SP_4))
-        .px(px(SP_5))
-        .pt(px(SP_2))
-        .pb(px(SP_5))
+        .gap(sp(SP_4))
+        .px(sp(SP_5))
+        .pt(sp(SP_2))
+        .pb(sp(SP_5))
 }
 
 // ---------- 모달 ----------
@@ -457,7 +476,7 @@ fn quick_ask(s: AppState, d: Drafts) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .px(px(SP_4))
+        .px(sp(SP_4))
         .pt(px(14.))
         .child(dynamic(move || {
             let mood = if orch_busy() {
@@ -497,9 +516,9 @@ fn quick_ask(s: AppState, d: Drafts) -> impl IntoElement {
         .child(view().flex_1())
         .child(kbd("Esc"));
     let body = view()
-        .px(px(SP_5))
+        .px(sp(SP_5))
         .pt(px(14.))
-        .pb(px(SP_4))
+        .pb(sp(SP_4))
         .min_h(px(88.))
         .child(
             nsh_base::input()
@@ -524,7 +543,7 @@ fn quick_ask(s: AppState, d: Drafts) -> impl IntoElement {
                 })
                 .min_w(px(0.))
                 .max_h(px(6. * 27.))
-                .text_size(px(17.))
+                .text_size(fs(17.))
                 .line_height(px(27.))
                 .text_color(rgb(TEXT))
                 .placeholder_color(rgb(FAINT))
@@ -534,7 +553,7 @@ fn quick_ask(s: AppState, d: Drafts) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .px(px(SP_4))
+        .px(sp(SP_4))
         .py(px(10.))
         .border_t_1()
         .border_color(rgb(LINE))
@@ -588,7 +607,7 @@ fn palette(s: AppState, d: Drafts) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .px(px(SP_4))
+        .px(sp(SP_4))
         .h(px(52.))
         .border_b_1()
         .border_color(rgb(LINE))
@@ -620,7 +639,7 @@ fn palette(s: AppState, d: Drafts) -> impl IntoElement {
                 })
                 .flex_1()
                 .min_w(px(0.))
-                .text_size(px(15.))
+                .text_size(fs(15.))
                 .text_color(rgb(TEXT))
                 .placeholder_color(rgb(FAINT))
                 .caret_color(rgb(ACCENT)),
@@ -640,7 +659,7 @@ fn palette(s: AppState, d: Drafts) -> impl IntoElement {
             let mut refs = Vec::with_capacity(n);
             let mut col = view().flex_col().gap(px(2.)).p(px(6.));
             if items.is_empty() {
-                col = col.child(view().px(px(SP_3)).py(px(14.)).child(txt(
+                col = col.child(view().px(sp(SP_3)).py(px(14.)).child(txt(
                     FS_SM,
                     FAINT,
                     "맞는 항목이 없습니다",
@@ -653,7 +672,7 @@ fn palette(s: AppState, d: Drafts) -> impl IntoElement {
                     group = g;
                     col = col.child(
                         view()
-                            .px(px(SP_3))
+                            .px(sp(SP_3))
                             .pt(px(if i == 0 { 4. } else { 10. }))
                             .pb(px(4.))
                             .child(section(g)),
@@ -679,9 +698,9 @@ fn palette(s: AppState, d: Drafts) -> impl IntoElement {
         d = d.child(
             view()
                 .flex_row()
-                .gap(px(SP_4))
-                .px(px(SP_4))
-                .py(px(SP_2))
+                .gap(sp(SP_4))
+                .px(sp(SP_4))
+                .py(sp(SP_2))
                 .border_t_1()
                 .border_color(rgb(LINE))
                 .child(hint("↑↓", "고르기"))
@@ -714,8 +733,8 @@ fn palette_row(
         .items_center()
         .gap(px(10.))
         .h(px(PAL_ROW_H))
-        .px(px(SP_3))
-        .rounded(px(R_MD + 1.))
+        .px(sp(SP_3))
+        .rounded(rad(R_MD + 1.))
         .bg(move || {
             if on() {
                 rgb(HOVER)
@@ -742,7 +761,7 @@ fn palette_row(
                 .flex_1()
                 .min_w(px(0.))
                 .truncate()
-                .text_size(px(FS_UI))
+                .text_size(fs(FS_UI))
                 .text_color(move || if on() { rgb(TEXT) } else { rgb(MUTED) })
                 .eased_colors(90),
         )
@@ -778,6 +797,7 @@ fn palette_lead(run: &PaletteRun) -> View {
         PaletteRun::ToggleWaiting => Icon::Check,
         PaletteRun::Project(slug) => return dot(8., 3., project_color(slug)),
         PaletteRun::Card(_) => return dot(6., 3., FAINT),
+        PaletteRun::CycleTheme => return dot(10., 5., ACCENT),
     };
     icon(kind, 16., FAINT)
 }
@@ -872,7 +892,7 @@ fn new_project(s: AppState, d: Drafts) -> impl IntoElement {
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(SP_2))
+                                .gap(sp(SP_2))
                                 .child(repo)
                                 .child(btn("폴더 고르기…", Btn::Secondary).on_press(pick)),
                         )
@@ -984,7 +1004,7 @@ fn new_card(s: AppState, d: Drafts) -> impl IntoElement {
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(px(SP_2))
+            .gap(sp(SP_2))
             .bind_motion(&appear_with(animate, fade_in()))
             .child(field_label("에이전트"))
             .child(row)
@@ -1009,10 +1029,10 @@ fn new_card(s: AppState, d: Drafts) -> impl IntoElement {
             .test_id("nc-start")
             .flex_row()
             .items_center()
-            .gap(px(SP_3))
+            .gap(sp(SP_3))
             .px(px(14.))
             .py(px(10.))
-            .rounded(px(R_LG))
+            .rounded(rad(R_LG))
             .bg(rgb(SURF))
             .border_1()
             .border_color(move || {
@@ -1071,14 +1091,14 @@ fn new_card(s: AppState, d: Drafts) -> impl IntoElement {
                     .flex_1()
                     .min_w(px(0.)),
                 )
-                .child(view().flex_none().pt(px(16.)).pr(px(SP_5)).child(projects)),
+                .child(view().flex_none().pt(px(16.)).pr(sp(SP_5)).child(projects)),
         )
         .child(
             dialog_body()
                 .child(
                     view()
                         .flex_col()
-                        .gap(px(SP_2))
+                        .gap(sp(SP_2))
                         .child(view().flex_col().bind_motion(&title_m).child(title))
                         .child(body),
                 )
@@ -1143,7 +1163,7 @@ pub fn toast_host() -> impl IntoElement {
             // 휴대폰은 위 막대 바로 아래 양옆 12, 데스크톱은 화면 머리(60) 아래.
             let row = if compact {
                 row.top(px(inset.top.0 + crate::shell::TOP_BAR_H + SP_2))
-                    .px(px(SP_3))
+                    .px(sp(SP_3))
             } else {
                 row.top(px(72.))
             };
@@ -1187,7 +1207,7 @@ fn toast_view(s: AppState, t: Toast, compact: bool) -> View {
         .pl(px(14.))
         .pr(px(if err { 8. } else { SP_4 }))
         .py(px(10.))
-        .rounded(px(R_LG))
+        .rounded(rad(R_LG))
         .bg(rgb(POPOVER))
         .border_1()
         .border_color(rgb(if err { TOAST_ERR_LINE } else { LINE2 }))
@@ -1203,7 +1223,7 @@ fn toast_view(s: AppState, t: Toast, compact: bool) -> View {
                 .bg(rgb(if err { RED } else { GREEN }))
                 .child(
                     text(if err { "!" } else { "✓" })
-                        .text_size(px(11.))
+                        .text_size(fs(11.))
                         .font_weight(W_SEMI)
                         .text_color(rgb(BG)),
                 ),

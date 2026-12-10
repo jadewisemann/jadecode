@@ -7,12 +7,14 @@
 //! - [`view_model`]: 그릴 준비가 된 데이터(카드 묶음, 대화 줄, 인박스, markdown 블록, diff 줄)
 //! - [`format`]: 사람이 읽는 이름과 문장
 //! - [`theme`]: 색·크기·시간 토큰
+//! - [`look`]: 외형(테마·강조색·촘촘함·글자 크기·모서리)과 토큰을 지금 테마로 바꾸는 함수
 //! - [`prefs`]: 화면 설정 저장
 //! - [`pair`]: QR 주소로 원격 서버와 짝짓기(기기 토큰 받기)
 
 pub mod board;
 pub mod controller;
 pub mod format;
+pub mod look;
 pub mod pair;
 pub mod prefs;
 pub mod theme;

@@ -3,6 +3,7 @@
 //! 사이드바는 위에서부터 상표 줄, "새 일 맡기기"·찾기 단추, 화면 셋(오케스트레이터·확인 요청·보드),
 //! 프로젝트 목록, 새 판 알림, 설정과 연결 상태 순서다.
 
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, Modal, Nav, TOAST_MS, st};
 use crate::{overlay, pages};
@@ -31,17 +32,22 @@ pub fn shell() -> impl IntoElement {
     });
     // 좁은 화면(휴대폰, 600pt 미만)은 사이드바 대신 위 막대·아래 탭·서랍을 쓴다.
     let compact = computed(|| horizontal_size_class() == SizeClass::Compact);
+    // 외형(테마·크기)이 바뀌어도 통째로 다시 그린다: 색·크기는 그릴 때 정해진다.
+    // 보던 화면·쓰던 글은 앱 상태의 시그널에 있어 남는다.
     dynamic(move || {
-        if compact.get() {
-            phone_shell().into_element()
+        let theme = crate::appearance::get().theme;
+        let root = if compact.get() {
+            phone_shell()
         } else {
-            desk_shell().into_element()
-        }
+            desk_shell()
+        };
+        root.test_id(&format!("shell-{}", theme.key()))
+            .into_element()
     })
 }
 
 /// 넓은 창: 사이드바 + 화면.
-fn desk_shell() -> impl IntoElement {
+fn desk_shell() -> View {
     view()
         .flex_1()
         .flex_row()
@@ -117,7 +123,7 @@ pub fn close_drawer() {
     }
 }
 
-fn phone_shell() -> impl IntoElement {
+fn phone_shell() -> View {
     let g = global::<Drawer>();
     g.set(Drawer(false));
     let drawer = computed(move || g.get().0);
@@ -175,7 +181,7 @@ fn icon_button(label: &'static str, kind: Icon) -> View {
             .flex_none()
             .w(px(40.))
             .h(px(40.))
-            .rounded(px(R_INPUT))
+            .rounded(rad(R_INPUT))
             .items_center()
             .justify_center()
             .role(AccessibilityRole::Button)
@@ -218,7 +224,7 @@ fn top_bar(drawer: Memo<bool>) -> View {
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(SP_1))
+        .gap(sp(SP_1))
         .h(px(TOP_BAR_H + inset.top.0))
         .pt(px(inset.top.0))
         .px(px(6.))
@@ -349,7 +355,7 @@ fn tab(me: Nav, mark: TabMark) -> View {
         )
         .child(
             text(nav_title(me))
-                .text_size(px(FS_XS))
+                .text_size(fs(FS_XS))
                 .font_weight(W_MEDIUM)
                 .text_color(move || if on() { rgb(TEXT) } else { rgb(FAINT) })
                 .eased_colors(MS_STATE),
@@ -445,7 +451,7 @@ fn drawer_view(scrim_m: Motion, panel_m: Motion) -> impl IntoElement {
                             offset_y: px(0.),
                             blur: px(24.),
                             spread: px(0.),
-                            color: rgba_of(0x000000, 0.4).into(),
+                            color: rgba_of(SHADOW, 0.4).into(),
                             inset: false,
                         }])
                         .bind_motion(&panel_m)
@@ -537,7 +543,7 @@ fn nav_item_with(
         .gap(px(10.))
         .h(px(34.))
         .px(px(10.))
-        .rounded(px(R_MD))
+        .rounded(rad(R_MD))
         .bg(selectable_bg(on_bg, RAISED, rgba_of(SIDEBAR, 0.)))
         .role(AccessibilityRole::Button)
         .label(label.clone())
@@ -554,7 +560,7 @@ fn nav_item_with(
     };
     row.child(
         text(label)
-            .text_size(px(FS_UI))
+            .text_size(fs(FS_UI))
             .text_color(move || if on_fg() { rgb(TEXT) } else { rgb(MUTED) })
             .eased_colors(MS_STATE)
             .flex_1()
@@ -602,12 +608,12 @@ fn sidebar() -> impl IntoElement {
         .border_r_1()
         .border_color(rgb(LINE))
         .pt(px(14.))
-        .pb(px(SP_3))
+        .pb(sp(SP_3))
         .child(
             view()
                 .flex_none()
                 .flex_col()
-                .px(px(SP_3))
+                .px(sp(SP_3))
                 .child(brand())
                 .child(new_work_button())
                 .child(search_button())
@@ -618,7 +624,7 @@ fn sidebar() -> impl IntoElement {
             view()
                 .flex_none()
                 .flex_col()
-                .px(px(SP_3))
+                .px(sp(SP_3))
                 .child(update_box())
                 .child(bottom()),
         )
@@ -631,13 +637,13 @@ fn brand() -> View {
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .px(px(SP_2))
+        .px(sp(SP_2))
         .pt(px(2.))
         .pb(px(14.))
         .child(brand_mark(24.))
         .child(
             text("jadecode")
-                .text_size(px(15.))
+                .text_size(fs(15.))
                 .font_weight(W_BOLD)
                 .text_color(rgb(TEXT)),
         )
@@ -652,11 +658,11 @@ fn new_work_button() -> View {
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(SP_2))
-        .h(px(H_BTN))
+        .gap(sp(SP_2))
+        .h(ht(H_BTN))
         .px(px(14.))
-        .mb(px(SP_2))
-        .rounded(px(R_MD))
+        .mb(sp(SP_2))
+        .rounded(rad(R_MD))
         .bg(rgb(ACCENT))
         .cursor_pointer()
         .hover(|x| x.bg(rgb(ACCENT_HOVER)))
@@ -669,13 +675,13 @@ fn new_work_button() -> View {
         .on_press(move || s.open_modal(Modal::QuickAsk))
         .child(
             text("+ 새 일 맡기기")
-                .text_size(px(FS_UI))
+                .text_size(fs(FS_UI))
                 .font_weight(W_MEDIUM)
                 .text_color(rgb(ON_ACCENT)),
         )
         .child(when(shows_shortcuts, move || {
             text(hint.clone())
-                .text_size(px(FS_XS))
+                .text_size(fs(FS_XS))
                 .text_color(rgba_of(ON_ACCENT, 0.6))
         }))
 }
@@ -687,11 +693,11 @@ fn search_button() -> View {
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(SP_2))
-        .h(px(H_BTN))
+        .gap(sp(SP_2))
+        .h(ht(H_BTN))
         .px(px(10.))
-        .mb(px(SP_4))
-        .rounded(px(R_MD))
+        .mb(sp(SP_4))
+        .rounded(rad(R_MD))
         .bg(rgba_of(SURF, 0.))
         .border_1()
         .border_color(rgb(LINE))
@@ -743,10 +749,10 @@ fn projects() -> View {
         .flex_row()
         .items_center()
         .h(px(26.))
-        .mt(px(SP_4))
-        .mb(px(SP_1))
+        .mt(sp(SP_4))
+        .mb(sp(SP_1))
         .pl(px(22.))
-        .pr(px(SP_4))
+        .pr(sp(SP_4))
         .child(section("프로젝트"))
         .child(view().flex_1())
         // 프로젝트 만들기는 관리자 범위다(짝지은 휴대폰에서는 숨긴다).
@@ -760,7 +766,7 @@ fn projects() -> View {
                         .h(px(22.))
                         .items_center()
                         .justify_center()
-                        .rounded(px(R_SM))
+                        .rounded(rad(R_SM))
                         .group()
                         .role(AccessibilityRole::Button)
                         .label("새 프로젝트")
@@ -793,8 +799,8 @@ fn projects() -> View {
     let list = view()
         .flex_col()
         .gap(px(2.))
-        .px(px(SP_3))
-        .pb(px(SP_2))
+        .px(sp(SP_3))
+        .pb(sp(SP_2))
         .child(when(
             move || rows.with(|r| r.len() > 1),
             move || {
@@ -829,7 +835,7 @@ fn projects() -> View {
             || {
                 view()
                     .px(px(10.))
-                    .py(px(SP_1))
+                    .py(sp(SP_1))
                     .child(txt(FS_XS, FAINT, "아직 프로젝트가 없습니다"))
             },
         ));
@@ -879,18 +885,18 @@ fn update_box() -> impl IntoElement {
         view()
             .flex_none()
             .flex_col()
-            .gap(px(SP_2))
-            .mt(px(SP_2))
-            .mb(px(SP_2))
-            .p(px(SP_3))
-            .rounded(px(R_LG))
+            .gap(sp(SP_2))
+            .mt(sp(SP_2))
+            .mb(sp(SP_2))
+            .p(sp(SP_3))
+            .rounded(rad(R_LG))
             .bg(rgba_of(ACCENT, 0.1))
             .border_1()
             .border_color(rgba_of(ACCENT, 0.4))
             .bind_motion(&rising())
             .child(
                 text(format!("새 판 {tag}"))
-                    .text_size(px(FS_SM))
+                    .text_size(fs(FS_SM))
                     .font_weight(W_MEDIUM)
                     .text_color(rgb(TEXT)),
             )
@@ -902,9 +908,9 @@ fn update_box() -> impl IntoElement {
                     .items_center()
                     .justify_center()
                     .gap(px(7.))
-                    .h(px(H_BTN_SM))
+                    .h(ht(H_BTN_SM))
                     .px(px(10.))
-                    .rounded(px(R_MD))
+                    .rounded(rad(R_MD))
                     .bg(rgb(ACCENT))
                     .cursor_pointer()
                     .hover(|x| x.bg(rgb(ACCENT_HOVER)))
@@ -917,7 +923,7 @@ fn update_box() -> impl IntoElement {
                     .child(when(move || s.updating.get(), || spinner(12., ON_ACCENT)))
                     .child(
                         text(move || label().to_string())
-                            .text_size(px(FS_SUB))
+                            .text_size(fs(FS_SUB))
                             .font_weight(W_MEDIUM)
                             .text_color(rgb(ON_ACCENT)),
                     ),
@@ -946,7 +952,7 @@ fn bottom() -> View {
         .flex_none()
         .flex_col()
         .gap(px(2.))
-        .pt(px(SP_2))
+        .pt(sp(SP_2))
         .border_t_1()
         .border_color(rgb(LINE))
         .child(nav_row("설정", Nav::Settings).child(kbd(key_label("mod+,"))))
@@ -954,10 +960,10 @@ fn bottom() -> View {
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(SP_2))
+                .gap(sp(SP_2))
                 .h(px(34.))
                 .px(px(10.))
-                .rounded(px(R_MD))
+                .rounded(rad(R_MD))
                 .role(AccessibilityRole::Button)
                 .label("연결 상태")
                 .tooltip(tip(tooltip))

@@ -1,6 +1,7 @@
 //! 설정: 일반·연결·기기·에이전트와 봇. GPUI `pages.rs` `settings_page`.
 //!
 //! - 일반: 시작 화면, 확인 요청부터 열기, 알림, 추가 봇, 판·업데이트, 백엔드, 로그 폴더.
+//! - 외형: 테마, 강조색, 촘촘함, 글자 크기, 모서리(`pages::appearance`).
 //! - 연결: 연결된 출처(동기화·시험·지우기)와 Slack 채널 연결 양식.
 //! - 기기: 휴대폰 짝짓기 QR, 휴대폰 접속 허용(로컬 백엔드), 짝지은 기기의 이름 바꾸기·해지.
 //! - 에이전트·봇: 설치된 에이전트, 새 일에 쓸 에이전트, 봇, 실행 중인 봇.
@@ -17,6 +18,7 @@
 //! - 첫 답이 오기 전에는 빈 안내 대신 [`skeleton`]을 보인다.
 //! - 지우기·해지·멈추기는 [`confirm_btn`]으로 두 번 눌러야 한다.
 
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, SettingsTab, now_ms, st};
 use jc_client_core::board::{AgentInfo, BoardSnapshot, BotInfo, ConnectorInfo, DeviceInfo};
@@ -48,8 +50,9 @@ pub fn page() -> impl IntoElement {
     };
     let tabs = seg()
         .role(AccessibilityRole::Tablist)
-        .ml(px(SP_1))
+        .ml(sp(SP_1))
         .child(tab_item(SettingsTab::General, "일반"))
+        .child(tab_item(SettingsTab::Appearance, "외형"))
         // 커넥터는 관리자 연결에서만 다룬다(원격 기기는 서버가 거절한다).
         .child(when(
             move || s.is_admin(),
@@ -79,6 +82,9 @@ pub fn page() -> impl IntoElement {
             move || tab_key(shown_tab(s)),
             move || match shown_tab(s) {
                 SettingsTab::General => general_page(s).into_element(),
+                SettingsTab::Appearance => {
+                    scroll_body("appearance", super::appearance::content()).into_element()
+                }
                 SettingsTab::Connectors => connectors_page(s, form).into_element(),
                 SettingsTab::Devices => devices_page(s).into_element(),
                 SettingsTab::Agents => agents_page(s).into_element(),
@@ -103,6 +109,7 @@ fn tab_key(t: SettingsTab) -> u8 {
         SettingsTab::Devices => 2,
         SettingsTab::Agents => 3,
         SettingsTab::Features => 4,
+        SettingsTab::Appearance => 5,
     }
 }
 
@@ -114,6 +121,7 @@ fn tab_name(t: SettingsTab) -> &'static str {
         SettingsTab::Devices => "devices",
         SettingsTab::Agents => "agents",
         SettingsTab::Features => "features",
+        SettingsTab::Appearance => "appearance",
     }
 }
 
@@ -126,7 +134,7 @@ impl AppState {
             SettingsTab::Agents => self.send(Action::LoadAgents),
             SettingsTab::Devices => self.send(Action::LoadDevices),
             SettingsTab::Features => self.send(Action::LoadFeatures),
-            SettingsTab::General => {}
+            SettingsTab::General | SettingsTab::Appearance => {}
         }
     }
 
@@ -291,7 +299,7 @@ fn head_with(title: &'static str, badge: View) -> View {
     view()
         .flex_row()
         .items_center()
-        .gap(px(SP_2))
+        .gap(sp(SP_2))
         .child(section_head(title, None))
         .child(badge)
 }
@@ -329,7 +337,7 @@ fn code_chip(code: &'static str) -> View {
         .flex_none()
         .px(px(6.))
         .py(px(2.))
-        .rounded(px(R_SM))
+        .rounded(rad(R_SM))
         .bg(rgb(RAISED))
         .border_1()
         .border_color(rgb(LINE))
@@ -428,7 +436,7 @@ fn scroll_body(id: &str, content: View) -> impl IntoElement {
                 .min_w(px(0.))
                 .max_w(px(SETTINGS_W))
                 .px(px(pad))
-                .pt(px(SP_5))
+                .pt(sp(SP_5))
                 .pb(px(48.)),
         ),
     )
@@ -644,7 +652,7 @@ fn start_row(
             view()
                 .absolute()
                 .inset(px(-1.))
-                .rounded(px(R_LG))
+                .rounded(rad(R_LG))
                 .bg(rgba_of(ACCENT, 0.08))
                 .border_1()
                 .border_color(rgba_of(ACCENT, 0.55))
@@ -990,7 +998,7 @@ fn agent_tile(a: AgentRow) -> View {
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap(px(SP_2))
+                .gap(sp(SP_2))
                 .child(code_chip(cmd))
                 .child(copy_btn(cmd)),
         )
@@ -1412,10 +1420,10 @@ fn connector_row(s: AppState, item: ReadSignal<ConnRow>, busy: Signal<Vec<String
     view()
         .test_id(&format!("conn:{name}"))
         .flex_col()
-        .gap(px(SP_2))
-        .px(px(SP_4))
+        .gap(sp(SP_2))
+        .px(sp(SP_4))
         .py(px(14.))
-        .rounded(px(R_LG))
+        .rounded(rad(R_LG))
         .bg(rgb(SURF))
         .border_1()
         .border_color(move || {
@@ -1452,7 +1460,7 @@ fn connector_row(s: AppState, item: ReadSignal<ConnRow>, busy: Signal<Vec<String
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(SP_2))
+                        .gap(sp(SP_2))
                         .child(op_btn(
                             "sync",
                             "동기화",
@@ -1480,7 +1488,7 @@ fn connector_row(s: AppState, item: ReadSignal<ConnRow>, busy: Signal<Vec<String
                     None => "아직 동기화하지 않았습니다".to_string(),
                 })
             })
-            .text_size(px(FS_SUB))
+            .text_size(fs(FS_SUB))
             .text_color(move || if failed() { rgb(RED_SOFT) } else { rgb(MUTED) })
             .eased_colors(MS_STATE),
         )
@@ -1492,7 +1500,7 @@ fn labeled(label: &'static str, input: Input) -> View {
         .flex_1()
         .flex_col()
         .min_w(px(0.))
-        .gap(px(SP_1))
+        .gap(sp(SP_1))
         .child(txt(FS_XS, FAINT, label))
         .child(view().flex_row().child(input))
 }
@@ -1543,27 +1551,27 @@ fn slack_form(s: AppState, form: SlackForm) -> View {
         view()
             .flex_row()
             .items_start()
-            .gap(px(SP_2))
+            .gap(sp(SP_2))
             .child(txt(FS_SUB, MUTED, n).font_weight(W_SEMI))
             .child(txt(FS_SUB, FAINT, t).flex_1().min_w(px(0.)))
     };
     let ids = if compact() {
-        view().flex_col().gap(px(SP_3))
+        view().flex_col().gap(sp(SP_3))
     } else {
-        view().flex_row().gap(px(SP_2))
+        view().flex_row().gap(sp(SP_2))
     };
     view()
         .flex_col()
         .gap(px(14.))
-        .p(px(SP_4))
-        .rounded(px(R_LG))
+        .p(sp(SP_4))
+        .rounded(rad(R_LG))
         .bg(rgb(SURF))
         .border_1()
         .border_color(rgb(LINE))
         .child(
             view()
                 .flex_col()
-                .gap(px(SP_1))
+                .gap(sp(SP_1))
                 .child(step(
                     "1",
                     "Slack 앱을 만들고 봇 권한 channels:history, chat:write, users:read를 줍니다.",
@@ -1664,7 +1672,7 @@ fn phone_listen_tile(s: AppState) -> View {
     let on = signal(prefs::phone_listen().is_some());
     let flash = signal(false);
     let note = text(move || phone_listen_note(on.get(), s.backend.with(|b| b.listening.clone())))
-        .text_size(px(FS_SUB))
+        .text_size(fs(FS_SUB))
         .text_color(move || {
             if flash.get() {
                 rgb(ACCENT_SOFT)
@@ -1716,8 +1724,8 @@ fn pairing_tile(s: AppState) -> View {
     let live2 = live.clone();
     view()
         .flex_col()
-        .p(px(SP_4))
-        .rounded(px(R_LG))
+        .p(sp(SP_4))
+        .rounded(rad(R_LG))
         .bg(rgb(SURF))
         .border_1()
         .border_color(rgb(LINE))
@@ -1746,7 +1754,7 @@ fn pair_idle(s: AppState) -> View {
                 .flex_none()
                 .w(px(56.))
                 .h(px(56.))
-                .rounded(px(R_LG))
+                .rounded(rad(R_LG))
                 .items_center()
                 .justify_center()
                 .bg(rgb(RAISED))
@@ -1787,8 +1795,8 @@ fn pair_panel(s: AppState) -> View {
         .relative()
         .child(
             view()
-                .p(px(SP_2))
-                .rounded(px(R_MD))
+                .p(sp(SP_2))
+                .rounded(rad(R_MD))
                 .bg(rgb(WHITE))
                 .opacity(move || if expired() { 0.2f32 } else { 1. })
                 .eased_ms(MS_PANEL)
@@ -1824,11 +1832,11 @@ fn pair_panel(s: AppState) -> View {
         .flex_1()
         .flex_col()
         .min_w(px(220.))
-        .gap(px(SP_2))
+        .gap(sp(SP_2))
         .child(txt(FS_XS, FAINT, "코드"))
         .child(
             text(field(|p| p.display.clone()))
-                .text_size(px(22.))
+                .text_size(fs(22.))
                 .text_color(rgb(TEXT))
                 .font_family(MONO_FAMILY)
                 .font_weight(W_SEMI)
@@ -1839,13 +1847,13 @@ fn pair_panel(s: AppState) -> View {
                 0 => "만료되었습니다. 새 코드를 만드세요".to_string(),
                 ms => format!("{}분 안에 쓰세요", ms.div_ceil(60_000)),
             })
-            .text_size(px(FS_SUB))
+            .text_size(fs(FS_SUB))
             .text_color(move || if expired() { rgb(AMBER_SOFT) } else { rgb(MUTED) })
             .eased_colors(MS_STATE),
         )
         .child(
             text(field(|p| p.uri.clone()))
-                .text_size(px(FS_XS))
+                .text_size(fs(FS_XS))
                 .text_color(rgb(FAINT))
                 .font_family(MONO_FAMILY)
                 .test_id("pair-uri"),
@@ -1861,10 +1869,10 @@ fn pair_panel(s: AppState) -> View {
                 view()
                     .flex_row()
                     .items_start()
-                    .gap(px(SP_2))
-                    .px(px(SP_3))
+                    .gap(sp(SP_2))
+                    .px(sp(SP_3))
                     .py(px(10.))
-                    .rounded(px(R_INPUT))
+                    .rounded(rad(R_INPUT))
                     .bg(rgba_of(AMBER, 0.10))
                     .border_1()
                     .border_color(rgba_of(AMBER, 0.25))
@@ -1877,8 +1885,8 @@ fn pair_panel(s: AppState) -> View {
         .child(
             view()
                 .flex_row()
-                .gap(px(SP_2))
-                .pt(px(SP_1))
+                .gap(sp(SP_2))
+                .pt(sp(SP_1))
                 .child(
                     when(expired, move || {
                         btn_sm("새 코드", Btn::Primary).on_press(move || create_pairing(s))
@@ -1892,7 +1900,7 @@ fn pair_panel(s: AppState) -> View {
     view()
         .flex_row()
         .flex_wrap()
-        .gap(px(SP_5))
+        .gap(sp(SP_5))
         .test_id("pairing")
         .child(qr)
         .child(info)
@@ -1973,7 +1981,7 @@ fn device_info(s: AppState, item: ReadSignal<DeviceInfo>) -> View {
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(SP_2))
+                        .gap(sp(SP_2))
                         .child(
                             rtxt(FS_BODY, TEXT, move || item.with(|d| d.name.clone()))
                                 .font_weight(W_MEDIUM)
@@ -2019,7 +2027,7 @@ fn device_info(s: AppState, item: ReadSignal<DeviceInfo>) -> View {
                     .flex_none()
                     .flex_row()
                     .items_center()
-                    .gap(px(SP_2))
+                    .gap(sp(SP_2))
                     .child(
                         btn_sm("이름 바꾸기", Btn::Ghost)
                             .on_press(move || s.renaming.set(Some(id1.clone()))),
@@ -2056,14 +2064,14 @@ fn rename_form(s: AppState, id: String, current: String) -> View {
         .flex_1()
         .flex_row()
         .items_center()
-        .gap(px(SP_2))
+        .gap(sp(SP_2))
         .child(
             field
                 .input("device-name", "기기 이름", false, save, move || {
                     s.renaming.set(None)
                 })
-                .h(px(H_BTN_SM))
-                .py(px(SP_1)),
+                .h(ht(H_BTN_SM))
+                .py(sp(SP_1)),
         )
         .child(btn_sm("저장", Btn::Primary).on_press(save2))
         .child(btn_sm("취소", Btn::Ghost).on_press(move || s.renaming.set(None)))

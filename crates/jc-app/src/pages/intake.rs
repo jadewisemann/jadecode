@@ -5,6 +5,7 @@
 //! 칸을 닫는다(닫히는 동안 내용은 그대로 남아 흐려진다).
 
 use crate::pages::board::{Busy, IntakeBusy, intake_source, triage_to_card};
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, st};
 use jc_client_core::board::IntakeItem;
@@ -69,7 +70,7 @@ fn top_row(s: AppState, sub: Text) -> View {
     view()
         .flex_row()
         .items_center()
-        .gap(px(SP_2))
+        .gap(sp(SP_2))
         .child(sub.flex_1().min_w(px(0.)).truncate())
         .child(icon_btn(Icon::Close, "닫기").on_press(move || s.close_side()))
 }
@@ -83,8 +84,8 @@ fn missing(s: AppState) -> View {
         .child(
             view()
                 .flex_none()
-                .px(px(SP_5))
-                .pt(px(SP_4))
+                .px(sp(SP_5))
+                .pt(sp(SP_4))
                 .pb(px(14.))
                 .border_b_1()
                 .border_color(rgb(LINE))
@@ -133,9 +134,9 @@ fn head(
     let mut v = view()
         .flex_none()
         .flex_col()
-        .gap(px(SP_3))
-        .px(px(SP_5))
-        .pt(px(SP_4))
+        .gap(sp(SP_3))
+        .px(sp(SP_5))
+        .pt(sp(SP_4))
         .pb(px(14.))
         .border_b_1()
         .border_color(rgb(LINE))
@@ -161,7 +162,7 @@ fn quote(it: &IntakeItem) -> View {
     let body: String = it.body.chars().take(800).collect();
     let at_end = signal(false);
     let overflows = signal(false);
-    let mut inner = view().flex_col().gap(px(SP_1)).px(px(SP_3)).py(px(10.));
+    let mut inner = view().flex_col().gap(sp(SP_1)).px(sp(SP_3)).py(px(10.));
     if !it.from.is_empty() {
         inner = inner.child(txt(FS_XS, MUTED, it.from.clone()).font_weight(W_SEMI));
     }
@@ -170,7 +171,7 @@ fn quote(it: &IntakeItem) -> View {
         .on_layout(move |r: &Bounds<Points>| overflows.set(r.size.height.0 > QUOTE_MAX_H + 1.));
     view()
         .flex_none()
-        .rounded(px(R_INPUT))
+        .rounded(rad(R_INPUT))
         .bg(rgb(SURF))
         .border_1()
         .border_color(rgb(LINE))
@@ -211,7 +212,7 @@ fn source_link(url: String) -> View {
         })
         .child(
             text("원문 열기")
-                .text_size(px(FS_XS))
+                .text_size(fs(FS_XS))
                 .font_weight(W_MEDIUM)
                 .text_color(rgb(ACCENT_SOFT))
                 .group_hover(|x| x.text_color(rgb(TEXT)))
@@ -233,9 +234,9 @@ fn foot() -> View {
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(SP_2))
-        .px(px(SP_5))
-        .pt(px(SP_3))
+        .gap(sp(SP_2))
+        .px(sp(SP_5))
+        .pt(sp(SP_3))
         .pb(px(18.))
         .border_t_1()
         .border_color(rgb(LINE))
@@ -254,7 +255,7 @@ fn busy_btn(
         kind,
         busy,
     )
-    .h(px(H_BTN))
+    .h(ht(H_BTN))
     .px(px(14.))
 }
 
@@ -264,9 +265,9 @@ fn triage_body(s: AppState, it: &IntakeItem, card: Memo<Option<String>>, busy: I
     let id_dim = id.clone();
     let content = view()
         .flex_col()
-        .gap(px(SP_2))
-        .px(px(SP_5))
-        .py(px(SP_4))
+        .gap(sp(SP_2))
+        .px(sp(SP_5))
+        .py(sp(SP_4))
         // 처리하는 중이면 내용이 한 단 흐려진다.
         .opacity(move || if busy.any(&id_dim) { 0.7f32 } else { 1. })
         .eased_ms(MS_FAST)
@@ -283,7 +284,7 @@ fn triage_body(s: AppState, it: &IntakeItem, card: Memo<Option<String>>, busy: I
         .child(when(
             move || card.with(|c| c.is_some()),
             move || {
-                view().flex_row().pt(px(SP_1)).child(
+                view().flex_row().pt(sp(SP_1)).child(
                     btn_sm("카드 열기 →", Btn::Secondary).on_press(move || {
                         if let Some(c) = card.get_untracked() {
                             s.open_card(c)
@@ -378,13 +379,13 @@ fn reply_body(s: AppState, it: &IntakeItem, src: &str, card: Memo<Option<String>
         .flex_col()
         .min_h(px(0.))
         .gap(px(10.))
-        .px(px(SP_5))
-        .py(px(SP_4))
+        .px(sp(SP_5))
+        .py(sp(SP_4))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(SP_2))
+                .gap(sp(SP_2))
                 .child(avatar(&vm::bot_look("orchestrator"), 22.))
                 .child(txt(
                     FS_SUB,
@@ -436,7 +437,7 @@ fn reply_body(s: AppState, it: &IntakeItem, src: &str, card: Memo<Option<String>
                         })
                         .flex_1()
                         .min_h(px(0.))
-                        .text_size(px(FS_BODY))
+                        .text_size(fs(FS_BODY))
                         .text_color(rgb(TEXT))
                         .placeholder_color(rgb(FAINT))
                         .caret_color(rgb(ACCENT)),

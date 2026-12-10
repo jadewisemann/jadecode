@@ -22,6 +22,7 @@
 //! 사라진다. 여기서는 조합 중이면 먼저 `commit_composition()`으로 조합을 끝내고, 확정된 글이
 //! `on_change`로 들어온 뒤(조합 끝 알림) 보낸다. 알림이 오지 않으면 잠시 뒤 있는 글로 보낸다.
 
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{CardTab, now_ms, st};
 use jc_client_core::board::{BoardSnapshot, EventRow, Instance};
@@ -433,14 +434,14 @@ fn human_row(t: String, ago: impl Fn() -> String + Clone + 'static, show_time: M
                 .max_w(relative(0.78))
                 .px(px(14.))
                 .py(px(10.))
-                .rounded(px(R_XL))
+                .rounded(rad(R_XL))
                 .rounded_br(px(4.))
                 .bg(rgb(HUMAN_BUBBLE))
                 .border_1()
                 .border_color(rgba_of(ACCENT, 0.18))
                 .child(
                     text(t)
-                        .text_size(px(FS_BODY))
+                        .text_size(fs(FS_BODY))
                         .line_height(px(22.))
                         .text_color(rgb(TEXT))
                         .selectable(true),
@@ -500,7 +501,7 @@ fn bot_row(item: Memo<Option<vm::ChatRow>>, instance: &str, bot: &str, ts: u64, 
     if instance.chars().count() > 2 {
         head = head.child(
             text(instance.chars().take(6).collect::<String>())
-                .text_size(px(11.))
+                .text_size(fs(11.))
                 .text_color(rgba_of(FAINT, 0.6))
                 .font_family(MONO_FAMILY),
         );
@@ -562,7 +563,7 @@ fn busy_row(b: ReadSignal<Busy>) -> View {
                 .flex_none()
                 .px(px(12.))
                 .py(px(10.))
-                .rounded(px(R_LG))
+                .rounded(rad(R_LG))
                 .bg(rgb(SURF))
                 .border_1()
                 .border_color(rgb(LINE))
@@ -620,7 +621,7 @@ fn tools(first_seq: u64, lines: impl Fn() -> Vec<String> + 'static) -> View {
         .h(px(26.))
         .pl(px(6.))
         .pr(px(10.))
-        .rounded(px(R_MD))
+        .rounded(rad(R_MD))
         .border_1()
         .border_color(rgb(LINE))
         .cursor_pointer()
@@ -672,7 +673,7 @@ fn tools(first_seq: u64, lines: impl Fn() -> Vec<String> + 'static) -> View {
                     .self_stretch()
                     .flex_col()
                     .p(px(10.))
-                    .rounded(px(R_INPUT))
+                    .rounded(rad(R_INPUT))
                     .bg(rgb(BG))
                     .border_1()
                     .border_color(rgb(LINE))
@@ -759,7 +760,7 @@ fn notice(seq: u64, kind: String, head: String, t: String, tone: &'static str, c
         view()
             .px(px(12.))
             .py(px(8.))
-            .rounded(px(R_INPUT))
+            .rounded(rad(R_INPUT))
             .bg(rgb(BG))
             .border_1()
             .border_color(rgb(LINE))
@@ -850,7 +851,7 @@ fn notice(seq: u64, kind: String, head: String, t: String, tone: &'static str, c
         .max_w(px(560.))
         .px(px(14.))
         .py(px(12.))
-        .rounded(px(R_LG))
+        .rounded(rad(R_LG))
         .bg(move || {
             if live.get() && tone == "warn" {
                 rgb(AMBER_TINT)
@@ -881,7 +882,7 @@ fn icon_box(kind: Icon, color: u32) -> View {
         .flex_none()
         .w(px(30.))
         .h(px(30.))
-        .rounded(px(R_MD))
+        .rounded(rad(R_MD))
         .items_center()
         .justify_center()
         .bg(rgba_of(color, 0.14))
@@ -937,7 +938,7 @@ pub fn action_card(a: vm::ChatAction) -> View {
         .max_w(px(540.))
         .px(px(12.))
         .py(px(10.))
-        .rounded(px(R_LG))
+        .rounded(rad(R_LG))
         .bg(rgb(SURF))
         .border_1()
         .border_color(rgb(LINE))
@@ -983,29 +984,29 @@ pub fn md(text: impl Into<SharedString>) -> impl IntoElement {
     )
 }
 
-fn hex(c: u32) -> String {
-    format!("#{c:06x}")
-}
-
-/// markdown 부분별 모양(테마와 상관없이 어두운 대화 색).
+/// markdown 부분별 모양(지금 테마의 대화 색, 글자 크기 설정).
 fn md_classes() -> TextViewClasses {
     let c = |s: String| Some(SharedString::from(s));
+    // 글자 크기 설정을 따른 크기(px, 0.1 단위).
+    let n = |v: f32| (jc_client_core::look::text_px(v) * 10.).round() / 10.;
     TextViewClasses {
         root: c(format!(
-            "text-[{}px] leading-[23px] text-[{}]",
-            FS_BODY,
+            "text-[{}px] leading-[{}px] text-[{}]",
+            n(FS_BODY),
+            n(23.),
             hex(BODY)
         )),
         paragraph: c(format!("text-[{}]", hex(BODY))),
         heading: c(format!("font-semibold text-[{}] pt-1", hex(TEXT))),
-        heading1: c("text-[17px]".into()),
-        heading2: c("text-[15.5px]".into()),
-        heading3: c("text-[14.5px]".into()),
+        heading1: c(format!("text-[{}px]", n(17.))),
+        heading2: c(format!("text-[{}px]", n(15.5))),
+        heading3: c(format!("text-[{}px]", n(14.5))),
         strong: c(format!("font-semibold text-[{}]", hex(TEXT))),
         list_marker: c(format!("text-[{}]", hex(FAINT))),
         blockquote: c(format!("text-[{}] border-[{}]", hex(MUTED), hex(LINE2))),
         code: c(format!(
-            "text-[12.5px] text-[{}] bg-[{}] rounded-[4px]",
+            "text-[{}px] text-[{}] bg-[{}] rounded-[4px]",
+            n(12.5),
             hex(TEXT),
             hex(RAISED)
         )),
@@ -1014,7 +1015,7 @@ fn md_classes() -> TextViewClasses {
             hex(BG),
             hex(LINE)
         )),
-        code_block_code: c(format!("text-[12px] text-[{}]", hex(TEXT))),
+        code_block_code: c(format!("text-[{}px] text-[{}]", n(12.), hex(TEXT))),
         link: c(format!("text-[{}]", hex(ACCENT_SOFT))),
         rule: c(format!("bg-[{}]", hex(LINE))),
         ..Default::default()
@@ -1132,7 +1133,7 @@ pub fn composer_with(
         }
     });
 
-    let (pl, py_in, fs, btn_size, btn_r) = if compact {
+    let (pl, py_in, size, btn_size, btn_r) = if compact {
         (14., 6., FS_SM, 32., 9.)
     } else {
         (16., 8., FS_BODY, 36., 10.)
@@ -1160,7 +1161,7 @@ pub fn composer_with(
         .min_w(px(0.))
         .max_h(px(160.))
         .py(px(py_in))
-        .text_size(px(fs))
+        .text_size(fs(size))
         .text_color(rgb(TEXT))
         .placeholder_color(rgb(FAINT))
         .caret_color(rgb(ACCENT));
@@ -1196,8 +1197,8 @@ pub fn composer_with(
                 .absolute()
                 .inset(px(0.))
                 .rounded(px(btn_r))
-                .bg(rgba_of(WHITE, 0.))
-                .group_hover(|x| x.bg(rgba_of(WHITE, 0.08)))
+                .bg(rgba_of(TINT, 0.))
+                .group_hover(|x| x.bg(rgba_of(TINT, 0.08)))
                 .pointer_events(PointerEvents::None)
                 .eased(),
         )
@@ -1218,7 +1219,7 @@ pub fn composer_with(
         .pl(px(pl))
         .pr(px(6.))
         .py(px(6.))
-        .rounded(px(R_CARD))
+        .rounded(rad(R_CARD))
         .bg(rgb(SURF))
         .border_1()
         .border_color(rgb(LINE2))

@@ -15,6 +15,7 @@
 //! - 오른쪽 칸은 열릴 때 옆에서 밀려 들어오고, 열린 채 내용만 바뀌면 내용만 갈아 끼운다. 열고 닫을
 //!   때 [`animate_panel_change`]로 칸반 폭이 함께 움직이고, 닫힐 때 패널이 흐려진다.
 
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, Modal, Side, now_ms, st};
 use jc_client_core::board::{BoardSnapshot, Card, IntakeItem};
@@ -315,7 +316,7 @@ fn draggable(
         view()
             .absolute()
             .inset(px(0.))
-            .rounded(px(R_LG))
+            .rounded(rad(R_LG))
             .shadow(shadow_lg())
             .pointer_events(PointerEvents::None)
             .accessibility_elements_hidden(true)
@@ -370,9 +371,9 @@ fn col_head(
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(SP_2))
+        .gap(sp(SP_2))
         .h(px(28.))
-        .px(px(SP_1))
+        .px(sp(SP_1))
         .child(txt(FS_SM, TEXT, label.into()).font_weight(W_SEMI))
         .child(rtxt(FS_MICRO, FAINT, move || n().to_string()))
         .child(view().flex_1());
@@ -388,10 +389,10 @@ fn col_body(outer: bool, target: impl Fn() -> bool + 'static) -> View {
     let v = view()
         .flex_1()
         .flex_col()
-        .gap(px(SP_2))
-        .p(px(SP_2))
+        .gap(sp(SP_2))
+        .p(sp(SP_2))
         .min_h(px(120.))
-        .rounded(px(R_CARD))
+        .rounded(rad(R_CARD))
         .bg(rgba_of(SURF, 0.55))
         .border_1()
         .border_color(move || {
@@ -412,7 +413,7 @@ fn drop_slot() -> View {
         .h(px(44.))
         .items_center()
         .justify_center()
-        .rounded(px(R_LG))
+        .rounded(rad(R_LG))
         .border_1()
         .border_dashed()
         .border_color(rgba_of(ACCENT, 0.55))
@@ -429,9 +430,9 @@ fn tile(selected: impl Fn() -> bool + Clone + 'static, lifted: Signal<bool>) -> 
     view()
         .relative()
         .flex_col()
-        .gap(px(SP_2))
-        .p(px(SP_3))
-        .rounded(px(R_LG))
+        .gap(sp(SP_2))
+        .p(sp(SP_3))
+        .rounded(rad(R_LG))
         .bg(move || {
             if lifted.get() {
                 rgb(RAISED)
@@ -469,8 +470,8 @@ fn tile(selected: impl Fn() -> bool + Clone + 'static, lifted: Signal<bool>) -> 
 /// 동기화 아이콘(둥근 화살표).
 fn sync_icon(size: f32, color: u32, spinning: bool) -> View {
     let markup = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#{:06x}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12a7 7 0 1 1-2.05-4.95"/><path d="M19 4.5V8.5h-4"/></svg>"##,
-        color & 0xffffff
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12a7 7 0 1 1-2.05-4.95"/><path d="M19 4.5V8.5h-4"/></svg>"##,
+        hex(color)
     );
     let s = svg(nsh_core::element::ImageSrc::svg_markup(&markup))
         .w(px(size))
@@ -520,7 +521,7 @@ fn sync_btn(s: AppState) -> View {
         .h(px(28.))
         .items_center()
         .justify_center()
-        .rounded(px(R_MD))
+        .rounded(rad(R_MD))
         .group()
         .cursor_pointer()
         .hover(|x| x.bg(rgb(HOVER)))
@@ -786,7 +787,7 @@ fn waiting_toggle(
         .flex_row()
         .items_center()
         .gap(px(6.))
-        .h(px(H_BTN_SM))
+        .h(ht(H_BTN_SM))
         .pl(px(8.))
         .pr(px(11.))
         .rounded_full()
@@ -858,7 +859,7 @@ fn waiting_toggle(
         )
         .child(
             text(label)
-                .text_size(px(FS_SUB))
+                .text_size(fs(FS_SUB))
                 .font_weight(W_MEDIUM)
                 .text_color(move || {
                     if on.get() {
@@ -996,8 +997,8 @@ fn kanban(b: Board) -> impl IntoElement {
                         .element_ref(&dnd.row)
                         .flex_row()
                         .items_stretch()
-                        .gap(px(SP_3))
-                        .px(px(SP_5))
+                        .gap(sp(SP_3))
+                        .px(sp(SP_5))
                         .py(px(ROW_PAD_Y))
                         .min_h(move || px(view_h.get()))
                         .test_id("kanban")
@@ -1069,9 +1070,9 @@ fn stage_column(b: Board, stage: String) -> View {
     view()
         .flex_none()
         .flex_col()
-        .gap(px(SP_2))
+        .gap(sp(SP_2))
         .w(px(COL_W))
-        .rounded(px(R_CARD))
+        .rounded(rad(R_CARD))
         .test_id(&format!("col:{stage}"))
         .bg(move || {
             if target.get() {
@@ -1152,7 +1153,7 @@ fn card_tile(b: Board, card: ReadSignal<Card>) -> View {
     .on_press(move || s.open_card(p_open.clone()))
     .child(
         text(move || card.with(|c| c.title.clone()))
-            .text_size(px(FS_UI))
+            .text_size(fs(FS_UI))
             .font_weight(W_MEDIUM)
             .text_color(rgb(TEXT))
             .line_height(px(19.)),
@@ -1171,7 +1172,7 @@ fn card_tile(b: Board, card: ReadSignal<Card>) -> View {
                         .unwrap_or_default()
                 })
             })
-            .text_size(px(FS_SUB))
+            .text_size(fs(FS_SUB))
             .text_color(rgb(MUTED))
             .line_height(px(18.))
             .number_of_lines(2)
@@ -1181,7 +1182,7 @@ fn card_tile(b: Board, card: ReadSignal<Card>) -> View {
         view()
             .flex_row()
             .items_center()
-            .gap(px(SP_2))
+            .gap(sp(SP_2))
             .child(each(
                 move || faces.get(),
                 |(i, look, mood): &(usize, vm::BotLook, vm::Mood)| (*i, look.key.clone(), *mood),
@@ -1263,8 +1264,8 @@ fn intake_column(b: Board, incoming: bool) -> View {
                     }
                     .to_string()
                 })
-                .px(px(SP_2))
-                .py(px(SP_3))
+                .px(sp(SP_2))
+                .py(sp(SP_3))
                 .line_height(px(19.))
             },
         ))
@@ -1278,7 +1279,7 @@ fn intake_column(b: Board, incoming: bool) -> View {
     view()
         .flex_none()
         .flex_col()
-        .gap(px(SP_2))
+        .gap(sp(SP_2))
         .w(px(COL_W))
         .test_id(if incoming { "col:new" } else { "col:reply" })
         // 끌고 있는 들어온 일이 단계 열 위로 보이게 한다.
@@ -1316,8 +1317,8 @@ fn memo_input(s: AppState) -> View {
         field_frame()
             .flex_1()
             .flex_row()
-            .px(px(SP_3))
-            .py(px(SP_2))
+            .px(sp(SP_3))
+            .py(sp(SP_2))
             .child(
                 nsh_base::input()
                     .element_ref(&field)
@@ -1334,7 +1335,7 @@ fn memo_input(s: AppState) -> View {
                     })
                     .flex_1()
                     .min_w(px(0.))
-                    .text_size(px(FS_SM))
+                    .text_size(fs(FS_SM))
                     .text_color(rgb(TEXT))
                     .placeholder_color(rgb(FAINT))
                     .caret_color(rgb(ACCENT)),
@@ -1376,14 +1377,14 @@ fn intake_tile(b: Board, it: ReadSignal<IntakeItem>, incoming: bool) -> View {
                 }
             })
         })
-        .text_size(px(FS_XS))
+        .text_size(fs(FS_XS))
         .font_weight(W_SEMI)
         .text_color(rgb(if incoming { ACCENT_SOFT } else { AMBER }))
         .truncate(),
     )
     .child(
         text(move || it.with(|i| i.title.clone()))
-            .text_size(px(FS_UI))
+            .text_size(fs(FS_UI))
             .font_weight(W_MEDIUM)
             .text_color(rgb(TEXT))
             .line_height(px(19.))

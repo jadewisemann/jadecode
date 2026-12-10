@@ -8,7 +8,9 @@
 //! - `overlay`: 모달(새 프로젝트·새 카드·빠른 입력), 명령 팔레트, 토스트.
 //! - `desktop`: 메뉴, 단축키, 트레이, 알림.
 //! - `mobile`: 휴대폰 루트(짝짓기 → 저장한 토큰으로 연결 → 같은 셸).
+//! - `appearance`: 외형(테마·강조색·촘촘함·글자 크기·모서리)을 읽어 적용하고, 바꾸면 셸을 다시 그린다.
 
+pub mod appearance;
 pub mod bridge;
 pub mod chat;
 pub mod desktop;
@@ -30,6 +32,7 @@ use nsh_core::prelude::*;
 /// 앱의 루트 컴포넌트. 주 창은 닫아도 앱이 남아(트레이) `desktop::shown`이 다시 열 수 있다.
 #[component]
 pub fn App() -> impl IntoElement {
+    appearance::init();
     let s = bridge::mount();
     desktop::install(s);
     tour::install(s);

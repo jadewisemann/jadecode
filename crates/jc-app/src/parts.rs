@@ -19,9 +19,11 @@
 //!   줄 같은 곳). 보드가 갱신될 때마다 다시 떠오른다. 그 자리가 상태 변화 때문에 *새로 생길 때만*
 //!   `entering`을 쓰고, 그 밖에는 effect에서 이전 값과 비교해 `play()`한다([`count_badge`]처럼).
 
+use jc_client_core::look;
 pub use jc_client_core::theme::*;
 use jc_client_core::view_model as vm;
 use nsh_core::prelude::*;
+use nsh_core::prelude::{rgb as raw_rgb, rgba as raw_rgba};
 use nsh_core::{Checked, LayoutAnimation, LayoutCurve, LayoutTransition};
 use std::cell::Cell;
 use std::hash::Hash;
@@ -32,25 +34,79 @@ pub const W_MEDIUM: FontWeight = FontWeight(550);
 pub const W_SEMI: FontWeight = FontWeight(600);
 pub const W_BOLD: FontWeight = FontWeight(650);
 
+// =====================================================================
+// 외형: 토큰을 지금 테마·크기로
+// =====================================================================
+//
+// 화면은 `theme`의 색 상수를 토큰으로 쓰고, 여기의 `rgb`·`rgba`가 그릴 때 지금 테마의 색으로
+// 바꾼다(`jc_client_core::look`). nsh의 같은 이름 함수 대신 이것을 쓰도록 화면 파일은
+// `use crate::parts::{rgb, rgba};`로 따로 가져온다(glob끼리 겹치면 컴파일이 막는다).
+// 크기 토큰은 `px(..)` 대신 [`fs`]·[`sp`]·[`ht`]·[`rad`]로 감싼다.
+
+/// 토큰 색 `0xRRGGBB`(지금 테마의 색으로 바꾼 불투명 색).
+pub fn rgb(c: u32) -> Rgba {
+    raw_rgb(look::map(c))
+}
+
+/// 투명도를 붙인 토큰 색 `0xRRGGBBAA`(색 부분만 지금 테마로 바꾼다).
+pub fn rgba(c: u32) -> Rgba {
+    raw_rgba(look::map_rgba(c))
+}
+
+/// 테마로 바꾸지 않은 색 그대로(외형 설정의 테마 견본처럼 다른 테마의 색을 보일 때).
+pub fn rgb_raw(c: u32) -> Rgba {
+    raw_rgb(c)
+}
+
 /// 0xRRGGBB에 불투명도를 더한 색.
 pub fn rgba_of(c: u32, a: f32) -> Rgba {
     rgba(alpha(c, a))
 }
 
-/// 크기·색을 정한 글.
+/// 토큰 색을 `#rrggbb` 글로(SVG·클래스 글에 넣는 색).
+pub fn hex(c: u32) -> String {
+    format!("#{:06x}", look::map(c))
+}
+
+/// 투명도를 붙인 토큰 색 `0xRRGGBBAA`를 `#rrggbbaa` 글로.
+pub fn hex8(c: u32) -> String {
+    format!("#{:08x}", look::map_rgba(c))
+}
+
+/// 글자 크기 토큰(`FS_*`)에 글자 크기 설정을 곱한 길이.
+pub fn fs(v: f32) -> Points {
+    px(look::text_px(v))
+}
+
+/// 간격 토큰(`SP_*`)에 촘촘함 설정을 곱한 길이.
+pub fn sp(v: f32) -> Points {
+    px(look::space_px(v))
+}
+
+/// 높이 토큰(`H_*`)에 촘촘함 설정을 곱한 길이.
+pub fn ht(v: f32) -> Points {
+    px(look::height_px(v))
+}
+
+/// 모서리 토큰(`R_*`)에 모서리 설정을 곱한 길이.
+pub fn rad(v: f32) -> Points {
+    px(look::radius_px(v))
+}
+
+/// 크기·색을 정한 글. 크기는 글자 크기 설정을 따른다.
 pub fn txt(size: f32, color: u32, s: impl Into<SharedString>) -> Text {
-    text(s.into()).text_size(px(size)).text_color(rgb(color))
+    text(s.into()).text_size(fs(size)).text_color(rgb(color))
 }
 
 /// 반응하는 글(내용이 시그널을 읽는다).
 pub fn rtxt(size: f32, color: u32, s: impl Fn() -> String + 'static) -> Text {
-    text(s).text_size(px(size)).text_color(rgb(color))
+    text(s).text_size(fs(size)).text_color(rgb(color))
 }
 
 /// 작은 대문자 구역 제목.
 pub fn section(t: impl Into<SharedString>) -> Text {
     text(t.into())
-        .text_size(px(FS_XS))
+        .text_size(fs(FS_XS))
         .font_weight(W_SEMI)
         .text_color(rgb(FAINT))
 }
@@ -449,7 +505,7 @@ fn btn_colors(kind: Btn) -> BtnColors {
             fg: TEXT,
             line: rgb(LINE2),
             hover_bg: rgb(RAISED),
-            hover_line: rgb(0x3b404a),
+            hover_line: rgb(LINE_HOVER),
             hover_fg: TEXT,
             press_bg: rgb(HOVER),
         },
@@ -466,10 +522,10 @@ fn btn_colors(kind: Btn) -> BtnColors {
             bg: rgb(GREEN),
             fg: ON_ACCENT,
             line: rgb(GREEN),
-            hover_bg: rgb(0x5ad29c),
-            hover_line: rgb(0x5ad29c),
+            hover_bg: rgb(GREEN_HOVER),
+            hover_line: rgb(GREEN_HOVER),
             hover_fg: ON_ACCENT,
-            press_bg: rgb(0x3db07c),
+            press_bg: rgb(GREEN_PRESS),
         },
         Btn::No => BtnColors {
             bg: rgb(SURF),
@@ -484,17 +540,17 @@ fn btn_colors(kind: Btn) -> BtnColors {
             bg: rgb(RED),
             fg: WHITE,
             line: rgb(RED),
-            hover_bg: rgb(0xff8284),
-            hover_line: rgb(0xff8284),
+            hover_bg: rgb(RED_HOVER),
+            hover_line: rgb(RED_HOVER),
             hover_fg: WHITE,
-            press_bg: rgb(0xe05c5e),
+            press_bg: rgb(RED_PRESS),
         },
     }
 }
 
 fn btn_base(label: SharedString, kind: Btn, small: bool) -> View {
     let c = btn_colors(kind);
-    let (h, px_, fs) = if small {
+    let (h, px_, size) = if small {
         (H_BTN_SM, 10., FS_SUB)
     } else {
         (H_BTN, 14., FS_UI)
@@ -507,9 +563,9 @@ fn btn_base(label: SharedString, kind: Btn, small: bool) -> View {
         .items_center()
         .justify_center()
         .gap(px(6.))
-        .h(px(h))
+        .h(ht(h))
         .px(px(px_))
-        .rounded(px(R_MD))
+        .rounded(rad(R_MD))
         .bg(c.bg)
         .border_1()
         .border_color(c.line)
@@ -523,7 +579,7 @@ fn btn_base(label: SharedString, kind: Btn, small: bool) -> View {
         .label(label.clone())
         .child(
             text(label)
-                .text_size(px(fs))
+                .text_size(fs(size))
                 .font_weight(W_MEDIUM)
                 .text_color(rgb(c.fg))
                 .group_hover(move |s| s.text_color(rgb(hover_fg)))
@@ -557,9 +613,9 @@ pub fn btn_busy(
         .items_center()
         .justify_center()
         .gap(px(7.))
-        .h(px(H_BTN_SM))
+        .h(ht(H_BTN_SM))
         .px(px(10.))
-        .rounded(px(R_MD))
+        .rounded(rad(R_MD))
         .bg(c.bg)
         .border_1()
         .border_color(c.line)
@@ -590,9 +646,9 @@ pub fn confirm_btn(
         .flex_row()
         .items_center()
         .justify_center()
-        .h(px(H_BTN_SM))
+        .h(ht(H_BTN_SM))
         .px(px(10.))
-        .rounded(px(R_MD))
+        .rounded(rad(R_MD))
         .border_1()
         .bg(move || if armed.get() { rgb(RED) } else { rgb(SURF) })
         .border_color(move || {
@@ -618,7 +674,7 @@ pub fn confirm_btn(
         })
         .child(
             text(move || if armed.get() { c2.clone() } else { l2.clone() })
-                .text_size(px(FS_SUB))
+                .text_size(fs(FS_SUB))
                 .font_weight(W_MEDIUM)
                 .text_color(move || if armed.get() { rgb(WHITE) } else { rgb(RED) })
                 .eased_colors(MS_STATE),
@@ -633,7 +689,7 @@ pub fn icon_btn(kind: Icon, label: impl Into<SharedString>) -> View {
         .h(px(28.))
         .items_center()
         .justify_center()
-        .rounded(px(R_MD))
+        .rounded(rad(R_MD))
         .group()
         .cursor_pointer()
         .hover(|s| s.bg(rgb(HOVER)))
@@ -695,7 +751,7 @@ pub fn kbd_on(label: impl Into<SharedString>, fg: u32, border: u32) -> View {
         .rounded(px(5.))
         .border_1()
         .border_color(rgba_of(border, 0.9))
-        .child(text(label).text_size(px(FS_XS)).text_color(rgb(fg)))
+        .child(text(label).text_size(fs(FS_XS)).text_color(rgb(fg)))
 }
 
 /// 상태 알약(높이 22, [`pill_live`]와 같은 키).
@@ -705,7 +761,7 @@ pub fn pill(label: impl Into<SharedString>, tone: Tone) -> View {
         .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(dot)))
         .child(
             text(label.into())
-                .text_size(px(FS_XS))
+                .text_size(fs(FS_XS))
                 .font_weight(W_MEDIUM)
                 .text_color(rgb(fg)),
         )
@@ -728,7 +784,7 @@ pub fn pill_live(label: impl Into<SharedString>) -> View {
     let (bg, fg, dot) = Tone::Work.colors();
     pill_frame(rgba(bg)).child(live_dot(dot, 6.)).child(
         text(label.into())
-            .text_size(px(FS_XS))
+            .text_size(fs(FS_XS))
             .font_weight(W_MEDIUM)
             .text_color(rgb(fg)),
     )
@@ -760,7 +816,7 @@ pub fn pill_dyn(
         )
         .child(
             text(label)
-                .text_size(px(FS_XS))
+                .text_size(fs(FS_XS))
                 .font_weight(W_MEDIUM)
                 .text_color(move || rgb(t3().colors().1))
                 .eased_colors(MS_STATE),
@@ -794,7 +850,7 @@ pub fn count(n: usize, loud: bool) -> View {
         .bg(if loud { rgb(ACCENT) } else { rgb(RAISED) })
         .child(
             text(n.to_string())
-                .text_size(px(FS_XS))
+                .text_size(fs(FS_XS))
                 .font_weight(W_SEMI)
                 .text_color(if loud { rgb(ON_ACCENT) } else { rgb(MUTED) }),
         )
@@ -837,7 +893,7 @@ pub fn count_badge(
                 0 => String::new(),
                 v => v.to_string(),
             })
-            .text_size(px(FS_XS))
+            .text_size(fs(FS_XS))
             .font_weight(W_SEMI)
             .text_color(move || if l2() { rgb(ON_AMBER) } else { rgb(FAINT) })
             .eased_colors(MS_STATE),
@@ -943,7 +999,7 @@ pub fn loading(label: impl Into<SharedString>) -> View {
 
 /// 내용이 오기 전 자리(높이 `h`): 면 색 상자가 천천히 깜박인다.
 pub fn skeleton(h: f32) -> View {
-    let v = view().flex_none().h(px(h)).rounded(px(R_LG)).bg(rgb(SURF));
+    let v = view().flex_none().h(px(h)).rounded(rad(R_LG)).bg(rgb(SURF));
     if reduce_motion() {
         v
     } else {
@@ -968,7 +1024,7 @@ pub fn empty(title: impl Into<SharedString>, body: impl Into<SharedString>) -> V
         .bind_motion(&rising())
         .child(
             text(title.into())
-                .text_size(px(FS_UI))
+                .text_size(fs(FS_UI))
                 .font_weight(W_SEMI)
                 .text_color(rgb(TEXT)),
         );
@@ -992,7 +1048,7 @@ pub fn empty_state(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(SP_3))
+        .gap(sp(SP_3))
         .p(px(32.))
         .bind_motion(&rising())
         .child(
@@ -1010,7 +1066,7 @@ pub fn empty_state(
         v = v.child(txt(FS_SM, MUTED, body).max_w(px(400.)).text_center());
     }
     if let Some(a) = action {
-        v = v.child(view().pt(px(SP_1)).child(a));
+        v = v.child(view().pt(sp(SP_1)).child(a));
     }
     v
 }
@@ -1022,8 +1078,8 @@ pub fn col_empty(t: impl Into<SharedString>) -> View {
         .items_center()
         .justify_center()
         .py(px(18.))
-        .px(px(SP_3))
-        .rounded(px(R_LG))
+        .px(sp(SP_3))
+        .rounded(rad(R_LG))
         .border_1()
         .border_dashed()
         .border_color(rgb(LINE2))
@@ -1045,9 +1101,9 @@ pub fn tile() -> View {
         .flex_row()
         .items_center()
         .gap(px(14.))
-        .px(px(SP_4))
-        .py(px(SP_3))
-        .rounded(px(R_LG))
+        .px(sp(SP_4))
+        .py(sp(SP_3))
+        .rounded(rad(R_LG))
         .bg(rgb(SURF))
         .border_1()
         .border_color(rgb(LINE))
@@ -1081,7 +1137,7 @@ pub fn card_frame(selected: impl Fn() -> bool + Clone + 'static) -> View {
     let (s1, s2, s3) = (selected.clone(), selected.clone(), selected);
     view()
         .flex_col()
-        .rounded(px(R_CARD))
+        .rounded(rad(R_CARD))
         .bg(move || if s1() { rgb(ACCENT_SURF) } else { rgb(SURF) })
         .border_1()
         .border_color(move || {
@@ -1092,7 +1148,7 @@ pub fn card_frame(selected: impl Fn() -> bool + Clone + 'static) -> View {
             }
         })
         .cursor_pointer()
-        .hover(|x| x.border_color(rgb(0x3b404a)))
+        .hover(|x| x.border_color(rgb(LINE_HOVER)))
         .style_when(s3, |x| {
             x.border_color(rgba_of(ACCENT, 0.75))
                 .ring(px(3.))
@@ -1104,7 +1160,7 @@ pub fn card_frame(selected: impl Fn() -> bool + Clone + 'static) -> View {
 /// 입력칸을 감싸는 틀(답하기 상자, 대화 입력): 안의 입력칸이 잡히면 강조색 테두리와 옅은 고리.
 pub fn field_frame() -> View {
     view()
-        .rounded(px(R_INPUT))
+        .rounded(rad(R_INPUT))
         .bg(rgb(INPUT))
         .border_1()
         .border_color(rgb(LINE2))
@@ -1119,20 +1175,20 @@ pub fn field_frame() -> View {
 /// 한 줄 입력칸의 공통 모양(`nsh_base::input()`에 씌운다): 테두리, 잡히면 강조색 테두리와 옅은 고리.
 pub fn input_box(i: Input) -> Input {
     i.min_w(px(0.))
-        .px(px(SP_3))
-        .py(px(SP_2))
-        .rounded(px(R_INPUT))
+        .px(sp(SP_3))
+        .py(sp(SP_2))
+        .rounded(rad(R_INPUT))
         .bg(rgb(INPUT))
         .border_1()
         .border_color(rgb(LINE2))
-        .hover(|x| x.border_color(rgb(0x3b404a)))
+        .hover(|x| x.border_color(rgb(LINE_HOVER)))
         .focus(|x| {
             x.border_color(rgba_of(ACCENT, 0.6))
                 .ring(px(3.))
                 .ring_color(rgba_of(ACCENT, 0.12))
         })
         .eased()
-        .text_size(px(FS_SM))
+        .text_size(fs(FS_SM))
         .text_color(rgb(TEXT))
         .placeholder_color(rgb(FAINT))
         .caret_color(rgb(ACCENT))
@@ -1145,7 +1201,7 @@ pub fn shadow_sm() -> Vec<BoxShadow> {
         offset_y: px(1.),
         blur: px(3.),
         spread: px(0.),
-        color: rgba_of(0x000000, 0.35).into(),
+        color: rgba_of(SHADOW, 0.35).into(),
         inset: false,
     }]
 }
@@ -1158,7 +1214,7 @@ pub fn shadow_lg() -> Vec<BoxShadow> {
             offset_y: px(18.),
             blur: px(48.),
             spread: px(0.),
-            color: rgba_of(0x000000, 0.55).into(),
+            color: rgba_of(SHADOW, 0.55).into(),
             inset: false,
         },
         BoxShadow {
@@ -1166,7 +1222,7 @@ pub fn shadow_lg() -> Vec<BoxShadow> {
             offset_y: px(2.),
             blur: px(6.),
             spread: px(0.),
-            color: rgba_of(0x000000, 0.35).into(),
+            color: rgba_of(SHADOW, 0.35).into(),
             inset: false,
         },
     ]
@@ -1189,7 +1245,7 @@ pub fn dialog_surface(w: f32) -> View {
         .flex_col()
         .w(px(w))
         .max_w(relative(0.92))
-        .rounded(px(R_XL))
+        .rounded(rad(R_XL))
         .bg(rgb(OVERLAY))
         .border_1()
         .border_color(rgb(LINE2))
@@ -1205,10 +1261,10 @@ pub fn dialog_head(title: impl Into<SharedString>, sub: Option<String>) -> View 
     let v = view()
         .flex_none()
         .flex_col()
-        .gap(px(SP_1))
-        .px(px(SP_5))
+        .gap(sp(SP_1))
+        .px(sp(SP_5))
         .pt(px(18.))
-        .pb(px(SP_2))
+        .pb(sp(SP_2))
         .child(txt(FS_PANEL_TITLE, TEXT, title).font_weight(W_SEMI));
     match sub {
         Some(s) if !s.is_empty() => v.child(txt(FS_SM, MUTED, s)),
@@ -1222,9 +1278,9 @@ pub fn dialog_foot(hint: Option<View>, actions: Vec<View>) -> View {
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(SP_2))
-        .px(px(SP_5))
-        .py(px(SP_3))
+        .gap(sp(SP_2))
+        .px(sp(SP_5))
+        .py(sp(SP_3))
         .border_t_1()
         .border_color(rgb(LINE))
         .child(match hint {
@@ -1241,8 +1297,8 @@ pub fn dialog_foot(hint: Option<View>, actions: Vec<View>) -> View {
 pub fn popover_surface() -> View {
     view()
         .flex_col()
-        .p(px(SP_1))
-        .rounded(px(R_LG))
+        .p(sp(SP_1))
+        .rounded(rad(R_LG))
         .bg(rgb(POPOVER))
         .border_1()
         .border_color(rgb(LINE2))
@@ -1255,7 +1311,7 @@ pub fn tip(t: impl Into<SharedString>) -> View {
     view()
         .px(px(10.))
         .py(px(6.))
-        .rounded(px(R_MD))
+        .rounded(rad(R_MD))
         .bg(rgb(POPOVER))
         .border_1()
         .border_color(rgb(LINE2))
@@ -1325,7 +1381,7 @@ pub fn seg() -> View {
         .flex_row()
         .gap(px(2.))
         .p(px(2.))
-        .rounded(px(R_MD + 1.))
+        .rounded(rad(R_MD + 1.))
         .bg(rgb(SURF))
         .border_1()
         .border_color(rgb(LINE))
@@ -1338,7 +1394,7 @@ pub fn seg_item(label: impl Into<SharedString>, on: impl Fn() -> bool + Clone + 
     view()
         .px(px(10.))
         .py(px(4.))
-        .rounded(px(R_MD - 1.))
+        .rounded(rad(R_MD - 1.))
         .bg(move || if o1() { rgb(RAISED) } else { rgba_of(SURF, 0.) })
         .group()
         .cursor_pointer()
@@ -1352,7 +1408,7 @@ pub fn seg_item(label: impl Into<SharedString>, on: impl Fn() -> bool + Clone + 
         })
         .child(
             text(label)
-                .text_size(px(FS_SUB))
+                .text_size(fs(FS_SUB))
                 .font_weight(W_MEDIUM)
                 .text_color(move || if o2() { rgb(TEXT) } else { rgb(FAINT) })
                 .group_hover(|x| x.text_color(rgb(TEXT)))
@@ -1378,7 +1434,7 @@ pub fn seg_tabs<T: Clone + PartialEq + 'static>(
         .absolute()
         .top(px(2.))
         .bottom(px(2.))
-        .rounded(px(R_MD - 1.))
+        .rounded(rad(R_MD - 1.))
         .bg(rgb(RAISED))
         .border_1()
         .border_color(rgb(LINE2))
@@ -1401,7 +1457,7 @@ pub fn seg_tabs<T: Clone + PartialEq + 'static>(
                 .element_ref(&r)
                 .px(px(10.))
                 .py(px(4.))
-                .rounded(px(R_MD - 1.))
+                .rounded(rad(R_MD - 1.))
                 .group()
                 .cursor_pointer()
                 .role(AccessibilityRole::Button)
@@ -1413,7 +1469,7 @@ pub fn seg_tabs<T: Clone + PartialEq + 'static>(
                 .on_press(move || pick(t3.clone()))
                 .child(
                     text(label)
-                        .text_size(px(FS_SUB))
+                        .text_size(fs(FS_SUB))
                         .font_weight(W_MEDIUM)
                         .text_color(move || if c2() == t2 { rgb(TEXT) } else { rgb(FAINT) })
                         .group_hover(|x| x.text_color(rgb(TEXT)))
@@ -1431,7 +1487,7 @@ pub fn chip(label: impl Into<SharedString>) -> View {
         view()
             .flex_none()
             .h(px(30.))
-            .px(px(SP_3))
+            .px(sp(SP_3))
             .items_center()
             .justify_center()
             .rounded_full()
@@ -1459,7 +1515,7 @@ pub fn toggle_chip(
         .flex_row()
         .items_center()
         .gap(px(6.))
-        .h(px(H_BTN_SM))
+        .h(ht(H_BTN_SM))
         .px(px(10.))
         .rounded_full()
         .border_1()
@@ -1489,7 +1545,7 @@ pub fn toggle_chip(
         })
         .child(
             text(label)
-                .text_size(px(FS_SUB))
+                .text_size(fs(FS_SUB))
                 .font_weight(W_MEDIUM)
                 .text_color(move || if o4() { rgb(TEXT) } else { rgb(MUTED) })
                 .eased_colors(MS_STATE),
@@ -1624,10 +1680,6 @@ impl Icon {
     }
 }
 
-fn hex(c: u32) -> String {
-    format!("#{:06x}", c & 0xffffff)
-}
-
 /// 선 아이콘 하나(크기 `size`, 색 `color`).
 pub fn icon(kind: Icon, size: f32, color: u32) -> View {
     view()
@@ -1711,9 +1763,9 @@ pub fn page_head() -> View {
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(SP_3))
+        .gap(sp(SP_3))
         .h(px(60.))
-        .px(px(SP_6))
+        .px(sp(SP_6))
         .border_b_1()
         .border_color(rgb(LINE))
 }
@@ -1722,7 +1774,7 @@ pub fn page_head() -> View {
 pub fn head_title(title: impl Into<SharedString>, sub: Option<String>) -> View {
     let v = view().flex_col().min_w(px(0.)).gap(px(1.)).child(
         text(title.into())
-            .text_size(px(FS_TITLE))
+            .text_size(fs(FS_TITLE))
             .font_weight(W_BOLD)
             .text_color(rgb(TEXT))
             .truncate(),
@@ -1743,7 +1795,7 @@ pub fn hero_head(
         .flex_none()
         .flex_col()
         .items_center()
-        .gap(px(SP_3))
+        .gap(sp(SP_3))
         .bind_motion(&rising())
         .child(avatar)
         .child(txt(20., TEXT, title).font_weight(W_BOLD).text_center())

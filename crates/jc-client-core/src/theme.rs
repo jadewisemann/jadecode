@@ -1,7 +1,12 @@
 //! 디자인 토큰: 색, 글자 크기, 간격, 움직임 시간.
 //!
-//! 어두운 테마 하나만 둔다. 값은 디자인 산출물(jc.css)과 같다.
+//! 색 상수의 값은 기본 테마(제이드, 어두운 색)의 색이다. 값은 디자인 산출물(jc.css)과 같다.
 //! 색 이름은 쓰임새로 짓는다(배경 → 면 → 올린 면 → 마우스 올림 순으로 밝아진다).
+//!
+//! 화면은 이 상수를 *토큰*으로 쓴다: 그릴 때 [`crate::look::map`]이 지금 테마의 색으로 바꾼다.
+//! 그래서 서로 다른 토큰은 값이 달라야 한다(같으면 같은 색으로 바뀐다. `SELECTED`·`INPUT`·`VIOLET`은
+//! 일부러 같은 값을 쓰는 별칭이다). 크기 토큰(`FS_*`·`SP_*`·`R_*`·`H_*`)도 화면에서 외형 설정의
+//! 비율을 곱해 쓴다(`jc-app`의 `parts::fs`·`sp`·`rad`·`ht`).
 
 /// 창 배경.
 pub const BG: u32 = 0x0b0c0e;
@@ -30,6 +35,9 @@ pub const BODY: u32 = 0xe3e6ea;
 pub const MUTED: u32 = 0xa3a8b1;
 pub const FAINT: u32 = 0x80858f;
 
+/// 테두리를 마우스로 올렸을 때(보조 단추).
+pub const LINE_HOVER: u32 = 0x3b404a;
+
 /// 하나뿐인 강조색(바이올렛).
 pub const ACCENT: u32 = 0x8c7bff;
 pub const ACCENT_HOVER: u32 = 0x9d8eff;
@@ -49,7 +57,16 @@ pub const AMBER: u32 = 0xf2b24e;
 pub const RED: u32 = 0xf26e70;
 pub const TEAL: u32 = 0x3fc8c1;
 pub const VIOLET: u32 = ACCENT;
+/// 프로젝트 색(분홍·연두).
+pub const PINK: u32 = 0xf472b6;
+pub const LIME: u32 = 0x84cc16;
+/// 늘 흰색(스위치 손잡이, 빨간 단추 글자).
 pub const WHITE: u32 = 0xffffff;
+/// 면 위에 옅게 덧칠하는 색(투명도를 붙여 쓴다). 어두운 테마는 흰빛, 밝은 테마는 검은빛.
+/// `WHITE`와 갈라 두려고 값을 한 단 낮췄다.
+pub const TINT: u32 = 0xfefefe;
+/// 그림자 색(투명도를 붙여 쓴다).
+pub const SHADOW: u32 = 0x000000;
 
 /// 사람이 보낸 말풍선.
 pub const HUMAN_BUBBLE: u32 = 0x262046;
@@ -71,6 +88,15 @@ pub const BLUE_SOFT: u32 = 0x9cc6ff;
 pub const AMBER_SOFT: u32 = 0xffd08a;
 pub const GREEN_SOFT: u32 = 0x9be6c0;
 pub const RED_SOFT: u32 = 0xffadae;
+/// 끝난 상태 알약의 글자.
+pub const DONE_SOFT: u32 = 0x86e2b6;
+/// 초록·빨강 단추를 올리고 누를 때.
+pub const GREEN_HOVER: u32 = 0x5ad29c;
+pub const GREEN_PRESS: u32 = 0x3db07c;
+pub const RED_HOVER: u32 = 0xff8284;
+pub const RED_PRESS: u32 = 0xe05c5e;
+/// 오류 알림 테두리.
+pub const RED_LINE: u32 = 0x5a2a2c;
 
 /// nsh 화면의 고정폭 글꼴 목록(CSS처럼 앞에서부터 찾는다). macOS는 Menlo, 그 밖(Linux의
 /// fontconfig `monospace`, Android)은 시스템 고정폭 글꼴.
@@ -205,7 +231,7 @@ impl Tone {
             Tone::Idle => (rgba_of(RAISED, 1.0), MUTED, FAINT),
             Tone::Work => (alpha(BLUE, 0.13), BLUE_SOFT, BLUE),
             Tone::Wait => (alpha(AMBER, 0.14), AMBER_SOFT, AMBER),
-            Tone::Done => (alpha(GREEN, 0.13), 0x86e2b6, GREEN),
+            Tone::Done => (alpha(GREEN, 0.13), DONE_SOFT, GREEN),
             Tone::Err => (alpha(RED, 0.14), RED_SOFT, RED),
         }
     }
@@ -217,7 +243,7 @@ const fn rgba_of(c: u32, a: f32) -> u32 {
 
 /// 프로젝트마다 고정된 색(사이드바 점, 보드 머리).
 pub fn project_color(slug: &str) -> u32 {
-    const P: [u32; 6] = [ACCENT, TEAL, BLUE, AMBER, 0xf472b6, 0x84cc16];
+    const P: [u32; 6] = [ACCENT, TEAL, BLUE, AMBER, PINK, LIME];
     let h = slug
         .bytes()
         .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));

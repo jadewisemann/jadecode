@@ -120,6 +120,36 @@ pub fn save_start_screen(s: StartScreen) {
     set_str("start_screen", s.key());
 }
 
+/// 외형 설정(테마·강조색·촘촘함·글자 크기·모서리). 없거나 모르는 값은 기본값.
+pub fn load_look() -> crate::look::Look {
+    use crate::look::{Accent, Corners, Density, Look, TextSize, Theme};
+    let v = load();
+    let get = |k: &str| v[k].as_str().map(String::from).unwrap_or_default();
+    Look {
+        theme: Theme::from_key(&get("theme")).unwrap_or_default(),
+        accent: Accent::from_key(&get("accent")).unwrap_or_default(),
+        density: Density::from_key(&get("density")).unwrap_or_default(),
+        text: TextSize::from_key(&get("text_size")).unwrap_or_default(),
+        corners: Corners::from_key(&get("corners")).unwrap_or_default(),
+    }
+}
+
+pub fn save_look(l: &crate::look::Look) {
+    let mut v = load();
+    v["theme"] = l.theme.key().into();
+    v["accent"] = l.accent.key().into();
+    v["density"] = l.density.key().into();
+    v["text_size"] = l.text.key().into();
+    v["corners"] = l.corners.key().into();
+    let p = path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&p, v.to_string()) {
+        eprintln!("prefs 저장 실패: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::StartScreen;

@@ -8,6 +8,7 @@
 //! 컴포저가 뚝 끊기지 않고 내려앉는다.
 
 use crate::chat::{Scope, chat_view, composer_with};
+use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, Modal, project_label, st};
 use jc_client_core::board::Instance;
@@ -108,7 +109,7 @@ fn thread(s: AppState, project: String) -> View {
     });
 
     // 입력: 예시 칩(대화가 없을 때만) · 상자 · 안내
-    let mut chips = view().flex_row().flex_wrap().gap(px(SP_2));
+    let mut chips = view().flex_row().flex_wrap().gap(sp(SP_2));
     for ex in EXAMPLES {
         chips = chips.child(chip(ex).on_press(move || {
             draft.set(ex.to_string());
@@ -129,9 +130,9 @@ fn thread(s: AppState, project: String) -> View {
         .flex_none()
         .flex_row()
         .justify_center()
-        .px(px(SP_6))
-        .pt(px(SP_2))
-        .pb(px(SP_4))
+        .px(sp(SP_6))
+        .pt(sp(SP_2))
+        .pb(sp(SP_4))
         .child(
             view()
                 .flex_col()
@@ -340,7 +341,7 @@ fn hero(s: AppState, project: String) -> View {
         view()
             .flex_row()
             .items_start()
-            .gap(px(SP_3))
+            .gap(sp(SP_3))
             .child(
                 view()
                     .flex_none()
@@ -372,13 +373,13 @@ fn hero(s: AppState, project: String) -> View {
         .flex_col()
         .items_center()
         .justify_center()
-        .px(px(SP_6))
-        .py(px(SP_6))
+        .px(sp(SP_6))
+        .py(sp(SP_6))
         .child(
                 view()
                     .flex_col()
                     .items_center()
-                    .gap(px(SP_5))
+                    .gap(sp(SP_5))
                     .w_full()
                     .max_w(px(460.))
                     .child(hero_head(
@@ -389,9 +390,9 @@ fn hero(s: AppState, project: String) -> View {
                     .child(
                         view()
                             .flex_col()
-                            .gap(px(SP_3))
+                            .gap(sp(SP_3))
                             .w_full()
-                            .pt(px(SP_4))
+                            .pt(sp(SP_4))
                             .border_t_1()
                             .border_color(rgb(LINE))
                             .bind_motion(&rising())
