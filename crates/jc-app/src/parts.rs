@@ -101,8 +101,16 @@ pub fn btn_sm(label: impl Into<SharedString>, kind: Btn) -> View {
     btn_base(label.into(), kind, true)
 }
 
-/// 단축키 표시(⌘K 등).
+/// 하드웨어 키보드를 전제로 한 안내(단축키)를 보일 기기인가. 휴대폰에서는 숨긴다.
+pub fn shows_shortcuts() -> bool {
+    is_desktop()
+}
+
+/// 단축키 표시(⌘K 등). 휴대폰에서는 빈 자리다.
 pub fn kbd(label: impl Into<SharedString>) -> View {
+    if !shows_shortcuts() {
+        return view().flex_none();
+    }
     view()
         .flex_none()
         .px(px(5.))

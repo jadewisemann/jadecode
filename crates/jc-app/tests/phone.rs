@@ -232,3 +232,20 @@ fn keyboard_hides_the_tabs() {
         .unwrap();
     app.ui.wait_for("id:tabs").unwrap();
 }
+
+#[test]
+fn touch_devices_hide_shortcut_hints() {
+    let (boot, _actions, _outcomes) = jc_app::Boot::offline(fixture());
+    jc_app::install(boot);
+    let mut config = EngineConfig::new(nsh_core::element::Root::of::<jc_app::App>());
+    config.environment.os = nsh_core::platform::Os::Android;
+    config.environment.idiom = nsh_core::platform::Idiom::Phone;
+    let mut ui = Headless::start(config).expect("헤드리스 엔진");
+    ui.set_viewport(Size::new(px(390.), px(844.))).unwrap();
+    ui.wait_for("id:tabs").unwrap();
+    ui.press("id:menu").unwrap();
+    ui.wait_for("id:drawer >> id:sidebar").unwrap();
+    for hint in ["Ctrl+K", "⌘K", "Ctrl+J", "⌘J"] {
+        assert!(!ui.shows(hint), "{hint}가 보인다");
+    }
+}

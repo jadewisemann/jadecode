@@ -571,11 +571,11 @@ fn new_work_button() -> View {
                 .font_weight(W_MEDIUM)
                 .text_color(rgb(ON_ACCENT)),
         )
-        .child(
-            text(hint)
+        .child(when(shows_shortcuts, move || {
+            text(hint.clone())
                 .text_size(px(FS_XS))
-                .text_color(rgba_of(ON_ACCENT, 0.6)),
-        )
+                .text_color(rgba_of(ON_ACCENT, 0.6))
+        }))
 }
 
 /// "찾기 또는 명령"(명령 팔레트).

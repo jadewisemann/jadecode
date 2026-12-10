@@ -17,7 +17,8 @@ android {
         versionCode 1
         versionName "0.1.0"
         ndk {
-            abiFilters "arm64-v8a"
+            // tools/android-lib.sh의 ABIS와 맞춘다(-Pabis=arm64-v8a,x86_64).
+            abiFilters.addAll((project.findProperty("abis") ?: "arm64-v8a").toString().split(",").toList())
         }
     }
 

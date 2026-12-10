@@ -13,6 +13,8 @@ on:
       - "crates/jc-proto/**"
       - "android/**"
       - "tools/android-lib.sh"
+      - "tools/android-smoke.sh"
+      - "crates/jc-server/**"
       - "Cargo.lock"
       - ".github/workflows/android.yml"
   pull_request:
@@ -61,4 +63,52 @@ jobs:
         with:
           name: jadecode-android-debug
           path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+
+  # x86_64 에뮬레이터에 APK를 깔고, 러너에 띄운 서버와 QR 링크로 짝지은 뒤 보드 탭까지 눌러 본다.
+  emulator:
+    name: emulator smoke (x86_64, API 34)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-emulator
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - name: libnsh.so(x86_64)
+        run: ABIS=x86_64 tools/android-lib.sh
+      - name: APK(x86_64)
+        working-directory: android
+        run: gradle --no-daemon assembleDebug -Pabis=x86_64
+      - name: jadecode CLI
+        run: cargo build -p jadecode-cli
+      - name: 스모크 시험
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: tools/android-smoke.sh android/app/build/outputs/apk/debug/app-debug.apk target/debug/jadecode smoke-out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jadecode-android-smoke
+          path: smoke-out
           retention-days: 14

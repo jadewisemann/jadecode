@@ -822,6 +822,10 @@ pub fn composer_with(
 
     // 화면이 옮겨지며 이미 오른 요청은 뜨자마자 받고, 그 뒤로는 오를 때마다 초점을 잡는다.
     let fresh = take_focus(focus_signal, focus_signal.get_untracked());
+    if fresh {
+        // auto_focus는 화면이 처음 열릴 때만 듣는 플랫폼이 있다(데스크톱). 그려진 뒤 직접 잡는다.
+        nsh_core::element::after_render(move || field.focus());
+    }
     effect(move || {
         let n = focus_signal.get();
         if take_focus(focus_signal, n) {

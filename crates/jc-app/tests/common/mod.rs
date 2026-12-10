@@ -130,10 +130,11 @@ pub fn start(snap: BoardSnapshot) -> App {
     let (boot, actions, outcomes) = Boot::offline(snap);
     let live = boot.live.clone();
     jc_app::install(boot);
-    let mut ui = Headless::start(EngineConfig::new(
-        nsh_core::element::Root::of::<jc_app::App>(),
-    ))
-    .expect("헤드리스 엔진");
+    // 헤드리스의 기본은 iOS 휴대폰이다. 데스크톱 화면을 보는 시험이니 Linux 데스크톱으로 띄운다.
+    let mut config = EngineConfig::new(nsh_core::element::Root::of::<jc_app::App>());
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut ui = Headless::start(config).expect("헤드리스 엔진");
     ui.set_viewport(Size::new(px(1280.), px(820.))).unwrap();
     ui.wait_for("label:설정").expect("셸이 뜨지 않았다");
     App {

@@ -129,14 +129,14 @@ fn orchestrator(s: AppState, project: String) -> View {
                     move || chips.clone(),
                 ))
                 .child(input_box)
-                .child(
+                .child(when(shows_shortcuts, || {
                     txt(
                         11.5,
                         FAINT,
                         "Enter 보내기 · ⇧Enter 줄바꿈 · ⌘J 어디서든 부르기",
                     )
-                    .text_center(),
-                ),
+                    .text_center()
+                })),
         );
 
     view()
