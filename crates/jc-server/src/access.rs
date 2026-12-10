@@ -286,6 +286,7 @@ mod tests {
                     name: "폰".into(),
                     scopes: vec!["read".into()],
                     revoked,
+                    node_id: String::new(),
                 })
             }
         };

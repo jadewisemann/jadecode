@@ -55,6 +55,8 @@ pub struct Device {
     pub name: String,
     pub scopes: Vec<String>,
     pub revoked: bool,
+    /// 짝지을 때 묶은 tailnet 노드(`StableID`). 비어 있으면 묶지 않았다.
+    pub node_id: String,
 }
 
 /// 코드 교환에 쓰는 기기 정보.
@@ -65,6 +67,9 @@ pub struct NewDevice<'a> {
     pub app_version: &'a str,
     pub token_hash: &'a str,
     pub peer: &'a str,
+    /// whois로 알아낸 노드(없으면 빈 문자열).
+    pub node_id: &'a str,
+    pub node_name: &'a str,
 }
 
 /// 코드 교환 결과.
@@ -73,6 +78,26 @@ pub enum Exchange {
     Paired(Vec<String>),
     /// 코드가 없거나, 이미 썼거나, 만료됐다.
     Invalid,
+}
+
+/// 이전 판의 `state.sqlite`에 새 칸을 더한다.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has = |table: &str, col: &str| -> Result<bool> {
+        let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(cols.iter().any(|c| c == col))
+    };
+    for col in ["node_id", "node_name"] {
+        if !has("devices", col)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE devices ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 pub struct StateDb {
@@ -92,6 +117,7 @@ impl StateDb {
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -169,9 +195,9 @@ impl StateDb {
             d.name
         };
         tx.execute(
-            "INSERT INTO devices(id, name, platform, app_version, token_hash, scopes, peer, created_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![d.id, name, d.platform, d.app_version, d.token_hash, scopes, d.peer, now_ms as i64],
+            "INSERT INTO devices(id, name, platform, app_version, token_hash, scopes, peer, created_ms, node_id, node_name) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![d.id, name, d.platform, d.app_version, d.token_hash, scopes, d.peer, now_ms as i64, d.node_id, d.node_name],
         )?;
         tx.execute(
             "UPDATE pairings SET consumed_ms = ?2, device_id = ?3 WHERE code_hash = ?1",
@@ -190,7 +216,7 @@ impl StateDb {
     pub fn device_by_token_hash(&self, token_hash: &str) -> Option<Device> {
         self.lock()
             .query_row(
-                "SELECT id, name, scopes, revoked_ms IS NOT NULL FROM devices WHERE token_hash = ?1",
+                "SELECT id, name, scopes, revoked_ms IS NOT NULL, node_id FROM devices WHERE token_hash = ?1",
                 params![token_hash],
                 |r| {
                     let scopes: String = r.get(2)?;
@@ -199,12 +225,27 @@ impl StateDb {
                         name: r.get(1)?,
                         scopes: scopes.split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
                         revoked: r.get(3)?,
+                        node_id: r.get(4)?,
                     })
                 },
             )
             .optional()
             .ok()
             .flatten()
+    }
+
+    /// 기기에 묶인 tailnet 노드(없으면 빈 문자열).
+    pub fn device_node(&self, id: &str) -> String {
+        self.lock()
+            .query_row(
+                "SELECT node_id FROM devices WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     }
 
     pub fn device_touch(&self, id: &str, now_ms: u64) {
@@ -217,7 +258,7 @@ impl StateDb {
     pub fn devices_list(&self) -> Result<Vec<Value>> {
         let c = self.lock();
         let mut st = c.prepare(
-            "SELECT id, name, platform, app_version, scopes, peer, created_ms, last_seen_ms, revoked_ms \
+            "SELECT id, name, platform, app_version, scopes, peer, created_ms, last_seen_ms, revoked_ms, node_name \
              FROM devices ORDER BY created_ms",
         )?;
         let rows = st
@@ -233,6 +274,7 @@ impl StateDb {
                     "created_ms": r.get::<_, i64>(6)?,
                     "last_seen_ms": r.get::<_, i64>(7)?,
                     "revoked_ms": r.get::<_, Option<i64>>(8)?,
+                    "node": r.get::<_, String>(9)?,
                 }))
             })?
             .filter_map(|r| r.ok())

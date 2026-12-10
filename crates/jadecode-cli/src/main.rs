@@ -10,6 +10,7 @@
 //! jadecode card next <card>
 //! jadecode server [--socket <path>] [--port <p> [--host <h>] [--token <t>]] [--fsync batch] [--no-watch]
 //!                 [--preview-base <port>] [--preview-host <ip>]
+//!                 [--tailscale-socket <path>] [--no-tailscale]
 //! jadecode tail [--topics a,b] [--limit 20]
 //! jadecode check
 //! ```
@@ -38,6 +39,8 @@ fn usage() -> &'static str {
   server [--socket <p>] [--port <p> [--host <h>] [--token <t>]]
                                         서버 띄우기(기본 .jadecode/jadecode.sock). TCP는 Act 범위까지.
                                         토큰(JADECODE_TOKEN)이나 짝지은 기기 토큰이 없으면 짝짓기만 된다
+                                        tailscaled가 있으면 기기 토큰을 짝지은 tailnet 노드에 묶는다
+                                        (--tailscale-socket <p>로 소켓 지정, --no-tailscale로 끔)
   pair [--label <l>] [--host <h>]        휴대폰 짝짓기: 일회용 코드와 QR(5분)
   devices [revoke|rename <id> [name]]    짝지은 기기 목록·해지·이름 바꾸기
   preview [add <name> <port> [--card <c>]|rm <name>|open <name> [--host <h>]]
@@ -483,6 +486,8 @@ fn main() -> Result<()> {
                     .transpose()
                     .context("--preview-base <port>")?
                     .unwrap_or(4800),
+                tailscale_socket: flag_value(&args, "--tailscale-socket").map(PathBuf::from),
+                no_tailscale: has_flag(&args, "--no-tailscale"),
                 ..Default::default()
             };
             if let Some(port) = flag_value(&args, "--port") {
@@ -590,10 +595,12 @@ fn main() -> Result<()> {
                             "revoked"
                         };
                         println!(
-                            "{}\t{}\t{}\t{}\t{}",
+                            "{}\t{}\t{}\t{}\t{}\t{}",
                             d["id"].as_str().unwrap_or(""),
                             d["name"].as_str().unwrap_or(""),
                             d["platform"].as_str().unwrap_or(""),
+                            // 묶인 tailnet 노드(없으면 "-": 어디서든 쓸 수 있는 토큰).
+                            d["node"].as_str().filter(|n| !n.is_empty()).unwrap_or("-"),
                             d["scopes"]
                                 .as_array()
                                 .map(|a| a

@@ -71,6 +71,8 @@ pub struct Shared {
     pub state: Option<Arc<crate::state::StateDb>>,
     /// 짝짓기 코드 교환 속도 제한.
     pub pair_limit: crate::auth::RateLimit,
+    /// 원격 연결의 tailnet 노드를 묻는다(짝지을 때 묶고, 붙을 때 확인).
+    pub tailnet: crate::tailnet::Tailnet,
     /// 해지한 기기 id. 그 기기의 살아 있는 연결이 듣고 닫는다.
     pub revoked: tokio::sync::broadcast::Sender<String>,
     /// TCP로 열었으면 그 주소(짝짓기 URI에 쓴다).
@@ -137,6 +139,10 @@ pub struct ServerConfig {
     pub preview_host: Option<std::net::IpAddr>,
     /// 미리보기 포트 범위의 시작(`base..base+64`).
     pub preview_base: u16,
+    /// tailscaled LocalAPI 소켓. 없으면 흔한 자리에서 찾는다(`tailnet`). 기기 토큰을 노드에 묶는 데 쓴다.
+    pub tailscale_socket: Option<PathBuf>,
+    /// tailscale whois를 쓰지 않는다(시험).
+    pub no_tailscale: bool,
 }
 
 impl Default for ServerConfig {
@@ -154,6 +160,8 @@ impl Default for ServerConfig {
             also_unix: None,
             preview_host: None,
             preview_base: 4800,
+            tailscale_socket: None,
+            no_tailscale: false,
         }
     }
 }
@@ -533,6 +541,11 @@ where
         },
         state,
         pair_limit: Default::default(),
+        tailnet: if config.no_tailscale {
+            crate::tailnet::Tailnet::off()
+        } else {
+            crate::tailnet::Tailnet::new(config.tailscale_socket.clone())
+        },
         revoked: tokio::sync::broadcast::channel(16).0,
         tcp_addr: Mutex::new(match &bound {
             Bound::Tcp { addr, .. } => Some(*addr),
@@ -630,8 +643,23 @@ async fn accept_tcp(
                 }
             };
             match tokio_tungstenite::accept_hdr_async(sock, check).await {
-                Ok(ws) => {
+                Ok(mut ws) => {
                     if let (Some(d), Some(st)) = (&conn.device, &sh.state) {
+                        // 짝지을 때 묶은 tailnet 노드가 아니면 받지 않는다(토큰이 새도 다른 기계에서 못 쓴다).
+                        let bound = st.device_node(d);
+                        if !sh.tailnet.allows(&bound, peer).await {
+                            use tokio_tungstenite::tungstenite::protocol::{
+                                frame::coding::CloseCode, CloseFrame,
+                            };
+                            let _ = ws
+                                .close(Some(CloseFrame {
+                                    code: CloseCode::from(4401),
+                                    reason: "token is bound to another tailnet node".into(),
+                                }))
+                                .await;
+                            eprintln!("기기 {d}: 묶인 노드가 아닌 곳({peer})에서 붙으려 했다");
+                            return;
+                        }
                         st.device_touch(d, jc_core::event::now_ms());
                     }
                     if let Err(e) = handle_ws(sh, ws, conn).await {
@@ -2815,6 +2843,11 @@ async fn pairing_exchange(sh: &Shared, params: &Value, peer: &str) -> Result<Val
         return Err(Error::refused("invalid or expired code", "bad_code"));
     }
     let dev = &params["device"];
+    // tailnet에서 온 짝짓기면 그 노드에 토큰을 묶는다.
+    let node = match peer.parse::<std::net::SocketAddr>() {
+        Ok(addr) => sh.tailnet.whois(addr).await.unwrap_or_default(),
+        Err(_) => Default::default(),
+    };
     let token = crate::auth::new_token();
     let id = crate::auth::new_device_id();
     let name: String = dev["name"]
@@ -2846,6 +2879,8 @@ async fn pairing_exchange(sh: &Shared, params: &Value, peer: &str) -> Result<Val
                 app_version: &app_version,
                 token_hash: &crate::auth::hash(&token),
                 peer,
+                node_id: &node.id,
+                node_name: &node.name,
             },
         )
         .map_err(blocking_err)?;
@@ -2858,11 +2893,11 @@ async fn pairing_exchange(sh: &Shared, params: &Value, peer: &str) -> Result<Val
                 .append(vec![NewEvent::new(
                     "global",
                     "device.paired",
-                    json!({"device": id, "name": name, "platform": platform, "scopes": scopes}),
+                    json!({"device": id, "name": name, "platform": platform, "scopes": scopes, "node": node.name}),
                 )
                 .with_actor(format!("human:{id}"))])
                 .await;
-            Ok(json!({"device_id": id, "token": token, "scopes": scopes}))
+            Ok(json!({"device_id": id, "token": token, "scopes": scopes, "node": node.name}))
         }
     }
 }
