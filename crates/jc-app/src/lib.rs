@@ -23,14 +23,25 @@ pub use state::{AppState, BackendInfo};
 use nsh_core::element::desktop::window;
 use nsh_core::prelude::*;
 
-/// 앱의 루트 컴포넌트.
+/// 앱의 루트 컴포넌트. 주 창은 닫아도 앱이 남아(트레이) `desktop::shown`이 다시 열 수 있다.
 #[component]
 pub fn App() -> impl IntoElement {
     let s = bridge::mount();
     desktop::install(s);
+    let shown = desktop::shown();
     window()
         .id("main")
         .title(move || s.window_title())
         .default_size(size(px(1280.), px(820.)))
-        .content(shell::shell)
+        .attributes(desktop::window_attributes())
+        .open(shown)
+        .on_open_change(move |e| {
+            if !e.open {
+                desktop::on_window_closed(shown);
+            }
+        })
+        .content(|| {
+            desktop::bind_window();
+            shell::shell()
+        })
 }
