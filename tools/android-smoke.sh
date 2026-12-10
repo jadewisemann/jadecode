@@ -49,6 +49,11 @@ step "APK 설치"
 a wait-for-device
 a install -r "$apk"
 a logcat -c
+# 상태 표시줄 시계와 알림을 고정해 스크린샷이 실행마다 달라지지 않게 한다.
+a shell settings put global sysui_demo_allowed 1
+a shell am broadcast -a com.android.systemui.demo -e command enter > /dev/null
+a shell am broadcast -a com.android.systemui.demo -e command clock -e hhmm 0900 > /dev/null
+a shell am broadcast -a com.android.systemui.demo -e command notifications -e visible false > /dev/null
 step "앱 열기"
 a shell am start -n "$app/com.longbridge.nsh.AppActivity"
 sleep 10
