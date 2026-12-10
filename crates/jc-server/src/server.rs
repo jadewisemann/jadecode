@@ -150,6 +150,10 @@ pub struct ServerConfig {
     pub tailnet: Option<crate::tailnet::Tailnet>,
     /// 자동 실행(`automations`)이 일정·멈춘 카드를 보는 간격.
     pub automation_tick: Duration,
+    /// CI·리뷰 되먹임(`ci_feedback`)이 PR을 다시 보는 간격.
+    pub ci_tick: Duration,
+    /// CI 되먹임을 저절로 보내는 카드마다의 가장 짧은 간격.
+    pub ci_min_gap: Duration,
 }
 
 impl Default for ServerConfig {
@@ -171,6 +175,8 @@ impl Default for ServerConfig {
             no_tailscale: false,
             tailnet: None,
             automation_tick: Duration::from_secs(20),
+            ci_tick: Duration::from_secs(300),
+            ci_min_gap: crate::gitwork::CI_MIN_GAP,
         }
     }
 }
@@ -573,7 +579,11 @@ where
         spawn_connector_loop(shared.clone());
     }
     // 자동 실행·PR 찾기(기능 깃발이 꺼져 있으면 이벤트를 읽지 않는다).
-    crate::automations::spawn(shared.clone(), config.automation_tick);
+    crate::automations::spawn(
+        shared.clone(),
+        config.automation_tick,
+        (config.ci_tick, config.ci_min_gap),
+    );
 
     if let Some(Bound::Unix { listener, .. }) = extra_unix {
         let sh = shared.clone();
@@ -1973,6 +1983,16 @@ async fn card_advance(sh: &Shared, params: &Value) -> Result<Value, Error> {
             "review_pending",
         ));
     }
+    // 여러 에이전트 비교 중: 사람이 시도를 고르기 전에는 봇이 카드를 옮기지 못한다.
+    if sh.features.on(jc_core::features::ids::BEST_OF_N)
+        && crate::projects::called_by_agent()
+        && crate::bestof::running(&sh.root, &rel)
+    {
+        return Err(Error::refused(
+            "여러 에이전트가 비교 중인 카드다. 사람이 고르기 전에는 옮기지 않는다.",
+            "bestof_pending",
+        ));
+    }
     let mut front = cs.front.clone();
     front.path_index = index;
     front.stage = next.clone();
@@ -2618,6 +2638,21 @@ async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, 
         "mail.list" => crate::mail::list(&sh, params).await,
         "mail.stop" => crate::mail::stop(sh, params).await,
         "mail.archive" => crate::mail::archive(sh, params).await,
+        "card.notes_send" => crate::gitwork::rpc_notes_send(sh, params).await,
+        "git.status" => crate::gitwork::rpc_git_status(&sh, params).await,
+        "git.draft" => crate::gitwork::rpc_git_draft(sh, params).await,
+        "git.commit" => crate::gitwork::rpc_git_commit(sh, params).await,
+        "git.push" => crate::gitwork::rpc_git_push(sh, params).await,
+        "git.pr" => crate::gitwork::rpc_git_pr(sh, params).await,
+        "ci.check" => crate::gitwork::rpc_ci_check(sh, params).await,
+        "ci.status" => crate::gitwork::rpc_ci_status(&sh, params),
+        "checkpoints.list" => crate::gitwork::rpc_checkpoints_list(&sh, params).await,
+        "checkpoints.create" => crate::gitwork::rpc_checkpoints_create(&sh, params).await,
+        "checkpoints.restore" => crate::gitwork::rpc_checkpoints_restore(&sh, params).await,
+        "bestof.start" => crate::bestof::rpc_start(sh, params).await,
+        "bestof.get" => crate::bestof::rpc_get(&sh, params).await,
+        "bestof.pick" => crate::bestof::rpc_pick(sh, params).await,
+        "bestof.cancel" => crate::bestof::rpc_cancel(sh, params).await,
         "connectors.presets" => Ok(json!({"presets": connectors::presets()})),
         "connectors.list" => {
             let list = connectors::load(&sh.root).map_err(internal)?;

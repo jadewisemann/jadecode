@@ -623,23 +623,29 @@ fn jc_client_status(s: &str) -> &'static str {
 }
 
 /// 새 이벤트를 따라가며 자동 실행 조건과 PR 주소 찾기를 돌리고, `tick`마다 일정을 본다.
-pub fn spawn(sh: Arc<Shared>, tick_every: Duration) {
+/// `ci`는 CI·리뷰 되먹임(`ci_feedback`)의 `(PR을 다시 보는 간격, 저절로 보내는 가장 짧은 간격)`이다.
+/// 턴이 끝날 때의 체크포인트(`checkpoints`)도 여기서 찍는다.
+pub fn spawn(sh: Arc<Shared>, tick_every: Duration, ci: (Duration, Duration)) {
     tokio::spawn(async move {
         let mut head_rx = sh.head.clone();
         let mut cursor = *head_rx.borrow();
         let mut stuck_seen: HashMap<(String, String), u64> = HashMap::new();
         let mut last_tick = Instant::now();
         let mut last_pr = Instant::now();
+        let mut last_ci = Instant::now();
+        let (ci_tick, ci_gap) = ci;
+        let nap = tick_every.min(ci_tick);
         loop {
             tokio::select! {
                 r = head_rx.changed() => if r.is_err() { return; },
-                _ = tokio::time::sleep(tick_every) => {}
+                _ = tokio::time::sleep(nap) => {}
             }
             let head = *head_rx.borrow();
             let autos = sh.features.on(ids::AUTOMATIONS);
             let prs = sh.features.on(ids::PR_LINKS);
+            let ckpt = sh.features.on(ids::CHECKPOINTS);
             if head > cursor {
-                if autos || prs {
+                if autos || prs || ckpt {
                     let root = sh.root.clone();
                     let from = cursor;
                     let rows = tokio::task::spawn_blocking(move || read_after(&root, from))
@@ -657,6 +663,9 @@ pub fn spawn(sh: Arc<Shared>, tick_every: Duration) {
                         if prs {
                             crate::cardmeta::on_event(&sh, &topic, &kind, &v["body"]).await;
                         }
+                        if ckpt && kind == "instance.turn_end" {
+                            crate::gitwork::on_turn_end(&sh, &topic, &v["body"]).await;
+                        }
                     }
                     // 색인이 head를 아직 따라오지 못했으면 다음 차례에 마저 읽는다.
                 } else {
@@ -670,6 +679,10 @@ pub fn spawn(sh: Arc<Shared>, tick_every: Duration) {
             if prs && last_pr.elapsed() >= Duration::from_secs(600) {
                 last_pr = Instant::now();
                 crate::cardmeta::refresh_open(&sh, Duration::from_secs(600)).await;
+            }
+            if sh.features.on(ids::CI_FEEDBACK) && last_ci.elapsed() >= ci_tick {
+                last_ci = Instant::now();
+                crate::gitwork::ci_poll(&sh, ci_gap).await;
             }
         }
     });

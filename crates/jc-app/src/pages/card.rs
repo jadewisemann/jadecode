@@ -17,8 +17,8 @@ use jc_client_core::controller::Action;
 use jc_client_core::format;
 use jc_client_core::view_model::{self as vm, Attention};
 use nsh_base::{
-    DiffFile, DiffFileStatus, DiffIndicators, DiffLayout, DiffSeparator, DiffView, DiffViewApi,
-    DiffViewClasses, diff_view,
+    DiffAnnotation, DiffFile, DiffFileStatus, DiffIndicators, DiffLayout, DiffLine, DiffSeparator,
+    DiffView, DiffViewApi, DiffViewClasses, diff_view,
 };
 use nsh_core::LayoutTransition;
 use nsh_core::prelude::*;
@@ -239,6 +239,7 @@ pub fn review() -> impl IntoElement {
 fn review_pane(s: AppState, path: String) -> View {
     // 열자마자 diff를 읽는다(목표는 `open_card`가 이미 읽었다).
     s.send(Action::LoadDiff(path.clone()));
+    s.load_changes_extras(&path);
     let goal = move || s.card_tab.get() == CardTab::Goal;
     let tabs = view()
         .flex_none()
@@ -365,6 +366,7 @@ fn head(pn: Pane, path: String) -> View {
         .child(controls)
         .child(crate::projects::card_extras(s, path.clone()))
         .child(crate::team::card_extras(s, path.clone()))
+        .child(crate::ade::card_extras(s, path.clone()))
         .child(presence(
             move || s.extra_bots.get() && s.bot_menu.get(),
             drop_in(),
@@ -1089,11 +1091,13 @@ fn diff_body(s: AppState, path: String) -> View {
     // 기다리는 자리를 보였거나 새로고침했으면, 다음 내용은 흐려진 데서 떠오른다.
     let fade_next = Rc::new(Cell::new(false));
     let fade = fade_next.clone();
-    view()
-        .flex_1()
-        .flex_col()
-        .min_h(px(0.))
-        .child(dynamic(move || match text.get() {
+    // 여러 에이전트로 비교하는 중이면(`best_of_n`) diff 자리에 시도들을 나란히 보인다.
+    let p = path.clone();
+    let comparing = computed(move || s.comparing(&p));
+    let compare_path = path.clone();
+    let diff = move || {
+        let (path, fade) = (path.clone(), fade.clone());
+        dynamic(move || match text.get() {
             None => {
                 fade.set(true);
                 waiting("변경사항을 읽는 중입니다")
@@ -1105,7 +1109,19 @@ fn diff_body(s: AppState, path: String) -> View {
                 .bind_motion(&appear_fade(fade.replace(false)))
                 .child(diff_loaded(s, &path, &t, refreshing, fade.clone()))
                 .into_element(),
-        }))
+        })
+    };
+    view()
+        .flex_1()
+        .flex_col()
+        .min_h(px(0.))
+        .child(crate::ade::changes_top(s, compare_path.clone()))
+        .child(
+            when(comparing, move || {
+                crate::ade::compare_view(s, compare_path.clone())
+            })
+            .otherwise(diff),
+        )
 }
 
 fn diff_loaded(
@@ -1194,6 +1210,9 @@ fn diff_loaded(
     // 파일 머리: 경로와 +/−. 누르면 그 파일을 접고 편다. 글꼴은 테마의 고정폭 목록(MONO_FAMILY).
     // 긴 줄은 패널 폭에서 접어 잘리지 않게 한다.
     let dv = component_ref::<DiffView>();
+    // 줄 메모(`diff_notes`): 깃발이 꺼져 있으면 줄을 받지 않고 아무것도 그리지 않는다.
+    let notes = crate::ade::LineNotes::new(s, card, &parts.patch);
+    let (n1, n2, n3, n4) = (notes.clone(), notes.clone(), notes.clone(), notes);
     out.child(
         view().flex_1().min_h(px(0.)).test_id("diff").child(
             diff_view()
@@ -1203,6 +1222,10 @@ fn diff_loaded(
                 .soft_wrap(true)
                 .render_file_header(move |f: &DiffFile| file_header(dv, f))
                 .render_separator(move |sep: &DiffSeparator| separator(dv, sep))
+                .select_line_on_press(move || n1.on())
+                .on_line_number_press(move |l: &DiffLine| n2.press(l))
+                .annotations(move || n3.annotations())
+                .render_annotation(move |a: &DiffAnnotation| n4.render(a))
                 .component_ref(&dv)
                 .font_size(px(12.))
                 .line_height(px(18.))
@@ -1291,7 +1314,7 @@ fn separator(dv: ComponentRef<DiffView>, sep: &DiffSeparator) -> View {
 }
 
 /// diff 보기의 색(GPUI diff 본문과 같은 어두운 색). 줄 번호는 읽을 수 있을 만큼만 흐리게.
-fn diff_classes() -> DiffViewClasses {
+pub(crate) fn diff_classes() -> DiffViewClasses {
     let c = |s: String| Some(SharedString::from(s));
     let mut k = DiffViewClasses::default();
     k.side = c(format!("bg-[{}] text-[{}]", hex(PANEL), hex(MUTED)));

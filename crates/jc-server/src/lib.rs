@@ -8,10 +8,12 @@
 pub mod access;
 pub mod auth;
 pub mod automations;
+pub mod bestof;
 pub mod cardmeta;
 pub mod connectors;
 pub mod diff;
 pub mod features;
+pub mod gitwork;
 pub mod hello;
 pub mod inbox;
 pub mod instances;

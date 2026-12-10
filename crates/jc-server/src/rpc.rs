@@ -179,6 +179,22 @@ pub const EXT_METHODS: &[&str] = &[
     "mail.list",
     "mail.stop",
     "mail.archive",
+    // 다른 ADE에서 온 기능(깃발이 꺼져 있으면 `feature_off`로 거절한다).
+    "card.notes_send",
+    "git.status",
+    "git.draft",
+    "git.commit",
+    "git.push",
+    "git.pr",
+    "ci.check",
+    "ci.status",
+    "checkpoints.list",
+    "checkpoints.create",
+    "checkpoints.restore",
+    "bestof.start",
+    "bestof.get",
+    "bestof.pick",
+    "bestof.cancel",
 ];
 
 impl Method {
@@ -284,6 +300,18 @@ impl Method {
                 "card.set_owner" | "card.set_pr" | "card.pr_refresh" => Scope::Act,
                 "automations.save" | "automations.remove" | "automations.run" => Scope::Act,
                 "mail.stop" | "mail.archive" => Scope::Act,
+                "git.status" | "ci.status" | "checkpoints.list" | "bestof.get" => Scope::Read,
+                "card.notes_send"
+                | "git.draft"
+                | "git.commit"
+                | "git.push"
+                | "git.pr"
+                | "ci.check"
+                | "checkpoints.create"
+                | "checkpoints.restore"
+                | "bestof.start"
+                | "bestof.pick"
+                | "bestof.cancel" => Scope::Act,
                 // 오케스트레이터끼리 메시지는 봇(관리자 소켓의 MCP)만 보낸다.
                 "mail.send" => Scope::Admin,
                 "intake.add" | "intake.triage" | "intake.close" | "intake.reply" => Scope::Act,
@@ -382,6 +410,11 @@ mod tests {
         assert_eq!(sc("mail.list"), Scope::Read);
         assert_eq!(sc("mail.stop"), Scope::Act);
         assert_eq!(sc("mail.send"), Scope::Admin);
+        assert_eq!(sc("git.status"), Scope::Read);
+        assert_eq!(sc("git.push"), Scope::Act);
+        assert_eq!(sc("checkpoints.restore"), Scope::Act);
+        assert_eq!(sc("bestof.get"), Scope::Read);
+        assert_eq!(sc("card.notes_send"), Scope::Act);
         assert!(Scope::Admin > Scope::Act && Scope::Act > Scope::Read);
     }
 }

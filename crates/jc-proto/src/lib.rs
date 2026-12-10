@@ -83,6 +83,17 @@ pub const MUTATING_METHODS: &[&str] = &[
     "mail.send",
     "mail.stop",
     "mail.archive",
+    "card.notes_send",
+    "git.draft",
+    "git.commit",
+    "git.push",
+    "git.pr",
+    "ci.check",
+    "checkpoints.create",
+    "checkpoints.restore",
+    "bestof.start",
+    "bestof.pick",
+    "bestof.cancel",
 ];
 
 /// 서버·클라이언트 프로토콜 판(`server.hello`). 서버는 판 N과 N-1을 받는다.

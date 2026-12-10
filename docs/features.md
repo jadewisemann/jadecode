@@ -107,7 +107,9 @@ jadecode에는 하나씩 켜고 끄는 선택 기능이 있다. **모든 깃발�
 여기 적은 것은 모두 깃발이 켜져 있을 때의 일이다. 꺼져 있으면 아래 RPC·MCP 도구는 `feature_off`로
 거절되거나 아예 보이지 않고, 화면에도 아무것도 붙지 않는다. 서버 쪽은 `jc_server::projects`,
 화면 쪽은 `jc_app::projects`에 모았다. 자동 실행·메시지·담당자·PR은 서버의 `jc_server::automations`·
-`mail`·`cardmeta`와 화면의 `jc_app::team`에 있다.
+`mail`·`cardmeta`와 화면의 `jc_app::team`에 있다. 다른 ADE에서 온 다섯(메모·git·CI·체크포인트·
+비교)은 서버의 `jc_server::gitwork`·`bestof`, 클라이언트의 `jc_client_core::ade`, 화면의 `jc_app::ade`에
+있다. 이 다섯은 카드 워크트리(`work/<p>/<card>/<레포>`, git 워크트리)가 있는 레포에만 쓴다.
 
 ### `project_context` — 프로젝트 맥락 파일
 
@@ -228,3 +230,69 @@ jadecode에는 하나씩 켜고 끄는 선택 기능이 있다. **모든 깃발�
   `card.pr_refresh {card}`(행동 범위). 봇은 MCP 도구 `pr_link {url, card?}`를 받는다.
 - 앱: 카드 머리의 "PR" 줄(#번호, 상태 알약, 제목, "열기"(브라우저), "새로고침", "PR 연결/바꾸기" →
   주소 칸), 보드 타일과 작업 줄의 PR 칩(상태 점 + 번호)이 붙는다.
+
+### `diff_notes` — 변경 줄 메모
+
+- 앱: 변경사항 탭에서 줄(번호나 코드)을 누르면 그 줄 밑에 메모 칸이 열린다. "남기기"로 남긴 메모는
+  그 줄 밑의 풍선과 diff 위 "메모" 묶음(파일:줄 · 글 · 지우기)에 모인다. 메모는 앱에만 있고, 다른 기기와
+  나누지 않는다. "에이전트에게 보내기"를 누르면 한 메시지로 보낸다.
+- RPC: `card.notes_send {card, notes: [{file, line, side, code, text}]}`(행동 범위, 50개까지)는
+  "변경사항에 단 메모" 글(파일:줄 · 그 줄의 코드 · 메모)을 만들어 카드의 봇에게 보낸다. 떠 있는 봇이
+  없으면 워커를 띄운다(검토 돌려보내기와 같은 길). 카드 주제에 `card.diff_notes {notes, count,
+  instance, delivered}`가 남는다.
+
+### `git_actions` — 커밋·푸시·PR
+
+- 앱: 변경사항 위 "git" 줄에 브랜치 · 바뀐 파일 수 · 올릴 커밋 수와 "커밋"·"푸시"·"PR 열기"가 있다.
+  "커밋"은 메시지 칸을 연다. "초안"은 바뀐 파일로 만든 초안(제목은 카드 제목, 본문은 `- 경로 (+a -d)`)을
+  칸에 넣고, "에이전트에게 부탁"은 떠 있는 봇에게 초안을 부탁한다(답은 대화에 온다).
+- RPC: `git.status {card}`(읽기) → `{repos: [{repo, branch, upstream, ahead, behind, changes, remote,
+  web, compare_url}], gh}`. `git.draft {card, ask_agent?}`, `git.commit {card, message}`(바뀐 레포마다
+  `add -A` 뒤 커밋, git 사용자가 없으면 `jadecode` 이름으로), `git.push {card}`(`push -u origin HEAD`),
+  `git.pr {card}`(행동 범위). PR은 올리지 않은 커밋이 있으면 먼저 푸시하고 `gh pr create`로 연다.
+  `gh`가 없으면 브라우저에서 비교 화면(`…/compare/<브랜치>?expand=1`)을 연다. `pr_links`가 켜져
+  있으면 만든 PR을 카드에 붙인다. 카드 주제에 `card.git_committed`·`card.git_pushed`·`card.git_pr`이
+  남는다. `gh`는 `JADECODE_GH`로 바꿀 수 있다.
+
+### `ci_feedback` — CI·리뷰 되먹임
+
+- 카드에 붙은 PR(`pr_links`가 찾거나 사람이 붙인 것)을 본다. `gh pr checks`로 검사를, `gh pr view
+  --json reviews`로 변경 요청 리뷰를, `gh api …/pulls/N/comments`로 줄 댓글을 읽는다.
+- 서버의 한 고리가 5분마다(`ServerConfig::ci_tick`) PR이 붙은 카드를 보고, 새로 실패한 검사·새 리뷰가
+  있으면 묶어서 카드의 봇에게 보낸다. 한 카드에 10분(`ci_min_gap`)에 한 번만 보내고, 이미 보낸 것은
+  다시 보내지 않는다(`.jadecode/ci_feedback.json`에 기억한다). 카드 주제에 `card.ci_feedback {pr,
+  failed, comments, items, instance, delivered}`가 남는다.
+- RPC: `ci.check {card, send?}`(행동 범위, 지금 보기. `send`면 새것을 봇에게 보낸다),
+  `ci.status {card}`(읽기, 마지막으로 본 것).
+- 앱: 변경사항 위 "CI" 줄(상태 알약, 실패 · 진행 · 리뷰 수, "확인", "에이전트에게 보내기"), 실패한
+  검사는 칩(누르면 결과 페이지를 연다).
+
+### `checkpoints` — 체크포인트
+
+- 봇의 한 차례가 끝날 때마다(`instance.turn_end`) 카드 워크트리를 git 커밋 개체로 찍어
+  `refs/jadecode/checkpoints/<p>/<card>/<n>`에 둔다. 작업 트리·인덱스·브랜치는 건드리지 않는다(임시
+  인덱스로 찍는다). 지난 체크포인트와 같으면 찍지 않는다. 카드마다 50개까지 두고 오래된 것부터 지운다.
+- 되돌리기는 먼저 지금 모습을 "n로 되돌리기 전"으로 찍고, 작업 트리를 그 체크포인트의 파일로 맞춘다
+  (커밋 기록은 그대로다). 카드 주제에 `card.checkpoint {n, label, repos}`·`card.checkpoint_restored`가
+  남는다.
+- RPC: `checkpoints.list {card}`(읽기), `checkpoints.create {card, label?}`,
+  `checkpoints.restore {card, n}`(행동 범위).
+- 앱: 변경사항 위 "저장" 줄(몇 개 · 마지막 것, "지금 저장", 펼치면 목록). 줄마다 "되돌리기"는 두 번
+  눌러야 한다.
+
+### `best_of_n` — 여러 에이전트로 비교
+
+- 시작: `bestof.start {card, attempts: [{agent?, model?, bot?}] | n, prompt?}`(행동 범위, 2~4개).
+  시도마다 카드 브랜치 HEAD에서 `<카드 브랜치>-try<k>` 브랜치와
+  `.jadecode/attempts/<p>/<card>/<k>/<레포>` 워크트리를 만들고 봇을 따로 띄운다(인스턴스 id는 `bo-`로
+  시작). 카드 워크트리에 커밋하지 않은 것은 시도에 들어가지 않는다. 기록은
+  `.jadecode/bestof/<p>/<card>.json`에 둔다. 시도 중에는 에이전트의 `card.advance`가
+  `bestof_pending`으로 거절되고, 시도 봇의 이벤트는 오케스트레이터를 깨우지 않는다.
+- 고르기: `bestof.pick {card, k}`는 모든 시도 봇을 멈추고, 고른 시도의 커밋과 파일을 카드 워크트리로
+  옮긴다(카드 워크트리에 남은 것이 있으면 `refs/jadecode/bestof/…/before-<ms>`에 먼저 남긴다). 나머지
+  워크트리와 브랜치는 지운다. `bestof.cancel {card}`는 모두 멈추고 지운다. `bestof.get {card}`(읽기)는
+  시도마다 diff · +/− · 파일 수 · 상태 · 턴 수를 준다. 카드 주제에 `card.bestof_started`·
+  `card.bestof_picked`·`card.bestof_cancelled`가 남는다.
+- 앱: 카드 머리의 "비교" 줄("여러 에이전트로" → 몇 개 · 시도마다 에이전트 · 맡길 일). 시도 중이면
+  "비교 보기"가 변경사항 자리에 시도들의 diff를 나란히 보인다(좁은 화면은 위 탭으로 하나씩).
+  "이것으로"(두 번 누름)로 고르고, "그만두기"로 모두 지운다.

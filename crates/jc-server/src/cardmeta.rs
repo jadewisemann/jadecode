@@ -320,6 +320,21 @@ async fn write_pr(sh: &Shared, rel: &str, pr: Option<PrLink>) -> Result<Vec<u64>
     .await
 }
 
+/// 카드에 PR 주소를 붙인다(`git_actions`가 연 PR). 사람이 연 것으로 남기고 상태를 한 번 읽는다.
+pub async fn attach_pr(sh: &Shared, rel: &str, url: &str) -> Result<(), Error> {
+    let (url, number) = pr_of_url(url)
+        .ok_or_else(|| Error::invalid_params(format!("PR 주소가 아닙니다: {url}")))?;
+    let pr = PrLink {
+        url,
+        number,
+        source: "manual".into(),
+        ..Default::default()
+    };
+    write_pr(sh, rel, Some(pr)).await?;
+    let _ = refresh(sh, rel).await;
+    Ok(())
+}
+
 /// 상태를 다시 읽어 적는다. `(gh가 있었나, 새 PR)`.
 pub async fn refresh(sh: &Shared, rel: &str) -> Result<(bool, Option<PrLink>), Error> {
     let Some(mut pr) = read_front(sh, rel)?.pr else {

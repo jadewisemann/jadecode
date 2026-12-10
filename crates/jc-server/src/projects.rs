@@ -525,6 +525,13 @@ pub async fn on_report_done(sh: &Shared, topic: &str, body: &Value) {
     if !sh.features.on(ids::REVIEW_RETURN) || !topic.contains("/card/") {
         return;
     }
+    // 여러 에이전트 비교의 시도는 사람이 비교 화면에서 고른다(시도마다 검토를 열지 않는다).
+    if body["actor"]["instance"]
+        .as_str()
+        .is_some_and(crate::bestof::is_attempt)
+    {
+        return;
+    }
     let summary = body["summary"].as_str().unwrap_or("").trim();
     let question = if summary.is_empty() {
         "워커가 이 단계를 끝냈습니다. 검토하고 받거나 돌려보내 주세요.".to_string()
@@ -655,39 +662,7 @@ pub async fn answer_review(sh: Arc<Shared>, q: &Value, text: &str) -> Result<Val
                 .as_str()
                 .or_else(|| q["body"]["instance"].as_str())
                 .map(String::from);
-            let live = sh.instances.list().await;
-            let found = live
-                .iter()
-                .find(|i| Some(&i.id) == speaker.as_ref() && i.state != "exited")
-                .or_else(|| {
-                    live.iter()
-                        .find(|i| i.card.as_deref() == Some(card.as_str()) && i.state != "exited")
-                })
-                .map(|i| i.id.clone());
-            let inst = match found {
-                Some(i) => Some(i),
-                None => {
-                    let root = sh.root.clone();
-                    let sp = speaker.clone();
-                    let bot = tokio::task::spawn_blocking(move || {
-                        sp.and_then(|s| bot_of_instance(&root, &s))
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|b| b != "orchestrator")
-                    .unwrap_or_else(|| "worker".to_string());
-                    let p = json!({"role": "worker", "project": project, "card": card, "bot": bot});
-                    instance_start(sh.clone(), &p)
-                        .await
-                        .ok()
-                        .and_then(|v| v["instance"]["id"].as_str().map(String::from))
-                }
-            };
-            let delivered = match &inst {
-                Some(i) => sh.instances.send(i, &msg).await.is_ok(),
-                None => false,
-            };
+            let (inst, delivered) = deliver_to_card(&sh, &project, &card, speaker, &msg).await;
             let shown = if note.is_empty() {
                 RETURN.to_string()
             } else {
@@ -729,6 +704,54 @@ pub async fn answer_review(sh: Arc<Shared>, q: &Value, text: &str) -> Result<Val
             )
         }
     }
+}
+
+/// 카드의 봇에게 글을 전한다. `speaker`(그 말을 낸 인스턴스)가 떠 있으면 그것, 아니면 카드에 떠 있는
+/// 첫 인스턴스(여러 에이전트 비교의 시도 `bo-`는 빼고), 없으면 워커를 새로 띄운다(봇은 `speaker`의 봇,
+/// 모르면 `worker`). `(인스턴스, 전했는가)`.
+pub async fn deliver_to_card(
+    sh: &Arc<Shared>,
+    project: &str,
+    card: &str,
+    speaker: Option<String>,
+    msg: &str,
+) -> (Option<String>, bool) {
+    let live = sh.instances.list().await;
+    let found = live
+        .iter()
+        .find(|i| Some(&i.id) == speaker.as_ref() && i.state != "exited")
+        .or_else(|| {
+            live.iter().find(|i| {
+                i.card.as_deref() == Some(card)
+                    && i.state != "exited"
+                    && !crate::bestof::is_attempt(&i.id)
+            })
+        })
+        .map(|i| i.id.clone());
+    let inst = match found {
+        Some(i) => Some(i),
+        None => {
+            let root = sh.root.clone();
+            let sp = speaker.clone();
+            let bot =
+                tokio::task::spawn_blocking(move || sp.and_then(|s| bot_of_instance(&root, &s)))
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|b| b != "orchestrator")
+                    .unwrap_or_else(|| "worker".to_string());
+            let p = json!({"role": "worker", "project": project, "card": card, "bot": bot});
+            instance_start(sh.clone(), &p)
+                .await
+                .ok()
+                .and_then(|v| v["instance"]["id"].as_str().map(String::from))
+        }
+    };
+    let delivered = match &inst {
+        Some(i) => sh.instances.send(i, msg).await.is_ok(),
+        None => false,
+    };
+    (inst, delivered)
 }
 
 /// 검토 대기 안내(워커·오케스트레이터 브리프 덧말).

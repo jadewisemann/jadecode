@@ -7,6 +7,7 @@
 //! 서버 쪽 일은 `Action`으로 보내고, 결과(`Outcome`)와 스냅숏 변화는 `bridge`가
 //! 엔진 스레드로 넘겨 `apply_outcome`·`on_snapshot`이 시그널에 반영한다.
 
+use jc_client_core::ade::{BestOfRun, CheckpointInfo, CiReport, DiffNote, GitStatus};
 use jc_client_core::board::{
     AgentInfo, Automation, BoardSnapshot, BotInfo, CardDetail, CardMeta, ConnectorInfo,
     ContextFile, DeviceInfo, EventRow, IntakeItem, MailThread, PairingOffer,
@@ -225,6 +226,18 @@ pub struct AppState {
     pub mail: Signal<HashMap<String, Vec<MailThread>>>,
     /// 메시지 창에서 고른 상대 프로젝트.
     pub mail_sel: Signal<Option<String>>,
+    /// 변경 줄 메모(카드 → 아직 보내지 않은 메모). `diff_notes` 깃발이 켜져 있을 때만 채운다.
+    pub diff_notes: Signal<HashMap<String, Vec<DiffNote>>>,
+    /// 카드 워크트리의 git 상태(`git_actions`).
+    pub git: Signal<HashMap<String, GitStatus>>,
+    /// 서버가 준 커밋 메시지 초안(카드 → (번호, 글)). 번호가 오르면 커밋 칸이 받아 쓴다.
+    pub commit_draft: Signal<HashMap<String, (u64, String)>>,
+    /// 카드 PR의 검사·리뷰(`ci_feedback`). 본 적 없으면 없다.
+    pub ci: Signal<HashMap<String, CiReport>>,
+    /// 카드의 체크포인트(`checkpoints`, 새것이 앞).
+    pub checkpoints: Signal<HashMap<String, Vec<CheckpointInfo>>>,
+    /// 여러 에이전트 비교(`best_of_n`). 읽었는데 없으면 `None`.
+    pub bestof: Signal<HashMap<String, Option<BestOfRun>>>,
 
     // 화면에 보이지 않는 장부(untracked로만 읽는다).
     seen_version: Signal<u64>,
@@ -237,6 +250,10 @@ pub struct AppState {
     features_seq: Signal<u64>,
     /// 하위 카드 짝을 마지막으로 다시 읽게 한 이벤트의 seq.
     links_seq: Signal<u64>,
+    /// 체크포인트·비교·git·CI를 마지막으로 다시 읽게 한 이벤트의 seq.
+    pub(crate) ade_seq: Signal<u64>,
+    /// 메모 번호.
+    pub(crate) note_seq: Signal<u64>,
     /// 담당자·PR·자동 실행·메시지를 마지막으로 다시 읽게 한 이벤트의 seq.
     team_seq: Signal<u64>,
 }
@@ -335,6 +352,14 @@ impl AppState {
             automations: never(HashMap::new()),
             mail: never(HashMap::new()),
             mail_sel: signal(None),
+            diff_notes: signal(HashMap::new()),
+            git: never(HashMap::new()),
+            commit_draft: never(HashMap::new()),
+            ci: never(HashMap::new()),
+            checkpoints: never(HashMap::new()),
+            bestof: never(HashMap::new()),
+            ade_seq: signal(snap0_head),
+            note_seq: signal(0),
             seen_version: signal(0),
             last_intake_seq: signal(0),
             notified: signal(None),
@@ -481,6 +506,7 @@ impl AppState {
         });
         if self.card_tab.get_untracked() == CardTab::Changes {
             self.send(Action::LoadDiff(path.clone()));
+            self.load_changes_extras(&path);
         }
         batch(|| {
             if self.side.get_untracked() != Side::Card
@@ -589,7 +615,8 @@ impl AppState {
         if tab == CardTab::Changes
             && let Some(c) = self.selected_card.get_untracked()
         {
-            self.send(Action::LoadDiff(c));
+            self.send(Action::LoadDiff(c.clone()));
+            self.load_changes_extras(&c);
         }
     }
 
@@ -1071,6 +1098,12 @@ impl AppState {
                     self.toast(n, false);
                 }
             }
+            o @ (Outcome::NotesSent { .. }
+            | Outcome::Git { .. }
+            | Outcome::CommitDraft { .. }
+            | Outcome::Ci { .. }
+            | Outcome::Checkpoints { .. }
+            | Outcome::BestOf { .. }) => self.apply_ade(o),
             Outcome::Connectors(v) => self.connectors.update(|x| *x = v),
             Outcome::Devices(v) => self.devices.update(|x| *x = v),
             Outcome::Pairing(p) => {
@@ -1140,6 +1173,7 @@ impl AppState {
             }
         }
         self.follow_team(&snap);
+        self.follow_ade(&snap);
         self.notify_new_inbox(&snap, notify);
         self.notify_finished(&snap, notify);
         // 수집함·카드 상태가 바뀌었으면 수집함을 다시 읽는다.
@@ -1239,6 +1273,7 @@ impl AppState {
     /// 서버가 준 깃발 값을 반영한다. 하위 카드가 새로 켜지면 짝을 읽고, 꺼지면 지운다.
     /// 담당자·PR·메시지도 켜지면 읽고, 꺼지면 비운다.
     fn features_arrived(&self, f: FeatureSet) {
+        self.ade_flags_changed(&f);
         let fan_before = self.features.with_untracked(|x| x.on(ids::FAN_OUT));
         let fan_now = f.on(ids::FAN_OUT);
         let meta_before = self

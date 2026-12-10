@@ -4,6 +4,7 @@
 //! 구독 스레드가 갱신하는 [`Live`] 스냅숏을 그린다. 플랫폼마다 다른 일(로컬 폴더 열기,
 //! 업데이트)은 [`Host`]가 맡는다.
 
+use crate::ade::{BestOfRun, CheckpointInfo, CiReport, DiffNote, GitStatus};
 use crate::board::{
     AgentInfo, Automation, Board, BoardSnapshot, BotInfo, CardDetail, CardMeta, Connection,
     ConnectorInfo, ContextFile, DeviceInfo, EventRow, IntakeItem, MailThread, PairingOffer, PrInfo,
@@ -272,6 +273,57 @@ pub enum Action {
         peer: String,
         mark: MailMark,
     },
+    /// 변경 줄 메모를 한 메시지로 카드의 봇에게 보낸다(`diff_notes`). 결과는 [`Outcome::NotesSent`].
+    SendDiffNotes {
+        card: String,
+        notes: Vec<DiffNote>,
+    },
+    /// 카드 워크트리의 git 상태(`git_actions`). 결과는 [`Outcome::Git`].
+    LoadGit(String),
+    /// 커밋 메시지 초안(바뀐 파일로; `ask_agent`면 떠 있는 봇에게도 부탁한다). 결과는 [`Outcome::CommitDraft`].
+    DraftCommit {
+        card: String,
+        ask_agent: bool,
+    },
+    /// 바뀐 것을 모두 커밋한다.
+    Commit {
+        card: String,
+        message: String,
+    },
+    /// 카드 브랜치를 푸시한다.
+    Push(String),
+    /// PR을 연다(`gh`가 없으면 브라우저의 비교 화면).
+    OpenPr(String),
+    /// 카드 PR의 검사·리뷰를 본다(`ci_feedback`). `send`면 새것을 봇에게 보낸다. 결과는 [`Outcome::Ci`].
+    CheckCi {
+        card: String,
+        send: bool,
+    },
+    /// 마지막으로 본 CI 결과(서버가 기억한 것).
+    LoadCi(String),
+    /// 체크포인트 목록(`checkpoints`). 결과는 [`Outcome::Checkpoints`].
+    LoadCheckpoints(String),
+    /// 지금 모습을 체크포인트로 찍는다.
+    SaveCheckpoint(String),
+    /// 체크포인트로 되돌린다.
+    RestoreCheckpoint {
+        card: String,
+        n: u64,
+    },
+    /// 여러 에이전트 비교(`best_of_n`). 결과는 [`Outcome::BestOf`].
+    LoadBestOf(String),
+    /// 에이전트마다 시도 하나로 시작한다(빈 이름은 봇이 정한 에이전트).
+    StartBestOf {
+        card: String,
+        agents: Vec<String>,
+        prompt: String,
+    },
+    /// 시도 k를 카드의 결과로 남긴다.
+    PickBestOf {
+        card: String,
+        k: u32,
+    },
+    CancelBestOf(String),
     /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
     CheckUpdate(bool),
     /// 함께 설치된 `jadecode update`로 갈아 끼운다.
@@ -344,6 +396,42 @@ pub enum Outcome {
     Mail {
         project: String,
         threads: Vec<MailThread>,
+        note: Option<String>,
+    },
+    /// 변경 줄 메모를 보냈다(화면은 그 카드의 메모를 비운다).
+    NotesSent {
+        card: String,
+        note: String,
+    },
+    /// 카드 워크트리의 git 상태. `note`가 있으면 알림, `open`이 있으면 브라우저로 연다.
+    Git {
+        card: String,
+        status: GitStatus,
+        note: Option<String>,
+        open: Option<String>,
+    },
+    /// 커밋 메시지 초안.
+    CommitDraft {
+        card: String,
+        message: String,
+        note: Option<String>,
+    },
+    /// CI·리뷰를 본 결과(없으면 아직 본 적 없음).
+    Ci {
+        card: String,
+        report: Option<CiReport>,
+        note: Option<String>,
+    },
+    /// 체크포인트 목록(새것이 앞).
+    Checkpoints {
+        card: String,
+        list: Vec<CheckpointInfo>,
+        note: Option<String>,
+    },
+    /// 여러 에이전트 비교(없으면 None).
+    BestOf {
+        card: String,
+        run: Option<BestOfRun>,
         note: Option<String>,
     },
     /// 새 판(태그). 없으면 None.
@@ -781,6 +869,168 @@ fn run_action(
                 Outcome::Info(format!("{} 단계로 옮겼습니다", format::stage_label(&stage)))
             }
             Err(e) => fail("단계를 옮기지 못했습니다", e),
+        },
+        Action::SendDiffNotes { card, notes } => match rt.block_on(b.notes_send(&card, &notes)) {
+            Ok((delivered, _)) => Outcome::NotesSent {
+                card,
+                note: if delivered {
+                    format!("메모 {}개를 봇에게 보냈습니다", notes.len())
+                } else {
+                    "메모를 남겼지만 봇에게 전하지 못했습니다".to_string()
+                },
+            },
+            Err(e) => fail("메모 보내기 실패", e),
+        },
+        Action::LoadGit(card) => match rt.block_on(b.git_status(&card)) {
+            Ok(status) => Outcome::Git {
+                card,
+                status,
+                note: None,
+                open: None,
+            },
+            Err(e) => fail("git 상태 읽기 실패", e),
+        },
+        Action::DraftCommit { card, ask_agent } => {
+            match rt.block_on(b.git_draft(&card, ask_agent)) {
+                Ok((message, asked)) => Outcome::CommitDraft {
+                    card,
+                    message,
+                    note: asked.then(|| "봇에게 초안을 부탁했습니다 · 답은 대화에 옵니다".into()),
+                },
+                Err(e) => fail("초안 만들기 실패", e),
+            }
+        }
+        Action::Commit { card, message } => match rt.block_on(b.git_commit(&card, &message)) {
+            Ok(n) => Outcome::Git {
+                status: rt.block_on(b.git_status(&card)).unwrap_or_default(),
+                card,
+                note: Some(if n > 1 {
+                    format!("레포 {n}개에 커밋했습니다")
+                } else {
+                    "커밋했습니다".into()
+                }),
+                open: None,
+            },
+            Err(e) => fail("커밋 실패", e),
+        },
+        Action::Push(card) => match rt.block_on(b.git_push(&card)) {
+            Ok(branches) => Outcome::Git {
+                status: rt.block_on(b.git_status(&card)).unwrap_or_default(),
+                card,
+                note: Some(format!("푸시했습니다 · {}", branches.join(", "))),
+                open: None,
+            },
+            Err(e) => fail("푸시 실패", e),
+        },
+        Action::OpenPr(card) => match rt.block_on(b.git_pr(&card)) {
+            Ok((url, created)) => Outcome::Git {
+                status: rt.block_on(b.git_status(&card)).unwrap_or_default(),
+                card,
+                note: Some(if created {
+                    "PR을 열었습니다".into()
+                } else {
+                    "gh가 없어 브라우저에서 PR 화면을 엽니다".into()
+                }),
+                open: Some(url),
+            },
+            Err(e) => fail("PR 열기 실패", e),
+        },
+        Action::CheckCi { card, send } => match rt.block_on(b.ci_check(&card, send)) {
+            Ok((_, false, _)) => Outcome::Ci {
+                card,
+                report: None,
+                note: Some("gh가 없어 검사를 읽지 못했습니다".into()),
+            },
+            Ok((report, true, sent)) => {
+                let note = if sent {
+                    "새로 걸린 것을 봇에게 보냈습니다".to_string()
+                } else if report.failed() == 0 && report.comments.is_empty() {
+                    "실패한 검사와 리뷰가 없습니다".to_string()
+                } else if send {
+                    "새로 걸린 것이 없습니다(이미 보냈습니다)".to_string()
+                } else {
+                    format!("실패 {} · 리뷰 {}", report.failed(), report.comments.len())
+                };
+                Outcome::Ci {
+                    card,
+                    report: Some(report),
+                    note: Some(note),
+                }
+            }
+            Err(e) => fail("CI 확인 실패", e),
+        },
+        Action::LoadCi(card) => match rt.block_on(b.ci_status(&card)) {
+            Ok(report) => Outcome::Ci {
+                card,
+                report,
+                note: None,
+            },
+            Err(e) => fail("CI 결과 읽기 실패", e),
+        },
+        Action::LoadCheckpoints(card) => match rt.block_on(b.checkpoints(&card)) {
+            Ok(list) => Outcome::Checkpoints {
+                card,
+                list,
+                note: None,
+            },
+            Err(e) => fail("체크포인트 읽기 실패", e),
+        },
+        Action::SaveCheckpoint(card) => match rt.block_on(b.checkpoint_create(&card)) {
+            Ok(n) => Outcome::Checkpoints {
+                list: rt.block_on(b.checkpoints(&card)).unwrap_or_default(),
+                card,
+                note: Some(match n {
+                    Some(n) => format!("체크포인트 {n}을 찍었습니다"),
+                    None => "지난 체크포인트와 같아 찍지 않았습니다".into(),
+                }),
+            },
+            Err(e) => fail("체크포인트 찍기 실패", e),
+        },
+        Action::RestoreCheckpoint { card, n } => {
+            match rt.block_on(b.checkpoint_restore(&card, n)) {
+                Ok(()) => Outcome::Checkpoints {
+                    list: rt.block_on(b.checkpoints(&card)).unwrap_or_default(),
+                    card,
+                    note: Some(format!("체크포인트 {n}로 되돌렸습니다")),
+                },
+                Err(e) => fail("되돌리기 실패", e),
+            }
+        }
+        Action::LoadBestOf(card) => match rt.block_on(b.bestof_get(&card)) {
+            Ok(run) => Outcome::BestOf {
+                card,
+                run,
+                note: None,
+            },
+            Err(e) => fail("비교 읽기 실패", e),
+        },
+        Action::StartBestOf {
+            card,
+            agents,
+            prompt,
+        } => match rt.block_on(b.bestof_start(&card, &agents, &prompt)) {
+            Ok(()) => Outcome::BestOf {
+                run: rt.block_on(b.bestof_get(&card)).ok().flatten(),
+                card,
+                note: Some(format!("에이전트 {}개가 따로 시작했습니다", agents.len())),
+            },
+            Err(e) => fail("여러 에이전트로 시작 실패", e),
+        },
+        Action::PickBestOf { card, k } => match rt.block_on(b.bestof_pick(&card, k)) {
+            Ok(()) => Outcome::BestOf {
+                run: rt.block_on(b.bestof_get(&card)).ok().flatten(),
+                card,
+                note: Some(format!("시도 {k}를 남겼습니다")),
+            },
+            Err(e) => fail("고르기 실패", e),
+        },
+        Action::CancelBestOf(card) => match rt.block_on(b.bestof_cancel(&card)) {
+            Ok(()) => Outcome::BestOf {
+                run: rt.block_on(b.bestof_get(&card)).ok().flatten(),
+                card,
+                note: Some("비교를 그만두었습니다".into()),
+            },
+            Err(e) => fail("그만두기 실패", e),
         },
         Action::CheckUpdate(manual) => match host.latest_release_tag() {
             Ok(tag) => Outcome::Update {

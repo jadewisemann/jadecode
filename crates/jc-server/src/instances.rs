@@ -73,6 +73,8 @@ pub struct InstanceSpec {
     /// 재시작 때 다시 쓰는 설정(비어 있으면 task가 채운다).
     pub driver_config: DriverConfig,
     pub hooks: SpawnHooks,
+    /// 첫 브리프 끝에 덧붙이는 글(여러 에이전트 비교의 "너는 시도 k다" 같은 것). 보통 비어 있다.
+    pub extra_brief: String,
 }
 
 impl InstanceSpec {
@@ -757,6 +759,14 @@ impl Manager {
                 if v["body"]["actor"]["role"].as_str() == Some("orchestrator") {
                     continue;
                 }
+                // 여러 에이전트 비교의 시도는 사람이 고른다. 시도의 보고·끝남으로는 깨지 않는다.
+                if v["body"]["actor"]["instance"]
+                    .as_str()
+                    .or_else(|| v["body"]["instance"].as_str())
+                    .is_some_and(crate::bestof::is_attempt)
+                {
+                    continue;
+                }
                 // 자동 기록(report auto)은 깨우지 않는다(S3 규칙 1).
                 if kind == "msg.report" && v["body"]["auto"].as_bool().unwrap_or(false) {
                     continue;
@@ -1237,6 +1247,7 @@ pub fn build_brief(spec: &InstanceSpec) -> String {
                 }
             }
             s.push_str(&feature_brief(spec, false));
+            s.push_str(&spec.extra_brief);
         }
         (None, Role::Orchestrator) => {
             let p = spec.cwd.join("project.toml");
@@ -1293,6 +1304,9 @@ fn feature_brief(spec: &InstanceSpec, orchestrator: bool) -> String {
     }
     if f.on(ids::PR_LINKS) {
         s.push_str(crate::cardmeta::pr_brief());
+    }
+    if !orchestrator && (f.on(ids::DIFF_NOTES) || f.on(ids::CI_FEEDBACK)) {
+        s.push_str(crate::gitwork::brief());
     }
     s
 }
@@ -1392,6 +1406,7 @@ pub fn build_spec(
             workspace: PathBuf::new(),
         },
         hooks: SpawnHooks::default(),
+        extra_brief: String::new(),
     })
 }
 
