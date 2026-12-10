@@ -9,6 +9,9 @@
 //! 유닛 글은 순수 함수가 만든다(`Spec::unit_text`). `launchctl`·`systemctl`은 [`Runner`]로만 부른다.
 //! 시험과 `JADECODE_SERVICE_DRYRUN=1`은 [`DryRun`]으로 명령을 적기만 하고 실제 서비스 관리자를 건드리지 않는다.
 //! CLI(`jadecode service …`)와 앱의 설정 화면이 이 모듈을 함께 쓴다.
+//!
+//! 원격 접속 게이트웨이(`jadecode remote serve`)도 같은 유닛 글로 띄운다(`Spec::gateway`).
+//! 이름은 늘 `jadecode-remote`이고, 루트 대신 사용자 설정 폴더를 쓴다.
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -24,6 +27,8 @@ pub const PLATFORM_ENV: &str = "JADECODE_SERVICE_PLATFORM";
 pub const LABEL_PREFIX: &str = "dev.jadewisemann.";
 /// 서비스 출력(표준 출력·오류)을 모으는 곳(워크스페이스 기준).
 pub const LOG_FILE: &str = ".jadecode/logs/server.log";
+/// 원격 접속 게이트웨이 서비스 이름(컴퓨터마다 하나).
+pub const GATEWAY_ID: &str = "jadecode-remote";
 /// 같은 워크스페이스에 서버가 이미 돌 때 두 번째 서버의 종료 코드(EX_TEMPFAIL).
 /// 서비스 관리자는 잠시 뒤 다시 띄우므로, 먼저 돌던 서버가 끝나면 서비스가 이어받는다.
 pub const EXIT_LOCKED: i32 = 75;
@@ -120,6 +125,8 @@ pub struct Spec {
     pub uid: u32,
     /// 유닛에 넣을 환경(이름, 값). 적힌 차례대로 쓴다.
     pub env: Vec<(String, String)>,
+    /// 원격 접속 게이트웨이 유닛이다(`root`는 사용자 설정 폴더).
+    pub gateway: bool,
 }
 
 impl Spec {
@@ -151,7 +158,21 @@ impl Spec {
             unit_dir: unit_dir.to_path_buf(),
             uid,
             env,
+            gateway: false,
         }
+    }
+
+    /// 원격 접속 게이트웨이 유닛. `config_dir`은 사용자 설정 폴더(`remote.toml`이 있는 곳).
+    pub fn gateway(config_dir: &Path, exe: &Path) -> Result<Self> {
+        let mut s = Self::from_env(config_dir, exe)?;
+        s.id = GATEWAY_ID.into();
+        s.gateway = true;
+        for (k, v) in s.env.iter_mut() {
+            if k == SERVICE_ENV {
+                *v = GATEWAY_ID.into();
+            }
+        }
+        Ok(s)
     }
 
     /// 이 프로세스의 환경에서 만든다(`HOME`, `XDG_CONFIG_HOME`, `PATH`, `LANG`, uid).
@@ -197,16 +218,32 @@ impl Spec {
     }
 
     pub fn log_path(&self) -> PathBuf {
+        if self.gateway {
+            return self.root.join("remote.log");
+        }
         self.root.join(LOG_FILE)
     }
 
     /// 워크스페이스 표식(`jadecode.toml`). 이것이 없으면 서비스를 다시 띄우지 않는다.
+    /// 게이트웨이는 `remote.toml`.
     pub fn marker(&self) -> PathBuf {
+        if self.gateway {
+            return self.root.join("remote.toml");
+        }
         self.root.join("jadecode.toml")
     }
 
     /// 유닛이 돌리는 명령.
     pub fn argv(&self) -> Vec<String> {
+        if self.gateway {
+            return vec![
+                self.exe.display().to_string(),
+                "remote".into(),
+                "serve".into(),
+                "--config".into(),
+                self.root.display().to_string(),
+            ];
+        }
         vec![
             self.exe.display().to_string(),
             "server".into(),
@@ -284,8 +321,13 @@ pub fn plist_text(s: &Spec) -> String {
 pub fn systemd_text(s: &Spec) -> String {
     let mut o = String::new();
     o.push_str("[Unit]\n");
+    let what = if s.gateway {
+        "remote gateway"
+    } else {
+        "server"
+    };
     o.push_str(&format!(
-        "Description=jadecode server ({})\n",
+        "Description=jadecode {what} ({})\n",
         systemd_plain(&s.root.display().to_string())
     ));
     o.push_str(&format!(
@@ -639,7 +681,14 @@ pub fn check(spec: &Spec) -> Result<()> {
     if let Some((k, _)) = spec.env.iter().find(|(k, v)| ctl(k) || ctl(v)) {
         bail!("환경 변수 {k:?}에 제어 문자가 있어 서비스로 설치할 수 없다");
     }
-    if !spec.root.join("jadecode.toml").is_file() {
+    if spec.gateway {
+        if !spec.marker().is_file() {
+            bail!(
+                "원격 접속 설정이 없다(remote.toml 없음): {}",
+                spec.root.display()
+            );
+        }
+    } else if !spec.root.join("jadecode.toml").is_file() {
         bail!(
             "jadecode 워크스페이스가 아니다(jadecode.toml 없음): {}",
             spec.root.display()
@@ -825,7 +874,8 @@ pub fn list(platform: Platform, unit_dir: &Path) -> Vec<Listed> {
                     .to_string(),
                 Platform::Systemd => name.strip_suffix(".service")?.to_string(),
             };
-            if !id.starts_with("jadecode-") {
+            // 게이트웨이 유닛은 워크스페이스 서비스가 아니다(`jadecode remote`가 다룬다).
+            if !id.starts_with("jadecode-") || id == GATEWAY_ID {
                 return None;
             }
             let text = std::fs::read_to_string(e.path()).unwrap_or_default();
@@ -961,6 +1011,7 @@ mod tests {
                 ("PATH".into(), "/opt/homebrew/bin:/usr/bin:/bin".into()),
                 ("LANG".into(), "ko_KR.UTF-8".into()),
             ],
+            gateway: false,
             id,
             root,
             exe: PathBuf::from("/Applications/jadecode.app/Contents/MacOS/jadecode"),
@@ -1122,6 +1173,81 @@ mod tests {
             None,
         );
         (s, tmp)
+    }
+
+    /// 게이트웨이 유닛: 같은 유닛 글에 `remote serve --config <폴더>`, 표식은 `remote.toml`, 로그는 `remote.log`.
+    fn gateway_spec(platform: Platform) -> (Spec, jc_core::testkit::TempRoot) {
+        let tmp = jc_core::testkit::TempRoot::new("jgw");
+        let cfg = tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut s = Spec::new(
+            platform,
+            &cfg,
+            Path::new("/bin/sh"),
+            &tmp.path().join("units"),
+            501,
+            None,
+            None,
+        );
+        s.id = GATEWAY_ID.into();
+        s.gateway = true;
+        s.env[0].1 = GATEWAY_ID.into();
+        (s, tmp)
+    }
+
+    #[test]
+    fn gateway_unit_runs_remote_serve() {
+        let (s, tmp) = gateway_spec(Platform::Systemd);
+        let cfg = s.root.display().to_string();
+        assert_eq!(s.label(), "jadecode-remote.service");
+        assert_eq!(
+            s.argv(),
+            ["/bin/sh", "remote", "serve", "--config", cfg.as_str()]
+        );
+        let text = s.unit_text();
+        assert!(
+            text.contains("Description=jadecode remote gateway"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("ConditionPathExists={cfg}/remote.toml")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("StandardOutput=append:{cfg}/remote.log")),
+            "{text}"
+        );
+        assert!(
+            text.contains("Environment=\"JADECODE_SERVICE=jadecode-remote\""),
+            "{text}"
+        );
+        // 설정이 없으면 설치하지 않는다.
+        assert!(install(&s, &mut DryRun::new(false)).is_err());
+        std::fs::write(s.root.join("remote.toml"), "enabled = true\n").unwrap();
+        let mut r = DryRun::new(false);
+        let got = install(&s, &mut r).unwrap();
+        assert_eq!(got.change, Change::Created);
+        assert_eq!(
+            r.calls,
+            [
+                "systemctl --user daemon-reload".to_string(),
+                "systemctl --user enable --now jadecode-remote.service".to_string(),
+            ]
+        );
+        // 워크스페이스 서비스 목록에는 나오지 않는다.
+        assert!(list(Platform::Systemd, &tmp.path().join("units")).is_empty());
+        let mut r = DryRun::new(false);
+        assert!(uninstall(&s, &mut r).unwrap());
+        assert_eq!(
+            r.calls[0],
+            "systemctl --user disable --now jadecode-remote.service"
+        );
+
+        let (l, _tmp) = gateway_spec(Platform::Launchd);
+        assert_eq!(l.label(), "dev.jadewisemann.jadecode-remote");
+        let plist = l.unit_text();
+        assert!(plist.contains("<string>remote</string>"), "{plist}");
+        assert!(plist.contains("remote.toml</key>"), "{plist}");
     }
 
     #[test]

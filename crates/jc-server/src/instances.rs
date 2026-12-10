@@ -15,7 +15,7 @@ use jc_core::proto::body::{
     InstanceExited, InstanceFailed, InstanceFileWritten, InstanceInit, InstanceMcpMissing,
     InstanceOutput, InstanceRestarted, InstanceStarted, InstanceToolUse, InstanceTurnEnd,
     InstanceTurnError, InstanceWakeDigest, MsgReport, PermissionRequested, PermissionResolved,
-    TurnUsage, MODE_ASK_HUMAN, MODE_AUTO_ALLOW,
+    RemoteFrom, TurnUsage, MODE_ASK_HUMAN, MODE_AUTO_ALLOW,
 };
 use jc_core::proto::kind as k;
 use jc_core::proto::status::{CardStatus, Decision, InstanceState, ReportStatus, Source};
@@ -134,6 +134,8 @@ pub enum ManagerMsg {
         request_seq: u64,
         allow: bool,
         message: String,
+        /// 원격 승인 페이지에서 답했으면 그 기기(`permission.resolved`의 `remote`).
+        remote: Option<RemoteFrom>,
         reply: oneshot::Sender<Result<()>>,
     },
     Stats {
@@ -299,13 +301,20 @@ impl InstanceManager {
         })
     }
 
-    pub async fn resolve_permission(&self, seq: u64, allow: bool, message: &str) -> Result<()> {
+    pub async fn resolve_permission(
+        &self,
+        seq: u64,
+        allow: bool,
+        message: &str,
+        remote: Option<RemoteFrom>,
+    ) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(ManagerMsg::ResolvePermission {
                 request_seq: seq,
                 allow,
                 message: message.to_string(),
+                remote,
                 reply: tx,
             })
             .await
@@ -322,8 +331,8 @@ impl InstanceManager {
     }
 }
 
-/// 권한 답(허용, 메시지)을 받는 쪽.
-type PermReply = oneshot::Sender<(bool, String)>;
+/// 권한 답(허용, 메시지, 원격 기기)을 받는 쪽.
+type PermReply = oneshot::Sender<(bool, String, Option<RemoteFrom>)>;
 
 /// 권한 대기자들: 요청 seq → (인스턴스, 답을 기다리는 송신자).
 #[derive(Default)]
@@ -368,7 +377,7 @@ impl PermTable {
             .collect();
         for k in keys {
             if let Some((_, tx)) = st.waiters.remove(&k) {
-                let _ = tx.send((false, message.to_string()));
+                let _ = tx.send((false, message.to_string(), None));
             }
         }
     }
@@ -637,6 +646,7 @@ impl Manager {
                 request_seq,
                 allow,
                 message,
+                remote,
                 reply,
             } => {
                 // 요청을 남기는 중이면 대기자가 들어갈 때까지 기다린다(관리자 루프는 막지 않는다).
@@ -648,7 +658,7 @@ impl Manager {
                     };
                     let r = match taken {
                         Some(tx) => tx
-                            .send((allow, message))
+                            .send((allow, message, remote))
                             .map_err(|_| anyhow::anyhow!("waiter gone")),
                         None => Err(anyhow::anyhow!("no pending permission {request_seq}")),
                     };
@@ -1987,6 +1997,7 @@ async fn decide_permission_task(
                     source: Source::Policy,
                     request_seq: seq,
                     message: None,
+                    remote: None,
                 },
             ),
         )
@@ -2035,10 +2046,10 @@ async fn decide_permission_task(
     let answered = tokio::time::timeout(timeout, rx).await;
     pending.take(seq);
     let timed_out = answered.is_err();
-    let (allow, message) = match answered {
-        Ok(Ok((a, m))) => (a, m),
-        Ok(Err(_)) => (false, INSTANCE_STOPPED.to_string()),
-        Err(_) => (false, "사람 응답 시간 초과".to_string()),
+    let (allow, message, remote) = match answered {
+        Ok(Ok((a, m, r))) => (a, m, r),
+        Ok(Err(_)) => (false, INSTANCE_STOPPED.to_string(), None),
+        Err(_) => (false, "사람 응답 시간 초과".to_string(), None),
     };
     let stopped = message == INSTANCE_STOPPED;
     let restarted = message == INSTANCE_RESTARTED;
@@ -2059,6 +2070,7 @@ async fn decide_permission_task(
                 },
                 request_seq: seq,
                 message: Some(message.clone()),
+                remote,
             },
         ),
     )
@@ -2138,6 +2150,7 @@ pub(crate) async fn sweep_orphans(
                 source: Source::Restart,
                 request_seq: p["seq"].as_u64().unwrap_or_default(),
                 message: Some("서버가 다시 시작되어 요청한 인스턴스가 없다".into()),
+                remote: None,
             },
         ));
     }

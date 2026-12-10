@@ -41,6 +41,25 @@ pub(super) fn head_title(title: impl Into<SharedString>, sub: Option<String>) ->
 }
 
 /// 도움말 여러 줄. 긴 문단은 감싸기가 어긋나 상자 밖으로 나가므로 문장마다 줄을 나눈다.
+/// 연결 QR(흰 바탕, 둘레 여백 4칸).
+fn qr_view(m: &[Vec<bool>]) -> Div {
+    let cell = 4.;
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .p(px(cell * 4.))
+        .bg(rgb(0xffffff))
+        .rounded(px(8.))
+        .children(m.iter().map(|row| {
+            div().flex().flex_row().children(row.iter().map(|&on| {
+                div()
+                    .size(px(cell))
+                    .bg(rgb(if on { 0x000000 } else { 0xffffff }))
+            }))
+        }))
+}
+
 fn help_lines(color: u32, lines: &[&'static str]) -> Div {
     div().flex().flex_col().gap(px(2.)).min_w(px(0.)).children(
         lines
@@ -781,6 +800,7 @@ impl Workspace {
             (SettingsTab::General, "일반", "set-general"),
             (SettingsTab::Connectors, "연결", "set-conn"),
             (SettingsTab::Agents, "에이전트·봇", "set-agents"),
+            (SettingsTab::Remote, "원격 접속", "set-remote"),
         ] {
             tabs = tabs.child(seg_item(key, label, tab == t).on_click(cx.listener(
                 move |this, _: &ClickEvent, _w, cx| {
@@ -788,6 +808,7 @@ impl Workspace {
                     match t {
                         SettingsTab::Connectors => this.send(Action::LoadConnectors),
                         SettingsTab::Agents => this.send(Action::LoadAgents),
+                        SettingsTab::Remote => this.send(Action::LoadRemote),
                         SettingsTab::General => {}
                     }
                     cx.notify();
@@ -808,6 +829,7 @@ impl Workspace {
                 SettingsTab::General => self.general_page(cx),
                 SettingsTab::Connectors => self.connectors_page(cx),
                 SettingsTab::Agents => self.agents_page(cx),
+                SettingsTab::Remote => self.remote_page(cx),
             }))
             .into_any_element()
     }
@@ -1102,6 +1124,335 @@ impl Workspace {
                 "앱을 닫아도 워커가 계속 돌게 하려면 서비스로 설치하세요. 로그인하면 함께 뜹니다.",
             ))
             .child(tile)
+    }
+
+    /// 설정 → 원격 접속: 이 컴퓨터 하나의 게이트웨이(켜기·주소·폴더·휴대폰 연결·기기).
+    fn remote_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tile = || {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .px(px(16.))
+                .py(px(14.))
+                .rounded(px(12.))
+                .bg(rgb(SURF))
+                .border_1()
+                .border_color(rgb(LINE))
+        };
+        let head = |t: &'static str| txt(FS_BODY, TEXT).font_weight(W_SEMI).child(t);
+        let v = match &self.remote {
+            None => {
+                return div()
+                    .p(px(32.))
+                    .child(txt(FS_SUB, FAINT).child("원격 접속 상태를 읽는 중…"))
+                    .into_any_element()
+            }
+            Some(Err(e)) => {
+                return div()
+                    .p(px(32.))
+                    .child(txt(FS_SUB, MUTED).child(e.clone()))
+                    .into_any_element()
+            }
+            Some(Ok(v)) => v.clone(),
+        };
+        // 켜짐·꺼짐
+        let (dot, title, sub) = match (v.enabled, v.running) {
+            (true, true) => (GREEN, "켜짐 · 받는 중", v.base_url.clone()),
+            (true, false) => (
+                AMBER,
+                "켜짐 · 게이트웨이가 멈춰 있음",
+                "서비스가 곧 띄웁니다. 오래 멈춰 있으면 터미널에서 jadecode remote serve"
+                    .to_string(),
+            ),
+            _ => (
+                FAINT,
+                "꺼짐",
+                "켜면 이 컴퓨터에 게이트웨이를 상주 서비스로 띄웁니다".to_string(),
+            ),
+        };
+        let toggle = if self.remote_busy {
+            btn_sm("rm-toggle", "바꾸는 중…", Btn::Secondary).opacity(0.6)
+        } else if v.enabled {
+            btn_sm("rm-toggle", "끄기", Btn::Ghost).on_click(cx.listener(
+                |this, _: &ClickEvent, _w, cx| {
+                    this.remote_busy = true;
+                    this.send(Action::RemoteEnable(false));
+                    cx.notify();
+                },
+            ))
+        } else {
+            btn_sm("rm-toggle", "켜기", Btn::Primary).on_click(cx.listener(
+                |this, _: &ClickEvent, _w, cx| {
+                    this.remote_busy = true;
+                    this.send(Action::RemoteEnable(true));
+                    cx.notify();
+                },
+            ))
+        };
+        let status = tile().child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(rgb(dot))
+                        .shadow(parts::ring(dot, 0.2, 3.)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(2.))
+                        .child(txt(FS_BODY, TEXT).font_weight(W_MEDIUM).child(title))
+                        .child(txt(FS_SUB, FAINT).truncate().child(sub)),
+                )
+                .child(toggle),
+        );
+        // 주소
+        let addr = tile()
+            .child(txt(FS_SUB, FAINT).child("받을 주소는 기본으로 이 컴퓨터 안(127.0.0.1)입니다."))
+            .child(self.remote_addr.clone())
+            .child(self.remote_url.clone())
+            .when(v.exposed, |d| {
+                d.child(txt(FS_SUB, AMBER).child(
+                    "이 컴퓨터 밖에서도 닿는 주소입니다. 같은 망의 누구나 이 페이지에 닿고, 내용은 암호화되지 않습니다.",
+                ))
+            })
+            .child(help_lines(
+                MUTED,
+                &[
+                    "휴대폰에서 열려면 Tailscale Serve를 권합니다: tailscale serve --bg 7391",
+                    "그 https 주소를 휴대폰 주소에 적으면 연결 QR에 들어갑니다. ssh 터널도 됩니다.",
+                ],
+            ))
+            .child(
+                div().flex().flex_row().child(
+                    btn_sm("rm-addr", "주소 저장", Btn::Secondary).on_click(cx.listener(
+                        |this, _: &ClickEvent, _w, cx| {
+                            let addr = this.remote_addr.read(cx).text();
+                            let url = this.remote_url.read(cx).text();
+                            this.send(Action::RemoteAddr { addr, url });
+                        },
+                    )),
+                ),
+            );
+        // 만들 수 있는 폴더
+        let mut roots = tile().child(txt(FS_SUB, FAINT).child(
+            "휴대폰에서 새 워크스페이스를 만들 때 고를 수 있는 폴더입니다. 이 폴더 바로 아래에만 만듭니다.",
+        ));
+        for (i, r) in v.roots.iter().enumerate() {
+            let dir = r.clone();
+            roots = roots.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        txt(FS_SM, BODY)
+                            .font_family(MONO)
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(tilde(r)),
+                    )
+                    .when(v.roots.len() > 1, |d| {
+                        d.child(
+                            btn_sm(
+                                SharedString::from(format!("rm-root-{i}")),
+                                "빼기",
+                                Btn::Ghost,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _w, _cx| {
+                                    this.send(Action::RemoteRoot {
+                                        dir: dir.clone(),
+                                        add: false,
+                                    });
+                                },
+                            )),
+                        )
+                    }),
+            );
+        }
+        roots = roots.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(self.remote_root.clone())
+                .child(
+                    btn_sm("rm-root-add", "더하기", Btn::Secondary).on_click(cx.listener(
+                        |this, _: &ClickEvent, _w, cx| {
+                            let dir = this.remote_root.read(cx).text();
+                            this.remote_root.update(cx, |i, cx| i.clear(cx));
+                            this.send(Action::RemoteRoot { dir, add: true });
+                        },
+                    )),
+                ),
+        );
+        let left = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(10.))
+            .child(head("원격 접속"))
+            .child(txt(FS_SUB, FAINT).child(
+                "휴대폰 브라우저에서 이 컴퓨터의 모든 워크스페이스를 보고 권한·질문·단계 승인에 답합니다. 이 컴퓨터에 하나만 둡니다.",
+            ))
+            .child(status)
+            .child(head("주소").pt(px(8.)))
+            .child(addr)
+            .child(head("새 워크스페이스를 만들 수 있는 곳").pt(px(8.)))
+            .child(roots);
+
+        // 휴대폰 연결
+        let mut pair = tile();
+        match &self.remote_pair {
+            Some(p) if v.enabled => {
+                pair = pair
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(16.))
+                            .child(qr_view(&p.qr))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(6.))
+                                    .child(txt(FS_SUB, FAINT).child("휴대폰 카메라로 찍거나 코드를 입력하세요"))
+                                    .child(
+                                        txt(18., TEXT)
+                                            .font_family(MONO)
+                                            .font_weight(W_SEMI)
+                                            .child(p.code.clone()),
+                                    )
+                                    .child(
+                                        txt(FS_XS, FAINT)
+                                            .font_family(MONO)
+                                            .truncate()
+                                            .child(v.base_url.clone()),
+                                    )
+                                    .child(txt(FS_SUB, MUTED).child(
+                                        "10분 동안 한 번만 쓸 수 있습니다. 코드는 화면에만 보이고 해시로만 저장합니다.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div().flex().flex_row().child(
+                            btn_sm("rm-pair", "새 코드", Btn::Secondary).on_click(cx.listener(
+                                |this, _: &ClickEvent, _w, _cx| this.send(Action::RemotePair),
+                            )),
+                        ),
+                    );
+            }
+            _ => {
+                pair = pair
+                    .child(txt(FS_SUB, MUTED).child(if v.enabled {
+                        "QR을 만들어 휴대폰 카메라로 찍으세요. 기기마다 한 번 연결하면 됩니다."
+                    } else {
+                        "원격 접속을 켜면 휴대폰을 연결할 수 있습니다."
+                    }))
+                    .child(div().flex().flex_row().child(if v.enabled {
+                        btn_sm("rm-pair", "QR 만들기", Btn::Primary).on_click(cx.listener(
+                            |this, _: &ClickEvent, _w, _cx| this.send(Action::RemotePair),
+                        ))
+                    } else {
+                        btn_sm("rm-pair", "QR 만들기", Btn::Secondary).opacity(0.5)
+                    }));
+            }
+        }
+        // 연결한 기기
+        let now = jc_core::event::now_ms();
+        let mut devices = tile();
+        if v.devices.is_empty() {
+            devices = devices.child(txt(FS_SUB, FAINT).child("아직 연결한 기기가 없습니다"));
+        }
+        for d in &v.devices {
+            let id = d.id.clone();
+            devices = devices.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                txt(FS_BODY, TEXT)
+                                    .font_weight(W_MEDIUM)
+                                    .child(d.name.clone()),
+                            )
+                            .child(txt(FS_XS, FAINT).child(format!(
+                                "마지막 접속 {}",
+                                crate::format::ago(now, d.last_seen)
+                            ))),
+                    )
+                    .child(
+                        btn_sm(
+                            SharedString::from(format!("rm-dev-{}", d.id)),
+                            "연결 끊기",
+                            Btn::Ghost,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _w, _cx| {
+                                this.send(Action::RemoteRevoke(id.clone()));
+                            },
+                        )),
+                    ),
+            );
+        }
+        let right = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(10.))
+            .child(head("휴대폰 연결"))
+            .child(txt(FS_SUB, FAINT).child(format!(
+                "워크스페이스 {}개를 휴대폰에서 봅니다. 에이전트는 이 접속을 쓸 수 없습니다.",
+                v.workspaces
+            )))
+            .child(pair)
+            .child(head("연결한 기기").pt(px(8.)))
+            .child(devices);
+        div()
+            .id("remote")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(28.))
+                    .px(px(32.))
+                    .py(px(24.))
+                    .max_w(px(1080.))
+                    .child(left)
+                    .child(right),
+            )
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]

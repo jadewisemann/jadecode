@@ -32,6 +32,9 @@ pub struct CardAdded {
     pub card: String,
     pub id: String,
     pub title: String,
+    /// 원격 접속에서 만들었으면 그 기기(새로 더한 칸).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<super::RemoteFrom>,
 }
 
 /// `card.status_changed`. `source`는 rpc·cli(예전 시험 줄에는 없다).
@@ -66,6 +69,9 @@ pub struct CardApproved {
     pub stage: String,
     pub note: String,
     pub source: Source,
+    /// 원격 승인 페이지에서 승인했으면 그 기기(새로 더한 칸).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<super::RemoteFrom>,
 }
 
 /// `card.blocked_on_permission` — 권한 요청 때문에 사람 대기가 됐다.

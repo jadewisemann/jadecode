@@ -78,6 +78,7 @@ async fn info_lists_methods() {
         "card.pr_open",
         "card.pr_status",
         "card.worktree_cleanup",
+        "inbox.list",
     ];
     assert_eq!(r["result"]["methods"], json!(want.as_slice()), "{r}");
     assert_eq!(r["result"]["name"], "jadecode");
@@ -581,6 +582,59 @@ async fn tcp_requires_token_and_refuses_browser_origin() {
     assert!(tcp_connect(&addr, &format!("/?token={token}"), &[])
         .await
         .is_some());
+}
+
+/// 자식 도우미: `JC_CHILD_TCP`(`주소 토큰`)로 붙어 사람만 하는 메서드를 부른다.
+#[test]
+fn child_calls_human_only_over_tcp() {
+    let Ok(v) = std::env::var("JC_CHILD_TCP") else {
+        return;
+    };
+    let (addr, token) = v.split_once(' ').unwrap();
+    let c = jc_rpc::BlockingClient::new(jc_rpc::Endpoint::Tcp {
+        addr: addr.into(),
+        token: token.into(),
+    });
+    let out = match c.call(
+        "permission.resolve",
+        json!({"request_seq": 999_999, "allow": true}),
+    ) {
+        Ok(v) => format!("ok {v}"),
+        Err(e) => format!("err {e}"),
+    };
+    println!("CHILD:{out}");
+}
+
+/// TCP 토큰은 `server.json`에 있어 에이전트도 읽는다. 서버의 자손이 토큰으로 붙어도
+/// 사람만 하는 일은 거절하고 `security.refused`에 그 pid를 남긴다(C2). 자손이 아닌 연결은 사람이다.
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_token_does_not_make_an_agent_human() {
+    let h = TestServer::start(Opts::new(&[]).cards(0).watch(false).tcp()).await;
+    let jc_rpc::Endpoint::Tcp { addr, token } = h.endpoint() else {
+        panic!("not tcp");
+    };
+    let arg = format!("{addr} {token}");
+    let out = tokio::task::spawn_blocking(move || {
+        common::run_child("child_calls_human_only_over_tcp", &[("JC_CHILD_TCP", &arg)])
+    })
+    .await
+    .unwrap();
+    assert!(out.contains("(human_only)"), "{out}");
+    let mut ws = h.client().await;
+    let refused = ws.wait_event("global", "security.refused").await;
+    assert_eq!(refused["body"]["method"], "permission.resolve", "{refused}");
+    assert!(
+        refused["body"]["pid"].as_i64().unwrap_or(0) > 0,
+        "{refused}"
+    );
+    // 이 프로세스(서버 자신)의 TCP 연결은 사람이다: 사람 검사를 지나 없는 요청으로 거절된다.
+    let r = ws
+        .call(
+            "permission.resolve",
+            json!({"request_seq": 999_999, "allow": true}),
+        )
+        .await;
+    assert_eq!(r["error"]["data"]["reason"], "permission", "{r}");
 }
 
 async fn tcp_connect(

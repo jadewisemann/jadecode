@@ -41,6 +41,8 @@ cleanup() {
   rm -rf "$TMP"
 }
 trap cleanup EXIT
+# 사용자 설정(워크스페이스 목록·원격 접속)은 임시 폴더 것을 쓴다.
+export XDG_CONFIG_HOME="$TMP/config"
 
 Xvfb "$DISP" -screen 0 "${SW}x${SH}x24" -nolisten tcp >/dev/null 2>&1 &
 PIDS+=($!)

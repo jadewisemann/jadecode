@@ -474,3 +474,22 @@ impl Client {
         }
     }
 }
+
+/// 이 시험 실행 파일을 자식 프로세스로 다시 띄워 `test` 하나만 돌린다. 자식은 서버(이 프로세스)의
+/// 자손이므로 서버는 에이전트로 본다. 자식 시험은 `env`의 변수가 있을 때만 일하고 `CHILD:` 줄로 답한다.
+/// 막히는 함수다(비동기 시험에서는 `spawn_blocking`으로 부른다).
+pub fn run_child(test: &str, env: &[(&str, &str)]) -> String {
+    let exe = std::env::current_exe().expect("test binary");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--exact", test, "--nocapture", "--test-threads=1", "-q"]);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run child test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("CHILD:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}

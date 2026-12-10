@@ -24,6 +24,7 @@ pub fn run(args: &[String]) -> Result<()> {
         Some("install") => {
             let spec = Spec::from_env(&service_root(args, true)?, &exe()?)?;
             let got = service::install(&spec, runner.as_mut())?;
+            jc_server::gateway::store::register_quiet(&spec.root);
             let what = match got.change {
                 Change::Created => "설치했다",
                 Change::Updated => "유닛을 고쳐 다시 띄웠다",

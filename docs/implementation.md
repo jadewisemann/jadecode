@@ -11,9 +11,9 @@
 | `jc-core` | 일지(`events.jsonl`, 정본) + 색인(SQLite WAL, 투영) 쓰기·복구, `task.md` 앞머리·해시·비교 후 맞바꾸기 쓰기, 주제(마디 단위 일치), ULID/UUID, 워크스페이스 레이아웃, 기본 봇·정책 스캐폴드 |
 | `jc-driver` | A2 드라이버: `claude -p` stream-json 상주, 격리 플래그, 화이트리스트 환경, interrupt, SIGTERM→SIGKILL(프로세스 그룹), 봇 spec·권한 정책 |
 | `jc-mcp` | 인스턴스용 MCP 서버(stdio): `report`/`ask`/`propose`/`error`/`read_card`, 오케스트레이터용 `ack`/`send`/`reply`/`escalate`/`read_event`, `permission` RPC |
-| `jc-server` | JSON-RPC 2.0 over WebSocket(Unix 0600 / 루프백 TCP), 단일 쓰기 스레드, 구독, `task.md` 감시, 인스턴스 관리자, 권한 게이트, 오케스트레이터 깨우기 |
+| `jc-server` | JSON-RPC 2.0 over WebSocket(Unix 0600 / 루프백 TCP), 단일 쓰기 스레드, 구독, `task.md` 감시, 인스턴스 관리자, 권한 게이트, 오케스트레이터 깨우기, 컴퓨터 하나에 하나인 원격 게이트웨이(`gateway/`) |
 | `jc-client` | **GPUI 데스크톱 클라이언트**: 보드(프로젝트별/전체 칸반), 카드 상세(경로 진행·메시지·task.md), 오케스트레이터 대화 + 권한 승인, 봇·인스턴스 화면. `--dump`로 창 없이 스냅숏 확인 |
-| `jadecode-cli` | `init` `project add` `card add/list/show/status/next` `server` `service install/uninstall/status/logs/list` `rpc` `rpc-stream` `tail` `check` `bot list/add` `agents` `instance list/start/send/stop` `permission list/allow/deny` `policy` `top` |
+| `jadecode-cli` | `init` `project add` `card add/list/show/status/next` `server` `service install/uninstall/status/logs/list` `remote enable/disable/status/pair/devices/revoke/roots/serve` `rpc` `rpc-stream` `tail` `check` `bot list/add` `agents` `instance list/start/send/stop` `permission list/allow/deny` `policy` `top` |
 
 테스트 95개(`cargo test`) + 실제 에이전트로 도는 시험 스크립트 5종.
 
@@ -229,7 +229,7 @@ CLI·`jadecode-mcp`·앱·e2e 하니스·서버 통합 시험이 같은 클라�
 
 예전에는 앱이 마지막에 `.jadecode/jadecode.sock`을 고정으로 써 긴 경로의 서버를 못 찾았고, CLI는 `server.json`과 `JADECODE_SOCKET`을 보지 않았고, e2e는 경로를 고정했다. 어느 클라이언트도 TCP + 토큰으로 붙지 못했다. 다른 점은 세 군데만 남는다.
 
-- CLI: `--socket <p>`가 먼저다. `server.json`의 TCP 주소는 `--tcp`를 줄 때만 쓴다(TCP 연결은 사람으로 보므로, [사람만 하는 일](#사람만-하는-일)).
+- CLI: `--socket <p>`가 먼저다. `server.json`의 TCP 주소는 `--tcp`를 줄 때만 쓴다(토큰은 에이전트도 읽는다, [사람만 하는 일](#사람만-하는-일)).
 - `jadecode-mcp`·pi 확장: 서버가 띄울 때 넘긴 `--socket`을 쓴다.
 - e2e 하니스: 자기가 띄운 서버만 보도록 `JADECODE_SOCKET`을 보지 않는다(`server.json` → 기본 소켓).
 
@@ -299,7 +299,7 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 `permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`는 사람만 부를 수 있다(기준 C2, `jc-server/src/caller.rs`). `card.worktree_cleanup`은 누구나 부르지만 `force`(커밋하지 않은 작업도 지운다)는 사람만 쓴다. 에이전트 연결이 `force`를 주면 `human_only`로 거절하고 `security.refused`를 남긴다. 오케스트레이터 정책이 `Bash(jadecode:*)`를 허용하므로, 정책만으로는 오케스트레이터가 `jadecode permission allow <seq>`로 워커나 자기 권한 요청을 승인할 수 있었다. 그래서 서버가 연결 상대를 본다.
 
 - 유닉스 소켓 연결은 상대 pid를 읽는다. 서버 자신(앱이 서버를 품은 경우)이거나 서버 프로세스의 자손이 아니면 사람, 자손이면 에이전트다. 에이전트가 띄운 셸·`jadecode` CLI·`jadecode-mcp`는 모두 서버의 자손이다. 부모는 리눅스에서 `/proc/<pid>/stat`, 그 밖에서 `ps -o ppid=`로 거슬러 올라가고 64단까지 본다(넘으면 에이전트로 본다). pid를 모르면 사람으로 보고 한 번 기록한다.
-- TCP 연결은 토큰을 냈으므로 사람으로 본다. 그래서 `jadecode` CLI는 `server.json`의 TCP 주소·토큰을 저절로 쓰지 않고 `--tcp`를 줄 때만 쓴다(없으면 기본 소켓). 저절로 쓰면 에이전트 셸의 `jadecode permission allow`가 TCP로 붙어 사람 승인이 된다.
+- TCP 연결도 토큰만으로 사람으로 보지 않는다. 토큰은 `server.json`(0600)에 있어 같은 사용자로 도는 에이전트도 읽을 수 있다. 예전에는 토큰을 낸 TCP 연결을 사람으로 봐서, 에이전트가 토큰을 읽어 TCP로 붙으면 `permission.resolve`·`card.approve`가 통했다(C2 구멍). 이제 서버가 상대 소켓을 가진 프로세스를 찾는다. 리눅스는 `/proc/net/tcp`·`tcp6`에서 로컬 주소가 상대 주소, 원격 주소가 서버 쪽 주소인 소켓의 inode를 찾고 `/proc/<pid>/fd`에서 그 소켓을 연 프로세스를 찾는다. macOS는 `lsof -nP -iTCP@<상대 주소> -Fpn`의 `상대->서버` 줄을 읽는다. 찾은 프로세스 중 하나라도 서버의 자손이면 에이전트, 모두 아니면 사람이다. 찾지 못하면(다른 기계, 다른 사용자, 이미 끝남) 에이전트로 본다(닫힌 쪽으로, 한 번 기록). 거절 기록의 `pid`는 찾은 프로세스다. 시험 `tcp_token_does_not_make_an_agent_human`(서버의 자손으로 띄운 자식 프로세스가 토큰으로 붙는다). `jadecode` CLI는 그래도 `server.json`의 TCP 주소·토큰을 저절로 쓰지 않고 `--tcp`를 줄 때만 쓴다(두 겹).
 - 분류는 사람·에이전트를 가려야 할 때(사람만 하는 메서드, 서버 등급 종류·자동 보고·`actor`가 있는 append, `from`이 사람인 `instance.send`, 답장 대상이 있는 `intake.add`) 처음 한 번 하고 연결 동안 기억한다. 에이전트·자유 등급 append는 분류하지 않는다. 사람만 하는 메서드를 에이전트가 부르면 이유 `human_only`로 거절하고 `global` 주제에 `security.refused {method, pid}`를 남긴다.
 - 일지 종류마다 쓰는 쪽이 정해져 있다(`jc_core::proto::kind::writer`). `events.append`·`card.append_event`는 이 등급을 본다.
   - 서버 전용(`card.approved`·`card.exit_checked`·`security.refused`): 누가 넣든 `reserved`로 거절한다. 사람 승인을 흉내 내지 못하게 하려는 것이다.
@@ -312,7 +312,7 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 - `msg.post`는 말한 인스턴스를 연결의 프로세스로 정한다. 상대 pid부터 부모를 거슬러 올라가(`Peer::ancestor_pids`) 살아 있는 인스턴스의 pid(`instances.list`의 `pid`)를 찾고, 서버가 `actor {role, instance, card}`와 주제를 붙인다. 찾지 못하면 `instance`로 거절한다.
 - 프로젝트 이름은 slug 규칙을 따른다: 영문·숫자로 시작하고 영문·숫자·`_`·`-`만, 128자 이내(`jc_core::names::check_project`). 이름이 주제·환경 변수·프롬프트로 흘러가므로 경로 칸보다 좁다. `project.add`는 이름을 `slugify`(영문·숫자는 소문자, 나머지는 `-`)한 뒤 맞지 않으면 거절하고, `project`를 받는 다른 메서드(`cards.list`, `card.add`, `intake.*`, `connectors.save`)는 바꾸지 않고 `-32602`로 거절한다.
 
-한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기, `server.json`의 TCP 토큰을 읽어 붙기)는 막지 못하고, 범위 밖이다. `review` 조건은 보고의 `actor`로 리뷰 봇을 찾는다. 에이전트 연결이 넣는 `actor`는 부른 인스턴스로 강제하므로(위) 워커가 리뷰 봇인 척할 수 없다. 다만 에이전트도 `instance.start`로 리뷰 봇을 띄우고 `instance.send`로 말을 걸 수 있으므로, 리뷰가 독립적인지는 리뷰 봇이 워커의 지시를 따르지 않는 데 달려 있다. `report` 조건은 누가 보고했는지 보지 않으므로 카드의 어느 에이전트든 채울 수 있다. 서버가 꺼져 있을 때 CLI의 `card next`는 지금 단계에 종료 조건이 있으면(또는 `stages.toml`을 읽지 못하면) 옮기지 않는다. 조건을 확인할 서버가 없기 때문이다. claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
+한계: 이 장치는 지시를 따르는 에이전트가 자기 요청을 승인하는 것을 막는다. 일부러 서버의 프로세스 트리에서 빠져나가는 프로세스(이중 fork 뒤 init에 입양되기, launchd·systemd에 맡기기)는 막지 못하고, 범위 밖이다. `review` 조건은 보고의 `actor`로 리뷰 봇을 찾는다. 에이전트 연결이 넣는 `actor`는 부른 인스턴스로 강제하므로(위) 워커가 리뷰 봇인 척할 수 없다. 다만 에이전트도 `instance.start`로 리뷰 봇을 띄우고 `instance.send`로 말을 걸 수 있으므로, 리뷰가 독립적인지는 리뷰 봇이 워커의 지시를 따르지 않는 데 달려 있다. `report` 조건은 누가 보고했는지 보지 않으므로 카드의 어느 에이전트든 채울 수 있다. 서버가 꺼져 있을 때 CLI의 `card next`는 지금 단계에 종료 조건이 있으면(또는 `stages.toml`을 읽지 못하면) 옮기지 않는다. 조건을 확인할 서버가 없기 때문이다. claude 백엔드는 쓰기 범위를 가두지 않으므로(G9) `policy/`를 쓰지 못하게 막는 것은 아직 권한 정책에 달려 있다.
 
 ## 상주 실행(서비스)
 
@@ -343,6 +343,69 @@ exit = [ { report = "done" }, { review = "reviewer" } ]
 - **시험**: 단위(유닛 골든, 이스케이프, 제어 문자 거절, 상태 출력 읽기·재시작 간격, 다시 설치·바뀐 유닛·`bootstrap` 다시 해 보기·거절, 관리자 실패 때 유닛을 남김, 지운 워크스페이스의 유닛 찾기·내리기, `WorkingDirectory` 읽기, 환경 지우기, 로그 돌리기, `DryRun` 명령 목록), 서버(`tests/service.rs`: 두 번째 서버는 `WriterLocked`, 첫 서버는 그대로 답함, `server.json`의 `service`), CLI(`jadecode-cli/tests/service.rs`: 임시 HOME과 dry-run으로 설치·상태·다시 설치·제거, 워크스페이스가 아니면 거절, 워크스페이스를 지운 뒤 `list`·`status`·`uninstall --root`·`uninstall --id`, 로그 끝, 실제 `jadecode server --root`가 큰 로그를 돌리고 두 번째 서버를 75로 물리며 SIGTERM에 143으로 끝남), 앱(`local::pick`·`take_over` 표, `jc-client/tests/service_backend.rs`: 가짜 서비스 관리자가 이 프로세스 안에 서비스 서버를 띄우는 동안 로컬 백엔드 → 서비스 → 로컬 백엔드로 넘어감, CLI로 지운 서비스를 3번 뒤 이어받음, 재시작 간격의 서비스를 기다려 붙음).
 
 남은 것: 실제 launchd·systemd에서 돌려 본 적은 없다(이 컨테이너에는 사용자 systemd가 없고 Mac이 없다. `PathState`·`ConditionPathExists`가 재시작을 멈추는지도 실기에서 봐야 한다). 로그는 서비스가 뜰 때만 돌린다. linger는 켜 주지 않고 알리기만 한다. 앱 번들을 옮기거나 지우면 유닛이 옛 경로를 가리키므로 다시 설치해야 한다(`jadecode update`는 같은 경로에 갈아 끼우므로 괜찮다). 로컬 백엔드로 도는 앱이 있을 때 CLI로 서비스를 설치하면 서비스는 앱을 닫을 때까지 75로 물러난다(설치가 알린다. 앱의 설치 단추는 넘겨준다). 서비스에 붙은 앱은 서비스가 재시작하는 동안 "다시 연결하는 중…"으로 기다린다.
+
+## 원격 접속 게이트웨이 (C4)
+
+기준 C4. 휴대폰 브라우저에서 이 컴퓨터의 모든 워크스페이스를 보고 사람 일(권한·질문·단계 승인, 대화, 카드)을 한다. 워크스페이스마다가 아니라 **사용자 하나·컴퓨터 하나에 게이트웨이 하나**다. 코드는 `jc-server/src/gateway/`, CLI `jadecode remote`, 앱 설정 → 원격 접속(`jc-client/src/remote.rs`).
+
+**프로세스.** 게이트웨이는 따로 도는 프로세스다(`jadecode remote serve`). `remote enable`(또는 앱의 켜기)은 `service.rs`의 같은 코드로 사용자 서비스 `jadecode-remote`를 설치한다(`Spec::gateway`: 명령 `remote serve --config <설정 폴더>`, 로그 `remote.log`, `remote.toml`이 있는 동안만 다시 띄움, `service list`에는 나오지 않음). 앱은 게이트웨이를 자식으로 띄우지 않는다. 앱의 내장 서버 아래 자식은 에이전트로 분류되기 때문이다.
+
+**설정 폴더.** `store::Paths::from_env`: macOS `~/Library/Application Support/jadecode`, 그 밖은 `$XDG_CONFIG_HOME/jadecode`(없으면 `~/.config/jadecode`). 앱의 `prefs.json`과 같은 곳이다. 폴더 0700, 파일 0600(`write_private`: 임시 파일 → rename).
+
+| 파일 | 내용 |
+|---|---|
+| `remote.toml` | `enabled`, `addr`(기본 `127.0.0.1:7391`), `url`(휴대폰이 여는 주소), `roots`(비었으면 `~/jadecode`), `workspace_services` |
+| `remote-devices.json` | 기기 id·이름·솔트·`sha256(salt‖secret)`·만든 때·마지막 접속 |
+| `remote-pairing.json` | 연결 코드의 솔트·해시·만료(10분). 쓰면 지운다 |
+| `workspaces.json` | 워크스페이스 목록(경로·이름·더한 때). `jadecode init`, 앱이 연 워크스페이스, `service install`, 원격으로 만든 것 |
+| `remote-state.json` | 떠 있는 게이트웨이의 pid·주소(앱·CLI 상태 표시용) |
+
+워크스페이스 목록에 더해 설치된 워크스페이스 서비스(`service::list`의 `WorkingDirectory`)도 찾아 보탠다. 워크스페이스 id는 정규화한 경로의 해시 앞부분이다(`store::workspace_id`).
+
+**HTTP.** 손으로 쓴 HTTP/1.1(`http.rs`, `httparse`): 연결 하나에 요청 하나, 머리 16KB·본문 64KB 상한, 읽기 시간 상한. 길은 정해져 있다(`api.rs`).
+
+- `GET /` 페이지 하나(`page.html`, 바깥 자원 없음). `POST /api/pair`·`/api/login`·`/api/forget`.
+- `GET /api/home`(워크스페이스·상태·기다리는 일 수·허용 폴더), `POST /api/workspaces`(만들기).
+- `/api/ws/<id>/`: `start`, `inbox`, `resolve`, `approve`, `answer`, `projects`, `chat`(GET·POST), `board`, `card`, `card/send`, `cards`. 그 밖은 404.
+
+**인증.**
+
+- 연결 코드: 16자(`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`, 80비트), 10분, 한 번. 새 코드를 내면 앞 코드는 무효. 화면(CLI·앱 QR)에만 보이고 저장소에는 솔트 붙인 해시만 둔다. 비교는 상수 시간(`ct_eq`).
+- 코드를 낸 휴대폰은 기기 id와 256비트 비밀을 받는다. 쿠키 `jc_d=<id>.<비밀>`(`Path=/api/login`, `HttpOnly`, `SameSite=Strict`, `X-Forwarded-Proto: https`나 `url`이 https면 `Secure`, 400일). 이 쿠키로 `login`해 12시간짜리 세션 쿠키 `jc_s`(`Path=/api`, 메모리에만)와 CSRF 토큰을 받는다.
+- 쓰기 요청은 세션 + `X-CSRF` + `X-Jadecode: 1` + JSON + `Origin`이 `Host`와 같음 + `Sec-Fetch-Site`가 `same-origin`/`none`이어야 받는다.
+- `Host`가 IP 글자·`localhost`·`*.ts.net`·`url`의 호스트가 아니면 421(DNS 리바인딩).
+- 틀린 코드·쿠키는 주소마다 10분에 5번, 전체 30번을 넘으면 429. 보안 사건은 횟수를 제한해 `remote.log`에 한 줄씩 남긴다.
+- 응답 머리: CSP(`default-src 'none'`, 페이지 안 스크립트·스타일은 sha256 해시만), `nosniff`, `no-referrer`, `X-Frame-Options: DENY`, `no-store`.
+- 기기를 지우면(`remote revoke`, 앱, 휴대폰의 "이 기기 잊기") 그 기기의 세션도 바로 버린다.
+- `remote.toml`의 `enabled = false`면 모든 요청에 503.
+
+**에이전트는 못 쓴다.** 루프백에서 온 연결은 상대 소켓의 프로세스를 찾는다(`caller.rs`의 TCP 분류와 같은 길). 그 pid가 게이트웨이 자신의 자손이거나, 알려진 워크스페이스 서버(또는 그 자손)이면 403과 보안 로그. 찾지 못한 pid는 막지 않는다(브라우저·Tailscale·ssh 터널). 어차피 기기 쿠키 없이 할 수 있는 것은 연결 코드 내기뿐이고, 코드는 사람이 화면에서 본다. `jadecode remote`의 바꾸는 명령(`enable`·`pair`·`revoke`·`roots` 등)은 조상에 워크스페이스 서버나 게이트웨이, `jadecode server|remote`, `jadecode-client`, `jadecode-mcp`가 있으면 거절한다(`gateway::inside_agent`).
+
+**워크스페이스 서버에 붙기.** 게이트웨이는 각 워크스페이스의 유닉스 소켓(`endpoint_of`)에 붙는다. 게이트웨이는 서버의 자손이 아니므로 서버는 사람 연결로 본다. 그래서 부를 수 있는 RPC를 고정해 둔다(`ALLOWED_RPC`: `inbox.list`, `permission.resolve`, `card.approve`, `instance.send`, `instance.start`, `instances.list`, `projects.list`, `cards.list`, `events.tail`, `card.add`). 길마다 인자를 다시 만들고 메서드 이름을 받아 넘기는 길은 없다. 사람 행동에는 `remote: {device, name}`을 붙인다(`proto::RemoteFrom`, 없는 칸은 쓰지 않아 예전 일지와 바이트가 같다). 서버는 사람 연결이 준 `remote`만 일지에 남긴다.
+
+- 확인: `inbox.list`(새 메서드, 규칙은 `jc_core::inbox`로 옮겨 앱과 같다). 권한 허용·거절, 단계 승인, 질문 답(그 인스턴스에 `instance.send`).
+- 대화: 프로젝트의 오케스트레이터 인스턴스 주제를 `events.tail`로 읽고, 보내기는 `instance.send`(없으면 `instance.start` 뒤).
+- 보드: `cards.list`를 단계별로. 카드 대화는 읽기만 하고, 보내기는 그 카드의 봇 인스턴스로.
+- 카드 만들기: `card.add`.
+
+**서버 띄우기.** 서버가 안 도는 워크스페이스는 휴대폰에서 "서버 켜기"(`start`). `Launch::Process(exe)`는 `exe server --root <ws>`를 자기 프로세스 그룹으로 띄우고(로그 `<ws>/.jadecode/logs/server.log`) 게이트웨이가 끝날 때 거둔다. `workspace_services = true`면 대신 워크스페이스 서비스를 설치한다. 시험은 `Launch::InProcess`(같은 프로세스 안 서버).
+
+**워크스페이스 만들기**(`create.rs`, 사람 기기만). 이름, 폴더 이름(영문·숫자·`-`·`_`, `.`·`-`로 시작 거절, 64자), 허용 폴더 하나, 시작(빈 git 저장소·복제·git 없이).
+
+- 허용 폴더는 `remote.toml`의 `roots`를 정규화한 것과 글자 그대로 같아야 한다. 대상은 `<root>/<폴더>` 하나뿐이고 이미 있으면 거절한다. 만든 뒤 다시 정규화해 root 아래인지 확인한다(심볼릭 링크로 빠져나가기 거절).
+- 복제는 `https://`·`ssh://`·`git@` 주소만, 자격 증명이 든 주소와 `-`로 시작하는 주소는 거절. `git clone`은 `--` 뒤에 주소를 두고, `ext`·`file` 프로토콜과 대화형 인증(`GIT_TERMINAL_PROMPT=0`)을 끄고, 시간 상한을 둔다.
+- 뼈대는 `jadecode init`과 같은 `jc_core` 코드, 그 뒤 목록 등록, 서버 띄우기, 새 워크스페이스 일지에 `workspace.created {name, path, clone?, git_init?, remote}`(서버 종류).
+
+**앱.** 설정 → 원격 접속: 켜기·끄기(게이트웨이 서비스 설치·제거), 받을 주소와 휴대폰 주소, 연결 QR(`qrcodegen`, 코드 글자도 함께), 기기 목록·지우기, 허용 폴더 더하기·빼기. 앱은 연 워크스페이스를 목록에 더한다. 스크린샷 투어는 `remote::demo()`를 보인다(`22-settings-remote`). 휴대폰 화면은 `tools/remote-shots.sh`(Playwright, 390×844, 임시 HOME·XDG_CONFIG_HOME).
+
+**시험**(모두 임시 HOME·`XDG_CONFIG_HOME`, 실제 사용자 설정을 건드리지 않는다).
+
+- `jc-server/tests/gateway.rs`: 연결 코드 한 번만, 설정 폴더와 워크스페이스 전체를 훑어 비밀·코드 평문이 없음, 파일 0600; 틀린 코드 429; 세션·CSRF·Host·Origin·CSP; 만들기(허용 폴더 밖, `..`, `../`, `a/b`, `file://`, 자격 증명 주소, 미리 놓은 심볼릭 링크 거절; 올바른 만들기와 `workspace.created`의 `remote`); 새 워크스페이스에서 휴대폰이 카드 만들기 → 보드 → 권한 허용 → 카드 대화 보내기, 일지의 `remote` 표시; 서버 자손 프로세스의 요청 403; 기기 지우기 뒤 401; 정해진 길 밖 404.
+- `jc-server` 단위: 게이트웨이 서비스 유닛(`gateway_unit_runs_remote_serve`, dry-run 러너), 기기 비밀은 해시로만 확인, Host 검사, CSP, `ALLOWED_RPC`에 위험한 메서드 없음, 횟수 제한, 기기를 지우면 세션도 끝남, 폴더 이름·복제 주소 검사.
+- `jadecode-cli/tests/remote.rs`: dry-run 러너로 `enable`(유닛 파일 `jadecode-remote.service`)·`pair`·`devices`·`revoke`·`disable`, `init`이 목록에 더함, 워크스페이스 서버 아래에서 돈 `remote pair`는 거절.
+- `jc-server/tests/instances.rs`: `inbox.list`가 권한 요청을 보이고 `remote` 표시가 일지에 남음.
+
+남은 것: 데스크톱 앱이 다른 컴퓨터의 게이트웨이에 붙는 것(지금은 휴대폰 페이지만. 앱은 원격 워크스페이스를 소켓 백엔드처럼 다룰 수 없어 게이트웨이용 백엔드가 따로 필요하다), 실제 launchd·systemd에서 게이트웨이 서비스 돌려 보기, 휴대폰 페이지의 실시간 갱신(지금은 화면이 보일 때 4초마다 다시 읽는다), 같은 사용자 권한의 프로세스가 설정 파일을 직접 고치는 것은 범위 밖.
 
 ## 카드 PR (C6)
 
@@ -404,7 +467,7 @@ setup_required = true
 - **재시작 비용** — `Store::open`이 매번 `task.md` 1,000개를 읽어 해시를 비교한다(1.5초).
   mtime/size 선비교로 줄일 수 있다.
 - **구독 팬아웃** — 구독자마다 같은 구간을 읽는다. 최근 512건 링버퍼를 공유하면 줄어든다.
-- **원격(Tailscale)** — 첫 버전 범위 밖.
+- **원격** — 휴대폰 페이지는 들어갔다(위 절, 기준 C4). 데스크톱 앱이 다른 컴퓨터의 게이트웨이에 붙는 것은 아직.
 - **터미널로 넘기기(사람 붙기)** — 대화 화면(이벤트 그리기)이 첫 버전, PTY 넘기기는 2차.
 
 ## 구현 중 확인 (Mac이 필요한 것)

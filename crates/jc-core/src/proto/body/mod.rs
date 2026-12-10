@@ -145,6 +145,7 @@ bodies! {
     PermissionResolved,
     ProjectCreated,
     SecurityRefused,
+    WorkspaceCreated,
 }
 
 /// 읽은 결과.

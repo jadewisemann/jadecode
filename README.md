@@ -97,7 +97,7 @@ cleanup = "on_done"                          # 기본은 "never"
 <img src="docs/screenshots/zoom/bots.png" alt="봇 목록: 오케스트레이터, 리서처" width="880">
 
 <details>
-<summary><b>모든 화면 보기 (21장)</b></summary>
+<summary><b>모든 화면 보기 (23장)</b></summary>
 
 | | |
 |---|---|
@@ -112,6 +112,7 @@ cleanup = "on_done"                          # 기본은 "never"
 | <img src="docs/screenshots/latest/16-card-gate.png" alt="카드 종료 조건"><br><sub>카드 · 종료 조건과 승인</sub> | <img src="docs/screenshots/latest/17-inbox-gate.png" alt="확인 요청의 단계 승인"><br><sub>확인 요청 · 단계 승인</sub> |
 | <img src="docs/screenshots/latest/18-card-review.png" alt="변경사항 줄 코멘트"><br><sub>카드 · 변경사항에 줄 코멘트</sub> | <img src="docs/screenshots/latest/19-card-pr.png" alt="열린 PR이 있는 카드"><br><sub>카드 · 열린 PR과 체크</sub> |
 | <img src="docs/screenshots/latest/20-pr-confirm.png" alt="PR 확인 줄"><br><sub>카드 · PR 열기 확인</sub> | <img src="docs/screenshots/latest/21-card-worktree.png" alt="남긴 워크트리"><br><sub>카드 · 워크트리 셋업과 정리</sub> |
+| <img src="docs/screenshots/latest/22-settings-remote.png" alt="설정 원격 접속"><br><sub>설정 · 원격 접속</sub> | |
 
 </details>
 
@@ -255,6 +256,52 @@ jadecode service uninstall --id <이름>      # list에서 본 이름으로 내�
 jadecode agents     # claude·opencode·omp·pi·codex 설치·버전 확인(일반 ACP는 봇마다)
 ```
 
+## 원격 접속 (휴대폰)
+
+이 컴퓨터에 게이트웨이를 하나 띄우면 휴대폰 브라우저에서 이 컴퓨터의 모든 워크스페이스를 본다.
+워크스페이스마다 확인 요청(권한 허용·거절, 질문 답, 단계 승인), 오케스트레이터 대화, 보드(단계별 카드,
+카드 대화 읽기와 그 봇에게 보내기), 카드 만들기를 한다. 허용한 폴더 아래에 새 워크스페이스도 만든다.
+
+<table><tr>
+<td width="33%"><img src="docs/screenshots/remote/remote-home.png" alt="휴대폰: 워크스페이스 목록과 기다리는 일 수"><br><sub>워크스페이스와 기다리는 일</sub></td>
+<td width="33%"><img src="docs/screenshots/remote/remote-create.png" alt="휴대폰: 새 워크스페이스 만들기"><br><sub>새 워크스페이스(허용한 폴더 아래)</sub></td>
+<td width="33%"><img src="docs/screenshots/remote/remote-inbox.png" alt="휴대폰: 권한·단계 승인·질문"><br><sub>확인: 권한 · 단계 승인 · 질문</sub></td>
+</tr></table>
+
+```sh
+jadecode remote enable                    # 켜고 사용자 서비스(jadecode-remote)로 띄운다. 기본 127.0.0.1:7391
+jadecode remote enable --url https://studio-mac.tail4c2e.ts.net   # 휴대폰이 여는 주소(연결 QR에 들어간다)
+jadecode remote pair                      # 연결 코드와 QR(10분, 한 번만)
+jadecode remote devices                   # 연결한 기기
+jadecode remote revoke <기기>             # 기기 지우기(그 기기의 세션도 바로 끊긴다)
+jadecode remote roots add ~/work          # 원격으로 워크스페이스를 만들 수 있는 폴더(기본 ~/jadecode)
+jadecode remote status | disable
+```
+
+앱의 설정 → 원격 접속에서도 같은 일을 한다(켜기·주소·연결 QR·기기 목록·폴더).
+
+<img src="docs/screenshots/latest/22-settings-remote.png" alt="설정 · 원격 접속" width="880">
+
+**휴대폰에서 닿게 하기.** 게이트웨이는 기본으로 이 컴퓨터 안(127.0.0.1)에서만 받는다. 밖에서 열려면 둘 중 하나를 권한다.
+
+- Tailscale Serve: `tailscale serve --bg 7391` 뒤 나온 `https://<기기>.<tailnet>.ts.net`을 `remote enable --url`(또는 앱의 휴대폰 주소)에 적는다. tailnet 안의 기기만 닿고 https다.
+- ssh 터널: `ssh -L 7391:127.0.0.1:7391 <이 컴퓨터>` 뒤 휴대폰(또는 다른 컴퓨터)에서 `http://127.0.0.1:7391`.
+- `--addr 0.0.0.0:7391`처럼 바깥 주소로 직접 받을 수도 있지만 같은 망의 누구나 페이지에 닿고 암호화되지 않는다. 켤 때 경고한다.
+
+**어디에 무엇이 있나.** 설정과 기기는 워크스페이스가 아니라 사용자 설정 폴더(`$XDG_CONFIG_HOME/jadecode`, 없으면 `~/.config/jadecode`, macOS는 `~/Library/Application Support/jadecode`)에 있다.
+`remote.toml`(설정), `remote-devices.json`(기기, 비밀은 솔트 붙인 해시만), `remote-pairing.json`(코드 해시), `workspaces.json`(워크스페이스 목록), `remote-state.json`(떠 있는 게이트웨이), `remote.log`. 파일은 0600, 폴더는 0700.
+워크스페이스 목록에는 `jadecode init`, 앱으로 연 워크스페이스, `service install`, 휴대폰에서 만든 것이 들어간다. 설치된 워크스페이스 서비스도 찾아 보탠다.
+
+**보안 모형.**
+
+- 연결: `remote pair`(또는 앱의 QR)가 16자 코드를 보인다. 10분 동안 한 번만 쓴다. 휴대폰은 코드로 기기 비밀을 받아 쿠키(`HttpOnly`, `SameSite=Strict`, https면 `Secure`)에 두고, 저장소에는 솔트 붙인 SHA-256 해시만 남는다.
+- 요청: 세션 쿠키 + CSRF 머리글, 쓰기는 `X-Jadecode`·JSON·같은 출처만 받는다. 모르는 Host는 421(DNS 리바인딩). 틀린 코드·쿠키는 주소마다·전체로 횟수를 제한한다(429). CSP는 페이지 안 스크립트의 해시만 허용한다.
+- 에이전트는 못 쓴다: 루프백에서 온 연결의 프로세스를 찾아 게이트웨이나 워크스페이스 서버의 자손(에이전트·단계 명령)이면 403. 기기 쿠키 없이는 아무것도 못 한다. `jadecode remote`의 바꾸는 명령도 에이전트 안에서는 거절한다.
+- 게이트웨이는 워크스페이스 서버에 유닉스 소켓으로 사람으로 붙지만, 정해 둔 RPC(`inbox.list`·`permission.resolve`·`card.approve`·`instance.send`·`instance.start`·`instances.list`·`projects.list`·`cards.list`·`events.tail`·`card.add`)만 부르고 그대로 넘기는 길은 없다.
+- 일지: 휴대폰에서 한 일(`permission.resolved`·`card.approved`·`card.added`·`msg.human`·`workspace.created`)에는 `remote: {device, name}`이 붙는다. 없는 칸이라 예전 일지와 바이트가 같다.
+- 새 워크스페이스는 허용한 폴더 바로 아래에만 만든다. 폴더 이름은 영문·숫자·`-`·`_`만(`..`·`/`·`.`으로 시작 거절), 심볼릭 링크로 빠져나가는 경로와 이미 있는 폴더도 거절한다. 복제는 `https://`·`ssh://`·`git@` 주소만(자격 증명이 든 주소·`file://` 거절). 만든 뒤 서버를 게이트웨이가 띄운다(`remote.toml`의 `workspace_services = true`면 워크스페이스 서비스로 설치).
+- 같은 사용자 권한으로 도는 프로세스는 설정 파일을 직접 고칠 수 있다. 사용자 계정 자체를 믿는 모형이고, 그 이상은 범위 밖이다.
+
 ## 빠르게
 
 ```sh
@@ -340,9 +387,10 @@ README와 랜딩 페이지의 그림은 스크립트 세 개로 다시 만든다
 ```sh
 sudo apt-get install -y xvfb openbox imagemagick mesa-vulkan-drivers fonts-noto-cjk python3-pil
 cargo build --release --workspace --features jc-client/ui --bins
-tools/screenshots.sh docs/screenshots/latest 2 1440x900   # 데모 데이터로 화면 22장(2880x1800)
+tools/screenshots.sh docs/screenshots/latest 2 1440x900   # 데모 데이터로 화면 23장(2880x1800)
 tools/crops.py docs/screenshots/latest docs/screenshots/zoom   # 요소 확대 조각
 tools/site-assets.py                                       # site/assets/ (WebP)
+tools/remote-shots.sh docs/screenshots/remote             # 휴대폰 원격 페이지(390x844, Playwright)
 ```
 
 - lavapipe(소프트웨어 Vulkan)가 GPUI를 그린다. `GPUI_X11_SCALE_FACTOR=2`로 Retina와 같은 2배 픽셀이 나온다.
@@ -478,7 +526,7 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 2. `.jadecode/server.json`: 서버가 실제로 연 `socket`, 또는 TCP `endpoint.addr` + `endpoint.token`(`Authorization: Bearer`로 낸다),
 3. 기본 소켓 `.jadecode/jadecode.sock`. 경로가 100자를 넘으면 사용자 전용 폴더(보통 `/tmp/jc-<uid>`)의 해시한 짧은 경로(`jc-<이름>-<해시>.sock`).
 
-예외는 셋이다. CLI는 `--socket <p>`가 있으면 그 소켓을 쓰고, `server.json`의 TCP 주소·토큰은 `--tcp`를 줄 때만 쓴다(서버는 TCP 연결을 사람으로 보므로, 저절로 쓰면 에이전트 셸의 `jadecode permission allow`가 사람 승인이 된다). `jadecode-mcp`와 pi 확장은 서버가 띄울 때 넘긴 `--socket`을 쓴다. e2e 하니스는 자기가 띄운 서버에만 붙도록 `JADECODE_SOCKET`을 보지 않는다.
+예외는 셋이다. CLI는 `--socket <p>`가 있으면 그 소켓을 쓰고, `server.json`의 TCP 주소·토큰은 `--tcp`를 줄 때만 쓴다(토큰은 같은 사용자의 에이전트도 읽을 수 있다. 서버는 TCP 상대도 프로세스로 가르지만 두 겹으로 막는다). `jadecode-mcp`와 pi 확장은 서버가 띄울 때 넘긴 `--socket`을 쓴다. e2e 하니스는 자기가 띄운 서버에만 붙도록 `JADECODE_SOCKET`을 보지 않는다.
 
 **응답 대기 한도.** `JADECODE_RPC_TIMEOUT`(초, `0`은 끝없이)을 분명히 정하면 모든 메서드에 그 값을 쓴다. 정하지 않으면 메서드 표의 기다림을 따른다: 보통 30초, `permission.request`는 사람 답을 기다리므로 1560초, 바깥 서비스를 부르는 `intake.sync_github`·`connectors.sync`·`connectors.test`·`card.pr_open`·`card.pr_status`는 보통의 10배(300초), `card.advance`와 `instance.start`(새 워크트리의 셋업 명령)는 서버가 명령마다 `timeout_sec`로 끊으므로 끝없이. 붙기와 WebSocket 인사도 이 한도 안에 든다. 숫자가 아닌 값은 정하지 않은 것으로 본다.
 
@@ -496,6 +544,7 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 | `msg.post` `{msg}` | 에이전트의 말(`msg.kind`: `report`·`ask`·`propose`·`error`·`escalation`·`ack`·`reply`·`instruction`). 말한 쪽·주제는 서버가 정한다 |
 | `permission.request` / `permission.resolve` | 권한 RPC(Claude Code가 부름) / 사람 답 |
 | `permissions.pending` | 아직 답하지 않은 권한 요청 목록(인박스·`jadecode permission list`) |
+| `inbox.list` | 사람을 기다리는 일 전부(권한·질문·단계 승인). 원격 게이트웨이의 확인 화면이 쓴다 |
 | `card.approve` `{card,note?}` / `card.exit_status` `{card}` | 지금 단계의 사람 승인 / 단계 종료 조건 점검표(`policy/stages.toml`) |
 | `card.pr_open` `{card,title?,body?,draft?,repo?}` / `card.pr_status` `{card}` | 카드 브랜치를 올리고 PR 열기(이미 열린 PR이 있으면 그것) / 체크를 다시 읽어 바뀌었으면 기록 |
 | `card.worktree_cleanup` `{card,force?}` | 카드 워크트리 정리. 깨끗하고 푸시·병합된 것만 지우고 아니면 이유와 함께 남긴다. `force`는 사람만 |
@@ -511,6 +560,8 @@ jc-bench all /tmp/bench --projects 12 --cards 1000 --events 100000
 
 `permission.resolve`, `intake.reply`, `connectors.save`, `connectors.remove`, `card.approve`와 `card.worktree_cleanup`의 `force`는 사람만 부를 수 있다.
 서버는 소켓으로 붙은 프로세스가 자기 자손(에이전트)이면 `human_only`로 거절하고 `security.refused`를 남긴다.
+루프백 TCP도 토큰만 보지 않는다. 상대 소켓을 가진 프로세스를 찾아(리눅스 `/proc`, macOS `lsof`) 같은 규칙으로 가르고, 찾지 못하면 에이전트로 본다.
+사람 연결이 `permission.resolve`·`card.approve`·`card.add`·`instance.send`에 `remote: {device, name}`을 주면 일지에 그대로 남는다(원격 게이트웨이가 기기를 적는다). 에이전트 연결의 `remote`는 버린다.
 
 `events.append`·`card.append_event`로 넣는 종류는 쓰는 쪽이 정해져 있다(`jc_core::proto::kind::writer`).
 

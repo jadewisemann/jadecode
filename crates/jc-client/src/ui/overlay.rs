@@ -79,6 +79,11 @@ impl Workspace {
                 hint: "설정".into(),
                 run: PaletteRun::Settings(SettingsTab::Agents),
             },
+            PaletteItem {
+                label: "설정 · 원격 접속".into(),
+                hint: "설정".into(),
+                run: PaletteRun::Settings(SettingsTab::Remote),
+            },
         ];
         for p in &snap.projects {
             v.push(PaletteItem {
