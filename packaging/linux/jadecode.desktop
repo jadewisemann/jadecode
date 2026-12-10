@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=jadecode
+Comment=Kanban for agent work
+Exec=jadecode-app
+Icon=jadecode
+Terminal=false
+Categories=Development;
+StartupWMClass=jadecode

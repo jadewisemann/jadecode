@@ -1,0 +1,29 @@
+# jadecode 서버(systemd 사용자 유닛). 데스크톱 없이 서버만 돌리는 리눅스 머신용.
+#
+#   install-server.sh 가 ~/.config/systemd/user/jadecode.service 로 복사한다.
+#   systemctl --user enable --now jadecode
+#   loginctl enable-linger "$USER"   # 로그인하지 않아도 돌게
+#
+# 설정은 ~/.config/jadecode/server.env (JADECODE_WORKSPACE, JADECODE_ARGS, JADECODE_TOKEN).
+[Unit]
+Description=jadecode server
+Documentation=https://github.com/jadewisemann/jadecode
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=JADECODE_WORKSPACE=%h/jc/work
+Environment=JADECODE_ARGS=
+EnvironmentFile=-%h/.config/jadecode/server.env
+# 에이전트 CLI(claude 등)와 jadecode-mcp 를 찾을 수 있게 사용자 bin 을 앞에 둔다.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/sh -c 'exec "$HOME/.local/bin/jadecode" server $JADECODE_ARGS'
+Restart=on-failure
+RestartSec=3
+# 일지·워크트리는 사용자 홈 아래에 있다. 그 밖은 읽기만 하게 둔다.
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

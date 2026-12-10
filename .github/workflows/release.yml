@@ -36,7 +36,7 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libfontconfig1-dev libfreetype-dev libvulkan-dev libx11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxcb-randr0-dev libxcb-xkb-dev libssl-dev pkg-config
+            libxcb-randr0-dev libxcb-xkb-dev libssl-dev pkg-config libgtk-4-dev
       - name: build
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
@@ -72,6 +72,10 @@ jobs:
           ldd target/release/jadecode-client | awk '{print $1}' | sort -u > "$DIR/REQUIRES.txt" || true
           tar -czf "${DIR}.tar.gz" "$DIR"
           sha256sum "${DIR}.tar.gz" > "${DIR}.tar.gz.sha256"
+          # 나눈 번들: 데스크톱(nsh 앱) / 서버(CLI + systemd 유닛, GUI 라이브러리 없음).
+          tools/package-linux.sh "$TAG" desktop
+          tools/package-linux.sh "$TAG" server
+          mv dist/jadecode-desktop-*.tar.gz* dist/jadecode-server-*.tar.gz* .
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x86_64
@@ -260,6 +264,15 @@ jobs:
 
             또는 Finder에서 우클릭 → 열기, 시스템 설정 → 개인정보 보호 및 보안 → "그래도 열기".
 
+            ## 리눅스
+
+            - **데스크톱** `jadecode-desktop-*-linux-x86_64.tar.gz`: 앱(`jadecode-app`, GTK 4.14 이상) + CLI.
+              `./install.sh` 가 앱 실행 항목과 아이콘까지 둔다.
+            - **서버** `jadecode-server-*-linux-x86_64.tar.gz`: GPU·데스크톱이 없는 머신용. CLI(서버 포함) +
+              systemd 사용자 유닛. `./install.sh` 뒤 `systemctl --user enable --now jadecode`.
+              휴대폰에서 붙으려면 `~/.config/jadecode/server.env` 에 `JADECODE_ARGS`(`--port`·`--host`)와
+              `JADECODE_TOKEN` 을 채운다.
+
             ## 그 밖의 플랫폼
 
             ```sh
@@ -292,6 +305,6 @@ jobs:
             ## 요구 사항
 
             - **에이전트**: `claude`, `opencode`, `omp`, `pi` 중 설치된 것(각자 로그인/API 키)
-            - **리눅스 클라이언트**: X11 또는 Wayland + Vulkan 드라이버. `REQUIRES.txt`(리눅스 아카이브)에
+            - **리눅스 데스크톱 앱**: GTK 4.14 이상(X11 또는 Wayland). `REQUIRES.txt`(데스크톱 아카이브)에
               필요한 공유 라이브러리를 적어 두었다.
             - **macOS 클라이언트**: macOS 14 이상, Apple Silicon

@@ -16,6 +16,7 @@
 #   JADECODE_NO_APP   1이면 .app 설치를 건너뛴다 (macOS)
 #   JADECODE_NO_WS    1이면 워크스페이스 생성을 건너뛴다
 #   JADECODE_WS       워크스페이스 경로 (기본: ~/jc/work)
+#   JADECODE_KIND     리눅스 번들: desktop 또는 server (기본: 화면이 있으면 desktop)
 set -eu
 
 REPO="jadewisemann/jadecode"
@@ -66,10 +67,26 @@ fi
 say "설치 버전: $tag ($platform)"
 
 # ---------- 내려받기 ----------
-name="jadecode-${tag}-${platform}"
 base="https://github.com/$REPO/releases/download/$tag"
-say "내려받는 중… ${name}.tar.gz"
-curl -fsSL -o "$TMP/a.tgz" "$base/${name}.tar.gz" || die "내려받기 실패: $base/${name}.tar.gz"
+name="jadecode-${tag}-${platform}"
+# 리눅스는 데스크톱(앱)과 서버(systemd) 번들이 따로 있다. 화면이 없으면 서버를 고른다.
+kind=""
+if [ "$os" = "linux" ]; then
+  kind="${JADECODE_KIND:-}"
+  if [ -z "$kind" ]; then
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then kind=desktop; else kind=server; fi
+  fi
+  case "$kind" in desktop|server) ;; *) die "JADECODE_KIND 는 desktop 또는 server: $kind" ;; esac
+  split="jadecode-${kind}-${tag}-${platform}"
+  if curl -fsSL -o "$TMP/a.tgz" "$base/${split}.tar.gz" 2>/dev/null; then
+    name="$split"
+    say "내려받음: ${name}.tar.gz"
+  fi
+fi
+if [ ! -s "$TMP/a.tgz" ]; then
+  say "내려받는 중… ${name}.tar.gz"
+  curl -fsSL -o "$TMP/a.tgz" "$base/${name}.tar.gz" || die "내려받기 실패: $base/${name}.tar.gz"
+fi
 curl -fsSL -o "$TMP/a.sha" "$base/${name}.tar.gz.sha256" || die "체크섬 내려받기 실패"
 
 # ---------- 체크섬 ----------
@@ -95,7 +112,11 @@ src="$TMP/$name"
 
 # ---------- 바이너리 ----------
 mkdir -p "$PREFIX"
-for b in jadecode jadecode-mcp jadecode-client jc-bench; do
+# 나눈 리눅스 번들은 자기 install.sh 가 앱 항목·systemd 유닛까지 둔다.
+if [ -n "$kind" ] && [ "$name" = "jadecode-${kind}-${tag}-${platform}" ] && [ -x "$src/install.sh" ]; then
+  JADECODE_PREFIX="$PREFIX" JADECODE_WS="$WS" sh "$src/install.sh"
+fi
+for b in jadecode-app jadecode jadecode-mcp jadecode-client jc-bench; do
   [ -f "$src/$b" ] || continue
   cp "$src/$b" "$PREFIX/$b"
   chmod +x "$PREFIX/$b"
