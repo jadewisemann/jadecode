@@ -75,6 +75,14 @@ pub const MUTATING_METHODS: &[&str] = &[
     "features.set",
     "context.put",
     "card.split",
+    "card.set_owner",
+    "card.set_pr",
+    "automations.save",
+    "automations.remove",
+    "automations.run",
+    "mail.send",
+    "mail.stop",
+    "mail.archive",
 ];
 
 /// 서버·클라이언트 프로토콜 판(`server.hello`). 서버는 판 N과 N-1을 받는다.

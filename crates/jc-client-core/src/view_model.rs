@@ -216,6 +216,20 @@ pub fn subcard_progress(
     Some((done, kids.len()))
 }
 
+/// "내 일"만 볼 때 이 카드가 보이는가(`task_owners`): 내가 담당인 카드만.
+pub fn is_mine(meta: &crate::board::CardMeta, card: &str) -> bool {
+    !meta.me.is_empty() && meta.owners.get(card).map(String::as_str) == Some(meta.me.as_str())
+}
+
+/// 이름의 첫 글자(담당자 동그라미).
+pub fn initial(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default()
+}
+
 /// 받은편지함 한 줄.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InboxItem {
@@ -325,6 +339,10 @@ pub fn is_thread_event(kind: &str) -> bool {
                 | "card.added"
                 | "intake.received"
                 | "intake.triaged"
+                // 기능 깃발이 켜져 있을 때만 생기는 종류(꺼져 있으면 일지에 없다).
+                | "card.owner_changed"
+                | "card.pr_linked"
+                | "automation.fired"
         )
 }
 
@@ -589,6 +607,55 @@ pub fn thread_item(e: &EventRow) -> ThreadItem {
                 }
             ),
             "info",
+        ),
+        "card.owner_changed" => {
+            let from = txt("from");
+            let to = txt("to");
+            let note = txt("note");
+            let line = match (from.is_empty(), to.is_empty()) {
+                (_, true) => "담당을 비웠습니다".to_string(),
+                (false, false) if from != to => format!("{from} → {to} 담당을 넘겼습니다"),
+                _ => format!("{to} 담당"),
+            };
+            let line = if note.is_empty() {
+                line
+            } else {
+                format!("{line} · {note}")
+            };
+            (Bubble::System, String::new(), line, "info")
+        }
+        "card.pr_linked" => (
+            Bubble::System,
+            String::new(),
+            if b["pr"].is_object() {
+                format!(
+                    "PR #{} · {}",
+                    b["pr"]["number"].as_u64().unwrap_or(0),
+                    crate::format::pr_state_label(b["pr"]["state"].as_str().unwrap_or(""))
+                )
+            } else {
+                "PR 연결을 뗐습니다".to_string()
+            },
+            "info",
+        ),
+        "automation.fired" => (
+            Bubble::System,
+            String::new(),
+            format!(
+                "자동 실행 · {} · {}{}",
+                txt("name"),
+                txt("trigger"),
+                if b["delivered"].as_bool() == Some(false) {
+                    " · 보내지 못함"
+                } else {
+                    ""
+                }
+            ),
+            if b["delivered"].as_bool() == Some(false) {
+                "warn"
+            } else {
+                "info"
+            },
         ),
         "card.stage_changed" => (
             Bubble::System,
@@ -1973,5 +2040,69 @@ mod tests {
         s.recent
             .push(ev(3, "msg.human", serde_json::json!({"reply_to": 2})));
         assert!(open_review(&s, "work/a/p").is_none());
+    }
+
+    #[test]
+    fn owner_pr_automation_lines() {
+        let ev = |kind: &str, body: serde_json::Value| EventRow {
+            seq: 1,
+            ts: 0,
+            topic: "project/a/card/c".into(),
+            kind: kind.into(),
+            body,
+        };
+        for k in ["card.owner_changed", "card.pr_linked", "automation.fired"] {
+            assert!(is_thread_event(k), "{k}");
+        }
+        let t = |e: EventRow| thread_item(&e).text;
+        assert_eq!(
+            t(ev(
+                "card.owner_changed",
+                serde_json::json!({"from": "나", "to": "민지", "note": "로그인만 남음"})
+            )),
+            "나 → 민지 담당을 넘겼습니다 · 로그인만 남음"
+        );
+        assert_eq!(
+            t(ev(
+                "card.owner_changed",
+                serde_json::json!({"from": null, "to": "나", "note": ""})
+            )),
+            "나 담당"
+        );
+        assert_eq!(
+            t(ev(
+                "card.owner_changed",
+                serde_json::json!({"from": "나", "to": null})
+            )),
+            "담당을 비웠습니다"
+        );
+        assert_eq!(
+            t(ev(
+                "card.pr_linked",
+                serde_json::json!({"pr": {"url": "u", "number": 4, "state": "merged"}})
+            )),
+            "PR #4 · 병합됨"
+        );
+        let fired = thread_item(&ev(
+            "automation.fired",
+            serde_json::json!({"name": "아침 정리", "trigger": "일정: 평일 09:00", "delivered": false}),
+        ));
+        assert_eq!(
+            fired.text,
+            "자동 실행 · 아침 정리 · 일정: 평일 09:00 · 보내지 못함"
+        );
+        assert_eq!(fired.tone, "warn");
+
+        let mut meta = crate::board::CardMeta {
+            me: "나".into(),
+            ..Default::default()
+        };
+        meta.owners.insert("work/a/c".into(), "나".into());
+        meta.owners.insert("work/a/d".into(), "민지".into());
+        assert!(is_mine(&meta, "work/a/c"));
+        assert!(!is_mine(&meta, "work/a/d"));
+        assert!(!is_mine(&meta, "work/a/e"));
+        assert_eq!(initial(" minji"), "M");
+        assert_eq!(initial(""), "");
     }
 }

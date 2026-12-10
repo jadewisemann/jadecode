@@ -7,6 +7,8 @@
 
 pub mod access;
 pub mod auth;
+pub mod automations;
+pub mod cardmeta;
 pub mod connectors;
 pub mod diff;
 pub mod features;
@@ -14,6 +16,7 @@ pub mod hello;
 pub mod inbox;
 pub mod instances;
 pub mod intake;
+pub mod mail;
 pub mod ops;
 pub mod preview;
 pub mod projects;

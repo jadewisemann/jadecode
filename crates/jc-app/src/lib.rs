@@ -9,6 +9,7 @@
 //! - `desktop`: 메뉴, 단축키, 트레이, 알림.
 //! - `mobile`: 휴대폰 루트(짝짓기 → 저장한 토큰으로 연결 → 같은 셸).
 //! - `layouts`: 데스크톱 배치(워크트리형·프로젝트형·집중형)의 몸통. 기본 배치는 `shell`이 그린다.
+//! - `team`: 담당자·PR·자동 실행·다른 프로젝트 메시지(기능 깃발이 켜져 있을 때만 그린다).
 //! - `appearance`: 외형(테마·강조색·촘촘함·글자 크기·모서리)을 읽어 적용하고, 바꾸면 셸을 다시 그린다.
 
 pub mod appearance;
@@ -24,6 +25,7 @@ pub mod projects;
 pub mod qr;
 pub mod shell;
 pub mod state;
+pub mod team;
 pub mod tour;
 
 pub use bridge::{Boot, install};

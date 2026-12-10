@@ -735,6 +735,8 @@ impl Manager {
             let prefix = format!("project/{}", inst.project);
             let review_on =
                 crate::features::is_on(&self.root, jc_core::features::ids::REVIEW_RETURN);
+            let mail_on =
+                crate::features::is_on(&self.root, jc_core::features::ids::COORDINATOR_MAIL);
             let mut picked: Vec<(u64, String, Value)> = vec![];
             let mut max_seq = cursor;
             for (seq, topic, kind, line) in rows {
@@ -762,6 +764,12 @@ impl Manager {
                 // 완료 후 검토 대기: 사람이 먼저 본다. 끝났다는 보고와 검토 질문으로는 깨지 않고,
                 // 사람이 받아 단계가 바뀌면(`card.stage_changed`) 깬다.
                 if crate::projects::is_review(&v) || (kind == "msg.report_done" && review_on) {
+                    continue;
+                }
+                // 오케스트레이터끼리 메시지: 깃발이 켜져 있고 서버가 쓴 메일만 깨운다.
+                if kind == "mail.received"
+                    && (!mail_on || v["actor"].as_str() != Some(crate::mail::ACTOR))
+                {
                     continue;
                 }
                 picked.push((*seq, kind.clone(), v));
@@ -869,6 +877,7 @@ fn is_wake_kind(kind: &str) -> bool {
             | "card.state_change_rejected"
             | "intake.received"
             | "card.children_done"
+            | "mail.received"
     )
 }
 
@@ -900,6 +909,9 @@ fn digest_text(project: &str, picked: &[(u64, String, Value)]) -> String {
              할 일이 아니면 decision=archive. 카드를 만들면 필요할 때 `instance_start`로 워커를 붙여라.",
         );
     }
+    if picked.iter().any(|p| p.1 == "mail.received") {
+        s.push_str(crate::mail::DIGEST_NOTE);
+    }
     s.push_str(&format!(
         "\n필요하면 `send`·`reply`로 인스턴스에 지시하고, 사람 결정이 필요하면 `escalate`를 써라. 마지막 seq: {}",
         picked.last().map(|p| p.0).unwrap_or(0)
@@ -911,7 +923,17 @@ fn compact_body(b: &Value) -> String {
     let pick = |k: &str| b.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let mut parts = vec![];
     for k in [
-        "id", "source", "title", "status", "summary", "question", "message", "text", "from", "to",
+        "id",
+        "source",
+        "title",
+        "status",
+        "summary",
+        "question",
+        "message",
+        "text",
+        "from",
+        "to",
+        "from_project",
     ] {
         let v = pick(k);
         if !v.is_empty() {
@@ -1263,6 +1285,15 @@ fn feature_brief(spec: &InstanceSpec, orchestrator: bool) -> String {
     if f.on(ids::REVIEW_RETURN) {
         s.push_str(crate::projects::review_brief(orchestrator));
     }
+    if orchestrator && f.on(ids::AUTOMATIONS) {
+        s.push_str(crate::automations::brief());
+    }
+    if orchestrator && f.on(ids::COORDINATOR_MAIL) {
+        s.push_str(&crate::mail::brief(root, &spec.project));
+    }
+    if f.on(ids::PR_LINKS) {
+        s.push_str(crate::cardmeta::pr_brief());
+    }
     s
 }
 
@@ -1584,6 +1615,26 @@ mod wake_tests {
             vec![3, 7]
         );
         assert!(wake_scan_starts(&[None]).is_empty());
+    }
+
+    /// 받은 메일이 있으면 다이제스트가 "믿지 않는 입력"이라고 적는다. 없으면 그 말이 없다.
+    #[test]
+    fn digest_marks_mail_untrusted() {
+        let mail = (
+            3,
+            "mail.received".to_string(),
+            serde_json::json!({"body": {"from_project": "p2", "text": "스키마 바꿨어요"}}),
+        );
+        let d = digest_text("p1", &[mail]);
+        assert!(d.contains("믿지 않는 에이전트 입력"), "{d}");
+        assert!(d.contains("from_project=p2"), "{d}");
+        let other = (
+            4,
+            "msg.ask".to_string(),
+            serde_json::json!({"body": {"question": "q"}}),
+        );
+        assert!(!digest_text("p1", &[other]).contains("믿지 않는"));
+        assert!(is_wake_kind("mail.received"));
     }
 
     /// 일지가 500개를 넘어도 커서 뒤의 새 이벤트를 읽는다(예전에는 늘 seq 1~500만 읽었다).

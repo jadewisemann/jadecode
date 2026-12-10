@@ -234,6 +234,21 @@ impl AppState {
                 PaletteRun::Modal(Modal::Context),
             ));
         }
+        // 자동 실행·다른 프로젝트 메시지(깃발이 켜져 있을 때, 찾을 때만 보인다).
+        if self.feature(jc_proto::features::ids::AUTOMATIONS) && !snap.projects.is_empty() {
+            v.push(item(
+                "자동 실행",
+                "일정 · 조건",
+                PaletteRun::Modal(Modal::Automations),
+            ));
+        }
+        if self.feature(jc_proto::features::ids::COORDINATOR_MAIL) && !snap.projects.is_empty() {
+            v.push(item(
+                "다른 프로젝트 메시지",
+                "오케스트레이터끼리",
+                PaletteRun::Modal(Modal::Mail),
+            ));
+        }
         if q.trim().is_empty() {
             v.truncate(10 + snap.projects.len().min(4));
             return v;
@@ -474,6 +489,8 @@ fn dialog(s: AppState, d: Drafts, m: Modal) -> AnyElement {
         Modal::NewProject => new_project(s, d).into_element(),
         Modal::NewCard => new_card(s, d).into_element(),
         Modal::Context => crate::projects::context_dialog(s).into_element(),
+        Modal::Automations => crate::team::automations_dialog(s).into_element(),
+        Modal::Mail => crate::team::mail_dialog(s).into_element(),
     }
 }
 
@@ -822,6 +839,8 @@ fn palette_lead(run: &PaletteRun) -> View {
         PaletteRun::Modal(Modal::NewProject) => Icon::Folder,
         PaletteRun::Modal(Modal::Palette) => Icon::Search,
         PaletteRun::Modal(Modal::Context) => Icon::Folder,
+        PaletteRun::Modal(Modal::Automations) => Icon::Clock,
+        PaletteRun::Modal(Modal::Mail) => Icon::Chat,
         PaletteRun::ToggleWaiting => Icon::Check,
         PaletteRun::Project(slug) => return dot(8., 3., project_color(slug)),
         PaletteRun::Card(_) => return dot(6., 3., FAINT),

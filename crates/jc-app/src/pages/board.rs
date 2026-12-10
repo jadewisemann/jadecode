@@ -757,6 +757,7 @@ fn head(b: Board) -> View {
                 ),
         )
         .child(view().flex_1())
+        .child(crate::team::mine_toggle(s))
         .child(waiting_toggle(
             s.only_waiting,
             move || counts.with(|c| c.2),
@@ -1083,6 +1084,7 @@ fn stage_column(b: Board, stage: String) -> View {
                         .iter()
                         .filter(|c| project.as_deref().is_none_or(|p| c.project == p))
                         .filter(|c| !only || att.get(&c.path) == Some(&Attention::NeedsYou))
+                        .filter(|c| s.card_visible(&c.path))
                         // 옮겼지만 스냅숏이 아직 따라오지 않은 카드는 옮긴 열에 그린다.
                         .filter_map(|c| {
                             let at = moved.get(&c.path).map_or(c.stage.as_str(), |(st, _)| st);
@@ -1254,6 +1256,7 @@ fn card_tile(b: Board, card: ReadSignal<Card>) -> View {
                 p.bind_motion(&m).into_element()
             }))
             .child(crate::projects::card_chips(s, path.clone()))
+            .child(crate::team::card_chips(s, path.clone()))
             .child(view().flex_1())
             .child(rtxt(FS_MICRO, FAINT, move || {
                 let now = b.now.get();

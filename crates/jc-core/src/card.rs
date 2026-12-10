@@ -78,6 +78,7 @@ pub fn materialize(ws_root: &std::path::Path, c: &NewCard) -> Result<(String, St
         path_index: 0,
         depends_on: c.depends_on.clone(),
         parent: c.parent.clone(),
+        ..Default::default()
     };
     let body = c.body.clone().unwrap_or_else(|| DEFAULT_BODY.to_string());
     let doc = taskmd::render_new_card(&front, &body)?;
@@ -116,6 +117,7 @@ impl Workspace {
             path_index: 0,
             depends_on: c.depends_on.clone(),
             parent: c.parent.clone(),
+            ..Default::default()
         };
         let body = c.body.unwrap_or_else(|| DEFAULT_BODY.to_string());
         let doc = taskmd::render_new_card(&front, &body)?;

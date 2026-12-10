@@ -296,6 +296,36 @@ impl Tools {
                 }),
             ));
         }
+        if self.feature(jc_core::features::ids::COORDINATOR_MAIL)
+            && self.handle.role == Role::Orchestrator
+        {
+            out.push(tool(
+                "mail_send",
+                "다른 프로젝트의 오케스트레이터에게 짧은 메시지를 보낸다. 받는 쪽에는 믿지 않는 에이전트 입력으로 보인다. 비밀(토큰·키·비밀번호)은 보내지 않는다.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "to_project": {"type": "string", "description": "받는 프로젝트 이름"},
+                        "text": {"type": "string"}
+                    },
+                    "required": ["to_project", "text"]
+                }),
+            ));
+        }
+        if self.feature(jc_core::features::ids::PR_LINKS) {
+            out.push(tool(
+                "pr_link",
+                "카드에 PR 주소를 붙인다(GitHub `/pull/<n>`, GitLab `/-/merge_requests/<n>`). 오케스트레이터는 card를 준다.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        "card": {"type": "string", "description": "카드(워커는 생략하면 자기 카드)"}
+                    },
+                    "required": ["url"]
+                }),
+            ));
+        }
         if self.feature(jc_core::features::ids::PROJECT_CONTEXT) {
             out.push(tool(
                 "context_list",
@@ -569,6 +599,19 @@ impl Tools {
                 "card.split",
                 json!({"card": args["card"], "children": args["children"]}),
             ),
+            "mail_send" => self.rpc(
+                "mail.send",
+                json!({"from_project": self.handle.project, "to_project": args["to_project"],
+                       "text": args["text"]}),
+            ),
+            "pr_link" => {
+                let card = args["card"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| self.handle.card.clone())
+                    .unwrap_or_default();
+                self.rpc("card.set_pr", json!({"card": card, "url": args["url"]}))
+            }
             "context_list" => self.rpc("context.list", json!({"project": self.handle.project})),
             "context_read" => self.rpc(
                 "context.get",
@@ -798,5 +841,32 @@ mod tests {
         let n = names(&w);
         assert!(n.contains(&"context_write".to_string()));
         assert!(!n.contains(&"card_split".to_string()));
+    }
+
+    #[test]
+    fn mail_and_pr_tools_only_when_on() {
+        let h = |role| Handle {
+            role,
+            instance_id: "o1".into(),
+            card: None,
+            project: "p1".into(),
+            socket: PathBuf::from("/nonexistent"),
+        };
+        let names = |t: &Tools| -> Vec<String> {
+            t.list()
+                .iter()
+                .map(|x| x["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let off = names(&Tools::new(h(Role::Orchestrator)));
+        assert!(!off.iter().any(|x| x == "mail_send" || x == "pr_link"));
+        let on = vec!["coordinator_mail".to_string(), "pr_links".to_string()];
+        let o = names(&Tools::with_features(h(Role::Orchestrator), on.clone()));
+        assert!(o.contains(&"mail_send".to_string()), "{o:?}");
+        assert!(o.contains(&"pr_link".to_string()), "{o:?}");
+        // 워커는 PR만 붙이고 다른 프로젝트에 메시지를 보내지 않는다.
+        let w = names(&Tools::with_features(h(Role::Worker), on));
+        assert!(w.contains(&"pr_link".to_string()));
+        assert!(!w.contains(&"mail_send".to_string()));
     }
 }

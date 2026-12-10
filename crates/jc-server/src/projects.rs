@@ -45,10 +45,15 @@ pub fn need(sh: &Shared, id: &str) -> Result<(), Error> {
 /// MCP 인자 `--features`에 넘길 깃발(봇의 도구 목록을 가른다). 켜진 것만, 없으면 빈 목록.
 pub fn mcp_features(root: &Path) -> Vec<&'static str> {
     let f = crate::features::Features::for_root(root);
-    [ids::PROJECT_CONTEXT, ids::FAN_OUT]
-        .into_iter()
-        .filter(|id| f.on(id))
-        .collect()
+    [
+        ids::PROJECT_CONTEXT,
+        ids::FAN_OUT,
+        ids::COORDINATOR_MAIL,
+        ids::PR_LINKS,
+    ]
+    .into_iter()
+    .filter(|id| f.on(id))
+    .collect()
 }
 
 // =====================================================================

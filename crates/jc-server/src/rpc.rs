@@ -167,6 +167,18 @@ pub const EXT_METHODS: &[&str] = &[
     "context.put",
     "cards.links",
     "card.split",
+    "cards.meta",
+    "card.set_owner",
+    "card.set_pr",
+    "card.pr_refresh",
+    "automations.list",
+    "automations.save",
+    "automations.remove",
+    "automations.run",
+    "mail.send",
+    "mail.list",
+    "mail.stop",
+    "mail.archive",
 ];
 
 impl Method {
@@ -268,6 +280,12 @@ impl Method {
                 "intake.list" | "intake.get" => Scope::Read,
                 "context.list" | "context.get" | "cards.links" => Scope::Read,
                 "context.put" | "card.split" => Scope::Act,
+                "cards.meta" | "automations.list" | "mail.list" => Scope::Read,
+                "card.set_owner" | "card.set_pr" | "card.pr_refresh" => Scope::Act,
+                "automations.save" | "automations.remove" | "automations.run" => Scope::Act,
+                "mail.stop" | "mail.archive" => Scope::Act,
+                // 오케스트레이터끼리 메시지는 봇(관리자 소켓의 MCP)만 보낸다.
+                "mail.send" => Scope::Admin,
                 "intake.add" | "intake.triage" | "intake.close" | "intake.reply" => Scope::Act,
                 // 커넥터(`custom`은 임의 명령을 돌린다)와 GitHub 동기화.
                 _ => Scope::Admin,
@@ -356,6 +374,14 @@ mod tests {
         assert_eq!(sc("context.put"), Scope::Act);
         assert_eq!(sc("cards.links"), Scope::Read);
         assert_eq!(sc("card.split"), Scope::Act);
+        assert_eq!(sc("cards.meta"), Scope::Read);
+        assert_eq!(sc("card.set_owner"), Scope::Act);
+        assert_eq!(sc("card.set_pr"), Scope::Act);
+        assert_eq!(sc("automations.list"), Scope::Read);
+        assert_eq!(sc("automations.run"), Scope::Act);
+        assert_eq!(sc("mail.list"), Scope::Read);
+        assert_eq!(sc("mail.stop"), Scope::Act);
+        assert_eq!(sc("mail.send"), Scope::Admin);
         assert!(Scope::Admin > Scope::Act && Scope::Act > Scope::Read);
     }
 }

@@ -41,6 +41,32 @@ pub struct Front {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub parent: Option<String>,
+    /// 담당자(사람 이름). `task_owners` 기능 깃발이 켜져 있을 때만 서버가 쓴다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// 카드의 PR. `pr_links` 기능 깃발이 켜져 있을 때만 서버가 쓴다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PrLink>,
+}
+
+/// 카드에 붙은 PR(또는 MR) 하나.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct PrLink {
+    pub url: String,
+    /// PR 번호(주소에서 읽는다).
+    #[serde(default)]
+    pub number: u64,
+    /// `open`·`draft`·`merged`·`closed`, 모르면 빈 글.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub title: String,
+    /// 마지막으로 상태를 확인한 때(ms). 확인한 적 없으면 0.
+    #[serde(default)]
+    pub checked_ms: u64,
+    /// `manual`(사람이 넣음) 또는 `detected`(이벤트에서 찾음).
+    #[serde(default)]
+    pub source: String,
 }
 
 impl Front {

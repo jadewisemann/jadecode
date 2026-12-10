@@ -1617,6 +1617,7 @@ pub enum Icon {
     Menu,
     More,
     Pin,
+    Clock,
 }
 
 impl Icon {
@@ -1644,6 +1645,7 @@ impl Icon {
                 r##"<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>"##
             }
             Icon::Bolt => r##"<path d="M13 3.5L5.5 13.5h6l-1 7 8-10.5h-6z"/>"##,
+            Icon::Clock => r##"<circle cx="12" cy="12" r="8"/><path d="M12 8v4.5l3 2"/>"##,
             Icon::Folder => {
                 r##"<path d="M4 7.5A1.5 1.5 0 0 1 5.5 6H10l2 2h6.5A1.5 1.5 0 0 1 20 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z"/>"##
             }

@@ -219,6 +219,124 @@ pub struct IntakeItem {
     pub ts: u64,
 }
 
+/// 카드에 붙은 PR(`pr_links` 깃발, 카드 앞머리의 `pr`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrInfo {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub number: u64,
+    /// `open`·`draft`·`merged`·`closed`, 모르면 빈 글.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub checked_ms: u64,
+    /// `manual` 또는 `detected`.
+    #[serde(default)]
+    pub source: String,
+}
+
+/// 카드의 담당자와 PR(`cards.meta`). 켜진 깃발의 칸만 채운다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CardMeta {
+    /// 서버가 본 "나"(이 연결의 사람 이름: 서버 머신이면 사용자 이름, 휴대폰이면 기기 이름).
+    pub me: String,
+    /// 카드 경로 → 담당자.
+    pub owners: std::collections::HashMap<String, String>,
+    /// 카드 경로 → PR.
+    pub prs: std::collections::HashMap<String, PrInfo>,
+}
+
+/// 자동 실행의 "언제"(`automations` 깃발). 서버의 `automations::When`과 같은 모양이다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutoWhen {
+    Every {
+        minutes: u32,
+    },
+    Daily {
+        at: String,
+    },
+    Weekdays {
+        at: String,
+    },
+    Intake {
+        #[serde(default)]
+        connector: String,
+    },
+    Stuck {
+        minutes: u32,
+    },
+    CardDone,
+}
+
+impl Default for AutoWhen {
+    fn default() -> Self {
+        AutoWhen::Every { minutes: 60 }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// 자동 실행 규칙 하나.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Automation {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub when: AutoWhen,
+    #[serde(default, skip_serializing)]
+    pub when_label: String,
+    #[serde(default, skip_serializing)]
+    pub last_run_ms: u64,
+    #[serde(default, skip_serializing)]
+    pub last_result: String,
+    #[serde(default, skip_serializing)]
+    pub runs: u64,
+}
+
+/// 다른 프로젝트 오케스트레이터와 주고받은 메시지 하나(`coordinator_mail`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MailMsg {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub ts: u64,
+    /// `in`(받음) 또는 `out`(보냄).
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub text: String,
+    /// 서버가 가린 비밀의 수.
+    #[serde(default)]
+    pub redacted: u64,
+}
+
+/// 상대 프로젝트 하나와의 메시지 실.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MailThread {
+    #[serde(default)]
+    pub peer: String,
+    #[serde(default)]
+    pub messages: Vec<MailMsg>,
+    #[serde(default)]
+    pub stopped: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub last_seq: u64,
+}
+
 /// 프로젝트 맥락 파일 하나(`project_context` 깃발, `context.list`의 줄).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContextFile {
@@ -1286,6 +1404,139 @@ impl Board {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    // ---------- 담당자·PR·자동 실행·메시지 ----------
+
+    /// 카드의 담당자·PR(`task_owners`·`pr_links`).
+    pub async fn card_meta(&mut self) -> Result<CardMeta> {
+        let v = self.call("cards.meta", json!({})).await?;
+        let owners = v["owners"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let prs = v["prs"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), serde_json::from_value(v.clone()).ok()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(CardMeta {
+            me: v["me"].as_str().unwrap_or("").to_string(),
+            owners,
+            prs,
+        })
+    }
+
+    /// 담당자를 바꾼다. `owner`가 없으면 부른 사람이 맡고, 빈 글이면 비운다.
+    pub async fn set_owner(
+        &mut self,
+        card: &str,
+        owner: Option<&str>,
+        note: &str,
+    ) -> Result<Value> {
+        let mut p = json!({"card": card, "note": note});
+        if let Some(o) = owner {
+            p["owner"] = json!(o);
+        }
+        self.call("card.set_owner", p).await
+    }
+
+    /// PR 주소를 붙인다(빈 글이면 뗀다). `(PR, gh가 있었나)`.
+    pub async fn set_pr(&mut self, card: &str, url: &str) -> Result<(Option<PrInfo>, bool)> {
+        let v = self
+            .call("card.set_pr", json!({"card": card, "url": url}))
+            .await?;
+        Ok((
+            serde_json::from_value(v["pr"].clone()).ok(),
+            v["gh"].as_bool() == Some(true),
+        ))
+    }
+
+    /// PR 상태를 다시 읽는다. `(PR, gh가 있었나)`.
+    pub async fn pr_refresh(&mut self, card: &str) -> Result<(Option<PrInfo>, bool)> {
+        let v = self.call("card.pr_refresh", json!({"card": card})).await?;
+        Ok((
+            serde_json::from_value(v["pr"].clone()).ok(),
+            v["gh"].as_bool() == Some(true),
+        ))
+    }
+
+    /// 자동 실행 규칙 목록(`automations`).
+    pub async fn automations(&mut self, project: &str) -> Result<Vec<Automation>> {
+        let v = self
+            .call("automations.list", json!({"project": project}))
+            .await?;
+        Ok(v["rules"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|x| serde_json::from_value(x).ok())
+            .collect())
+    }
+
+    /// 규칙을 저장한다(새것이면 만든다). 저장된 규칙을 돌려준다.
+    pub async fn automation_save(
+        &mut self,
+        project: &str,
+        rule: &Automation,
+    ) -> Result<Automation> {
+        let v = self
+            .call(
+                "automations.save",
+                json!({"project": project, "rule": rule}),
+            )
+            .await?;
+        Ok(serde_json::from_value(v["rule"].clone()).unwrap_or_default())
+    }
+
+    pub async fn automation_remove(&mut self, project: &str, id: &str) -> Result<()> {
+        self.call("automations.remove", json!({"project": project, "id": id}))
+            .await?;
+        Ok(())
+    }
+
+    /// 지금 한 번 실행한다. `(오케스트레이터에게 보냈나, 결과 글)`.
+    pub async fn automation_run(&mut self, project: &str, id: &str) -> Result<(bool, String)> {
+        let v = self
+            .call("automations.run", json!({"project": project, "id": id}))
+            .await?;
+        Ok((
+            v["fired"]["delivered"].as_bool() == Some(true),
+            v["fired"]["name"].as_str().unwrap_or("").to_string(),
+        ))
+    }
+
+    /// 다른 프로젝트와 주고받은 메시지 실들(`coordinator_mail`).
+    pub async fn mail(&mut self, project: &str) -> Result<Vec<MailThread>> {
+        let v = self.call("mail.list", json!({"project": project})).await?;
+        Ok(v["threads"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|x| serde_json::from_value(x).ok())
+            .collect())
+    }
+
+    /// 실을 멈추거나(`mail.stop`, `on:false`면 다시 연다) 보관한다(`mail.archive`).
+    pub async fn mail_mark(
+        &mut self,
+        method: &str,
+        project: &str,
+        peer: &str,
+        on: bool,
+    ) -> Result<()> {
+        self.call(method, json!({"project": project, "peer": peer, "on": on}))
+            .await?;
+        Ok(())
     }
 
     // ---------- 외부 사이클 ----------

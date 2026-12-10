@@ -8,8 +8,8 @@
 //! 엔진 스레드로 넘겨 `apply_outcome`·`on_snapshot`이 시그널에 반영한다.
 
 use jc_client_core::board::{
-    AgentInfo, BoardSnapshot, BotInfo, CardDetail, ConnectorInfo, ContextFile, DeviceInfo,
-    EventRow, IntakeItem, PairingOffer,
+    AgentInfo, Automation, BoardSnapshot, BotInfo, CardDetail, CardMeta, ConnectorInfo,
+    ContextFile, DeviceInfo, EventRow, IntakeItem, MailThread, PairingOffer,
 };
 use jc_client_core::controller::{Action, FEATURE_SET_FAILED, Outcome};
 use jc_client_core::prefs;
@@ -89,6 +89,10 @@ pub enum Modal {
     Palette,
     /// 프로젝트 맥락 파일(`project_context` 깃발): 목록·보기·고치기·새 파일.
     Context,
+    /// 자동 실행(`automations` 깃발): 일정·조건 목록과 고치기.
+    Automations,
+    /// 다른 프로젝트 오케스트레이터의 메시지(`coordinator_mail` 깃발): 읽기 전용 실.
+    Mail,
 }
 
 /// 잠깐 떴다 사라지는 알림.
@@ -211,6 +215,16 @@ pub struct AppState {
     pub context_sel: Signal<Option<String>>,
     /// 하위 카드 짝(자식 → 부모). `fan_out` 깃발이 켜져 있을 때만 채운다.
     pub links: Signal<HashMap<String, String>>,
+    /// 카드의 담당자·PR과 "나". `task_owners`·`pr_links` 깃발이 켜져 있을 때만 채운다.
+    pub card_meta: Signal<CardMeta>,
+    /// 보드에서 내가 맡은 카드만 본다(`task_owners`).
+    pub mine_only: Signal<bool>,
+    /// 자동 실행 규칙(프로젝트 → 규칙들). 자동 실행 창을 열 때 읽는다.
+    pub automations: Signal<HashMap<String, Vec<Automation>>>,
+    /// 다른 프로젝트와 주고받은 메시지 실(프로젝트 → 실들).
+    pub mail: Signal<HashMap<String, Vec<MailThread>>>,
+    /// 메시지 창에서 고른 상대 프로젝트.
+    pub mail_sel: Signal<Option<String>>,
 
     // 화면에 보이지 않는 장부(untracked로만 읽는다).
     seen_version: Signal<u64>,
@@ -223,6 +237,8 @@ pub struct AppState {
     features_seq: Signal<u64>,
     /// 하위 카드 짝을 마지막으로 다시 읽게 한 이벤트의 seq.
     links_seq: Signal<u64>,
+    /// 담당자·PR·자동 실행·메시지를 마지막으로 다시 읽게 한 이벤트의 seq.
+    team_seq: Signal<u64>,
 }
 
 fn never<T: 'static>(v: T) -> Signal<T> {
@@ -314,6 +330,11 @@ impl AppState {
             context_docs: never(HashMap::new()),
             context_sel: signal(None),
             links: never(HashMap::new()),
+            card_meta: never(CardMeta::default()),
+            mine_only: signal(false),
+            automations: never(HashMap::new()),
+            mail: never(HashMap::new()),
+            mail_sel: signal(None),
             seen_version: signal(0),
             last_intake_seq: signal(0),
             notified: signal(None),
@@ -321,6 +342,7 @@ impl AppState {
             toast_seq: signal(0),
             features_seq: signal(features_seq),
             links_seq: signal(snap0_head),
+            team_seq: signal(snap0_head),
         };
         s.send(Action::LoadAgents);
         s.send(Action::LoadIntake);
@@ -582,6 +604,18 @@ impl AppState {
         if m == Modal::Context {
             match self.current_or_first_project() {
                 Some(p) => self.send(Action::LoadContext(p)),
+                None => return,
+            }
+        }
+        if m == Modal::Automations {
+            match self.current_or_first_project() {
+                Some(p) => self.send(Action::LoadAutomations(p)),
+                None => return,
+            }
+        }
+        if m == Modal::Mail {
+            match self.current_or_first_project() {
+                Some(p) => self.send(Action::LoadMail(p)),
                 None => return,
             }
         }
@@ -1007,6 +1041,36 @@ impl AppState {
                 self.links.set(links.into_iter().collect());
                 self.toast(format!("하위 카드 {}장을 만들었습니다", cards.len()), false);
             }
+            Outcome::CardMeta { meta, note } => {
+                self.card_meta.set(meta);
+                if let Some(n) = note {
+                    self.toast(n, false);
+                }
+            }
+            Outcome::Automations {
+                project,
+                rules,
+                note,
+            } => {
+                self.automations.update(|m| {
+                    m.insert(project, rules);
+                });
+                if let Some(n) = note {
+                    self.toast(n, false);
+                }
+            }
+            Outcome::Mail {
+                project,
+                threads,
+                note,
+            } => {
+                self.mail.update(|m| {
+                    m.insert(project, threads);
+                });
+                if let Some(n) = note {
+                    self.toast(n, false);
+                }
+            }
             Outcome::Connectors(v) => self.connectors.update(|x| *x = v),
             Outcome::Devices(v) => self.devices.update(|x| *x = v),
             Outcome::Pairing(p) => {
@@ -1075,6 +1139,7 @@ impl AppState {
                 self.send(Action::LoadLinks);
             }
         }
+        self.follow_team(&snap);
         self.notify_new_inbox(&snap, notify);
         self.notify_finished(&snap, notify);
         // 수집함·카드 상태가 바뀌었으면 수집함을 다시 읽는다.
@@ -1106,11 +1171,104 @@ impl AppState {
         }
     }
 
+    /// 담당자·PR·자동 실행·메시지: 관련 이벤트가 새로 오면 그 목록을 다시 읽는다(깃발이 켜져 있을 때만).
+    fn follow_team(&self, snap: &BoardSnapshot) {
+        let last = self.team_seq.get_untracked();
+        let fresh: Vec<&EventRow> = snap.recent.iter().filter(|e| e.seq > last).collect();
+        let Some(top) = fresh.iter().map(|e| e.seq).max() else {
+            return;
+        };
+        self.team_seq.set(top);
+        let (owners, prs, autos, mail) = self.features.with_untracked(|f| {
+            (
+                f.on(ids::TASK_OWNERS),
+                f.on(ids::PR_LINKS),
+                f.on(ids::AUTOMATIONS),
+                f.on(ids::COORDINATOR_MAIL),
+            )
+        });
+        if (owners || prs)
+            && fresh
+                .iter()
+                .any(|e| e.kind == "card.owner_changed" || e.kind == "card.pr_linked")
+        {
+            self.send(Action::LoadCardMeta);
+        }
+        let project_of = |e: &EventRow| e.topic.split('/').nth(1).map(String::from);
+        if autos {
+            let loaded = self
+                .automations
+                .with_untracked(|m| m.keys().cloned().collect::<Vec<_>>());
+            let mut hit: Vec<String> = fresh
+                .iter()
+                .filter(|e| e.kind.starts_with("automation."))
+                .filter_map(|e| project_of(e))
+                .filter(|p| loaded.contains(p))
+                .collect();
+            hit.dedup();
+            for p in hit {
+                self.send(Action::LoadAutomations(p));
+            }
+        }
+        if mail {
+            let loaded = self
+                .mail
+                .with_untracked(|m| m.keys().cloned().collect::<Vec<_>>());
+            let current = self.current_or_first_project();
+            let mut hit: Vec<String> = fresh
+                .iter()
+                .filter(|e| e.kind.starts_with("mail.") && e.topic.ends_with("/mail"))
+                .filter_map(|e| project_of(e))
+                .filter(|p| loaded.contains(p) || current.as_ref() == Some(p))
+                .collect();
+            hit.dedup();
+            for p in hit {
+                self.send(Action::LoadMail(p));
+            }
+        }
+    }
+
+    /// 보드에 이 카드를 보이는가: "내 일"만 보기(`task_owners`)가 켜져 있으면 내가 맡은 카드만.
+    pub fn card_visible(&self, path: &str) -> bool {
+        if !self.mine_only.get() || !self.feature(ids::TASK_OWNERS) {
+            return true;
+        }
+        self.card_meta.with(|m| vm::is_mine(m, path))
+    }
+
     /// 서버가 준 깃발 값을 반영한다. 하위 카드가 새로 켜지면 짝을 읽고, 꺼지면 지운다.
+    /// 담당자·PR·메시지도 켜지면 읽고, 꺼지면 비운다.
     fn features_arrived(&self, f: FeatureSet) {
         let fan_before = self.features.with_untracked(|x| x.on(ids::FAN_OUT));
         let fan_now = f.on(ids::FAN_OUT);
+        let meta_before = self
+            .features
+            .with_untracked(|x| x.on(ids::TASK_OWNERS) || x.on(ids::PR_LINKS));
+        let meta_now = f.on(ids::TASK_OWNERS) || f.on(ids::PR_LINKS);
+        let mail_before = self
+            .features
+            .with_untracked(|x| x.on(ids::COORDINATOR_MAIL));
+        let mail_now = f.on(ids::COORDINATOR_MAIL);
+        let meta_changed = self.features.with_untracked(|x| {
+            x.on(ids::TASK_OWNERS) != f.on(ids::TASK_OWNERS)
+                || x.on(ids::PR_LINKS) != f.on(ids::PR_LINKS)
+        });
         self.features.set(f);
+        if meta_now && (meta_changed || !meta_before) {
+            self.send(Action::LoadCardMeta);
+        } else if !meta_now && self.card_meta.with_untracked(|m| *m != CardMeta::default()) {
+            batch(|| {
+                self.card_meta.set(CardMeta::default());
+                self.mine_only.set(false);
+            });
+        }
+        if mail_now && !mail_before {
+            if let Some(p) = self.current_or_first_project() {
+                self.send(Action::LoadMail(p));
+            }
+        } else if !mail_now && self.mail.with_untracked(|m| !m.is_empty()) {
+            self.mail.set(HashMap::new());
+        }
         if fan_now && (!fan_before || self.links.with_untracked(|l| l.is_empty())) {
             self.send(Action::LoadLinks);
         } else if !fan_now && self.links.with_untracked(|l| !l.is_empty()) {

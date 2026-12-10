@@ -136,6 +136,17 @@ pub fn permission_line(e: &EventRow) -> String {
     }
 }
 
+/// PR 상태 이름(`pr_links`).
+pub fn pr_state_label(state: &str) -> &'static str {
+    match state {
+        "open" => "열림",
+        "draft" => "초안",
+        "merged" => "병합됨",
+        "closed" => "닫힘",
+        _ => "상태 모름",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

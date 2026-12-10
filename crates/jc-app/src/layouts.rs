@@ -538,7 +538,14 @@ fn tree() -> View {
     let rows = computed(move || {
         let q = s.card_filter.get();
         let pins = s.pinned.get();
-        s.snap.with(|snap| tree_rows(snap, &q, &pins))
+        let rows = s.snap.with(|snap| tree_rows(snap, &q, &pins));
+        // "내 일"이 켜져 있으면 남이 맡은 카드는 뺀다(`task_owners`가 꺼져 있으면 그대로).
+        rows.into_iter()
+            .filter(|r| match r {
+                TreeRow::Card(p) => s.card_visible(p),
+                TreeRow::Project(_) => true,
+            })
+            .collect::<Vec<_>>()
     });
     animate_rows(rows);
     let list = view()
@@ -1205,6 +1212,7 @@ fn tasks_view(s: AppState) -> View {
                     .cards
                     .iter()
                     .filter(|c| c.project == p && c.stage == stage)
+                    .filter(|c| s.card_visible(&c.path))
                     .map(|c| c.path.clone())
                     .collect();
                 if cards.is_empty() {
@@ -1253,6 +1261,7 @@ fn tasks_view(s: AppState) -> View {
                     .truncate(),
                 ),
         )
+        .child(crate::team::mine_toggle(s))
         .child(
             btn_sm("+ 작업", Btn::Secondary)
                 .test_id("task-new")
@@ -1430,9 +1439,8 @@ fn task_row(s: AppState, att: Memo<HashMap<String, Attention>>, path: String) ->
     }))
 }
 
-/// 작업 줄의 주인·PR 칩 자리. `task_owners`·`pr_links` 기능 깃발이 켜져 있을 때만 그린다.
-/// 지금 카드에는 주인·PR 칸이 아직 없어 단계 칩만 보인다. 그 기능이 카드에 칸을 더하면 여기서
-/// 칩을 단다(깃발이 꺼져 있으면 이 줄은 비어 있다).
+/// 작업 줄의 주인·PR 칩 자리. `task_owners`·`pr_links` 기능 깃발이 켜져 있을 때만 칩을 단다
+/// (깃발이 꺼져 있으면 단계 글만 보인다).
 fn task_chips(s: AppState, path: String) -> View {
     let p = path.clone();
     let stage = computed(move || {
@@ -1453,6 +1461,7 @@ fn task_chips(s: AppState, path: String) -> View {
                     .flex_row()
                     .gap(px(4.))
                     .test_id(&format!("task-chips:{path}"))
+                    .child(crate::team::card_chips(s, path.clone()))
             },
         ))
 }

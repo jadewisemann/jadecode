@@ -148,6 +148,8 @@ pub struct ServerConfig {
     pub no_tailscale: bool,
     /// 미리 만든 LocalAPI 손잡이(시험). 있으면 `tailscale_socket`·`no_tailscale`보다 앞선다.
     pub tailnet: Option<crate::tailnet::Tailnet>,
+    /// 자동 실행(`automations`)이 일정·멈춘 카드를 보는 간격.
+    pub automation_tick: Duration,
 }
 
 impl Default for ServerConfig {
@@ -168,6 +170,7 @@ impl Default for ServerConfig {
             tailscale_socket: None,
             no_tailscale: false,
             tailnet: None,
+            automation_tick: Duration::from_secs(20),
         }
     }
 }
@@ -569,6 +572,8 @@ where
     if std::env::var("JADECODE_NO_CONNECTORS").is_err() {
         spawn_connector_loop(shared.clone());
     }
+    // 자동 실행·PR 찾기(기능 깃발이 꺼져 있으면 이벤트를 읽지 않는다).
+    crate::automations::spawn(shared.clone(), config.automation_tick);
 
     if let Some(Bound::Unix { listener, .. }) = extra_unix {
         let sh = shared.clone();
@@ -2487,6 +2492,8 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
             ),
         ])
         .await?;
+    // 담당자(`task_owners`): 넘겨준 이름, 사람이 만들었으면 만든 사람, 봇의 하위 카드면 부모의 담당자.
+    crate::cardmeta::on_card_added(&sh, &rel, params, front.parent.as_deref()).await;
     Ok(json!({"path": rel, "id": id, "seqs": seqs}))
 }
 
@@ -2599,6 +2606,18 @@ async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, 
         "context.put" => crate::projects::context_put(sh, params).await,
         "cards.links" => crate::projects::cards_links(&sh, params).await,
         "card.split" => crate::projects::card_split(sh, params).await,
+        "cards.meta" => crate::cardmeta::cards_meta(&sh, params).await,
+        "card.set_owner" => crate::cardmeta::card_set_owner(sh, params).await,
+        "card.set_pr" => crate::cardmeta::card_set_pr(sh, params).await,
+        "card.pr_refresh" => crate::cardmeta::card_pr_refresh(sh, params).await,
+        "automations.list" => crate::automations::list(&sh, params),
+        "automations.save" => crate::automations::save_rule(sh, params).await,
+        "automations.remove" => crate::automations::remove(sh, params).await,
+        "automations.run" => crate::automations::run_now(sh, params).await,
+        "mail.send" => crate::mail::send(sh, params).await,
+        "mail.list" => crate::mail::list(&sh, params).await,
+        "mail.stop" => crate::mail::stop(sh, params).await,
+        "mail.archive" => crate::mail::archive(sh, params).await,
         "connectors.presets" => Ok(json!({"presets": connectors::presets()})),
         "connectors.list" => {
             let list = connectors::load(&sh.root).map_err(internal)?;

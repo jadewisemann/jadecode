@@ -364,6 +364,7 @@ fn head(pn: Pane, path: String) -> View {
         .child(identity)
         .child(controls)
         .child(crate::projects::card_extras(s, path.clone()))
+        .child(crate::team::card_extras(s, path.clone()))
         .child(presence(
             move || s.extra_bots.get() && s.bot_menu.get(),
             drop_in(),

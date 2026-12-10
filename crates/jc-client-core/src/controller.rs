@@ -5,8 +5,8 @@
 //! 업데이트)은 [`Host`]가 맡는다.
 
 use crate::board::{
-    AgentInfo, Board, BoardSnapshot, BotInfo, CardDetail, Connection, ConnectorInfo, ContextFile,
-    DeviceInfo, EventRow, IntakeItem, PairingOffer,
+    AgentInfo, Automation, Board, BoardSnapshot, BotInfo, CardDetail, CardMeta, Connection,
+    ConnectorInfo, ContextFile, DeviceInfo, EventRow, IntakeItem, MailThread, PairingOffer, PrInfo,
 };
 use crate::format;
 use crate::view_model as vm;
@@ -233,6 +233,45 @@ pub enum Action {
         card: String,
         titles: Vec<String>,
     },
+    /// 카드의 담당자·PR을 읽는다(`task_owners`·`pr_links`). 결과는 [`Outcome::CardMeta`].
+    LoadCardMeta,
+    /// 담당자를 바꾼다: `owner`가 없으면 내가 맡고, 빈 글이면 비운다. 다른 사람이면 메모와 함께 넘긴다.
+    SetOwner {
+        card: String,
+        owner: Option<String>,
+        note: String,
+    },
+    /// 카드에 PR 주소를 붙인다(빈 글이면 뗀다). 결과는 [`Outcome::CardMeta`].
+    SetPr {
+        card: String,
+        url: String,
+    },
+    /// PR 상태를 다시 읽는다.
+    RefreshPr(String),
+    /// 자동 실행 규칙 목록(`automations`). 결과는 [`Outcome::Automations`].
+    LoadAutomations(String),
+    /// 규칙을 저장한다(id가 비었으면 새것).
+    SaveAutomation {
+        project: String,
+        rule: Automation,
+    },
+    RemoveAutomation {
+        project: String,
+        id: String,
+    },
+    /// 지금 한 번 실행한다.
+    RunAutomation {
+        project: String,
+        id: String,
+    },
+    /// 다른 프로젝트와 주고받은 메시지(`coordinator_mail`). 결과는 [`Outcome::Mail`].
+    LoadMail(String),
+    /// 메시지 실을 멈추거나 다시 열거나 보관한다.
+    MarkMail {
+        project: String,
+        peer: String,
+        mark: MailMark,
+    },
     /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
     CheckUpdate(bool),
     /// 함께 설치된 `jadecode update`로 갈아 끼운다.
@@ -290,11 +329,47 @@ pub enum Outcome {
         cards: Vec<String>,
         links: Vec<(String, String)>,
     },
+    /// 카드의 담당자·PR. `note`가 있으면 알림으로 띄운다.
+    CardMeta {
+        meta: CardMeta,
+        note: Option<String>,
+    },
+    /// 한 프로젝트의 자동 실행 규칙. `note`가 있으면 알림으로 띄운다.
+    Automations {
+        project: String,
+        rules: Vec<Automation>,
+        note: Option<String>,
+    },
+    /// 한 프로젝트의 메시지 실들.
+    Mail {
+        project: String,
+        threads: Vec<MailThread>,
+        note: Option<String>,
+    },
     /// 새 판(태그). 없으면 None.
     Update {
         latest: Option<String>,
         manual: bool,
     },
+}
+
+/// 메시지 실에 하는 일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailMark {
+    /// 그 상대와 주고받기를 멈춘다.
+    Stop,
+    /// 멈춘 것을 다시 연다.
+    Resume,
+    /// 새 메시지가 올 때까지 접어 둔다.
+    Archive,
+}
+
+fn pr_note(pr: &Option<PrInfo>, gh: bool) -> String {
+    match pr {
+        None => "PR 연결을 뗐습니다".into(),
+        Some(p) if !gh => format!("PR #{}을 붙였습니다 · gh가 없어 상태는 모릅니다", p.number),
+        Some(p) => format!("PR #{} · {}", p.number, format::pr_state_label(&p.state)),
+    }
 }
 
 /// [`Action::SetFeature`]가 실패했을 때 오류 글의 머리. 화면은 이것을 보고 값을 다시 읽는다.
@@ -772,6 +847,121 @@ fn run_action(
             }
             Err(e) => fail("하위 카드 만들기 실패", e),
         },
+        Action::LoadCardMeta => match rt.block_on(b.card_meta()) {
+            Ok(meta) => Outcome::CardMeta { meta, note: None },
+            Err(e) => fail("담당자·PR 읽기 실패", e),
+        },
+        Action::SetOwner { card, owner, note } => {
+            match rt.block_on(b.set_owner(&card, owner.as_deref(), &note)) {
+                Ok(v) => {
+                    let meta = rt.block_on(b.card_meta()).unwrap_or_default();
+                    let to = v["owner"].as_str().unwrap_or("").to_string();
+                    let note = if to.is_empty() {
+                        "담당을 비웠습니다".to_string()
+                    } else if to == meta.me {
+                        "내가 맡았습니다".to_string()
+                    } else {
+                        format!("{to}에게 넘겼습니다")
+                    };
+                    Outcome::CardMeta {
+                        meta,
+                        note: Some(note),
+                    }
+                }
+                Err(e) => fail("담당자 바꾸기 실패", e),
+            }
+        }
+        Action::SetPr { card, url } => match rt.block_on(b.set_pr(&card, &url)) {
+            Ok((pr, gh)) => Outcome::CardMeta {
+                meta: rt.block_on(b.card_meta()).unwrap_or_default(),
+                note: Some(pr_note(&pr, gh)),
+            },
+            Err(e) => fail("PR 붙이기 실패", e),
+        },
+        Action::RefreshPr(card) => match rt.block_on(b.pr_refresh(&card)) {
+            Ok((pr, gh)) => Outcome::CardMeta {
+                meta: rt.block_on(b.card_meta()).unwrap_or_default(),
+                note: Some(if gh {
+                    pr_note(&pr, true)
+                } else {
+                    "gh가 없어 PR 상태를 읽지 못했습니다".into()
+                }),
+            },
+            Err(e) => fail("PR 새로고침 실패", e),
+        },
+        Action::LoadAutomations(project) => match rt.block_on(b.automations(&project)) {
+            Ok(rules) => Outcome::Automations {
+                project,
+                rules,
+                note: None,
+            },
+            Err(e) => fail("자동 실행 읽기 실패", e),
+        },
+        Action::SaveAutomation { project, rule } => {
+            match rt.block_on(b.automation_save(&project, &rule)) {
+                Ok(saved) => Outcome::Automations {
+                    rules: rt.block_on(b.automations(&project)).unwrap_or_default(),
+                    project,
+                    note: Some(format!("{}을 저장했습니다", saved.name)),
+                },
+                Err(e) => fail("자동 실행 저장 실패", e),
+            }
+        }
+        Action::RemoveAutomation { project, id } => {
+            match rt.block_on(b.automation_remove(&project, &id)) {
+                Ok(()) => Outcome::Automations {
+                    rules: rt.block_on(b.automations(&project)).unwrap_or_default(),
+                    project,
+                    note: Some("자동 실행을 지웠습니다".into()),
+                },
+                Err(e) => fail("자동 실행 지우기 실패", e),
+            }
+        }
+        Action::RunAutomation { project, id } => {
+            match rt.block_on(b.automation_run(&project, &id)) {
+                Ok((sent, name)) => Outcome::Automations {
+                    rules: rt.block_on(b.automations(&project)).unwrap_or_default(),
+                    project,
+                    note: Some(if sent {
+                        format!("{name} · 오케스트레이터에게 보냈습니다")
+                    } else {
+                        format!("{name} · 오케스트레이터에게 보내지 못했습니다")
+                    }),
+                },
+                Err(e) => fail("자동 실행 실패", e),
+            }
+        }
+        Action::LoadMail(project) => match rt.block_on(b.mail(&project)) {
+            Ok(threads) => Outcome::Mail {
+                project,
+                threads,
+                note: None,
+            },
+            Err(e) => fail("메시지 읽기 실패", e),
+        },
+        Action::MarkMail {
+            project,
+            peer,
+            mark,
+        } => {
+            let (method, on, note) = match mark {
+                MailMark::Stop => ("mail.stop", true, format!("{peer}와 주고받기를 멈췄습니다")),
+                MailMark::Resume => ("mail.stop", false, format!("{peer}와 다시 주고받습니다")),
+                MailMark::Archive => (
+                    "mail.archive",
+                    true,
+                    format!("{peer} 메시지를 보관했습니다"),
+                ),
+            };
+            match rt.block_on(b.mail_mark(method, &project, &peer, on)) {
+                Ok(()) => Outcome::Mail {
+                    threads: rt.block_on(b.mail(&project)).unwrap_or_default(),
+                    project,
+                    note: Some(note),
+                },
+                Err(e) => fail("메시지 실 바꾸기 실패", e),
+            }
+        }
         Action::RunUpdate => host.run_update(),
         Action::OpenFolder { card, terminal } => host.open_folder(ws, card.as_deref(), terminal),
     }
