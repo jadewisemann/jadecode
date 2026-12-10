@@ -6,23 +6,24 @@ use super::store::{self, Devices, Paths};
 use super::Gateway;
 use jc_core::event::Event;
 use jc_core::proto::body::RemoteFrom;
+use jc_core::proto::method::Method;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// 게이트웨이가 워크스페이스 서버에 부르는 메서드 전부.
-pub const ALLOWED_RPC: &[&str] = &[
-    "inbox.list",
-    "permission.resolve",
-    "card.approve",
-    "instance.send",
-    "instance.start",
-    "instances.list",
-    "projects.list",
-    "cards.list",
-    "events.tail",
-    "card.add",
+pub const ALLOWED_RPC: &[Method] = &[
+    Method::InboxList,
+    Method::PermissionResolve,
+    Method::CardApprove,
+    Method::InstanceSend,
+    Method::InstanceStart,
+    Method::InstancesList,
+    Method::ProjectsList,
+    Method::CardsList,
+    Method::EventsTail,
+    Method::CardAdd,
 ];
 
 /// 휴대폰 페이지(글, CSS, 스크립트가 한 파일에 다 있다).
@@ -413,13 +414,16 @@ fn start_session(
 }
 
 /// 워크스페이스 서버에 부른다. `ALLOWED_RPC`에 없으면 부르지 않는다.
-async fn rpc(root: &Path, method: &'static str, params: Value) -> Result<Value, ApiErr> {
+async fn rpc(root: &Path, method: Method, params: Value) -> Result<Value, ApiErr> {
     if !ALLOWED_RPC.contains(&method) {
-        return Err(ApiErr(403, format!("허용하지 않은 메서드: {method}")));
+        return Err(ApiErr(
+            403,
+            format!("허용하지 않은 메서드: {}", method.name()),
+        ));
     }
     let ep = super::endpoint_of(root)
         .ok_or_else(|| ApiErr(503, "서버가 유닉스 소켓으로 떠 있지 않습니다".into()))?;
-    jc_rpc::client::call(&ep, method, params)
+    jc_rpc::client::call(&ep, method.name(), params)
         .await
         .map_err(|e| {
             if e.is_connection_lost() || e.rpc().is_none() {
@@ -466,7 +470,7 @@ async fn ws_summary(root: &Path) -> Value {
     });
     let call = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        rpc(root, "inbox.list", json!({})),
+        rpc(root, Method::InboxList, json!({})),
     )
     .await;
     if let Ok(Ok(r)) = call {
@@ -534,7 +538,7 @@ async fn ws_action(gw: &Gateway, req: &Request, who: &Who, root: &Path, action: 
             gw.start_server(root).await?;
             ok(ws_summary(root).await)
         }
-        (true, "inbox") => ok(rpc(root, "inbox.list", json!({})).await?),
+        (true, "inbox") => ok(rpc(root, Method::InboxList, json!({})).await?),
         (false, "resolve") => {
             let b = body(req)?;
             let seq = b["seq"]
@@ -547,7 +551,7 @@ async fn ws_action(gw: &Gateway, req: &Request, who: &Who, root: &Path, action: 
             if let Some(m) = b["message"].as_str().filter(|m| !m.trim().is_empty()) {
                 p["message"] = json!(m);
             }
-            ok(rpc(root, "permission.resolve", p).await?)
+            ok(rpc(root, Method::PermissionResolve, p).await?)
         }
         (false, "approve") => {
             let b = body(req)?;
@@ -555,22 +559,27 @@ async fn ws_action(gw: &Gateway, req: &Request, who: &Who, root: &Path, action: 
             if let Some(n) = b["note"].as_str().filter(|n| !n.trim().is_empty()) {
                 p["note"] = json!(n);
             }
-            ok(rpc(root, "card.approve", p).await?)
+            ok(rpc(root, Method::CardApprove, p).await?)
         }
         (false, "answer") => {
             let b = body(req)?;
             let inst = s(&b, "instance")?;
             let p = json!({"instance": inst, "text": text(&b)?, "remote": who.remote()});
-            ok(rpc(root, "instance.send", p).await?)
+            ok(rpc(root, Method::InstanceSend, p).await?)
         }
-        (true, "projects") => ok(rpc(root, "projects.list", json!({})).await?),
+        (true, "projects") => ok(rpc(root, Method::ProjectsList, json!({})).await?),
         (true, "chat") => {
             let project = project_param(req)?;
             let topics = [
                 format!("project/{project}"),
                 format!("project/{project}/intake"),
             ];
-            let r = rpc(root, "events.tail", json!({"topics": topics, "limit": 400})).await?;
+            let r = rpc(
+                root,
+                Method::EventsTail,
+                json!({"topics": topics, "limit": 400}),
+            )
+            .await?;
             let evs: Vec<Event> = events_of(&r)
                 .into_iter()
                 .filter(|e| topics.contains(&e.topic))
@@ -588,7 +597,7 @@ async fn ws_action(gw: &Gateway, req: &Request, who: &Who, root: &Path, action: 
                 None => {
                     let r = rpc(
                         root,
-                        "instance.start",
+                        Method::InstanceStart,
                         json!({"role": "orchestrator", "project": project, "bot": "orchestrator"}),
                     )
                     .await?;
@@ -599,18 +608,18 @@ async fn ws_action(gw: &Gateway, req: &Request, who: &Who, root: &Path, action: 
                 }
             };
             let p = json!({"instance": inst, "text": t, "remote": who.remote()});
-            ok(rpc(root, "instance.send", p).await?)
+            ok(rpc(root, Method::InstanceSend, p).await?)
         }
         (true, "board") => {
             let project = project_param(req)?;
-            let r = rpc(root, "cards.list", json!({"project": project})).await?;
+            let r = rpc(root, Method::CardsList, json!({"project": project})).await?;
             ok(json!({"stages": board(&r)}))
         }
         (true, "card") => {
             let card = card_rel(&json!(req.param("card").unwrap_or_default()))?;
             let topic = jc_core::topic::card_topic(&card);
             let project = jc_core::topic::project_of_rel(&card).to_string();
-            let list = rpc(root, "cards.list", json!({"project": project})).await?;
+            let list = rpc(root, Method::CardsList, json!({"project": project})).await?;
             let info = list["cards"]
                 .as_array()
                 .into_iter()
@@ -620,7 +629,7 @@ async fn ws_action(gw: &Gateway, req: &Request, who: &Who, root: &Path, action: 
                 .ok_or_else(|| ApiErr(404, "없는 카드입니다".into()))?;
             let r = rpc(
                 root,
-                "events.tail",
+                Method::EventsTail,
                 json!({"topics": [topic], "limit": 300}),
             )
             .await?;
@@ -642,7 +651,7 @@ async fn ws_action(gw: &Gateway, req: &Request, who: &Who, root: &Path, action: 
                 .await?
                 .ok_or_else(|| ApiErr(409, "이 카드에 떠 있는 봇이 없습니다".into()))?;
             let p = json!({"instance": inst, "text": text(&b)?, "remote": who.remote()});
-            ok(rpc(root, "instance.send", p).await?)
+            ok(rpc(root, Method::InstanceSend, p).await?)
         }
         (false, "cards") => {
             let b = body(req)?;
@@ -659,7 +668,7 @@ async fn ws_action(gw: &Gateway, req: &Request, who: &Who, root: &Path, action: 
                 }
                 p["body"] = json!(bd);
             }
-            ok(rpc(root, "card.add", p).await?)
+            ok(rpc(root, Method::CardAdd, p).await?)
         }
         _ => Err(ApiErr(404, "없는 주소입니다".into())),
     }
@@ -690,7 +699,7 @@ fn events_of(r: &Value) -> Vec<Event> {
 
 /// 이 프로젝트의 떠 있는 오케스트레이터.
 async fn orchestrator(root: &Path, project: &str) -> Result<Option<String>, ApiErr> {
-    let r = rpc(root, "instances.list", json!({})).await?;
+    let r = rpc(root, Method::InstancesList, json!({})).await?;
     Ok(r["instances"]
         .as_array()
         .into_iter()
@@ -701,7 +710,7 @@ async fn orchestrator(root: &Path, project: &str) -> Result<Option<String>, ApiE
 
 /// 카드에 떠 있는 봇(오케스트레이터 말고): (인스턴스, 봇 이름).
 async fn card_bot(root: &Path, card: &str) -> Result<Option<(String, String)>, ApiErr> {
-    let r = rpc(root, "instances.list", json!({})).await?;
+    let r = rpc(root, Method::InstancesList, json!({})).await?;
     Ok(r["instances"]
         .as_array()
         .into_iter()
@@ -870,10 +879,15 @@ mod tests {
             "card.append_event",
             "instance.stop",
         ] {
-            assert!(!ALLOWED_RPC.contains(&m), "{m}");
+            let m = jc_core::proto::method::Method::parse(m).expect(m);
+            assert!(!ALLOWED_RPC.contains(&m), "{}", m.name());
         }
-        for m in ALLOWED_RPC {
-            assert!(jc_core::proto::method::Method::parse(m).is_some(), "{m}");
-        }
+        // 사람만 부를 수 있는 것 중에는 정해 둔 둘만 있다.
+        let human: Vec<&str> = ALLOWED_RPC
+            .iter()
+            .filter(|m| m.spec().human_only)
+            .map(|m| m.name())
+            .collect();
+        assert_eq!(human, ["permission.resolve", "card.approve"]);
     }
 }
