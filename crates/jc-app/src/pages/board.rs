@@ -429,6 +429,8 @@ fn head(b: Board) -> View {
     });
     let on = s.only_waiting;
     let waiting = move || counts.with(|c| c.2);
+    // 휴대폰 폭에서는 오른쪽 단추 둘을 짧게 써서 제목 줄에 들어가게 한다.
+    let compact = computed(|| horizontal_size_class() == SizeClass::Compact);
     page_head()
         .child(
             view()
@@ -481,12 +483,12 @@ fn head(b: Board) -> View {
                 .child(
                     text(move || {
                         let n = waiting();
-                        if on.get() {
-                            "모든 카드 보기".to_string()
-                        } else if n > 0 {
-                            format!("나를 기다리는 일 {n}")
-                        } else {
-                            "나를 기다리는 일 없음".to_string()
+                        match (on.get(), compact.get()) {
+                            (true, false) => "모든 카드 보기".to_string(),
+                            (true, true) => "모든 카드".to_string(),
+                            (false, false) if n > 0 => format!("나를 기다리는 일 {n}"),
+                            (false, false) => "나를 기다리는 일 없음".to_string(),
+                            (false, true) => format!("기다림 {n}"),
                         }
                     })
                     .text_size(px(FS_SUB))
@@ -502,7 +504,17 @@ fn head(b: Board) -> View {
                     }),
                 ),
         )
-        .child(btn_sm("+ 카드", Btn::Secondary).on_press(move || s.open_modal(Modal::NewCard)))
+        .child(dynamic(move || {
+            let button = if compact.get() {
+                btn_sm("+", Btn::Secondary).label("카드 추가")
+            } else {
+                btn_sm("+ 카드", Btn::Secondary)
+            };
+            button
+                .test_id("new-card")
+                .on_press(move || s.open_modal(Modal::NewCard))
+                .into_element()
+        }))
 }
 
 /// 오른쪽 칸: 카드 패널 또는 들어온 일. 열릴 때마다 옆에서 밀려 들어온다.

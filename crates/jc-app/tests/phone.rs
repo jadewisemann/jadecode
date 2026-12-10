@@ -52,6 +52,12 @@ fn narrow_window_uses_tabs_and_a_drawer() {
     app.ui.press("id:drawer-scrim").unwrap();
     app.ui.wait_for_gone("id:drawer", LONG).unwrap();
 
+    // 머리줄 오른쪽 단추는 휴대폰 폭에 맞게 짧다.
+    let texts = app.ui.screen().texts();
+    assert!(texts.contains(&"기다림 2"), "{texts:?}");
+    assert!(!texts.contains(&"나를 기다리는 일 없음"));
+    app.ui.wait_for("label:카드 추가").unwrap();
+
     // 카드를 열면 패널이 보드를 덮는다.
     app.ui.press("label:쿠폰 중복 적용 버그").unwrap();
     app.ui.wait_for("id:side").unwrap();
@@ -62,6 +68,7 @@ fn narrow_window_uses_tabs_and_a_drawer() {
     app.ui.set_viewport(Size::new(px(1280.), px(820.))).unwrap();
     app.ui.wait_for("id:sidebar").unwrap();
     assert_eq!(app.ui.screen().count("id:tabs").unwrap(), 0);
+    app.ui.wait_for("label:+ 카드").unwrap();
 }
 
 #[test]
