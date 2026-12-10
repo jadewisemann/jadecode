@@ -3666,6 +3666,7 @@ dependencies = [
  "futures-util",
  "jc-core",
  "jc-driver",
+ "jc-proto",
  "notify",
  "rusqlite",
  "serde",
