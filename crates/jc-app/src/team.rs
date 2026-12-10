@@ -467,7 +467,15 @@ fn pr_row(s: AppState, path: String) -> View {
 // =====================================================================
 
 /// 타일·작업 줄의 담당자 칩과 PR 칩(깃발이 꺼져 있거나 값이 없으면 빈 자리).
-pub fn card_chips(s: AppState, path: String) -> View {
+pub fn card_chips(s: AppState, path: String) -> AnyElement {
+    when(
+        move || s.feature(ids::TASK_OWNERS) || s.feature(ids::PR_LINKS),
+        move || card_chips_row(s, path.clone()),
+    )
+    .into_element()
+}
+
+fn card_chips_row(s: AppState, path: String) -> View {
     let p = path.clone();
     let owner = computed(move || owner_of(s, &p));
     let p = path.clone();
@@ -542,27 +550,39 @@ pub fn card_chips(s: AppState, path: String) -> View {
 }
 
 /// 보드 머리의 "내 일" 거름 칩(`task_owners`). 켜면 내가 맡은 카드만 보인다.
-pub fn mine_toggle(s: AppState) -> View {
-    view().flex_none().child(when(
+/// 깃발이 꺼져 있으면 아무 노드도 넣지 않는다(머리의 간격이 그대로다).
+pub fn mine_toggle(s: AppState) -> AnyElement {
+    when(
         move || s.feature(ids::TASK_OWNERS),
         move || {
             let on = move || s.mine_only.get();
             toggle_chip("내 일", on, ACCENT)
+                .flex_none()
                 .test_id("mine-toggle")
                 .on_press(move || {
                     layout_ease(MS_STATE as f32);
                     s.mine_only.update(|m| *m = !*m)
                 })
         },
-    ))
+    )
+    .into_element()
 }
 
 // =====================================================================
 // 오케스트레이터 머리: 자동 실행 · 메시지
 // =====================================================================
 
-/// 오케스트레이터 머리에 붙는 것: "자동" 단추, "메시지" 단추(깃발이 꺼져 있으면 빈 자리).
-pub fn orch_extras(s: AppState) -> View {
+/// 오케스트레이터 머리에 붙는 것: "자동" 단추, "메시지" 단추. 깃발이 모두 꺼져 있으면 아무 노드도
+/// 넣지 않는다(머리의 간격이 그대로다).
+pub fn orch_extras(s: AppState) -> AnyElement {
+    when(
+        move || s.feature(ids::AUTOMATIONS) || s.feature(ids::COORDINATOR_MAIL),
+        move || orch_extras_row(s),
+    )
+    .into_element()
+}
+
+fn orch_extras_row(s: AppState) -> View {
     view()
         .flex_none()
         .flex_row()

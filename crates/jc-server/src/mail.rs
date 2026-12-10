@@ -59,7 +59,12 @@ const TOKEN_PREFIXES: &[&str] = &[
     "AIza",
     "lin_api_",
     "npm_",
+    // JWT(`{"`를 base64로 쓴 머리).
+    "eyJ",
 ];
+
+/// 인증 방식 낱말(`Authorization: Bearer <토큰>`처럼 뒤에 토큰이 온다).
+const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "token", "digest"];
 
 /// 값을 가릴 열쇠 이름(`이름=값`, `이름: 값`).
 const SECRET_KEYS: &[&str] = &[
@@ -158,6 +163,24 @@ pub fn redact(text: &str, extra: &[String]) -> (String, usize) {
                 .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | ';'))
                 .map(char::len_utf8)
                 .sum::<usize>();
+            let mut vlen = vlen;
+            let value = &s[j..j + vlen];
+            // `Bearer <토큰>`: 방식 낱말 뒤의 토큰까지 가린다.
+            if AUTH_SCHEMES.iter().any(|w| value.eq_ignore_ascii_case(w)) {
+                let gap = s[j + vlen..]
+                    .chars()
+                    .take_while(|c| matches!(c, ' ' | '\t'))
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+                let tok = s[j + vlen + gap..]
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | ';'))
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+                if tok > 0 {
+                    vlen += gap + tok;
+                }
+            }
             let value = &s[j..j + vlen];
             if vlen >= 4 && value != MASK && !value.starts_with('[') {
                 s.replace_range(j..j + vlen, MASK);
@@ -168,19 +191,52 @@ pub fn redact(text: &str, extra: &[String]) -> (String, usize) {
             }
         }
     }
+    // 5) 열쇠 없이 쓴 `Bearer <토큰>`.
+    let mut from = 0;
+    loop {
+        let lower = s.to_lowercase();
+        let hay = if lower.len() == s.len() { &lower } else { &s };
+        let Some(i) = hay[from..].find("bearer ").map(|i| i + from) else {
+            break;
+        };
+        let j = i + "bearer ".len();
+        let tok = s[j..]
+            .chars()
+            .take_while(|c| token_char(*c))
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if tok >= 16 && &s[j..j + tok] != MASK {
+            s.replace_range(j..j + tok, MASK);
+            n += 1;
+            from = j + MASK.len();
+        } else {
+            from = j;
+        }
+    }
     (s, n)
 }
 
-/// 커넥터 설정의 비밀 값(환경 변수 값).
+/// 서버가 아는 비밀 값: 커넥터 환경 변수, 실행 프로필 환경 변수, 서버가 에이전트에게 넘기는 인증
+/// 환경 변수의 값.
 fn known_secrets(root: &Path) -> Vec<String> {
-    crate::connectors::load(root)
-        .map(|l| {
-            l.iter()
-                .flat_map(|c| c.env.values().cloned())
-                .filter(|v| v.chars().count() >= 8)
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut v: Vec<String> = crate::connectors::load(root)
+        .map(|l| l.iter().flat_map(|c| c.env.values().cloned()).collect())
+        .unwrap_or_default();
+    v.extend(
+        crate::agentops::profiles(root)
+            .into_iter()
+            .flat_map(|p| p.env.into_values()),
+    );
+    v.extend(
+        jc_driver::proc::AUTH_ENV
+            .iter()
+            .filter_map(|k| std::env::var(k).ok()),
+    );
+    v.retain(|x| x.chars().count() >= 8);
+    // 긴 것부터 가려야 짧은 값이 긴 값의 일부만 가리고 나머지를 남기지 않는다.
+    v.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    v.dedup();
+    v
 }
 
 // =====================================================================
@@ -473,5 +529,19 @@ mod tests {
         assert_eq!(redact(plain, &[]), (plain.to_string(), 0));
         let (t, _) = redact("AWS AKIAIOSFODNN7EXAMPLE 키", &[]);
         assert!(!t.contains("AKIAIOSF"), "{t}");
+        // `Authorization: Bearer <토큰>`은 방식 낱말 뒤 토큰까지 가린다.
+        let (t, _) = redact(
+            "헤더 Authorization: Bearer abc123def456ghi789jkl 로 불렀다",
+            &[],
+        );
+        assert!(!t.contains("abc123def456"), "{t}");
+        assert!(t.contains("로 불렀다"), "{t}");
+        // 열쇠 없는 Bearer 토큰과 JWT.
+        let (t, _) = redact("curl -H 'x: Bearer zzzzyyyyxxxxwwwwvvvv' 끝", &[]);
+        assert!(!t.contains("zzzzyyyy"), "{t}");
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmnop";
+        let (t, _) = redact(&format!("토큰 {jwt} 끝"), &[]);
+        assert!(!t.contains("eyJhbGci"), "{t}");
+        assert!(t.contains("끝"));
     }
 }

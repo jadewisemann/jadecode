@@ -23,6 +23,7 @@ use jc_core::topic::card_topic;
 use jc_core::NewEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -55,6 +56,9 @@ pub struct Attempt {
     /// 시도 폴더(워크스페이스 기준 상대 경로).
     #[serde(default)]
     pub dir: String,
+    /// 레포마다 jadecode가 만든 시도 브랜치(`레포 → <카드 브랜치>-try<k>`). 지울 때는 이것만 지운다.
+    #[serde(default)]
+    pub branches: BTreeMap<String, String>,
     /// 봇을 띄우지 못했으면 그 까닭.
     #[serde(default)]
     pub error: Option<String>,
@@ -161,14 +165,25 @@ fn add_attempt_tree(card_wt: &Path, path: &Path, branch: &str) -> Result<(), Str
     Ok(())
 }
 
-/// 시도 워크트리 하나를 지운다(브랜치도).
-fn remove_attempt_tree(path: &Path) {
+/// jadecode가 시도 `k`에 만든 브랜치 이름인가(`…-try<k>`).
+fn is_attempt_branch(branch: &str, k: u32) -> bool {
+    branch.ends_with(&format!("-try{k}"))
+}
+
+/// 시도 워크트리 하나를 지운다. 브랜치는 jadecode가 만든 시도 브랜치(`branch`)만 지운다. 기록이
+/// 없던 예전 진행 상태면 지금 받아 둔 브랜치가 시도 브랜치 모양일 때만 지운다(봇이 다른 브랜치로
+/// 옮겨 갔으면 그 브랜치는 그대로 둔다).
+fn remove_attempt_tree(path: &Path, k: u32, branch: Option<&str>) {
     let common = git(
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
     .ok();
-    let branch = git(path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok();
+    let branch = match branch {
+        Some(b) => Some(b.to_string()),
+        None => git(path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok(),
+    }
+    .filter(|b| is_attempt_branch(b, k));
     if let Some(c) = &common {
         let g = |args: &[&str]| {
             let _ = Command::new("git")
@@ -178,12 +193,10 @@ fn remove_attempt_tree(path: &Path) {
                 .output();
         };
         g(&["worktree", "remove", "--force", &path.display().to_string()]);
-        if let Some(b) = &branch {
-            if b != "HEAD" {
-                g(&["branch", "-D", b]);
-            }
-        }
         g(&["worktree", "prune"]);
+        if let Some(b) = &branch {
+            g(&["branch", "-D", b]);
+        }
     }
     let _ = std::fs::remove_dir_all(path);
 }
@@ -191,8 +204,9 @@ fn remove_attempt_tree(path: &Path) {
 fn cleanup(root: &Path, run: &Run) {
     for a in &run.attempts {
         let dir = root.join(&a.dir);
-        for (_, p) in attempt_repos(&dir) {
-            remove_attempt_tree(&p);
+        for (repo, p) in attempt_repos(&dir) {
+            let recorded = a.branches.get(&repo).map(String::as_str);
+            remove_attempt_tree(&p, a.k, recorded);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -215,8 +229,13 @@ fn attempt_brief(k: u32, n: usize, cwd: &Path, branch: &str, prompt: &str) -> St
     s
 }
 
-/// 만든 시도 하나: `(k, "시도 폴더|브랜치", [(레포, 워크트리)])`.
-type Planned = (u32, String, Vec<(String, PathBuf)>);
+/// 만든 시도 하나: `(k, "시도 폴더|브랜치", [(레포, 워크트리)], 레포 → 시도 브랜치)`.
+type Planned = (
+    u32,
+    String,
+    Vec<(String, PathBuf)>,
+    BTreeMap<String, String>,
+);
 
 /// `bestof.start {card, attempts: [{agent?, model?, bot?}] (2~4개), prompt?}`.
 pub async fn rpc_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
@@ -230,7 +249,8 @@ pub async fn rpc_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> 
             params
                 .get("n")
                 .and_then(|v| v.as_u64())
-                .map(|n| vec![json!({}); n as usize])
+                // 범위 밖이면 아래에서 거절한다: 만들기 전에 크기를 묶는다.
+                .map(|n| vec![json!({}); n.min(MAX_N as u64 + 1) as usize])
         })
         .unwrap_or_default();
     if !(MIN_N..=MAX_N).contains(&specs.len()) {
@@ -271,6 +291,7 @@ pub async fn rpc_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> 
         for k in 1..=n as u32 {
             let dir_rel = format!("{}/{k}", attempts_root(&r2));
             let mut repos = vec![];
+            let mut branches = BTreeMap::new();
             let mut branch_shown = String::new();
             for (repo, card_wt) in &wts {
                 let cur = git(card_wt, &["rev-parse", "--abbrev-ref", "HEAD"])?;
@@ -278,11 +299,12 @@ pub async fn rpc_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> 
                 let path = root.join(&dir_rel).join(repo);
                 add_attempt_tree(card_wt, &path, &branch)?;
                 if branch_shown.is_empty() {
-                    branch_shown = branch;
+                    branch_shown = branch.clone();
                 }
+                branches.insert(repo.clone(), branch);
                 repos.push((repo.clone(), path));
             }
-            out.push((k, format!("{dir_rel}|{branch_shown}"), repos));
+            out.push((k, format!("{dir_rel}|{branch_shown}"), repos, branches));
         }
         Ok(out)
     })
@@ -293,7 +315,7 @@ pub async fn rpc_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> 
     let project = split_card(&rel).map(|x| x.0).unwrap_or("").to_string();
     let card_dir = sh.root.join(&rel);
     let mut attempts = vec![];
-    for ((k, dir_branch, repos), spec_in) in trees.into_iter().zip(specs) {
+    for ((k, dir_branch, repos, branches), spec_in) in trees.into_iter().zip(specs) {
         let (dir_rel, branch) = dir_branch.split_once('|').unwrap_or((&dir_branch, ""));
         let bot = spec_in["bot"].as_str().unwrap_or("worker").to_string();
         let agent = spec_in["agent"].as_str().unwrap_or("").to_string();
@@ -308,6 +330,7 @@ pub async fn rpc_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> 
             bot: bot.clone(),
             branch: branch.to_string(),
             dir: dir_rel.to_string(),
+            branches,
             ..Default::default()
         };
         let id = format!("{PREFIX}{k}-{}", jc_core::ulid::new_id().to_lowercase());
@@ -505,23 +528,37 @@ fn adopt(root: &Path, rel: &str, a: &Attempt) -> Result<Vec<Value>, String> {
         }
         let snap = snapshot(&path, &format!("jadecode 시도 {}", a.k))?;
         let dirty = !git(&card_wt, &["status", "--porcelain"])?.trim().is_empty();
+        // 시도가 갈라진 뒤 카드 브랜치에 새 커밋이 있으면(카드 HEAD가 시도 끝의 조상이 아니면)
+        // 깨끗해도 찍어 둔다: 되돌려 놓을 때 그 커밋을 잃지 않게.
+        let card_head = git(&card_wt, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
+        let moved = match (&card_head, &snap.head) {
+            (Some(ch), Some(ah)) => {
+                git(&card_wt, &["merge-base", "--is-ancestor", ch, ah]).is_err()
+            }
+            (Some(_), None) => true,
+            _ => false,
+        };
         let mut kept = None;
-        if dirty {
-            let before = snapshot(&card_wt, "jadecode 비교 전 카드 모습")?;
+        if dirty || moved {
+            let before = if dirty {
+                snapshot(&card_wt, "jadecode 비교 전 카드 모습")?.commit
+            } else {
+                card_head.clone().unwrap_or_default()
+            };
             let r = format!(
                 "refs/jadecode/bestof/{}/{}/before-{}",
                 ref_part(p),
                 ref_part(c),
                 jc_core::event::now_ms()
             );
-            git(&card_wt, &["update-ref", &r, &before.commit])?;
+            git(&card_wt, &["update-ref", &r, &before])?;
             kept = Some(r);
         }
         if let Some(h) = &snap.head {
             git(&card_wt, &["reset", "-q", "--hard", h])?;
         }
         restore_tree(&card_wt, &snap.tree)?;
-        out.push(json!({"repo": repo, "head": snap.head, "kept": kept}));
+        out.push(json!({"repo": repo, "head": snap.head, "kept": kept, "card_moved": moved}));
     }
     Ok(out)
 }

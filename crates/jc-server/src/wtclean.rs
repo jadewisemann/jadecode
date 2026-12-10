@@ -439,6 +439,13 @@ pub async fn rpc_clean(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> 
         .filter_map(|v| v.as_str().map(String::from))
         .collect();
     let force = params["force"].as_bool() == Some(true);
+    // 커밋하지 않은 변경까지 지우는 것은 관리자 연결만(자동 정리 날수와 같은 선).
+    if force && !crate::access::current_is_admin() {
+        return Err(Error::refused(
+            "커밋하지 않은 변경도 지우기는 서버 머신의 앱에서 합니다",
+            "admin_only",
+        ));
+    }
     let w = want.clone();
     let (removed, mut skipped, freed) = clean(
         &sh,
@@ -504,11 +511,17 @@ pub async fn rpc_auto(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     Ok(out)
 }
 
-/// 한 시간마다 자동 정리를 살핀다(깃발과 날수가 있을 때만 일한다).
+/// 한 시간마다 자동 정리를 살핀다(깃발과 날수가 있을 때만 일한다). 깃발이 꺼져 있으면 타이머 없이
+/// 켜지기를 기다린다.
 pub fn spawn(sh: Arc<Shared>) {
     tokio::spawn(async move {
+        let flag = &[ids::WORKTREE_CLEANUP];
         loop {
-            tokio::time::sleep(AUTO_EVERY).await;
+            sh.features.wait_any(flag).await;
+            tokio::select! {
+                _ = tokio::time::sleep(AUTO_EVERY) => {}
+                _ = sh.features.wait_all_off(flag) => continue,
+            }
             if let Err(e) = auto_pass(&sh).await {
                 eprintln!("jadecode: 워크트리 자동 정리 실패: {}", e.message);
             }

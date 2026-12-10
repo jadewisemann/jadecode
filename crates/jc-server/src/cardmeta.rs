@@ -412,9 +412,28 @@ fn strings_of(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// 새 이벤트에서 PR 주소를 찾아 카드에 붙인다. 사람이 넣은 PR은 덮어쓰지 않는다.
+/// PR 주소를 찾는 이벤트 종류: 봇이 쓴 말과 jadecode가 연 PR. 바깥 글을 옮겨 담는 이벤트(CI·리뷰
+/// 되먹임, 사람 말, 수집함, 메일, 이슈)는 보지 않는다(남의 PR 주소로 카드를 돌려 붙이지 않게).
+const PR_SOURCE_KINDS: &[&str] = &[
+    "msg.report",
+    "msg.report_done",
+    "msg.reply",
+    "msg.propose",
+    "msg.ask",
+    "msg.escalation",
+    "instance.output",
+    "card.git_pr",
+];
+
+/// PR 주소의 레포 부분(`https://github.com/o/r/pull/9` → `https://github.com/o/r`).
+fn pr_repo(url: &str) -> &str {
+    url.rsplitn(3, '/').nth(2).unwrap_or(url)
+}
+
+/// 새 이벤트에서 PR 주소를 찾아 카드에 붙인다. 사람이 넣은 PR은 덮어쓰지 않고, 이미 찾아 붙인 PR은
+/// 같은 레포의 PR로만 바꾼다.
 pub async fn on_event(sh: &Arc<Shared>, topic: &str, kind: &str, body: &Value) {
-    if !sh.features.on(ids::PR_LINKS) || kind == "card.pr_linked" {
+    if !sh.features.on(ids::PR_LINKS) || !PR_SOURCE_KINDS.contains(&kind) {
         return;
     }
     let Some(rel) = card_of_topic(topic) else {
@@ -430,6 +449,7 @@ pub async fn on_event(sh: &Arc<Shared>, topic: &str, kind: &str, body: &Value) {
     };
     match &front.pr {
         Some(p) if p.url == url || p.source == "manual" => return,
+        Some(p) if pr_repo(&p.url) != pr_repo(&url) => return,
         _ => {}
     }
     let pr = PrLink {
@@ -477,6 +497,21 @@ pub fn pr_brief() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr_repo_and_sources() {
+        assert_eq!(
+            pr_repo("https://github.com/acme/api/pull/42"),
+            "https://github.com/acme/api"
+        );
+        assert_ne!(
+            pr_repo("https://github.com/acme/api/pull/42"),
+            pr_repo("https://github.com/other/api/pull/42")
+        );
+        assert!(PR_SOURCE_KINDS.contains(&"msg.report"));
+        assert!(!PR_SOURCE_KINDS.contains(&"card.ci_feedback"));
+        assert!(!PR_SOURCE_KINDS.contains(&"msg.human"));
+    }
 
     #[test]
     fn finds_pr_urls() {

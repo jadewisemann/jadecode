@@ -27,8 +27,17 @@ use std::rc::Rc;
 // 오케스트레이터 머리
 // =====================================================================
 
-/// 오케스트레이터 머리에 붙는 것: "조정만" 알약, "맥락" 단추.
-pub fn orch_extras(s: AppState) -> View {
+/// 오케스트레이터 머리에 붙는 것: "조정만" 알약, "맥락" 단추. 깃발이 모두 꺼져 있으면 아무 노드도
+/// 넣지 않는다(머리의 간격이 그대로다).
+pub fn orch_extras(s: AppState) -> AnyElement {
+    when(
+        move || s.feature(ids::STRICT_COORDINATOR) || s.feature(ids::PROJECT_CONTEXT),
+        move || orch_extras_row(s),
+    )
+    .into_element()
+}
+
+fn orch_extras_row(s: AppState) -> View {
     view()
         .flex_none()
         .flex_row()
@@ -797,8 +806,16 @@ fn progress_bar(v: impl Fn() -> (usize, usize) + Clone + 'static, w: f32) -> Vie
 // =====================================================================
 
 /// 카드 타일·작업 줄에 붙는 칩: "하위 n/m"(`fan_out`), "검토 대기"(`review_return`). 깃발이 꺼져
-/// 있거나 보일 것이 없으면 빈 자리다.
-pub fn card_chips(s: AppState, path: String) -> View {
+/// 있거나 보일 것이 없으면 빈 자리다. 깃발이 모두 꺼져 있으면 아무 노드도 넣지 않는다.
+pub fn card_chips(s: AppState, path: String) -> AnyElement {
+    when(
+        move || s.feature(ids::FAN_OUT) || s.feature(ids::REVIEW_RETURN),
+        move || card_chips_row(s, path.clone()),
+    )
+    .into_element()
+}
+
+fn card_chips_row(s: AppState, path: String) -> View {
     let p = path.clone();
     let prog = computed(move || {
         if !s.feature(ids::FAN_OUT) {

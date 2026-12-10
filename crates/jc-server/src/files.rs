@@ -412,8 +412,8 @@ pub async fn rpc_memory_get(sh: Arc<Shared>, params: &Value) -> Result<Value, Er
     if !valid_memory_name(&file) {
         return Err(Error::invalid_params(format!("bad file name: {file}")));
     }
-    let p = bot_dir(&sh.root, &bot)?.join("memory").join(&file);
-    let (text, exists) = match std::fs::read_to_string(&p) {
+    let dir = bot_dir(&sh.root, &bot)?.join("memory");
+    let (text, exists) = match read_regular(&dir, &file) {
         Ok(t) => (t, true),
         Err(_) => (String::new(), false),
     };
@@ -456,6 +456,20 @@ pub async fn rpc_memory_put(sh: Arc<Shared>, params: &Value) -> Result<Value, Er
     Ok(json!({"bot": bot, "file": file, "size": size}))
 }
 
+/// 폴더 `dir` 안의 보통 파일 `name`만 읽는다. 파일이나 폴더가 심볼릭 링크면 거절한다(봇이 쓸 수
+/// 있는 폴더에 링크를 심어 서버의 다른 파일을 읽게 하지 못하게).
+pub fn read_regular(dir: &Path, name: &str) -> std::io::Result<String> {
+    let refuse = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
+    if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
+        return Err(refuse());
+    }
+    let p = dir.join(name);
+    if !std::fs::symlink_metadata(&p)?.is_file() {
+        return Err(refuse());
+    }
+    std::fs::read_to_string(p)
+}
+
 /// 기억을 켰을 때 봇 브리프 덧말: 기억 폴더와 `MEMORY.md` 앞부분.
 pub fn memory_brief(bot_dir: &Path) -> String {
     let dir = bot_dir.join("memory");
@@ -475,7 +489,7 @@ pub fn memory_brief(bot_dir: &Path) -> String {
     if !others.is_empty() {
         s.push_str(&format!("다른 기억 파일: {}\n", others.join(", ")));
     }
-    match std::fs::read_to_string(dir.join("MEMORY.md")) {
+    match read_regular(&dir, "MEMORY.md") {
         Ok(t) if !t.trim().is_empty() => {
             let cut: String = t.chars().take(MEMORY_BRIEF_CHARS).collect();
             s.push_str("\n### 지금 MEMORY.md\n\n");
@@ -510,6 +524,22 @@ mod tests {
         assert_eq!(kind_of("README.md").0, "markdown");
         assert_eq!(kind_of("a.PNG"), ("image", "image/png"));
         assert_eq!(kind_of("main.rs").0, "text");
+    }
+
+    #[test]
+    fn read_regular_refuses_links() {
+        let d = jc_core::short_temp_root("jcreg");
+        let mem = d.join("memory");
+        std::fs::create_dir_all(&mem).unwrap();
+        std::fs::write(mem.join("a.md"), "ok").unwrap();
+        std::fs::write(d.join("secret.txt"), "s").unwrap();
+        std::os::unix::fs::symlink(d.join("secret.txt"), mem.join("b.md")).unwrap();
+        std::os::unix::fs::symlink(&mem, d.join("linked")).unwrap();
+        assert_eq!(read_regular(&mem, "a.md").unwrap(), "ok");
+        assert!(read_regular(&mem, "b.md").is_err());
+        assert!(read_regular(&d.join("linked"), "a.md").is_err());
+        assert!(read_regular(&mem, "none.md").is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

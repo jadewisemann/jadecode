@@ -635,10 +635,23 @@ pub fn spawn(sh: Arc<Shared>, tick_every: Duration, ci: (Duration, Duration)) {
         let mut last_ci = Instant::now();
         let (ci_tick, ci_gap) = ci;
         let nap = tick_every.min(ci_tick);
+        // 이 고리가 맡은 깃발. 모두 꺼져 있으면 타이머도 이벤트 깨움도 없이 켜지기를 기다린다.
+        const GROUP: &[&str] = &[
+            ids::AUTOMATIONS,
+            ids::PR_LINKS,
+            ids::CHECKPOINTS,
+            ids::CI_FEEDBACK,
+        ];
         loop {
+            if !GROUP.iter().any(|id| sh.features.on(id)) {
+                sh.features.wait_any(GROUP).await;
+                // 꺼져 있던 동안의 이벤트는 읽지 않는다(꺼져 있을 때와 같다).
+                cursor = *head_rx.borrow_and_update();
+            }
             tokio::select! {
                 r = head_rx.changed() => if r.is_err() { return; },
                 _ = tokio::time::sleep(nap) => {}
+                _ = sh.features.wait_all_off(GROUP) => continue,
             }
             let head = *head_rx.borrow();
             let autos = sh.features.on(ids::AUTOMATIONS);

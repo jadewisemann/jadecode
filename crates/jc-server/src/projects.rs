@@ -112,6 +112,9 @@ fn title_of(name: &str, text: &str) -> String {
 /// 맥락 파일 목록(이름 순): `{name, title, bytes, modified_ms}`.
 pub fn list_context(root: &Path, project: &str) -> Vec<Value> {
     let dir = context_dir(root, project);
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return vec![];
+    }
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return vec![];
     };
@@ -157,7 +160,8 @@ pub fn write_context(
     std::fs::create_dir_all(&dir)?;
     let p = dir.join(name);
     let next = if append {
-        let old = std::fs::read_to_string(&p).unwrap_or_default();
+        // 링크를 따라가 남의 파일을 맥락에 붙이지 않는다(쓰기는 링크 자리를 보통 파일로 바꾼다).
+        let old = crate::files::read_regular(&dir, name).unwrap_or_default();
         if old.trim().is_empty() {
             text.to_string()
         } else {
@@ -204,7 +208,7 @@ pub fn context_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
     need(sh, ids::PROJECT_CONTEXT)?;
     let p = project_param(sh, params)?;
     let name = name_param(params)?;
-    let text = std::fs::read_to_string(context_dir(&sh.root, &p).join(&name))
+    let text = crate::files::read_regular(&context_dir(&sh.root, &p), &name)
         .map_err(|_| Error::invalid_params(format!("no context file {name}")))?;
     Ok(json!({"project": p, "name": name, "title": title_of(&name, &text), "text": text}))
 }

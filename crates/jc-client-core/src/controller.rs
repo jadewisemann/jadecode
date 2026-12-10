@@ -825,6 +825,9 @@ fn admin_only(scope: &str, a: &Action) -> Option<Outcome> {
         | Action::RemoveProfile(_)
         | Action::SaveScripts { .. }
         | Action::SetDenyList(_)
+        | Action::SetCardAutoApprove { .. }
+        | Action::SetProjectAutoApprove { .. }
+        | Action::CleanWorktrees { force: true, .. }
         | Action::SetWorktreeAuto(_) => Some(Outcome::Error(
             "이 연결로는 바꿀 수 없습니다(서버 머신의 앱에서 하세요)".into(),
         )),
@@ -1547,8 +1550,16 @@ mod tests {
 
     #[test]
     fn agentops_admin_only() {
-        // 서버 머신에서 무엇이 돌지 정하는 것(프로필·스크립트·막을 목록)은 관리자만.
+        // 서버 머신에서 무엇이 돌지 정하는 것(자동 승인·프로필·스크립트·막을 목록)은 관리자만.
         for a in [
+            Action::SetCardAutoApprove {
+                card: "c".into(),
+                on: Some(true),
+            },
+            Action::SetProjectAutoApprove {
+                project: "p".into(),
+                on: true,
+            },
             Action::SaveProfile(Default::default()),
             Action::RemoveProfile("a".into()),
             Action::SaveScripts {
@@ -1571,10 +1582,7 @@ mod tests {
                 note: String::new(),
             },
             Action::StartRun("c".into()),
-            Action::SetCardAutoApprove {
-                card: "c".into(),
-                on: Some(true),
-            },
+            Action::LoadAutoApprove,
             Action::LoadProfiles,
         ] {
             assert!(admin_only("act", &a).is_none(), "{a:?}");
@@ -1589,6 +1597,13 @@ mod tests {
             Some(Outcome::Error(_))
         ));
         assert!(admin_only("admin", &Action::SetWorktreeAuto(None)).is_none());
+        // 커밋하지 않은 변경까지 지우기도 관리자만.
+        let force = Action::CleanWorktrees {
+            paths: vec![],
+            force: true,
+        };
+        assert!(matches!(admin_only("act", &force), Some(Outcome::Error(_))));
+        assert!(admin_only("admin", &force).is_none());
         for a in [
             Action::LoadWorktrees,
             Action::CleanWorktrees {

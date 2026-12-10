@@ -316,7 +316,8 @@ jadecode에는 하나씩 켜고 끄는 선택 기능이 있다. **모든 깃발�
   `| sh`, `drop table` 같은 것이다. `tool:이름`은 그 도구를 통째로 막는다. 걸린 요청에는 `deny_match`가
   붙고 대화에 "막을 목록: …"으로 보인다.
 - RPC: `autoapprove.get`(읽기) → `{projects, cards, deny, default_deny, custom}`,
-  `autoapprove.set {project, on}` 또는 `{card, on: bool|null}`(행동 범위, null은 프로젝트대로),
+  `autoapprove.set {project, on}` 또는 `{card, on: bool|null}`(관리자, null은 프로젝트대로: 사람에게 묻는
+  단계를 없애므로 휴대폰 같은 행동 범위 연결은 바꾸지 못하고 보기만 한다),
   `autoapprove.deny {deny: [..]|null}`(관리자, null은 기본값으로). 바꾸면 `autoapprove.changed`가 남는다.
 - 앱: 카드 머리의 "승인" 줄(프로젝트대로 · 자동 · 묻기, 켜져 있으면 "자동 승인" 알약), 설정 › 에이전트·봇의
   "자동 승인" 구역(프로젝트마다 스위치, 막을 목록 칸 · 저장 · 기본값). 자동으로 허용한 요청은 대화에 흐린
@@ -398,7 +399,7 @@ jadecode에는 하나씩 켜고 끄는 선택 기능이 있다. **모든 깃발�
 - 자동 정리: `.jadecode/worktree_cleanup.json`의 `auto_days`(1~3650)가 있으면 한 시간마다, 정한 날수가
   지난 깨끗한 워크트리와 폴더가 없는 워크트리를 지운다. 정하면 바로 한 번 돈다.
 - RPC: `worktrees.list`(읽기) → `{entries, total_bytes, auto_days}`, `worktrees.clean {paths, force}`(행동
-  범위, 목록에 있는 것만) → `{removed, skipped, freed, ...}`, `worktrees.auto {days | null}`(관리자).
+  범위, 목록에 있는 것만. `force`(커밋하지 않은 변경도 지우기)는 관리자만) → `{removed, skipped, freed, ...}`, `worktrees.auto {days | null}`(관리자).
   지우면 `worktrees.cleaned {removed, freed, auto}`를 남긴다.
 - 앱: 설정 › 일반의 "워크트리 정리" 구역(개수 · 합친 크기, 줄마다 카드/레포 · 까닭 · 크기 · 나이 · 브랜치 ·
   "변경 있음", 골라서 "고른 것 지우기"(한 번 더 눌러 확인), "커밋하지 않은 변경도 지우기", 자동 정리
@@ -489,7 +490,8 @@ jadecode에는 하나씩 켜고 끄는 선택 기능이 있다. **모든 깃발�
 - 이슈를 읽는 곳은 둘이다. 프로젝트 원본 레포의 `origin`이 GitHub(또는 GitHub Enterprise)이면 `gh issue list
   --state open`(레포마다 50개, `JADECODE_GH`로 gh 위치를 바꿀 수 있다), 그리고 그 프로젝트에 켜 둔 이슈
   커넥터(GitHub·Linear MCP, 설정 › 연결)다. 한 곳이 실패해도 나머지는 보이고, 실패한 곳은 까닭과 함께 알린다.
-- RPC: `issues.list {project, repo?}`(행동 범위) → `{issues: [{key, source, where, number, title, body, url,
+- RPC: `issues.list {project, repo?}`(행동 범위. 커넥터 프로세스는 관리자 연결일 때만 띄우고, 아니면 그
+  커넥터를 "서버 머신의 앱에서 불러옵니다"로 알린다) → `{issues: [{key, source, where, number, title, body, url,
   from, labels, updated, card?}], sources: [{source, where, ok, count, error?}]}`. `key`는
   `github:<owner/name>#<번호>`나 `<커넥터>:<id>`다. 이미 카드로 만든 이슈에는 `card`가 붙는다.
 - `issues.start {project, key, title, body?, url?, source?, number?}`(행동 범위) → `{card, duplicate}`. 같은

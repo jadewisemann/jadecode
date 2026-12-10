@@ -677,13 +677,17 @@ fn approve_row(s: AppState, path: String) -> View {
             });
         })
     };
-    let picker = seg()
-        .child(item("프로젝트대로", None, "inherit"))
-        .child(item("자동", Some(true), "on"))
-        .child(item("묻기", Some(false), "off"));
+    // 자동 승인은 사람에게 묻는 단계를 없앤다: 관리자 연결(서버 머신의 앱)만 바꾼다.
+    let admin = untracked(|| s.is_admin());
+    let picker = admin.then(|| {
+        seg()
+            .child(item("프로젝트대로", None, "inherit"))
+            .child(item("자동", Some(true), "on"))
+            .child(item("묻기", Some(false), "off"))
+    });
     view().test_id("card-ops-approve").mt(sp(SP_2)).child(
         meta_line("승인")
-            .child(picker)
+            .children(picker)
             .child(when(
                 move || state.with(|x| x.is_some_and(|x| x.on)),
                 || pill("자동 승인", Tone::Work),
@@ -696,6 +700,12 @@ fn approve_row(s: AppState, path: String) -> View {
                         } else {
                             "프로젝트는 사람에게 묻습니다".to_string()
                         }
+                    }
+                    Some(a) if !admin && a.on => {
+                        "자동 승인 중 · 서버 머신의 앱에서 바꿉니다".to_string()
+                    }
+                    Some(_) if !admin => {
+                        "사람에게 묻습니다 · 서버 머신의 앱에서 바꿉니다".to_string()
                     }
                     Some(_) => "막을 목록에 걸리면 사람에게 묻습니다".to_string(),
                     None => String::new(),
@@ -1205,14 +1215,21 @@ fn auto_block(s: AppState) -> View {
         |p: &(String, String)| p.0.clone(),
         move |p, _| {
             let (slug, name) = p.get_untracked();
-            auto_project_row(s, slug, name)
+            auto_project_row(s, slug, name, admin)
         },
     )));
+    if !admin {
+        b = b.child(txt(
+            FS_SUB,
+            FAINT,
+            "자동 승인은 서버 머신의 앱에서 켜고 끕니다.",
+        ));
+    }
     b = b.child(deny_tile(s, admin));
     b
 }
 
-fn auto_project_row(s: AppState, slug: String, name: String) -> View {
+fn auto_project_row(s: AppState, slug: String, name: String, admin: bool) -> View {
     let sl = slug.clone();
     let on = computed(move || {
         s.auto_cfg.with(|c| {
@@ -1221,9 +1238,8 @@ fn auto_project_row(s: AppState, slug: String, name: String) -> View {
         })
     });
     let sl = slug.clone();
-    tile()
+    let row = tile()
         .test_id(&format!("auto-project:{slug}"))
-        .cursor_pointer()
         .role(AccessibilityRole::Switch)
         .label(format!("{name} 자동 승인"))
         .accessibility_state(move || AccessibilityState {
@@ -1234,20 +1250,23 @@ fn auto_project_row(s: AppState, slug: String, name: String) -> View {
             }),
             ..Default::default()
         })
-        .on_press(move || {
-            let v = !on.get_untracked();
-            s.auto_cfg.update(|c| {
-                if let Some(c) = c.as_mut() {
-                    c.projects.insert(sl.clone(), v);
-                }
-            });
-            s.send(Action::SetProjectAutoApprove {
-                project: sl.clone(),
-                on: v,
-            });
-        })
         .child(tile_text(name, slug.clone()))
-        .child(switch(move || on.get()))
+        .child(switch(move || on.get()));
+    if !admin {
+        return row;
+    }
+    row.cursor_pointer().on_press(move || {
+        let v = !on.get_untracked();
+        s.auto_cfg.update(|c| {
+            if let Some(c) = c.as_mut() {
+                c.projects.insert(sl.clone(), v);
+            }
+        });
+        s.send(Action::SetProjectAutoApprove {
+            project: sl.clone(),
+            on: v,
+        });
+    })
 }
 
 fn deny_tile(s: AppState, admin: bool) -> View {

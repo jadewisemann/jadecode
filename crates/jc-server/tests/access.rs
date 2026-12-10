@@ -361,3 +361,64 @@ async fn card_diff_over_tcp() {
     let r = call(&mut ws, "card.diff", json!({"card": "nope/x"})).await;
     assert!(r["error"].is_object(), "{r}");
 }
+
+/// 관리자만 하는 것: 자동 승인 켜기, 커밋하지 않은 변경까지 워크트리 지우기, 이슈 목록에서 커넥터
+/// 프로세스 띄우기. 휴대폰(Act) 연결은 거절되거나 건너뛴다.
+#[tokio::test]
+async fn act_cannot_auto_approve_force_clean_or_run_connectors() {
+    let (addr, dir) = start(None).await;
+    let mut adm = admin(&dir).await;
+    for f in ["auto_approve", "worktree_cleanup", "issue_import"] {
+        let r = ucall(&mut adm, "features.set", json!({"id": f, "on": true})).await;
+        assert_eq!(r["result"]["features"][f], true, "{r}");
+    }
+    std::fs::write(
+        dir.join(".jadecode/connectors.toml"),
+        "[[connector]]\nname = \"issues\"\nproject = \"p1\"\npreset = \"custom\"\n\
+         command = \"true\"\nenabled = true\ninterval_sec = 3600\n\
+         [connector.fetch]\ntool = \"list_issues\"\n",
+    )
+    .unwrap();
+    let mut ws = connect(addr, &[]).await.unwrap();
+    let r = call(
+        &mut ws,
+        "autoapprove.set",
+        json!({"project": "p1", "on": true}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 4003, "{r}");
+    let r = call(
+        &mut ws,
+        "worktrees.clean",
+        json!({"paths": [], "force": true}),
+    )
+    .await;
+    assert_eq!(r["error"]["data"]["reason"], "admin_only", "{r}");
+    let r = call(&mut ws, "worktrees.clean", json!({"paths": []})).await;
+    assert!(r.get("error").is_none(), "{r}");
+    let r = call(&mut ws, "issues.list", json!({"project": "p1"})).await;
+    let src = r["result"]["sources"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{r}"))
+        .iter()
+        .find(|s| s["where"] == "issues")
+        .cloned()
+        .unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(src["ok"], false, "{r}");
+    assert!(src["error"].as_str().unwrap().contains("서버 머신"), "{r}");
+    // 관리자는 그대로 한다.
+    let r = ucall(
+        &mut adm,
+        "autoapprove.set",
+        json!({"project": "p1", "on": true}),
+    )
+    .await;
+    assert_eq!(r["result"]["projects"]["p1"], true, "{r}");
+    let r = ucall(
+        &mut adm,
+        "worktrees.clean",
+        json!({"paths": [], "force": true}),
+    )
+    .await;
+    assert!(r.get("error").is_none(), "{r}");
+}

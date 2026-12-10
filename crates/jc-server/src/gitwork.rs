@@ -92,23 +92,26 @@ pub fn split_card(rel: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// ref 이름 조각으로 쓸 수 있게 다듬는다.
+/// ref 이름·폴더 이름 조각으로 쓸 수 있게 바꾼다. 서로 다른 이름이 같은 조각이 되지 않는다:
+/// 영문·숫자·`-`는 그대로, `_`는 `__`, 나머지는 UTF-8 바이트마다 `_XX`(16진수)다. 빈 이름은 `_`.
 pub fn ref_part(s: &str) -> String {
-    let t: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if t.is_empty() {
-        "x".into()
-    } else {
-        t
+    if s.is_empty() {
+        return "_".into();
     }
+    let mut t = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            t.push(c);
+        } else if c == '_' {
+            t.push_str("__");
+        } else {
+            let mut b = [0u8; 4];
+            for x in c.encode_utf8(&mut b).bytes() {
+                t.push_str(&format!("_{x:02X}"));
+            }
+        }
+    }
+    t
 }
 
 /// 작업 파일을 통째로(아직 git에 없는 파일까지, 무시 목록은 빼고) 찍은 커밋.
@@ -306,9 +309,10 @@ pub fn restore_checkpoint(root: &Path, rel: &str, n: u64) -> Result<Value, Strin
     if !all.iter().any(|c| c.n == n) {
         return Err(format!("체크포인트 {n}이 없습니다"));
     }
-    let safety = checkpoint_card(root, rel, &format!("{n}로 되돌리기 전"))?;
+    // 되돌릴 트리를 먼저 정한다: 안전 체크포인트를 찍으면 오래된 것이 지워질 수 있다(되돌리려는
+    // 바로 그것일 수도 있다).
     let base = checkpoint_base(rel);
-    let mut restored = vec![];
+    let mut targets = vec![];
     for (repo, dir) in card_repos(root, rel) {
         let Some((m, sha, _, _)) = repo_checkpoints(&dir, &base)
             .into_iter()
@@ -317,6 +321,14 @@ pub fn restore_checkpoint(root: &Path, rel: &str, n: u64) -> Result<Value, Strin
             continue;
         };
         let tree = git(&dir, &["rev-parse", &format!("{sha}^{{tree}}")])?;
+        targets.push((repo, dir, m, tree));
+    }
+    if targets.is_empty() {
+        return Err(format!("체크포인트 {n}로 되돌릴 레포가 없습니다"));
+    }
+    let safety = checkpoint_card(root, rel, &format!("{n}로 되돌리기 전"))?;
+    let mut restored = vec![];
+    for (repo, dir, m, tree) in targets {
         restore_tree(&dir, &tree)?;
         restored.push(json!({"repo": repo, "from": m}));
     }
@@ -1370,11 +1382,33 @@ pub async fn ci_poll(sh: &Arc<Shared>, min_gap: Duration) {
         if !matches!(pr.state.as_str(), "" | "open" | "draft") {
             continue;
         }
+        // 사람이 멈춘 카드, 끝난 카드, 검토를 기다리는 카드, 여러 에이전트로 비교 중인 카드에는
+        // 저절로 보내지 않는다(보내면 새 워커가 떠서 멈춤이 풀린다). 사람이 누르면 보낸다.
+        if auto_hold(sh, &rel).await {
+            continue;
+        }
         match ci_check(sh, &rel, true, false, min_gap).await {
             Ok(v) if v["gh"] == false => return, // gh가 없다: 이번에는 더 묻지 않는다.
             _ => continue,
         }
     }
+}
+
+/// 저절로 되먹임을 보내지 않을 카드인가: 일시정지, 끝남, 열린 검토 질문, 진행 중인 비교.
+async fn auto_hold(sh: &Arc<Shared>, rel: &str) -> bool {
+    let root = sh.root.clone();
+    let r = rel.to_string();
+    let held = tokio::task::spawn_blocking(move || {
+        let done = std::fs::read_to_string(root.join(&r).join("task.md"))
+            .ok()
+            .and_then(|c| card_state(&c).ok())
+            .is_some_and(|cs| cs.front.status == "done");
+        done || crate::agentops::paused(&root, &r).is_some() || crate::bestof::running(&root, &r)
+    })
+    .await
+    .unwrap_or(true);
+    held || (sh.features.on(ids::REVIEW_RETURN)
+        && crate::projects::open_review(sh, rel).await.is_some())
 }
 
 /// 깃발이 켜졌을 때 봇 브리프에 붙는 말.
@@ -1386,6 +1420,21 @@ pub fn brief() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ref_part_is_injective() {
+        assert_eq!(ref_part("fix-login"), "fix-login");
+        assert_ne!(ref_part("fix.login"), ref_part("fix-login"));
+        assert_ne!(ref_part("a_2E"), ref_part("a."));
+        assert_ne!(ref_part("가나"), ref_part("다라"));
+        assert_ne!(ref_part(""), ref_part("x"));
+        for s in ["a.b", "a_b", "로그인 고침", "x/y", ""] {
+            let r = ref_part(s);
+            assert!(r
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')));
+        }
+    }
 
     #[test]
     fn web_base_forms() {

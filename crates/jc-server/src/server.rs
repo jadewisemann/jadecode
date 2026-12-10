@@ -1177,13 +1177,16 @@ where
             }
             Method::Ext(name) => {
                 let sh2 = sh.clone();
-                access::spawn_as(actor.clone(), async move {
-                    let resp = match ext_call(sh2, name, &params).await {
-                        Ok(v) => rpc::ok(&id, v),
-                        Err(e) => rpc::err(&id, e),
-                    };
-                    let _ = out.send(resp).await;
-                });
+                access::spawn_as(
+                    actor.clone(),
+                    access::with_scope(scope, async move {
+                        let resp = match ext_call(sh2, name, &params).await {
+                            Ok(v) => rpc::ok(&id, v),
+                            Err(e) => rpc::err(&id, e),
+                        };
+                        let _ = out.send(resp).await;
+                    }),
+                );
             }
             Method::ProjectAdd => {
                 let sh2 = sh.clone();
@@ -2947,8 +2950,8 @@ async fn inbox_answer(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         .filter(|t| !t.is_empty())
         .ok_or_else(|| Error::invalid_params("params.text or params.option required"))?
         .to_string();
-    // 완료 후 검토 질문이면 받기·돌려보내기로 처리한다(이 질문은 그 기능이 켜졌을 때만 생긴다).
-    if crate::projects::is_review(&q) {
+    // 완료 후 검토 질문이면 받기·돌려보내기로 처리한다. 깃발이 꺼져 있으면 여느 질문과 같다.
+    if sh.features.on(jc_core::features::ids::REVIEW_RETURN) && crate::projects::is_review(&q) {
         return crate::projects::answer_review(sh, &q, &text).await;
     }
     let topic = q["topic"].as_str().unwrap_or("").to_string();

@@ -793,7 +793,8 @@ impl Manager {
                 }
                 // 완료 후 검토 대기: 사람이 먼저 본다. 끝났다는 보고와 검토 질문으로는 깨지 않고,
                 // 사람이 받아 단계가 바뀌면(`card.stage_changed`) 깬다.
-                if crate::projects::is_review(&v) || (kind == "msg.report_done" && review_on) {
+                // 깃발이 꺼져 있으면 `review: true`가 붙은 질문도 여느 `msg.ask`와 같다.
+                if review_on && (crate::projects::is_review(&v) || kind == "msg.report_done") {
                     continue;
                 }
                 // 오케스트레이터끼리 메시지: 깃발이 켜져 있고 서버가 쓴 메일만 깨운다.

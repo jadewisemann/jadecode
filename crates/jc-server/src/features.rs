@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 pub struct Features {
     root: PathBuf,
     set: Arc<RwLock<FeatureSet>>,
+    /// 값이 바뀔 때마다 하나씩 오르는 번호(깃발을 기다리는 고리가 깬다).
+    changed: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl Features {
@@ -37,6 +39,7 @@ impl Features {
             .or_insert_with(|| Self {
                 set: Arc::new(RwLock::new(reg::load(&key))),
                 root: key,
+                changed: Arc::new(tokio::sync::watch::channel(0).0),
             })
             .clone()
     }
@@ -64,7 +67,37 @@ impl Features {
         }
         reg::save(&self.root, &next)?;
         *g = next.clone();
+        drop(g);
+        self.changed.send_modify(|n| *n += 1);
         Ok(next)
+    }
+
+    /// `ids` 중 하나라도 켜질 때까지 기다린다(이미 켜져 있으면 바로). 깃발이 모두 꺼진 서버에서
+    /// 배경 고리가 타이머 없이 쉬게 한다.
+    pub async fn wait_any(&self, ids: &[&str]) {
+        let mut rx = self.changed.subscribe();
+        loop {
+            if ids.iter().any(|id| self.on(id)) {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                // 보내는 쪽은 이 손잡이가 들고 있으므로 닫히지 않는다. 닫혔다면 더 기다릴 것이 없다.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// `ids`가 모두 꺼질 때까지 기다린다(이미 모두 꺼져 있으면 바로).
+    pub async fn wait_all_off(&self, ids: &[&str]) {
+        let mut rx = self.changed.subscribe();
+        loop {
+            if !ids.iter().any(|id| self.on(id)) {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     /// 깃발 하나를 바꾼다.
@@ -95,6 +128,31 @@ mod tests {
         assert!(jc_core::features::load(&d).on(ids::FAN_OUT));
         assert!(a.set("nope", true).is_err());
         assert!(a.on(ids::FAN_OUT));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn wait_any_wakes_on_set() {
+        let d = jc_core::short_temp_root("jsfw");
+        let a = Features::for_root(&d);
+        let b = a.clone();
+        let h = tokio::spawn(async move { b.wait_any(&[ids::FAN_OUT, ids::PR_LINKS]).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!h.is_finished());
+        a.set(ids::PR_LINKS, true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), h)
+            .await
+            .unwrap()
+            .unwrap();
+        // 이미 켜져 있으면 바로 돌아오고, 끄면 모두 꺼짐 기다리기가 풀린다.
+        a.wait_any(&[ids::PR_LINKS]).await;
+        let b = a.clone();
+        let h = tokio::spawn(async move { b.wait_all_off(&[ids::PR_LINKS]).await });
+        a.set(ids::PR_LINKS, false).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), h)
+            .await
+            .unwrap()
+            .unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 }

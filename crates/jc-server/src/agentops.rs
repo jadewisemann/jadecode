@@ -1248,15 +1248,42 @@ pub async fn rpc_run_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Err
     if script.trim().is_empty() {
         return Err(Error::refused("실행 스크립트가 없습니다", "no_script"));
     }
-    if with_run(&sh.root, &rel, |r| r.is_some_and(|r| r.running)) {
-        return Err(Error::refused("이미 실행 중입니다", "running"));
+    // 자리를 한 번에 잡는다: 같은 카드에 두 요청이 함께 와도 하나만 띄운다(pid 0 = 띄우는 중).
+    {
+        let mut g = runs().lock().unwrap_or_else(|e| e.into_inner());
+        let key = run_key(&sh.root, &rel);
+        if g.get(&key).is_some_and(|r| r.running) {
+            return Err(Error::refused("이미 실행 중입니다", "running"));
+        }
+        g.insert(
+            key,
+            Run {
+                pid: 0,
+                port: 0,
+                started_ms: jc_core::event::now_ms(),
+                preview: None,
+                running: true,
+                code: None,
+                stop_asked: false,
+                lines: VecDeque::new(),
+                total: 0,
+            },
+        );
     }
+    // 띄우지 못하면 잡은 자리를 놓는다.
+    let release = |root: &Path, rel: &str| {
+        let mut g = runs().lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(&run_key(root, rel));
+    };
     let cwd = card_repos(&sh.root, &rel)
         .into_iter()
         .next()
         .map(|(_, d)| d)
         .unwrap_or_else(|| sh.root.join(&rel));
-    let port = free_port().ok_or_else(|| Error::internal("빈 포트를 찾지 못했습니다"))?;
+    let Some(port) = free_port() else {
+        release(&sh.root, &rel);
+        return Err(Error::internal("빈 포트를 찾지 못했습니다"));
+    };
     let dir = logs_dir(&sh.root, &rel);
     let _ = std::fs::create_dir_all(&dir);
     let log = dir.join("run.log");
@@ -1274,27 +1301,21 @@ pub async fn rpc_run_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Err
         .stderr(std::process::Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Error::refused(format!("실행하지 못했습니다: {e}"), "spawn"))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            release(&sh.root, &rel);
+            return Err(Error::refused(format!("실행하지 못했습니다: {e}"), "spawn"));
+        }
+    };
     let pid = child.id().unwrap_or(0);
-    {
-        let mut g = runs().lock().unwrap_or_else(|e| e.into_inner());
-        g.insert(
-            run_key(&sh.root, &rel),
-            Run {
-                pid,
-                port,
-                started_ms: jc_core::event::now_ms(),
-                preview: None,
-                running: true,
-                code: None,
-                stop_asked: false,
-                lines: VecDeque::new(),
-                total: 0,
-            },
-        );
-    }
+    with_run(&sh.root, &rel, |r| {
+        if let Some(r) = r {
+            r.pid = pid;
+            r.port = port;
+            r.started_ms = jc_core::event::now_ms();
+        }
+    });
     // 출력 줄을 메모리와 로그 파일로.
     use tokio::io::AsyncBufReadExt;
     fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
@@ -1363,13 +1384,14 @@ pub async fn rpc_run_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Err
             let _ = tokio::time::timeout(Duration::from_secs(2), p).await;
         }
         let code = st.ok().and_then(|s| s.code());
+        // 이 프로세스의 자리만 고친다(그사이 다른 실행이 자리를 잡았으면 건드리지 않는다).
         let (asked, preview) = with_run(&sh2.root, &rel2, |r| match r {
-            Some(r) => {
+            Some(r) if r.pid == pid => {
                 r.running = false;
                 r.code = code;
                 (r.stop_asked, r.preview.take())
             }
-            None => (false, None),
+            _ => (false, None),
         });
         if let Some(n) = preview {
             if let Some(info) = sh2.previews.remove(&n) {
@@ -1398,7 +1420,8 @@ pub async fn rpc_run_stop(sh: Arc<Shared>, params: &Value) -> Result<Value, Erro
     need(&sh, ids::RUN_SCRIPTS)?;
     let rel = resolve_card(&sh, &require_str(params, "card")?)?;
     let pid = with_run(&sh.root, &rel, |r| match r {
-        Some(r) if r.running => {
+        // pid 0은 아직 띄우는 중이다(0에 신호를 보내면 서버 자신의 묶음이 받는다).
+        Some(r) if r.running && r.pid != 0 => {
             r.stop_asked = true;
             Some(r.pid)
         }

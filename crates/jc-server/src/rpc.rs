@@ -344,17 +344,20 @@ impl Method {
                     | "bestof.cancel" => Scope::Act,
                     "card.ops" | "autoapprove.get" | "profiles.list" | "scripts.get"
                     | "run.log" => Scope::Read,
-                    "autoapprove.set" | "card.pause" | "card.resume" | "card.switch_agent"
-                    | "scripts.setup" | "run.start" | "run.stop" => Scope::Act,
-                    // 막을 목록·프로필(인자·환경)·스크립트는 서버 머신에서 무엇이 돌지를 정한다.
-                    "autoapprove.deny" | "profiles.save" | "profiles.remove" | "scripts.save" => {
-                        Scope::Admin
-                    }
+                    "card.pause" | "card.resume" | "card.switch_agent" | "scripts.setup"
+                    | "run.start" | "run.stop" => Scope::Act,
+                    // 자동 승인(사람에게 묻지 않기)·막을 목록·프로필(인자·환경)·스크립트는 서버
+                    // 머신에서 무엇이 돌지를 정한다.
+                    "autoapprove.set" | "autoapprove.deny" | "profiles.save"
+                    | "profiles.remove" | "scripts.save" => Scope::Admin,
                     "worktrees.list" | "files.list" | "files.read" | "memory.list"
                     | "memory.get" => Scope::Read,
+                    // `worktrees.clean`의 `force`(커밋하지 않은 변경도 지우기)는 처리하는 곳에서
+                    // 관리자만 받는다.
                     "worktrees.clean" | "attach.put" | "memory.put" => Scope::Act,
                     "card.raw" | "usage.get" => Scope::Read,
-                    // 이슈 목록은 `gh`·커넥터를 돌리고, 시작은 카드를 만든다(관리자가 정한 것만 돈다).
+                    // 이슈 목록은 `gh`를 돌리고(커넥터 프로세스는 관리자 연결일 때만 띄운다), 시작은
+                    // 카드를 만든다.
                     "issues.list" | "issues.start" => Scope::Act,
                     // 자동 정리 날수는 서버 머신에서 무엇이 지워질지를 정한다.
                     "worktrees.auto" => Scope::Admin,
@@ -467,7 +470,7 @@ mod tests {
         assert_eq!(sc("card.pause"), Scope::Act);
         assert_eq!(sc("card.switch_agent"), Scope::Act);
         assert_eq!(sc("run.start"), Scope::Act);
-        assert_eq!(sc("autoapprove.set"), Scope::Act);
+        assert_eq!(sc("autoapprove.set"), Scope::Admin);
         assert_eq!(sc("autoapprove.deny"), Scope::Admin);
         assert_eq!(sc("profiles.save"), Scope::Admin);
         assert_eq!(sc("scripts.save"), Scope::Admin);

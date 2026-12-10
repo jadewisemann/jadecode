@@ -224,6 +224,23 @@ where
     tokio::spawn(ACTOR.scope(actor, f))
 }
 
+tokio::task_local! {
+    static SCOPE: Scope;
+}
+
+/// 요청 태스크에 연결의 권한을 둔다(처리하는 곳에서 인자에 따라 더 높은 권한을 요구할 때 쓴다).
+pub fn with_scope<F: std::future::Future>(
+    scope: Scope,
+    f: F,
+) -> tokio::task::futures::TaskLocalFuture<Scope, F> {
+    SCOPE.scope(scope, f)
+}
+
+/// 지금 요청의 연결이 관리자 권한인가. 요청 태스크 밖(서버 자신이 부른 것)이면 관리자다.
+pub fn current_is_admin() -> bool {
+    SCOPE.try_with(|s| *s >= Scope::Admin).unwrap_or(true)
+}
+
 fn valid_instance_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128

@@ -213,6 +213,14 @@ pub fn list(root: &Path, project: Option<&str>) -> anyhow::Result<(Vec<Value>, u
         .filter_map(|l| serde_json::from_str(&l).ok())
         .collect();
     let mut items = compute(&evs);
+    // 검토 표시는 깃발이 켜져 있을 때만 단다(꺼져 있으면 여느 질문과 같다).
+    if !crate::features::is_on(root, jc_core::features::ids::REVIEW_RETURN) {
+        for i in &mut items {
+            if let Some(m) = i.as_object_mut() {
+                m.remove("review");
+            }
+        }
+    }
     if let Some(p) = project {
         items.retain(|i| i["project"].as_str() == Some(p));
     }

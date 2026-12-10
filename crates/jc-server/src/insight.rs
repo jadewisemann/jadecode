@@ -532,11 +532,18 @@ pub async fn rpc_issues_list(sh: Arc<Shared>, params: &Value) -> Result<Value, E
         }
     }
     let connectors = crate::connectors::load(&sh.root).unwrap_or_default();
+    // 커넥터는 프로세스를 띄운다(`custom`은 관리자가 정한 아무 명령): 관리자 연결만 부른다.
+    let admin = crate::access::current_is_admin();
     for c in connectors
         .iter()
         .filter(|c| c.project == project && c.is_enabled() && is_issue_connector(c))
     {
         let kind = connector_kind(c);
+        if !admin {
+            sources.push(json!({"source": kind, "where": c.name, "ok": false,
+                "error": "커넥터는 서버 머신의 앱에서 불러옵니다"}));
+            continue;
+        }
         match crate::connectors::fetch(c).await {
             Ok(list) => {
                 sources.push(

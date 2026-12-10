@@ -1205,23 +1205,30 @@ fn worktree_block(s: AppState) -> View {
     .child(list)
     .child(when(
         move || entries.with(|v| !v.is_empty()),
-        move || worktree_actions(s, picked, force),
+        move || worktree_actions(s, picked, force, admin),
     ))
     .child(auto)
 }
 
-fn worktree_actions(s: AppState, picked: Signal<HashSet<String>>, force: Signal<bool>) -> View {
+fn worktree_actions(
+    s: AppState,
+    picked: Signal<HashSet<String>>,
+    force: Signal<bool>,
+    admin: bool,
+) -> View {
     let n_picked = move || picked.with(HashSet::len);
+    // 커밋하지 않은 변경까지 지우기는 관리자 연결(서버 머신의 앱)만 한다.
+    let force_chip = admin.then(|| {
+        toggle_chip("커밋하지 않은 변경도 지우기", move || force.get(), RED)
+            .test_id("worktrees-force")
+            .on_press(move || force.update(|f| *f = !*f))
+    });
     view()
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap(sp(SP_2))
-        .child(
-            toggle_chip("커밋하지 않은 변경도 지우기", move || force.get(), RED)
-                .test_id("worktrees-force")
-                .on_press(move || force.update(|f| *f = !*f)),
-        )
+        .children(force_chip)
         .child(view().flex_1())
         .child(when(
             move || n_picked() > 0,
@@ -1237,7 +1244,7 @@ fn worktree_actions(s: AppState, picked: Signal<HashSet<String>>, force: Signal<
                         });
                         s.send(Action::CleanWorktrees {
                             paths,
-                            force: force.get_untracked(),
+                            force: admin && force.get_untracked(),
                         });
                     },
                 )
