@@ -223,6 +223,29 @@ fn camera_link_pairs_without_typing() {
 }
 
 #[test]
+fn launch_link_pairs_on_first_draw() {
+    let _g = PHONE.lock().unwrap_or_else(|e| e.into_inner());
+    let (ws, _addr, admin) = server();
+    let store = tempfile::tempdir().unwrap();
+    jc_app::mobile::set_store_dir(store.path());
+
+    // 링크를 들고 뜬 앱(iOS 시뮬레이터 시험)은 짝짓기 화면을 거치지 않고 곧장 짝짓는다.
+    jc_app::mobile::set_launch_link(pairing_uri(&admin));
+    let mut ui = open_phone();
+    ui.wait_for_within("id:tabs", LONG)
+        .expect("실행 때 받은 링크로 짝짓지 못했다");
+    assert!(store.path().join(jc_app::mobile::STORE_FILE).exists());
+    drop(ui);
+
+    // 링크는 한 번만 쓴다: 짝을 지우고 다시 열면 짝짓기 화면이다.
+    std::fs::remove_file(store.path().join(jc_app::mobile::STORE_FILE)).unwrap();
+    let mut ui = open_phone();
+    ui.wait_for("id:pair").unwrap();
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
 fn keyboard_hides_the_tabs() {
     let mut app = start(fixture());
     phone(&mut app);

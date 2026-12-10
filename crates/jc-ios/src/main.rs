@@ -9,6 +9,12 @@ fn main() {
     // 짝짓기·저장 실패 같은 경고를 통합 로그에 남긴다(번들 id 아래, `log show`로 본다).
     nsh_platform_apple::unified_log::install(nsh_platform_apple::unified_log::Options::default());
     keychain::install();
+    // 시뮬레이터 시험용: `simctl openurl`은 "열겠습니까?" 창에서 멈추므로, 스모크 시험은 짝짓기
+    // 링크를 `SIMCTL_CHILD_JADECODE_LINK`로 실행 때 넘긴다. 실기기 빌드에는 이 길이 없다.
+    #[cfg(target_abi = "sim")]
+    if let Ok(link) = std::env::var("JADECODE_LINK") {
+        jc_app::mobile::set_launch_link(link);
+    }
     nsh_ios::run_app(
         nsh_ios::AppSource::Rust(jc_app::mobile::root()),
         nsh_ios::AppOptions::default(),

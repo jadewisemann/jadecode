@@ -77,6 +77,16 @@ pub struct Vault {
 
 static VAULT: OnceLock<Vault> = OnceLock::new();
 
+static LAUNCH_LINK: Mutex<Option<String>> = Mutex::new(None);
+
+/// 앱이 뜰 때 들어온 것으로 칠 링크. 시스템이 링크로 앱을 열 수 없는 곳의 대역이다(iOS
+/// 시뮬레이터의 `simctl openurl`은 "열겠습니까?" 창에서 멈춘다). 루트가 처음 그려질 때 한 번 쓴다.
+pub fn set_launch_link(link: String) {
+    if let Ok(mut l) = LAUNCH_LINK.lock() {
+        *l = Some(link);
+    }
+}
+
 /// 호스트가 한 번 부른다. 부르지 않으면(데스크톱 `--phone` 등) 토큰을 파일에 그대로 둔다.
 pub fn set_vault(vault: Vault) {
     let _ = VAULT.set(vault);
@@ -424,23 +434,29 @@ fn phone_body() -> impl IntoElement {
     }
 
     // QR을 카메라로 찍어 들어온 `jadecode://pair` 링크.
-    {
+    let take_link = {
         let begin_pair = begin_pair.clone();
-        spawn(async move {
-            loop {
-                let link = nsh_core::element::next_url_scheme_open().await;
-                if link.is_empty() {
-                    break;
-                }
-                if link.starts_with("jadecode://pair") {
-                    uri.set(link);
-                    if matches!(gate.get_untracked(), Gate::Pairing | Gate::PairFailed(_)) {
-                        begin_pair();
-                    }
+        move |link: String| {
+            if link.starts_with("jadecode://pair") {
+                uri.set(link);
+                if matches!(gate.get_untracked(), Gate::Pairing | Gate::PairFailed(_)) {
+                    begin_pair();
                 }
             }
-        });
+        }
+    };
+    if let Some(link) = LAUNCH_LINK.lock().ok().and_then(|mut l| l.take()) {
+        take_link(link);
     }
+    spawn(async move {
+        loop {
+            let link = nsh_core::element::next_url_scheme_open().await;
+            if link.is_empty() {
+                break;
+            }
+            take_link(link);
+        }
+    });
 
     view()
         .flex_1()

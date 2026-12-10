@@ -93,7 +93,7 @@ step "시뮬레이터 $udid 부팅"
 s boot "$udid" 2>/dev/null || true
 s bootstatus "$udid" -b > /dev/null
 # 상태 표시줄을 고정해 스크린샷이 실행마다 달라지지 않게 한다.
-s status_bar "$udid" override --time "2026-01-01T09:00:00+00:00" --dataNetwork wifi --wifiBars 3 \
+s status_bar "$udid" override --time "2026-01-01T09:00:00Z" --dataNetwork wifi --wifiBars 3 \
   --batteryState charged --batteryLevel 100 || true
 
 # 3. 앱을 깔고 연다: 짝짓기 화면.
@@ -109,7 +109,12 @@ shot 1-launch
 step "짝짓기 코드"
 uri=$(cd "$ws" && timeout 30 "$jc" pair --host 127.0.0.1 < /dev/null 2>&1 | grep -o "jadecode://pair[^ ]*" | head -1)
 step "짝짓기 주소: ${uri%%#*}#code=…"
-s openurl "$udid" "$uri"
+# `simctl openurl`은 사용자 정의 스킴에 "열겠습니까?" 창을 띄우고 거기서 멈춘다(누를 길이 없다).
+# 그래서 앱을 다시 열며 링크를 환경 변수로 넘긴다(시뮬레이터 빌드만 읽는다). 링크를 받은 뒤의
+# 길(짝짓기, 저장, 셸)은 카메라로 QR을 찍었을 때와 같다.
+s terminate "$udid" "$bundle" || true
+sleep 1
+SIMCTL_CHILD_JADECODE_LINK="$uri" s launch "$udid" "$bundle"
 # 짝짓기가 끝나 서버 기기 목록에 휴대폰이 생길 때까지 기다린다(최대 30초).
 for _ in $(seq 1 30); do
   (cd "$ws" && timeout 30 "$jc" devices < /dev/null) > "$out/devices.txt" 2>&1 || true
