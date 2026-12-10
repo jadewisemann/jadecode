@@ -95,3 +95,70 @@ fn core_client_works_over_tcp() {
     assert!(fresh.get("replayed").is_none(), "{fresh}");
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn phone_pairs_with_qr_uri_then_connects_with_its_token() {
+    let ws = jc_core::short_temp_root("jcp");
+    let (mut w, _) = jc_core::Workspace::init(&ws, "pair").unwrap();
+    w.add_project("p1", None).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let root = ws.clone();
+    let admin_sock = ws.join(".jadecode/p.sock");
+    let a2 = admin_sock.clone();
+    rt.spawn(async move {
+        let cfg = ServerConfig {
+            also_unix: Some(a2),
+            ..Default::default()
+        };
+        // 루프백이 아닌 주소: 인증 없는 연결은 짝짓기만 할 수 있다.
+        let _ = serve(root, Bind::Tcp("0.0.0.0".into(), 0), cfg, move |b| {
+            if let Bound::Tcp { addr, .. } = b {
+                let _ = tx.send(*addr);
+            }
+        })
+        .await;
+    });
+    let addr = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    // 서버 머신에서 코드를 만든다(관리 소켓).
+    let mut admin = rt
+        .block_on(Connection::unix(admin_sock).open_rpc())
+        .unwrap();
+    let created = rt
+        .block_on(admin.call(
+            "pairing.create",
+            serde_json::json!({"host": "127.0.0.1", "label": "phone"}),
+        ))
+        .unwrap();
+    let uri = created["uri"].as_str().unwrap().to_string();
+    assert!(uri.contains(&format!("port={}", addr.port())), "{uri}");
+
+    let paired = rt
+        .block_on(jc_client_core::pair::pair(
+            &uri,
+            &jc_client_core::pair::DeviceInfo {
+                name: "Pixel".into(),
+                platform: "android".into(),
+                app_version: "test".into(),
+            },
+        ))
+        .expect("짝짓기");
+    assert!(paired.token.starts_with("jcd_"));
+    // 같은 QR은 두 번 쓸 수 없다.
+    assert!(rt
+        .block_on(jc_client_core::pair::pair(&uri, &Default::default()))
+        .is_err());
+
+    let client = Client::connect(paired.connection(), Arc::new(NoHost)).expect("토큰으로 연결");
+    assert!(client
+        .live
+        .snapshot()
+        .projects
+        .iter()
+        .any(|p| p.slug == "p1"));
+    let _ = std::fs::remove_dir_all(&ws);
+}

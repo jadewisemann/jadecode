@@ -433,6 +433,11 @@ impl Board {
         };
     }
 
+    /// `server.hello` 응답(옛 서버면 Null).
+    pub fn hello_info(&self) -> &Value {
+        &self.hello
+    }
+
     /// 이 연결의 권한 범위(`read`·`act`·`admin`). 옛 서버는 유닉스 소켓만 있었으므로 `admin`.
     pub fn scope(&self) -> &str {
         self.hello["scope"].as_str().unwrap_or("admin")

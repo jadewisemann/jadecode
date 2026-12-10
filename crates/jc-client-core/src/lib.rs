@@ -8,10 +8,12 @@
 //! - [`format`]: 사람이 읽는 이름과 문장
 //! - [`theme`]: 색·크기·시간 토큰
 //! - [`prefs`]: 화면 설정 저장
+//! - [`pair`]: QR 주소로 원격 서버와 짝짓기(기기 토큰 받기)
 
 pub mod board;
 pub mod controller;
 pub mod format;
+pub mod pair;
 pub mod prefs;
 pub mod theme;
 pub mod view_model;
