@@ -123,6 +123,14 @@ pub enum Action {
         instance: String,
         text: String,
     },
+    /// 받은 편지함 질문에 답한다. 서버가 보낼 곳을 정하고(봇이 내려가 있으면 다시 띄움)
+    /// `msg.human{reply_to}`를 남긴다. 옛 서버면 `Err`가 나므로 부르는 쪽이 예전 길로 간다.
+    AnswerInbox {
+        reply_to: u64,
+        text: String,
+    },
+    /// 답하지 않고 질문을 닫는다.
+    DismissInbox(u64),
     LoadCard(String),
     LoadHistory {
         key: String,
@@ -402,6 +410,20 @@ fn run_action(
             match rt.block_on(b.send_to_orchestrator(&project, &text)) {
                 Ok(()) => Outcome::Info("오케스트레이터에게 보냈습니다".into()),
                 Err(e) => fail("보내기 실패", e),
+            }
+        }
+        Action::AnswerInbox { reply_to, text } => {
+            let p = serde_json::json!({"reply_to": reply_to, "text": text});
+            match rt.block_on(b.call("inbox.answer", p)) {
+                Ok(v) if v["started"] == true => Outcome::Info("봇을 깨워 답을 보냈습니다".into()),
+                Ok(_) => Outcome::Info("답을 보냈습니다".into()),
+                Err(e) => fail("답 보내기 실패", e),
+            }
+        }
+        Action::DismissInbox(seq) => {
+            match rt.block_on(b.call("inbox.dismiss", serde_json::json!({"seq": seq}))) {
+                Ok(_) => Outcome::Info("질문을 닫았습니다".into()),
+                Err(e) => fail("닫기 실패", e),
             }
         }
         Action::SendInstance { instance, text } => {
