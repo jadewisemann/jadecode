@@ -46,6 +46,10 @@ plutil -lint "$app/Info.plist"
 printf 'APPL????' > "$app/PkgInfo"
 
 if [ "$kind" = sim ]; then
+  # Keychain은 실행 파일의 모사 권한 섹션을 읽는다(crates/jc-ios/build.rs). 빠졌으면 여기서 멈춘다.
+  otool -l "$app/jadecode" | grep -c "sectname __entitlements" > /dev/null \
+    || { echo "실행 파일에 __TEXT,__entitlements 섹션이 없다" >&2; exit 1; }
+  # 권한은 서명에 넣지 않는다: 임시 서명에 application-identifier가 있으면 시뮬레이터가 띄우지 않는다.
   codesign --force --sign - --timestamp=none "$app"
 elif [ -n "${IOS_SIGN_IDENTITY:-}" ] && [ -n "${IOS_PROFILE:-}" ]; then
   cp "$IOS_PROFILE" "$app/embedded.mobileprovision"
