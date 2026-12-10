@@ -93,8 +93,10 @@ step "시뮬레이터 $udid 부팅"
 s boot "$udid" 2>/dev/null || true
 s bootstatus "$udid" -b > /dev/null
 # 상태 표시줄을 고정해 스크린샷이 실행마다 달라지지 않게 한다.
-s status_bar "$udid" override --time "2026-01-01T09:00:00Z" --dataNetwork wifi --wifiBars 3 \
+# 시각 고정은 이 Xcode의 simctl이 어떤 형식도 받지 않아(non-ISO date/time string) 따로 해 보고 넘어간다.
+s status_bar "$udid" override --dataNetwork wifi --wifiBars 3 \
   --batteryState charged --batteryLevel 100 || true
+s status_bar "$udid" override --time "2026-01-01T09:00:00Z" 2>/dev/null || true
 
 # 3. 앱을 깔고 연다: 짝짓기 화면.
 step "앱 설치"
@@ -136,8 +138,14 @@ echo "$raw" | sed -E -e 's/jcd_[A-Za-z0-9_-]+/jcd_…/g' > "$out/paired.json"
 cat "$out/paired.json"
 case "$raw" in
   *'"token_sealed"'*) echo "keychain: sealed" | tee "$out/keychain.txt" ;;
-  # 임시 서명한 시뮬레이터 앱에 Keychain 권한이 없으면 예전처럼 파일에 둔다(앱 로그에 까닭이 있다).
-  *) echo "keychain: plain (봉인하지 못해 파일에 그대로 두었다)" | tee "$out/keychain.txt" ;;
+  # Keychain에 넣지 못하면 앱은 예전처럼 파일에 둔다. 까닭(OSStatus)은 앱 로그에 있다.
+  *)
+    echo "keychain: plain (봉인하지 못해 파일에 그대로 두었다)" | tee "$out/keychain.txt"
+    timeout 60 xcrun simctl spawn "$udid" log show --last 10m --style compact \
+      --predicate 'process == "jadecode" AND (eventMessage CONTAINS "paired.json" OR eventMessage CONTAINS "Keychain")' \
+      2>/dev/null | tail -n 20 | tee -a "$out/keychain.txt" || true
+    sealed_ok=no
+    ;;
 esac
 
 # 6. 앱을 다시 열면 저장한 짝으로 곧장 셸이 뜬다.
@@ -150,4 +158,5 @@ shot 3-resumed
 
 s spawn "$udid" launchctl list | grep -q "$bundle" || { echo "앱이 죽었다" >&2; exit 1; }
 grep -qi "ios" "$out/devices.txt" || { echo "서버에 짝지은 기기가 없다" >&2; exit 1; }
+[ "${sealed_ok:-yes}" = yes ] || { echo "토큰을 Keychain에 넣지 못했다(위 keychain 줄 참고)" >&2; exit 1; }
 step "스모크 시험 통과"
