@@ -150,6 +150,33 @@ pub fn save_look(l: &crate::look::Look) {
     }
 }
 
+/// 데스크톱 화면 배치. 없거나 모르는 값은 기본(`classic`).
+pub fn load_layout() -> crate::look::Layout {
+    get_str("layout")
+        .and_then(|s| crate::look::Layout::from_key(&s))
+        .unwrap_or_default()
+}
+
+pub fn save_layout(l: crate::look::Layout) {
+    set_str("layout", l.key());
+}
+
+/// 고정한 카드(워크트리형 사이드바 맨 위). 카드 경로 목록.
+pub fn load_pins() -> Vec<String> {
+    load()["pinned_cards"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn save_pins(pins: &[String]) {
+    save_key("pinned_cards", serde_json::json!(pins));
+}
+
 #[cfg(test)]
 mod tests {
     use super::StartScreen;

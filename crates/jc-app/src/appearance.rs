@@ -4,8 +4,10 @@
 //! - [`set`]으로 바꾸면 곧장 적용하고 저장한 뒤 [`get`]을 구독하는 셸이 통째로 다시 그려진다.
 //!   색·크기는 그릴 때 정해지므로(`parts::rgb`·`fs`…) 다시 그려야 고정된 색까지 바뀐다.
 //!   화면 상태(보던 화면, 쓰던 글, 고른 카드)는 시그널에 있어 그대로 남는다.
+//! - 데스크톱 배치([`Layout`])는 따로 둔다. [`set_layout`]으로 바꾸면 셸 전체가 아니라 데스크톱 몸통만
+//!   새 배치로 다시 그려지고 스며들며 나타난다(모달·토스트 자리는 그대로).
 
-use jc_client_core::look::{self, Look, Theme};
+use jc_client_core::look::{self, Layout, Look, Theme};
 use jc_client_core::prefs;
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
@@ -13,6 +15,10 @@ use nsh_core::prelude::*;
 /// 지금 외형(전역 시그널 하나).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Current(Look);
+
+/// 지금 데스크톱 배치(전역 시그널 하나).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct CurrentLayout(Layout);
 
 /// 설정 파일의 외형을 적용한다. 루트 컴포넌트가 화면을 만들기 전에 부른다.
 pub fn init() {
@@ -23,6 +29,10 @@ pub fn init() {
     }
     if l != Look::default() {
         global::<Current>().set(Current(l));
+    }
+    let layout = prefs::load_layout();
+    if layout != Layout::default() {
+        global::<CurrentLayout>().set(CurrentLayout(layout));
     }
 }
 
@@ -66,4 +76,30 @@ pub fn cycle_theme() -> Theme {
     let t = get_untracked().theme.next();
     update(|l| l.theme = t);
     t
+}
+
+/// 지금 데스크톱 배치(구독한다).
+pub fn layout() -> Layout {
+    global::<CurrentLayout>().get().0
+}
+
+/// 지금 데스크톱 배치(구독하지 않는다).
+pub fn layout_untracked() -> Layout {
+    global::<CurrentLayout>().get_untracked().0
+}
+
+/// 배치를 바꾸고 저장한다. 같으면 아무것도 하지 않는다.
+pub fn set_layout(l: Layout) {
+    if layout_untracked() == l {
+        return;
+    }
+    prefs::save_layout(l);
+    global::<CurrentLayout>().set(CurrentLayout(l));
+}
+
+/// 다음 배치로 바꾸고 그 배치를 돌려준다(명령 팔레트 "레이아웃 바꾸기").
+pub fn cycle_layout() -> Layout {
+    let l = layout_untracked().next();
+    set_layout(l);
+    l
 }

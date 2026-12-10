@@ -107,16 +107,16 @@ fn drop_in() -> MotionSpec {
         .values(MotionChannel::TranslateY, [-4., 0.])
 }
 
-fn pane(s: AppState, path: String) -> View {
-    let p = path.clone();
+fn make_pane(s: AppState, path: &str) -> Pane {
+    let p = path.to_string();
     let card = computed(move || {
         s.snap
             .with(|x| x.card_by_path(&p).cloned())
             .unwrap_or_default()
     });
-    let p = path.clone();
+    let p = path.to_string();
     let att = computed(move || s.snap.with(|x| vm::attention_map(x).get(&p).copied()));
-    let p = path.clone();
+    let p = path.to_string();
     let members = computed(move || {
         let events = s.card_events(&p);
         s.snap.with(|x| vm::card_members(&events, &x.instances, &p))
@@ -134,13 +134,17 @@ fn pane(s: AppState, path: String) -> View {
             (bot, live)
         })
     });
-    let pn = Pane {
+    Pane {
         s,
         card,
         att,
         members,
         target,
-    };
+    }
+}
+
+fn pane(s: AppState, path: String) -> View {
+    let pn = make_pane(s, &path);
     // 입력 중인 글은 탭·카드·화면을 옮겨도 남는다(GPUI는 컴포저 하나를 계속 썼다).
     let draft = s.draft(format!("card:{path}"));
 
@@ -167,6 +171,113 @@ fn pane(s: AppState, path: String) -> View {
             move || s.card_tab.get() == CardTab::Thread,
             move || card_composer(pn, draft),
         ))
+}
+
+// ---------- 워크트리형 배치 ----------
+
+/// 워크트리형 가운데 칸: 고른 카드의 머리·대화·컴포저(탭 없이). 카드를 바꾸면 스며들며 갈아 끼운다.
+pub fn session() -> impl IntoElement {
+    let s = st();
+    view()
+        .flex_1()
+        .flex_col()
+        .size_full()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .child(keyed(
+            move || s.selected_card.get(),
+            move || match s.selected_card.get_untracked() {
+                Some(path) => session_pane(s, path).into_element(),
+                None => view().into_element(),
+            },
+        ))
+}
+
+fn session_pane(s: AppState, path: String) -> View {
+    let p = path.clone();
+    let exists = computed(move || s.snap.with(|x| x.card_by_path(&p).is_some()));
+    let missing = path.clone();
+    view().flex_1().flex_col().min_h(px(0.)).child(
+        when(move || exists.get(), {
+            let path = path.clone();
+            move || {
+                let pn = make_pane(s, &path);
+                let draft = s.draft(format!("card:{path}"));
+                view()
+                    .flex_1()
+                    .flex_col()
+                    .min_h(px(0.))
+                    .test_id("session")
+                    .child(head(pn, path.clone()))
+                    .child(thread_body(pn, path.clone()))
+                    .child(card_composer(pn, draft))
+            }
+        })
+        .otherwise(move || empty("카드를 찾을 수 없습니다", missing.clone())),
+    )
+}
+
+/// 워크트리형 오른쪽 칸: 고른 카드의 변경사항과 목표(작은 탭). 대화 탭은 가운데에 있으므로
+/// 카드 탭이 대화면 변경사항을 보인다.
+pub fn review() -> impl IntoElement {
+    let s = st();
+    view()
+        .flex_1()
+        .flex_col()
+        .size_full()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .child(keyed(
+            move || s.selected_card.get(),
+            move || match s.selected_card.get_untracked() {
+                Some(path) => review_pane(s, path).into_element(),
+                None => view().into_element(),
+            },
+        ))
+}
+
+fn review_pane(s: AppState, path: String) -> View {
+    // 열자마자 diff를 읽는다(목표는 `open_card`가 이미 읽었다).
+    s.send(Action::LoadDiff(path.clone()));
+    let goal = move || s.card_tab.get() == CardTab::Goal;
+    let tabs = view()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(sp(SP_2))
+        .px(sp(SP_3))
+        .h(px(40.))
+        .border_b_1()
+        .border_color(rgb(LINE))
+        .child(
+            seg()
+                .child(
+                    seg_item("변경사항", move || !goal())
+                        .test_id("review-changes")
+                        .on_press(move || s.set_card_tab(CardTab::Changes)),
+                )
+                .child(seg_item("목표", goal).test_id("review-goal").on_press({
+                    let p = path.clone();
+                    move || {
+                        s.set_card_tab(CardTab::Goal);
+                        s.send(Action::LoadCard(p.clone()));
+                    }
+                })),
+        );
+    let body_path = path.clone();
+    view()
+        .flex_1()
+        .flex_col()
+        .min_h(px(0.))
+        .test_id("review")
+        .child(tabs)
+        .child(keyed(goal, move || {
+            if s.card_tab.get_untracked() == CardTab::Goal {
+                goal_body(s, body_path.clone()).into_element()
+            } else {
+                diff_body(s, body_path.clone()).into_element()
+            }
+        }))
 }
 
 /// 탭의 차례 번호([`keyed`]의 키).

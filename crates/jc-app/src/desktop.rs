@@ -174,7 +174,16 @@ fn global_keys(s: AppState) {
     app_key("mod+2", move || s.go(Nav::Inbox));
     app_key("mod+3", move || s.go(Nav::Board));
     app_key("mod+,", move || s.go(Nav::Settings));
-    app_key("mod+j", move || s.toggle_modal(Modal::QuickAsk));
+    // 워크트리형 배치에서는 Orca처럼 카드로 건너뛴다(사이드바 거르기 칸). 빠른 입력은 + 단추로 연다.
+    app_key("mod+j", move || {
+        if crate::appearance::layout_untracked() == jc_client_core::look::Layout::Worktree
+            && s.modal.get_untracked().is_none()
+        {
+            s.request_jump();
+        } else {
+            s.toggle_modal(Modal::QuickAsk);
+        }
+    });
     app_key("mod+k", move || s.toggle_modal(Modal::Palette));
     app_key("mod+shift+w", move || s.toggle_waiting());
     app_key("mod+r", move || s.refresh());

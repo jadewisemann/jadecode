@@ -8,12 +8,14 @@
 //! - `overlay`: 모달(새 프로젝트·새 카드·빠른 입력), 명령 팔레트, 토스트.
 //! - `desktop`: 메뉴, 단축키, 트레이, 알림.
 //! - `mobile`: 휴대폰 루트(짝짓기 → 저장한 토큰으로 연결 → 같은 셸).
+//! - `layouts`: 데스크톱 배치(워크트리형·프로젝트형·집중형)의 몸통. 기본 배치는 `shell`이 그린다.
 //! - `appearance`: 외형(테마·강조색·촘촘함·글자 크기·모서리)을 읽어 적용하고, 바꾸면 셸을 다시 그린다.
 
 pub mod appearance;
 pub mod bridge;
 pub mod chat;
 pub mod desktop;
+pub mod layouts;
 pub mod mobile;
 pub mod overlay;
 pub mod pages;

@@ -4,14 +4,16 @@
 //! `screencapture -x -o`(화면 전체), 그 밖에서는 ImageMagick `import -window root`(Xvfb)이고
 //! `JADECODE_SHOT_CMD`로 바꿀 수 있다(`{}` 자리에 파일 경로가 들어간다).
 
+use crate::appearance;
 use crate::state::{AppState, CardTab, Modal, Nav, SettingsTab};
 use jc_client_core::controller::Action;
+use jc_client_core::look::{Layout, Look, Theme};
 use nsh_core::prelude::*;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// 순회하는 화면(파일 이름 순서).
-pub const STEPS: [&str; 15] = [
+pub const STEPS: [&str; 20] = [
     "01-orchestrator",
     "02-quick-ask",
     "03-inbox",
@@ -27,7 +29,15 @@ pub const STEPS: [&str; 15] = [
     "13-settings-agents",
     "14-new-card",
     "15-new-project",
+    "16-layout-worktree",
+    "17-layout-project",
+    "18-layout-focus",
+    "19-theme-light",
+    "20-theme-graphite",
 ];
+
+/// 배치·테마를 찍는 단계(16번부터). 찍는 동안 바꾼 외형은 끝날 때 처음 값으로 되돌린다.
+const LOOK_STEPS: usize = 15;
 
 /// 처음 그린 뒤 기다리는 시간, 화면을 바꾼 뒤 찍기 전까지 기다리는 시간.
 const FIRST_WAIT: Duration = Duration::from_millis(2500);
@@ -63,14 +73,22 @@ fn seed(s: AppState) {
 }
 
 fn step(s: AppState, dir: PathBuf, i: usize) {
+    // 처음 외형·배치(사용자 설정 파일에 저장되므로 끝날 때 되돌린다).
+    let start = (appearance::get_untracked(), appearance::layout_untracked());
+    step_from(s, dir, i, start);
+}
+
+fn step_from(s: AppState, dir: PathBuf, i: usize, start: (Look, Layout)) {
     let Some(name) = STEPS.get(i) else {
+        appearance::set(start.0);
+        appearance::set_layout(start.1);
         nsh_core::element::desktop::quit();
         return;
     };
     show(s, i);
     set_timeout(STEP_WAIT, move || {
         capture(&dir.join(format!("{name}.png")));
-        step(s, dir, i + 1);
+        step_from(s, dir, i + 1, start);
     });
 }
 
@@ -89,7 +107,7 @@ fn show(s: AppState, i: usize) {
         .iter()
         .find(|x| x.state == "new")
         .map(|x| x.id.clone());
-    if i != 1 && i != 8 && i < 13 {
+    if (i != 1 && i != 8 && i < 13) || i >= LOOK_STEPS {
         s.close_modal();
     }
     match i {
@@ -133,7 +151,35 @@ fn show(s: AppState, i: usize) {
             s.go(Nav::Board);
             s.open_modal(Modal::NewCard);
         }
-        _ => s.open_modal(Modal::NewProject),
+        14 => s.open_modal(Modal::NewProject),
+        // 배치마다 카드 하나를 연 모습(워크트리형은 대화와 변경사항, 프로젝트형은 오케스트레이터와 작업).
+        15 => {
+            appearance::set_layout(Layout::Worktree);
+            s.set_card_tab(CardTab::Thread);
+            if let Some(p) = card {
+                s.open_card(p);
+            }
+        }
+        16 => {
+            appearance::set_layout(Layout::Project);
+            s.close_side();
+            s.go(Nav::Orchestrator);
+        }
+        17 => {
+            appearance::set_layout(Layout::Focus);
+            s.set_card_tab(CardTab::Thread);
+            if let Some(p) = card {
+                s.open_card(p);
+            }
+        }
+        // 테마는 기본 배치의 보드로 찍는다.
+        18 => {
+            appearance::set_layout(Layout::Classic);
+            appearance::update(|l| l.theme = Theme::Light);
+            s.close_side();
+            s.go(Nav::Board);
+        }
+        _ => appearance::update(|l| l.theme = Theme::Graphite),
     }
 }
 

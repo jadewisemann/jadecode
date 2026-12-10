@@ -1616,6 +1616,7 @@ pub enum Icon {
     External,
     Menu,
     More,
+    Pin,
 }
 
 impl Icon {
@@ -1666,6 +1667,9 @@ impl Icon {
             Icon::Menu => r##"<path d="M4 7h16M4 12h16M4 17h16"/>"##,
             Icon::More => {
                 r##"<circle cx="6" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="18" cy="12" r="1"/>"##
+            }
+            Icon::Pin => {
+                r##"<path d="M9 4.5h6l-.8 5.5 3.3 3.5h-11L9.8 10z"/><path d="M12 13.5V20"/>"##
             }
         }
     }

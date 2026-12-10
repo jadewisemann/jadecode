@@ -6,7 +6,7 @@
 - 무엇으로 만드는가: [`docs/architecture/`](docs/architecture/) (후보 비교, 스파이크 결과, 질문 목록)
 - 지금 어디까지: [`docs/implementation.md`](docs/implementation.md)
 - 하나씩 켜는 선택 기능(기능 깃발, 기본은 모두 꺼짐): [`docs/features.md`](docs/features.md)
-- 테마와 화면 크기(외형): [`docs/appearance.md`](docs/appearance.md)
+- 테마·화면 크기·레이아웃(외형): [`docs/appearance.md`](docs/appearance.md)
 
 서버 · 네 에이전트 백엔드(Claude Code·OpenCode·omp·pi) · MCP 메시지 도구 · CLI · **nsh 데스크톱 앱(macOS·리눅스)과 휴대폰 앱(Android·iOS)**까지 들어 있다.
 
@@ -146,7 +146,7 @@ $J check                             # 일지·색인 전수 대조
 cargo build -p jc-app                # 데스크톱 앱(nsh, 리눅스는 GTK 4.14 이상)
 jadecode-app                         # 앱 창(서버가 없으면 앱 안에서 로컬 백엔드를 띄운다)
 jadecode-app --dump                  # 창 없이 보드 스냅숏 JSON
-JADECODE_SHOTS=/tmp/shots jadecode-app   # 화면 15개를 차례로 찍고 끝낸다
+JADECODE_SHOTS=/tmp/shots jadecode-app   # 화면 20개(배치·테마 포함)를 차례로 찍고 끝낸다
 ```
 
 실제 Claude Code로 끝까지 돌려 보려면(구독 로그인 필요, 과금):

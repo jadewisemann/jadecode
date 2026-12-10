@@ -97,6 +97,9 @@ pub struct Toast {
     pub error: bool,
 }
 
+/// 워크트리형 탭 줄에 남기는 최근 카드 수.
+pub const MAX_TABS: usize = 8;
+
 /// 토스트가 떠 있는 시간.
 pub const TOAST_MS: u64 = 5000;
 
@@ -190,6 +193,14 @@ pub struct AppState {
     pub notify_done: Signal<bool>,
     /// 기능 깃발(서버가 가진 값). 읽을 때는 [`AppState::feature`]를 쓴다.
     pub features: Signal<FeatureSet>,
+    /// 최근에 연 카드(워크트리형 배치의 탭 줄, 앞이 먼저 연 것). 기본 배치는 읽지 않는다.
+    pub open_tabs: Signal<Vec<String>>,
+    /// 고정한 카드(워크트리형 사이드바에서 맨 위). 이 기기의 설정 파일에 둔다.
+    pub pinned: Signal<Vec<String>>,
+    /// 워크트리형 사이드바의 카드 거르기 글.
+    pub card_filter: Signal<String>,
+    /// 카드로 건너뛰기(워크트리형 ⌘J) 요청. 오를 때마다 거르기 칸이 포커스를 잡는다.
+    pub jump: Signal<u64>,
 
     // 화면에 보이지 않는 장부(untracked로만 읽는다).
     seen_version: Signal<u64>,
@@ -282,6 +293,10 @@ impl AppState {
             notify_inbox: signal(prefs::get_bool("notify_inbox", true)),
             notify_done: signal(prefs::get_bool("notify_done", false)),
             features: signal(features0),
+            open_tabs: signal(vec![]),
+            pinned: signal(prefs::load_pins()),
+            card_filter: signal(String::new()),
+            jump: signal(0),
             seen_version: signal(0),
             last_intake_seq: signal(0),
             notified: signal(None),
@@ -433,11 +448,57 @@ impl AppState {
             {
                 self.side_epoch.update(|n| *n += 1);
             }
+            if !self.open_tabs.with_untracked(|t| t.contains(&path)) {
+                self.open_tabs.update(|t| {
+                    t.push(path.clone());
+                    if t.len() > MAX_TABS {
+                        t.remove(0);
+                    }
+                });
+            }
             self.selected_card.set(Some(path));
             self.side.set(Side::Card);
             self.nav.set(Nav::Board);
             self.modal.set(None);
         });
+    }
+
+    /// 워크트리형 탭 하나를 닫는다. 보던 카드였으면 옆 탭(없으면 보드)으로 간다.
+    pub fn close_tab(&self, path: &str) {
+        let tabs = self.open_tabs.get_untracked();
+        let Some(i) = tabs.iter().position(|t| t == path) else {
+            return;
+        };
+        let next = tabs
+            .get(i + 1)
+            .or_else(|| i.checked_sub(1).and_then(|j| tabs.get(j)))
+            .cloned();
+        self.open_tabs.update(|t| {
+            t.remove(i);
+        });
+        if self.selected_card.get_untracked().as_deref() == Some(path) {
+            match next {
+                Some(p) => self.open_card(p),
+                None => self.close_side(),
+            }
+        }
+    }
+
+    /// 카드를 고정하거나 푼다(설정 파일에 남는다).
+    pub fn toggle_pin(&self, path: &str) {
+        self.pinned
+            .update(|p| match p.iter().position(|x| x == path) {
+                Some(i) => {
+                    p.remove(i);
+                }
+                None => p.push(path.to_string()),
+            });
+        prefs::save_pins(&self.pinned.get_untracked());
+    }
+
+    /// 카드로 건너뛰기(워크트리형): 거르기 칸에 포커스를 달라고 한다.
+    pub fn request_jump(&self) {
+        self.jump.update(|n| *n += 1);
     }
 
     /// 들어온 일 하나를 오른쪽 칸에 연다.

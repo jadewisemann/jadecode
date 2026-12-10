@@ -118,6 +118,8 @@ pub enum PaletteRun {
     ToggleWaiting,
     /// 다음 테마로(외형).
     CycleTheme,
+    /// 다음 데스크톱 배치로(외형 › 레이아웃).
+    CycleLayout,
 }
 
 impl PaletteRun {
@@ -125,7 +127,10 @@ impl PaletteRun {
     fn group(&self) -> &'static str {
         match self {
             PaletteRun::Go(_) => "이동",
-            PaletteRun::Modal(_) | PaletteRun::ToggleWaiting | PaletteRun::CycleTheme => "명령",
+            PaletteRun::Modal(_)
+            | PaletteRun::ToggleWaiting
+            | PaletteRun::CycleTheme
+            | PaletteRun::CycleLayout => "명령",
             PaletteRun::Settings(_) => "설정",
             PaletteRun::Project(_) => "프로젝트",
             PaletteRun::Card(_) => "카드",
@@ -207,6 +212,15 @@ impl AppState {
             format!("{} → {}", now.name(), now.next().name()),
             PaletteRun::CycleTheme,
         ));
+        // 데스크톱 배치는 넓은 창에서만 바꾼다.
+        if horizontal_size_class() != SizeClass::Compact {
+            let now = crate::appearance::layout_untracked();
+            v.push(item(
+                "레이아웃 바꾸기",
+                format!("{} → {}", now.name(), now.next().name()),
+                PaletteRun::CycleLayout,
+            ));
+        }
         v.push(item(
             "설정 · 외형",
             "테마 · 글자 크기",
@@ -255,6 +269,10 @@ impl AppState {
                 PaletteRun::CycleTheme => {
                     let t = crate::appearance::cycle_theme();
                     self.toast(format!("테마: {}", t.name()), false);
+                }
+                PaletteRun::CycleLayout => {
+                    let l = crate::appearance::cycle_layout();
+                    self.toast(format!("레이아웃: {}", l.name()), false);
                 }
             }
         });
@@ -798,6 +816,7 @@ fn palette_lead(run: &PaletteRun) -> View {
         PaletteRun::Project(slug) => return dot(8., 3., project_color(slug)),
         PaletteRun::Card(_) => return dot(6., 3., FAINT),
         PaletteRun::CycleTheme => return dot(10., 5., ACCENT),
+        PaletteRun::CycleLayout => Icon::Board,
     };
     icon(kind, 16., FAINT)
 }

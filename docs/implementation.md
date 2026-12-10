@@ -84,7 +84,7 @@
 > 2026-12-10: 데스크톱 앱을 nsh(`crates/jc-app`, 바이너리 `jadecode-app`)로 옮기고 GPUI 화면(`jc-client/src/ui/`,
 > `jadecode-client`)과 `gpui` 의존성을 지웠다. 화면 구성과 동작은 아래와 같게 맞췄다(동등성 점검 뒤 남은 차이를 고침).
 > `jc-client`는 화면 없는 데스크톱 호스트(`local`·`logging`·`desktop_host`)만 남는다. 아래 `ui/…` 경로와
-> "GPUI"는 옮기기 전 기록이다. 옮긴 앱의 화면 확인은 `JADECODE_SHOTS=<폴더> jadecode-app`(화면 15개)으로 한다.
+> "GPUI"는 옮기기 전 기록이다. 옮긴 앱의 화면 확인은 `JADECODE_SHOTS=<폴더> jadecode-app`(화면 20개: 16~18은 배치, 19~20은 테마)으로 한다.
 
 화면 구성(2026-11-24, PoC → 실사용 수준으로 다시 짰다):
 
@@ -174,6 +174,9 @@ RPC는 `features.get`·`features.set`(관리자), 앱은 설정 › 기능. 자�
 테마 여덟(제이드·미드나이트·그래파이트·노르딕·더스크·라이트·페이퍼·고대비), 강조색, 촘촘함, 글자 크기, 모서리를
 설정 › 외형에서 고른다. 값은 기기마다 `prefs.json`에 둔다. 색 상수를 토큰으로 두고 그릴 때 지금 테마로 바꾼다
 (`jc_client_core::look`). 자세한 것은 [`appearance.md`](appearance.md)에 있다.
+
+데스크톱 배치(레이아웃)도 같은 탭에서 고른다: 기본, 워크트리형(Orca 풍), 프로젝트형(Cursor Projects 풍), 집중형.
+몸통은 `jc-app/src/layouts.rs`이고 화면 본문은 `pages`의 것을 그대로 쓴다. 휴대폰 셸은 배치와 상관없다.
 
 ## 명세 대비 남은 것
 

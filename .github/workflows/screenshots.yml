@@ -56,7 +56,7 @@ jobs:
           ls -la "$OUT"
           # 순회가 끝까지 돌았는지(앱이 macOS에서 실제로 떠서 그렸는지) 확인한다.
           n=$(ls "$OUT"/*.png 2>/dev/null | wc -l)
-          [ "$n" -ge 15 ] || { echo "스크린샷이 $n장뿐이다" >&2; exit 1; }
+          [ "$n" -ge 20 ] || { echo "스크린샷이 $n장뿐이다" >&2; exit 1; }
           kill "$(cat "$RUNNER_TEMP/server.pid")" || true
           tail -50 "$RUNNER_TEMP/server.log" || true
       - name: commit

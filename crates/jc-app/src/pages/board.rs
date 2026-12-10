@@ -622,6 +622,8 @@ struct Board {
     busy: IntakeBusy,
     /// 보드 화면(타이머를 맨다).
     owner: Owner,
+    /// 오른쪽 칸을 칸반 위에 겹쳐 여는가(집중형 배치).
+    sheet: bool,
 }
 
 impl Board {
@@ -646,6 +648,15 @@ impl Board {
 }
 
 pub fn page() -> impl IntoElement {
+    page_with(false)
+}
+
+/// 집중형 배치의 보드: 칸반이 폭을 다 쓰고, 카드 패널은 오른쪽 위에 겹쳐 연다(시트).
+pub fn page_sheet() -> impl IntoElement {
+    page_with(true)
+}
+
+fn page_with(sheet: bool) -> impl IntoElement {
     let s = st();
     let now = signal(now_ms());
     let _tick = set_interval(std::time::Duration::from_secs(30), move || {
@@ -659,6 +670,7 @@ pub fn page() -> impl IntoElement {
         moved: signal(HashMap::new()),
         busy: IntakeBusy::new(),
         owner: Owner::current(),
+        sheet,
     };
     // 스냅숏이 옮긴 단계를 따라오면(또는 카드가 사라지면) 낙관적 표시를 지운다.
     effect(move || {
@@ -900,7 +912,8 @@ fn side(b: Board) -> impl IntoElement {
     let shown = computed(move || kind.with(|k| k.is_some()));
     // 크기 부류는 따로 읽어, 창 크기가 바뀌어도 패널이 다시 밀려 들어오지 않게 한다.
     let narrow = computed(|| horizontal_size_class() == SizeClass::Compact);
-    {
+    // 겹쳐 여는 시트는 칸반 폭을 바꾸지 않으므로 비켜 서는 움직임이 없다.
+    if !b.sheet {
         // 열고 닫는 바로 그 그림에 패널 움직임을 건다(어디서 닫든: ×, Esc, 보내기, 보관).
         let first = Cell::new(true);
         effect(move || {
@@ -923,16 +936,24 @@ fn side(b: Board) -> impl IntoElement {
         let panel = view().flex_none().flex_col();
         let panel = if narrow {
             panel.absolute().inset(px(0.))
+        } else if b.sheet {
+            panel
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .right(px(0.))
+                .w(px(SIDE_W + 40.))
+                .shadow(shadow_lg())
         } else {
             panel.w(px(SIDE_W)).h(relative(1.))
         };
         let m = if slide {
-            motion().entering(slide_in_x(if narrow { 48. } else { 16. }))
+            motion().entering(slide_in_x(if narrow || b.sheet { 48. } else { 16. }))
         } else {
             motion()
         };
         let last = last.clone();
-        panel
+        let panel = panel
             .bg(rgb(PANEL))
             .border_l_1()
             .border_color(rgb(LINE))
@@ -954,7 +975,28 @@ fn side(b: Board) -> impl IntoElement {
                     }
                     _ => view().into_element(),
                 },
-            ))
+            ));
+        if !b.sheet || narrow {
+            return panel.into_element();
+        }
+        // 시트: 칸반 위에 옅은 막을 깔고(누르면 닫힌다) 그 위에 패널을 띄운다.
+        view()
+            .absolute()
+            .inset(px(0.))
+            .child(
+                view()
+                    .test_id("sheet-scrim")
+                    .absolute()
+                    .inset(px(0.))
+                    .bg(rgba_of(SCRIM, 0.25))
+                    .bind_motion(&if slide {
+                        motion().entering(opacity_in(MS_OVERLAY))
+                    } else {
+                        motion()
+                    })
+                    .on_press(move || s.close_side()),
+            )
+            .child(panel)
             .into_element()
     })
 }

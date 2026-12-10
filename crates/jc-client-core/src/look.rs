@@ -737,6 +737,68 @@ impl Corners {
     }
 }
 
+/// 데스크톱 화면 배치(휴대폰은 늘 같은 모양이다). 외형([`Look`])과 따로 둔다: 색·크기를 바꿔도
+/// 배치는 그대로고, 배치를 바꿔도 색은 그대로다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Layout {
+    /// 사이드바 + 화면 + 오른쪽 카드 패널(예전 그대로).
+    #[default]
+    Classic,
+    /// Orca 풍: 아이콘 줄 · 프로젝트→카드 나무 · 가운데 카드 대화(탭) · 오른쪽 변경사항 · 아래 상태 줄.
+    Worktree,
+    /// Cursor Projects 풍: 프로젝트 목록 · 가운데 오케스트레이터 대화 · 오른쪽 작업 목록.
+    Project,
+    /// 보드를 넓게: 아이콘 줄만 두고 카드 패널은 위에 겹쳐 연다.
+    Focus,
+}
+
+impl Layout {
+    pub const ALL: [Layout; 4] = [
+        Layout::Classic,
+        Layout::Worktree,
+        Layout::Project,
+        Layout::Focus,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Layout::Classic => "classic",
+            Layout::Worktree => "worktree",
+            Layout::Project => "project",
+            Layout::Focus => "focus",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Layout::Classic => "기본",
+            Layout::Worktree => "워크트리형",
+            Layout::Project => "프로젝트형",
+            Layout::Focus => "집중형",
+        }
+    }
+
+    /// 한 줄 설명(외형 탭).
+    pub fn desc(self) -> &'static str {
+        match self {
+            Layout::Classic => "사이드바 · 화면 · 카드 패널",
+            Layout::Worktree => "Orca 풍 · 카드 나무 · 탭 · 변경사항",
+            Layout::Project => "Cursor Projects 풍 · 대화 먼저",
+            Layout::Focus => "보드를 넓게 · 아이콘 줄",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == s)
+    }
+
+    /// 다음 배치(명령 팔레트 "레이아웃 바꾸기").
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
 /// 외형 설정 한 벌. 기본값이면 예전 화면과 같다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Look {
@@ -1105,6 +1167,20 @@ mod tests {
         assert!(radius_px(R_LG) < R_LG);
         apply(Look::default());
         assert_eq!(space_px(SP_4), SP_4);
+    }
+
+    #[test]
+    fn layout_keys_round_trip_and_cycle() {
+        for l in Layout::ALL {
+            assert_eq!(Layout::from_key(l.key()), Some(l));
+        }
+        assert_eq!(Layout::default(), Layout::Classic);
+        assert_eq!(Layout::from_key("nope"), None);
+        let mut l = Layout::Classic;
+        for _ in 0..Layout::ALL.len() {
+            l = l.next();
+        }
+        assert_eq!(l, Layout::Classic);
     }
 
     #[test]

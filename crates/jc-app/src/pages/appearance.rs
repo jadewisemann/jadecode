@@ -1,4 +1,5 @@
-//! 설정 · 외형: 빠른 묶음(기본·Orca 풍·Cursor 풍), 테마 견본, 강조색, 촘촘함, 글자 크기, 모서리.
+//! 설정 · 외형: 레이아웃(데스크톱 배치), 빠른 묶음(기본·Orca 풍·Cursor 풍), 테마 견본, 강조색, 촘촘함,
+//! 글자 크기, 모서리.
 //!
 //! 값은 이 기기의 설정 파일에 둔다(`prefs::save_look`). 고르면 곧장 셸이 새 외형으로 다시 그려지고
 //! 이 탭이 그대로 열려 있다([`crate::appearance`]). 견본은 고른 테마와 상관없이 그 테마의 색 그대로
@@ -7,7 +8,9 @@
 use crate::appearance;
 use crate::parts::rgb;
 use crate::parts::*;
-use jc_client_core::look::{Accent, Corners, Density, Look, PRESETS, Palette, TextSize, Theme};
+use jc_client_core::look::{
+    Accent, Corners, Density, Layout, Look, PRESETS, Palette, TextSize, Theme,
+};
 use nsh_core::prelude::*;
 use nsh_core::{AccessibilityState, Checked};
 
@@ -27,6 +30,17 @@ pub fn content() -> View {
         )),
         |b, p| b.child(preset_tile(p.key, p.name, p.desc, p.look)),
     );
+    // 데스크톱 배치는 넓은 창에서만 뜻이 있다(휴대폰은 늘 같은 모양).
+    let layout = (!narrow).then(|| {
+        block(section_head(
+            "레이아웃",
+            Some("화면을 나누는 모양입니다. 곧장 바뀌고, ⌘K의 \"레이아웃 바꾸기\"로도 차례로 바꿉니다.".into()),
+        ))
+        .child(grid(
+            Layout::ALL.iter().map(|l| layout_tile(*l)).collect(),
+            2,
+        ))
+    });
     let themes = grid(
         Theme::ALL.iter().map(|t| theme_tile(*t)).collect(),
         if narrow { 2 } else { 3 },
@@ -89,7 +103,11 @@ pub fn content() -> View {
     } else {
         view().flex_row().items_start().gap(px(28.))
     };
-    cols.child(column().child(presets).child(theme)).child(
+    let left = match layout {
+        Some(l) => column().child(l),
+        None => column(),
+    };
+    cols.child(left.child(presets).child(theme)).child(
         column()
             .child(accent)
             .child(density)
@@ -343,4 +361,183 @@ fn choice_block(
         )
     });
     block(section_head(title, Some(note.into()))).child(view().flex_row().child(seg))
+}
+
+/// 레이아웃 하나: 지금 테마 색으로 그린 배치 모형, 이름, 설명. 시험 id `layout-<key>`.
+fn layout_tile(l: Layout) -> View {
+    let on = move || appearance::layout() == l;
+    pressable(
+        view()
+            .relative()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(8.))
+            .rounded(rad(R_LG))
+            .bg(rgb(SURF))
+            .border_1()
+            .border_color(rgb(LINE)),
+        RAISED,
+        HOVER,
+    )
+    .test_id(&format!("layout-{}", l.key()))
+    .role(AccessibilityRole::Radio)
+    .label(format!("레이아웃 {}", l.name()))
+    .accessibility_state(radio_state(on))
+    .on_press(move || appearance::set_layout(l))
+    .child(chosen_ring(on, R_LG))
+    .child(layout_preview(l))
+    .child(
+        view()
+            .flex_col()
+            .gap(px(2.))
+            .child(txt(FS_SM, TEXT, l.name()).font_weight(W_MEDIUM))
+            .child(txt(FS_XS, FAINT, l.desc()).truncate()),
+    )
+}
+
+/// 배치 모형(높이 64): 칸 나눔만 토큰 색으로 그린다.
+fn layout_preview(l: Layout) -> View {
+    let bar = |w: f32, c: u32| view().w(px(w)).h(px(3.)).rounded_full().bg(rgb(c));
+    let side = |w: f32, c: u32| {
+        view()
+            .flex_none()
+            .w(px(w))
+            .h_full()
+            .bg(rgb(c))
+            .border_r_1()
+            .border_color(rgb(LINE))
+            .flex_col()
+            .gap(px(3.))
+            .p(px(3.))
+    };
+    let lines = |v: View, n: usize, c: u32| {
+        (0..n).fold(v, |v, i| v.child(bar(if i % 2 == 0 { 12. } else { 9. }, c)))
+    };
+    let col = || {
+        view()
+            .flex_1()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(2.))
+            .bg(rgb(PANEL))
+            .child(view().h(px(6.)).rounded(px(2.)).bg(rgb(SURF)))
+            .child(view().h(px(6.)).rounded(px(2.)).bg(rgb(SURF)))
+    };
+    let kanban = |n: usize| {
+        (0..n).fold(view().flex_1().flex_row().gap(px(3.)).p(px(4.)), |v, _| {
+            v.child(col())
+        })
+    };
+    let chat = || {
+        view()
+            .flex_1()
+            .flex_col()
+            .justify_end()
+            .gap(px(3.))
+            .p(px(5.))
+            .child(bar(22., MUTED))
+            .child(view().flex_row().justify_end().child(bar(16., ACCENT)))
+            .child(bar(26., MUTED))
+            .child(
+                view()
+                    .h(px(6.))
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(rgb(LINE2)),
+            )
+    };
+    let body = match l {
+        Layout::Classic => view()
+            .flex_1()
+            .flex_row()
+            .child(lines(side(20., SIDEBAR).child(bar(12., ACCENT)), 3, FAINT))
+            .child(kanban(3)),
+        Layout::Worktree => view()
+            .flex_1()
+            .flex_col()
+            .child(
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .child(side(7., SIDEBAR))
+                    .child(lines(side(20., SIDEBAR), 5, FAINT))
+                    .child(
+                        view()
+                            .flex_1()
+                            .flex_col()
+                            .child(
+                                view()
+                                    .h(px(6.))
+                                    .flex_row()
+                                    .gap(px(2.))
+                                    .px(px(2.))
+                                    .bg(rgb(SIDEBAR))
+                                    .child(view().w(px(10.)).h_full().bg(rgb(BG)))
+                                    .child(view().w(px(10.)).h_full()),
+                            )
+                            .child(chat()),
+                    )
+                    .child(
+                        view()
+                            .flex_none()
+                            .w(px(18.))
+                            .h_full()
+                            .bg(rgb(PANEL))
+                            .border_l_1()
+                            .border_color(rgb(LINE))
+                            .flex_col()
+                            .gap(px(2.))
+                            .p(px(3.))
+                            .child(bar(8., GREEN))
+                            .child(bar(10., RED))
+                            .child(bar(7., GREEN)),
+                    ),
+            )
+            .child(
+                view()
+                    .h(px(4.))
+                    .bg(rgb(SIDEBAR))
+                    .border_t_1()
+                    .border_color(rgb(LINE)),
+            ),
+        Layout::Project => view()
+            .flex_1()
+            .flex_row()
+            .child(lines(side(20., SIDEBAR), 3, FAINT))
+            .child(chat())
+            .child(
+                view()
+                    .flex_none()
+                    .w(px(24.))
+                    .h_full()
+                    .bg(rgb(PANEL))
+                    .border_l_1()
+                    .border_color(rgb(LINE))
+                    .flex_col()
+                    .gap(px(3.))
+                    .p(px(3.))
+                    .child(bar(10., FAINT))
+                    .child(bar(16., MUTED))
+                    .child(bar(14., MUTED))
+                    .child(bar(10., FAINT))
+                    .child(bar(16., MUTED)),
+            ),
+        Layout::Focus => view()
+            .flex_1()
+            .flex_row()
+            .child(side(7., SIDEBAR).child(bar(3., ACCENT)))
+            .child(kanban(4)),
+    };
+    view()
+        .w_full()
+        .h(px(64.))
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(6.))
+        .bg(rgb(BG))
+        .border_1()
+        .border_color(rgb(LINE))
+        .accessibility_elements_hidden(true)
+        .child(body)
 }

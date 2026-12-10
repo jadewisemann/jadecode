@@ -2,12 +2,16 @@
 //!
 //! 사이드바는 위에서부터 상표 줄, "새 일 맡기기"·찾기 단추, 화면 셋(오케스트레이터·확인 요청·보드),
 //! 프로젝트 목록, 새 판 알림, 설정과 연결 상태 순서다.
+//!
+//! 넓은 창은 외형 › 레이아웃에서 고른 배치로 그린다. 기본 배치는 여기의 사이드바 + 화면이고, 나머지
+//! 배치의 몸통은 `layouts`에 있다(화면 자리는 [`page_area_in`]을 함께 쓴다).
 
 use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, Modal, Nav, TOAST_MS, st};
 use crate::{overlay, pages};
 use jc_client_core::controller::Action;
+use jc_client_core::look::Layout;
 use jc_client_core::view_model::{self as vm, Attention};
 use nsh_core::prelude::*;
 use nsh_core::{Haptic, LayoutAnimation, LayoutCurve, LayoutTransition};
@@ -46,16 +50,71 @@ pub fn shell() -> impl IntoElement {
     })
 }
 
-/// 넓은 창: 사이드바 + 화면.
+/// 넓은 창: 고른 배치의 몸통 + 모달·토스트 자리.
+///
+/// 배치([`Layout`])를 바꾸면 몸통만 새로 만들어 스며들며 나타난다(첫 그림은 그대로). 모달·토스트는
+/// 그대로 남는다. 기본 배치의 몸통은 예전과 같은 사이드바 + 화면이다.
 fn desk_shell() -> View {
+    let first = std::cell::Cell::new(true);
     view()
         .flex_1()
         .flex_row()
         .bg(rgb(BG))
-        .child(sidebar())
-        .child(page_area())
+        .child(dynamic(move || {
+            let layout = crate::appearance::layout();
+            let animate = !first.replace(false);
+            let body = match layout {
+                Layout::Classic => classic_body(),
+                Layout::Worktree => crate::layouts::worktree(),
+                Layout::Project => crate::layouts::project(),
+                Layout::Focus => crate::layouts::focus(),
+            };
+            body.test_id(&format!("desk-{}", layout.key()))
+                .bind_motion(&if animate {
+                    motion().entering(fade_in())
+                } else {
+                    motion()
+                })
+                .into_element()
+        }))
         .child(overlay::modal_host())
         .child(overlay::toast_host())
+}
+
+/// 기본 배치: 사이드바 + 화면.
+fn classic_body() -> View {
+    view()
+        .flex_1()
+        .flex_row()
+        .min_w(px(0.))
+        .child(sidebar())
+        .child(page_area())
+}
+
+/// 화면 자리가 어느 배치를 위한 것인가. 배치마다 같은 nav라도 보이는 화면이 조금 다르다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// 기본 배치(휴대폰도): nav마다 그 화면.
+    Classic,
+    /// 집중형: 보드의 카드 패널이 칸반 위에 겹쳐 열린다.
+    Sheet,
+    /// 워크트리형: 카드를 열면 보드 대신 그 카드의 대화(세션)가 가운데에 온다.
+    Worktree,
+    /// 프로젝트형: 보드 자리에도 오케스트레이터 대화가 온다(작업 목록은 오른쪽 칸).
+    Project,
+}
+
+/// 화면 자리에 무엇을 그리는가([`Route`]와 nav·고른 카드로 정한다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageKind {
+    Welcome,
+    Nav(Nav),
+    /// 워크트리형에서 연 카드의 대화.
+    Session,
+}
+
+fn page_area() -> View {
+    page_area_in(Route::Classic)
 }
 
 /// 지금 고른 화면. 보드가 비었는지와 nav만 보고 다시 만든다. 스냅숏을 직접 읽으면 판이 바뀔
@@ -63,33 +122,69 @@ fn desk_shell() -> View {
 ///
 /// 화면을 옮기면 새 화면이 4px 아래에서 스며든다([`fade_in`]). 옛 화면은 바로 내려 바뀜이 짧다.
 /// 첫 그림과 첫 화면(빈 보드)만 바뀐 때는 움직이지 않는다.
-fn page_area() -> View {
+pub(crate) fn page_area_in(route: Route) -> View {
     let s = st();
     let none = computed(move || s.snap.with(|x| x.projects.is_empty() && x.cards.is_empty()));
+    // 워크트리형: 보드에서 카드를 열었는가(그 카드가 스냅숏에 있을 때만).
+    let session = computed(move || {
+        route == Route::Worktree
+            && s.nav.get() == Nav::Board
+            && s.side.with(|x| *x == crate::state::Side::Card)
+            && s.selected_card.with(|c| {
+                c.as_ref()
+                    .is_some_and(|p| s.snap.with(|x| x.card_by_path(p).is_some()))
+            })
+    });
+    let kind = computed(move || {
+        let nav = s.nav.get();
+        if none.get() && nav != Nav::Settings {
+            PageKind::Welcome
+        } else if session.get() {
+            PageKind::Session
+        } else if route == Route::Project && nav == Nav::Board {
+            PageKind::Nav(Nav::Orchestrator)
+        } else {
+            PageKind::Nav(nav)
+        }
+    });
     // 화면을 만든 횟수. 시험이 `page-<n>`으로 화면이 다시 만들어졌는지 본다.
     let built = std::cell::Cell::new(0u64);
-    let shown_nav = std::cell::Cell::new(None::<Nav>);
+    let shown = std::cell::Cell::new(None::<(Nav, PageKind)>);
     view()
         .flex_1()
         .flex_col()
         .min_w(px(0.))
         .min_h(px(0.))
         .child(dynamic(move || {
-            let empty = none.get();
-            let nav = s.nav.get();
-            let page = if empty && nav != Nav::Settings {
-                pages::welcome::page().into_element()
+            // 기본 배치(와 집중형)는 빈 보드 여부와 nav도 직접 읽는다: 예전처럼 둘 중 하나만 바뀌어도
+            // 새로 만든다. 다른 배치는 보이는 것(`kind`)이 바뀔 때만 새로 만든다(프로젝트형에서 작업을
+            // 열어도 가운데 대화가 그대로 남는다).
+            let by_nav = matches!(route, Route::Classic | Route::Sheet);
+            let nav = if by_nav {
+                none.get();
+                s.nav.get()
             } else {
-                match nav {
+                s.nav.get_untracked()
+            };
+            let k = kind.get();
+            let page = match k {
+                PageKind::Welcome => pages::welcome::page().into_element(),
+                PageKind::Session => pages::card::session().into_element(),
+                PageKind::Nav(n) => match n {
                     Nav::Orchestrator => pages::orchestrator::page().into_element(),
                     Nav::Inbox => pages::inbox::page().into_element(),
+                    Nav::Board if route == Route::Sheet => {
+                        pages::board::page_sheet().into_element()
+                    }
                     Nav::Board => pages::board::page().into_element(),
                     Nav::Settings => pages::settings::page().into_element(),
-                }
+                },
             };
             let n = built.get() + 1;
             built.set(n);
-            let moved = shown_nav.replace(Some(nav)).is_some_and(|was| was != nav);
+            let moved = shown
+                .replace(Some((nav, k)))
+                .is_some_and(|(n0, k0)| if by_nav { n0 != nav } else { k0 != k });
             view()
                 .test_id(&format!("page-{n}"))
                 .flex_1()
@@ -156,7 +251,7 @@ fn phone_shell() -> View {
         .child(overlay::toast_host())
 }
 
-fn nav_title(nav: Nav) -> &'static str {
+pub(crate) fn nav_title(nav: Nav) -> &'static str {
     match nav {
         Nav::Orchestrator => "오케스트레이터",
         Nav::Inbox => "확인 요청",
@@ -165,7 +260,7 @@ fn nav_title(nav: Nav) -> &'static str {
     }
 }
 
-fn nav_icon(nav: Nav) -> Icon {
+pub(crate) fn nav_icon(nav: Nav) -> Icon {
     match nav {
         Nav::Orchestrator => Icon::Chat,
         Nav::Inbox => Icon::Inbox,
@@ -513,7 +608,7 @@ impl AppState {
 
 /// 사이드바·탭의 수 배지([`count_badge`]): 늘 붙어 있고 0이면 흐려진다. 수가 늘면 한 번 톡 커진다.
 /// `loud`면 호박색 바탕(사람을 기다린다), 아니면 조용한 수도 같은 알약 모양(옅은 바탕)이다.
-fn badge(
+pub(crate) fn badge(
     n: impl Fn() -> usize + Clone + 'static,
     loud: impl Fn() -> bool + Clone + 'static,
 ) -> View {
@@ -528,7 +623,7 @@ fn nav_item(label: impl Into<SharedString>, on: impl Fn() -> bool + Clone + 'sta
 
 /// 글 앞에 `lead`(프로젝트 색 점)를 둔 사이드바 줄. 고른 줄이 바뀌면 바탕·글 색이 넘어가고
 /// 강조 막대가 제자리에서 자라며 보인다(늘 붙어 있다).
-fn nav_item_with(
+pub(crate) fn nav_item_with(
     label: impl Into<SharedString>,
     on: impl Fn() -> bool + Clone + 'static,
     lead: Option<View>,
@@ -569,7 +664,7 @@ fn nav_item_with(
 }
 
 /// 프로젝트 색 점.
-fn color_dot(color: u32) -> View {
+pub(crate) fn color_dot(color: u32) -> View {
     view()
         .flex_none()
         .w(px(8.))
@@ -579,13 +674,13 @@ fn color_dot(color: u32) -> View {
 }
 
 /// 화면 하나로 가는 줄.
-fn nav_row(label: &'static str, me: Nav) -> View {
+pub(crate) fn nav_row(label: &'static str, me: Nav) -> View {
     let s = st();
     nav_item(label, move || s.nav.get() == me).on_press(move || s.go(me))
 }
 
 /// 모달을 여는 단추의 접근성 상태: 그 모달이 열려 있으면 펼쳐짐.
-fn opens(s: AppState, m: Modal) -> impl Fn() -> AccessibilityState + 'static {
+pub(crate) fn opens(s: AppState, m: Modal) -> impl Fn() -> AccessibilityState + 'static {
     move || AccessibilityState {
         has_popup: true,
         expanded: Some(s.modal.get() == Some(m)),
@@ -597,7 +692,7 @@ fn opens(s: AppState, m: Modal) -> impl Fn() -> AccessibilityState + 'static {
 
 /// 사이드바: 위(상표·단추·화면 셋), 프로젝트 목록(남는 높이를 다 쓰고 굴린다), 아래(새 판·설정·연결).
 /// 프로젝트 목록은 사이드바 폭 전체를 굴려, 고른 줄의 강조 막대가 잘리지 않는다.
-fn sidebar() -> impl IntoElement {
+pub(crate) fn sidebar() -> impl IntoElement {
     view()
         .test_id("sidebar")
         .flex_none()
@@ -631,7 +726,7 @@ fn sidebar() -> impl IntoElement {
 }
 
 /// 상표 줄: 강조색 네모 속 작은 봇 얼굴과 이름.
-fn brand() -> View {
+pub(crate) fn brand() -> View {
     view()
         .flex_none()
         .flex_row()
@@ -650,7 +745,7 @@ fn brand() -> View {
 }
 
 /// "+ 새 일 맡기기": 오케스트레이터에게 한마디(빠른 입력 모달). 단축키 힌트를 붙인다.
-fn new_work_button() -> View {
+pub(crate) fn new_work_button() -> View {
     let s = st();
     let hint = key_label("mod+j");
     view()
@@ -687,7 +782,7 @@ fn new_work_button() -> View {
 }
 
 /// "찾기 또는 명령"(명령 팔레트).
-fn search_button() -> View {
+pub(crate) fn search_button() -> View {
     let s = st();
     view()
         .flex_none()
@@ -869,7 +964,7 @@ fn project_count(s: AppState, project: Option<String>) -> View {
 }
 
 /// 새 판 알림(있을 때만). 새 판이 오면 떠오르며 나타나고, 설치하는 동안 단추에 도는 고리가 붙는다.
-fn update_box() -> impl IntoElement {
+pub(crate) fn update_box() -> impl IntoElement {
     let s = st();
     dynamic(move || {
         let Some(tag) = s.update_available.get() else {
@@ -935,7 +1030,7 @@ fn update_box() -> impl IntoElement {
 /// 아래: 설정과 연결 상태. 연결 줄을 누르면 작업 폴더를 연다.
 /// 연결 점은 늘 붙어 있다: 연결되면 초록 점과 옅은 고리, 끊기면 호박색으로 넘어가며 숨 쉰다.
 /// 백엔드 설명(경로)은 데스크톱에서는 풀이 말풍선에만, 휴대폰 서랍에서는 아래 줄에 보인다.
-fn bottom() -> View {
+pub(crate) fn bottom() -> View {
     let s = st();
     let tooltip = s.backend.with_untracked(|b| b.label.clone());
     let compact = horizontal_size_class() == SizeClass::Compact;
