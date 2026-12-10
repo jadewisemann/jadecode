@@ -1368,6 +1368,12 @@ fn feature_brief(spec: &InstanceSpec, orchestrator: bool) -> String {
     if f.on(ids::PAUSE_RESUME) {
         s.push_str(&crate::agentops::brief(root, orchestrator));
     }
+    if f.on(ids::ATTACHMENTS) {
+        s.push_str(crate::files::attach_brief());
+    }
+    if f.on(ids::BOT_MEMORY) {
+        s.push_str(&crate::files::memory_brief(&spec.bot_dir));
+    }
     s
 }
 
@@ -1424,6 +1430,13 @@ pub fn build_spec(
     // 프로젝트 맥락 파일: 워커도 맥락 폴더를 읽을 수 있게 연다(오케스트레이터는 이미 cwd 안이다).
     if card.is_some() && crate::features::is_on(root, jc_core::features::ids::PROJECT_CONTEXT) {
         let d = crate::projects::context_dir(root, &project);
+        if std::fs::create_dir_all(&d).is_ok() && !add_dirs.contains(&d) {
+            add_dirs.push(d);
+        }
+    }
+    // 봇 기억 파일: 기억 폴더를 열어 봇이 읽고 덧붙이게 한다.
+    if crate::features::is_on(root, jc_core::features::ids::BOT_MEMORY) {
+        let d = bot_dir.join("memory");
         if std::fs::create_dir_all(&d).is_ok() && !add_dirs.contains(&d) {
             add_dirs.push(d);
         }

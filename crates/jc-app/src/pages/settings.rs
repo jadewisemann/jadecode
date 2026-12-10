@@ -622,8 +622,11 @@ fn general_page(s: AppState) -> impl IntoElement {
     };
     scroll_body(
         "general",
-        cols.child(column().child(start))
-            .child(column().child(entry).child(this_app)),
+        cols.child(column().child(start).child(when(
+            move || crate::filetools::general_shown(s),
+            move || crate::filetools::general_blocks(s),
+        )))
+        .child(column().child(entry).child(this_app)),
     )
 }
 
@@ -934,6 +937,11 @@ fn agents_page(s: AppState) -> impl IntoElement {
         .child(when(
             move || crate::agentops::settings_shown(s),
             move || crate::agentops::settings_blocks(s),
+        ))
+        // 봇마다 기억 파일 보기·고치기(bot_memory 깃발).
+        .child(when(
+            move || s.feature(jc_proto::features::ids::BOT_MEMORY),
+            move || crate::filetools::memory_block(s),
         ));
     scroll_body("agents", col)
 }

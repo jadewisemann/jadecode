@@ -584,6 +584,8 @@ where
         config.automation_tick,
         (config.ci_tick, config.ci_min_gap),
     );
+    // 워크트리 자동 정리(깃발과 날수가 있을 때만 일한다).
+    crate::wtclean::spawn(shared.clone());
 
     if let Some(Bound::Unix { listener, .. }) = extra_unix {
         let sh = shared.clone();
@@ -2742,6 +2744,15 @@ async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, 
         "run.start" => crate::agentops::rpc_run_start(sh, params).await,
         "run.stop" => crate::agentops::rpc_run_stop(sh, params).await,
         "run.log" => crate::agentops::rpc_run_log(&sh, params),
+        "worktrees.list" => crate::wtclean::rpc_list(sh).await,
+        "worktrees.clean" => crate::wtclean::rpc_clean(sh, params).await,
+        "worktrees.auto" => crate::wtclean::rpc_auto(sh, params).await,
+        "files.list" => crate::files::rpc_list(sh, params).await,
+        "files.read" => crate::files::rpc_read(sh, params).await,
+        "attach.put" => crate::files::rpc_attach(sh, params).await,
+        "memory.list" => crate::files::rpc_memory_list(sh).await,
+        "memory.get" => crate::files::rpc_memory_get(sh, params).await,
+        "memory.put" => crate::files::rpc_memory_put(sh, params).await,
         "connectors.presets" => Ok(json!({"presets": connectors::presets()})),
         "connectors.list" => {
             let list = connectors::load(&sh.root).map_err(internal)?;

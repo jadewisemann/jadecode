@@ -33,6 +33,39 @@ impl Host for DesktopHost {
         }
     }
 
+    fn open_editor(&self, ws: Option<&Path>, card: &str, template: &str) -> Outcome {
+        let Some(ws) = ws else {
+            return Outcome::Error("워크스페이스 위치를 알 수 없습니다".into());
+        };
+        let dir = editor_target(&ws.join(card));
+        let argv = jc_client_core::filetools::editor_argv(template, &dir.display().to_string());
+        let Some((prog, args)) = argv.split_first() else {
+            return Outcome::Error("편집기 명령이 비어 있습니다".into());
+        };
+        match std::process::Command::new(prog)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                // 편집기 실행기는 곧 끝난다. 좀비가 남지 않게 기다려 준다.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                Outcome::Info(format!(
+                    "편집기로 열었습니다: {}",
+                    tilde(&dir.display().to_string())
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Outcome::Error(format!(
+                "편집기 {prog}를 찾지 못했습니다(설정 › 일반에서 명령을 바꾸세요)"
+            )),
+            Err(e) => Outcome::Error(format!("편집기 열기 실패: {e}")),
+        }
+    }
+
     fn latest_release_tag(&self) -> anyhow::Result<String> {
         latest_release_tag()
     }
@@ -67,6 +100,22 @@ impl Host for DesktopHost {
     }
 }
 
+/// 편집기로 열 폴더: 카드에 레포 워크트리가 하나면 그 워크트리, 아니면 카드 폴더.
+pub fn editor_target(card_dir: &Path) -> std::path::PathBuf {
+    let trees: Vec<std::path::PathBuf> = std::fs::read_dir(card_dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p.join(".git").exists())
+                .collect()
+        })
+        .unwrap_or_default();
+    match trees.as_slice() {
+        [one] => one.clone(),
+        _ => card_dir.to_path_buf(),
+    }
+}
+
 /// 홈 폴더를 `~`로 줄인다.
 pub fn tilde(p: &str) -> String {
     match std::env::var("HOME") {
@@ -97,4 +146,58 @@ fn latest_release_tag() -> anyhow::Result<String> {
         .filter(|r| !r["draft"].as_bool().unwrap_or(false))
         .find_map(|r| r["tag_name"].as_str().map(String::from))
         .ok_or_else(|| anyhow::anyhow!("릴리즈를 찾지 못했습니다"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_the_single_worktree_with_the_template() {
+        let d = std::env::temp_dir().join(format!("jc-editor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let card = d.join("work/p/c1");
+        std::fs::create_dir_all(card.join("api")).unwrap();
+        std::fs::write(card.join("api/.git"), "gitdir: x").unwrap();
+        std::fs::create_dir_all(d.join("work/p/c2/a")).unwrap();
+        std::fs::create_dir_all(d.join("work/p/c2/b")).unwrap();
+        std::fs::write(d.join("work/p/c2/a/.git"), "gitdir: x").unwrap();
+        std::fs::write(d.join("work/p/c2/b/.git"), "gitdir: x").unwrap();
+        assert_eq!(editor_target(&card), card.join("api"));
+        assert_eq!(editor_target(&d.join("work/p/c2")), d.join("work/p/c2"));
+        // 받은 인자를 파일에 쓰는 가짜 편집기.
+        let fake = d.join("fake-editor");
+        let out = d.join("opened.txt");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$@\" > {}\n", out.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = DesktopHost.open_editor(
+            Some(&d),
+            "work/p/c1",
+            &format!("{} --wait {{path}}", fake.display()),
+        );
+        assert!(matches!(r, Outcome::Info(_)), "{r:?}");
+        let mut got = String::new();
+        for _ in 0..100 {
+            got = std::fs::read_to_string(&out).unwrap_or_default();
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(got.trim(), format!("--wait {}", card.join("api").display()));
+        let r = DesktopHost.open_editor(Some(&d), "work/p/c1", "no-such-editor-xyz {path}");
+        assert!(
+            matches!(&r, Outcome::Error(e) if e.contains("찾지 못했습니다")),
+            "{r:?}"
+        );
+        assert!(matches!(
+            DesktopHost.open_editor(None, "work/p/c1", "code"),
+            Outcome::Error(_)
+        ));
+    }
 }

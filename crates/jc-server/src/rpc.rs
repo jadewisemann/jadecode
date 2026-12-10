@@ -211,6 +211,15 @@ pub const EXT_METHODS: &[&str] = &[
     "run.start",
     "run.stop",
     "run.log",
+    "worktrees.list",
+    "worktrees.clean",
+    "worktrees.auto",
+    "files.list",
+    "files.read",
+    "attach.put",
+    "memory.list",
+    "memory.get",
+    "memory.put",
 ];
 
 impl Method {
@@ -308,41 +317,47 @@ impl Method {
             | Method::DevicesRename
             | Method::DevicesRevoke
             | Method::FeaturesSet => Scope::Admin,
-            Method::Ext(name) => match *name {
-                "intake.list" | "intake.get" => Scope::Read,
-                "context.list" | "context.get" | "cards.links" => Scope::Read,
-                "context.put" | "card.split" => Scope::Act,
-                "cards.meta" | "automations.list" | "mail.list" => Scope::Read,
-                "card.set_owner" | "card.set_pr" | "card.pr_refresh" => Scope::Act,
-                "automations.save" | "automations.remove" | "automations.run" => Scope::Act,
-                "mail.stop" | "mail.archive" => Scope::Act,
-                "git.status" | "ci.status" | "checkpoints.list" | "bestof.get" => Scope::Read,
-                "card.notes_send"
-                | "git.draft"
-                | "git.commit"
-                | "git.push"
-                | "git.pr"
-                | "ci.check"
-                | "checkpoints.create"
-                | "checkpoints.restore"
-                | "bestof.start"
-                | "bestof.pick"
-                | "bestof.cancel" => Scope::Act,
-                "card.ops" | "autoapprove.get" | "profiles.list" | "scripts.get" | "run.log" => {
-                    Scope::Read
+            Method::Ext(name) => {
+                match *name {
+                    "intake.list" | "intake.get" => Scope::Read,
+                    "context.list" | "context.get" | "cards.links" => Scope::Read,
+                    "context.put" | "card.split" => Scope::Act,
+                    "cards.meta" | "automations.list" | "mail.list" => Scope::Read,
+                    "card.set_owner" | "card.set_pr" | "card.pr_refresh" => Scope::Act,
+                    "automations.save" | "automations.remove" | "automations.run" => Scope::Act,
+                    "mail.stop" | "mail.archive" => Scope::Act,
+                    "git.status" | "ci.status" | "checkpoints.list" | "bestof.get" => Scope::Read,
+                    "card.notes_send"
+                    | "git.draft"
+                    | "git.commit"
+                    | "git.push"
+                    | "git.pr"
+                    | "ci.check"
+                    | "checkpoints.create"
+                    | "checkpoints.restore"
+                    | "bestof.start"
+                    | "bestof.pick"
+                    | "bestof.cancel" => Scope::Act,
+                    "card.ops" | "autoapprove.get" | "profiles.list" | "scripts.get"
+                    | "run.log" => Scope::Read,
+                    "autoapprove.set" | "card.pause" | "card.resume" | "card.switch_agent"
+                    | "scripts.setup" | "run.start" | "run.stop" => Scope::Act,
+                    // 막을 목록·프로필(인자·환경)·스크립트는 서버 머신에서 무엇이 돌지를 정한다.
+                    "autoapprove.deny" | "profiles.save" | "profiles.remove" | "scripts.save" => {
+                        Scope::Admin
+                    }
+                    "worktrees.list" | "files.list" | "files.read" | "memory.list"
+                    | "memory.get" => Scope::Read,
+                    "worktrees.clean" | "attach.put" | "memory.put" => Scope::Act,
+                    // 자동 정리 날수는 서버 머신에서 무엇이 지워질지를 정한다.
+                    "worktrees.auto" => Scope::Admin,
+                    // 오케스트레이터끼리 메시지는 봇(관리자 소켓의 MCP)만 보낸다.
+                    "mail.send" => Scope::Admin,
+                    "intake.add" | "intake.triage" | "intake.close" | "intake.reply" => Scope::Act,
+                    // 커넥터(`custom`은 임의 명령을 돌린다)와 GitHub 동기화.
+                    _ => Scope::Admin,
                 }
-                "autoapprove.set" | "card.pause" | "card.resume" | "card.switch_agent"
-                | "scripts.setup" | "run.start" | "run.stop" => Scope::Act,
-                // 막을 목록·프로필(인자·환경)·스크립트는 서버 머신에서 무엇이 돌지를 정한다.
-                "autoapprove.deny" | "profiles.save" | "profiles.remove" | "scripts.save" => {
-                    Scope::Admin
-                }
-                // 오케스트레이터끼리 메시지는 봇(관리자 소켓의 MCP)만 보낸다.
-                "mail.send" => Scope::Admin,
-                "intake.add" | "intake.triage" | "intake.close" | "intake.reply" => Scope::Act,
-                // 커넥터(`custom`은 임의 명령을 돌린다)와 GitHub 동기화.
-                _ => Scope::Admin,
-            },
+            }
         }
     }
 
@@ -449,6 +464,14 @@ mod tests {
         assert_eq!(sc("autoapprove.deny"), Scope::Admin);
         assert_eq!(sc("profiles.save"), Scope::Admin);
         assert_eq!(sc("scripts.save"), Scope::Admin);
+        assert_eq!(sc("files.list"), Scope::Read);
+        assert_eq!(sc("files.read"), Scope::Read);
+        assert_eq!(sc("worktrees.list"), Scope::Read);
+        assert_eq!(sc("worktrees.clean"), Scope::Act);
+        assert_eq!(sc("worktrees.auto"), Scope::Admin);
+        assert_eq!(sc("attach.put"), Scope::Act);
+        assert_eq!(sc("memory.list"), Scope::Read);
+        assert_eq!(sc("memory.put"), Scope::Act);
         assert!(Scope::Admin > Scope::Act && Scope::Act > Scope::Read);
     }
 }

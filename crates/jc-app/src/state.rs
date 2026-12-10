@@ -79,6 +79,8 @@ pub enum CardTab {
     Thread,
     Changes,
     Goal,
+    /// 워크트리 파일 보기(`file_browser` 깃발이 켜져 있을 때만 보인다).
+    Files,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +269,8 @@ pub struct AppState {
     pub(crate) note_seq: Signal<u64>,
     /// 카드의 봇·실행 상태를 마지막으로 다시 읽게 한 이벤트의 seq(`agentops`).
     pub(crate) ops_seq: Signal<u64>,
+    /// 파일 보기·첨부·워크트리 정리·봇 기억(`filetools`, 켜진 깃발의 것만 차 있다).
+    pub files: crate::filetools::FileSignals,
     /// 담당자·PR·자동 실행·메시지를 마지막으로 다시 읽게 한 이벤트의 seq.
     team_seq: Signal<u64>,
 }
@@ -377,6 +381,7 @@ impl AppState {
             scripts: never(HashMap::new()),
             run_logs: never(HashMap::new()),
             ops_seq: signal(snap0_head),
+            files: crate::filetools::FileSignals::new(snap0_head),
             ade_seq: signal(snap0_head),
             note_seq: signal(0),
             seen_version: signal(0),
@@ -1128,6 +1133,12 @@ impl AppState {
             | Outcome::Profiles { .. }
             | Outcome::Scripts { .. }
             | Outcome::RunLog { .. }) => self.apply_ops(o),
+            o @ (Outcome::FileDir { .. }
+            | Outcome::FileBody { .. }
+            | Outcome::Attached { .. }
+            | Outcome::Worktrees { .. }
+            | Outcome::Memory { .. }
+            | Outcome::MemoryFile { .. }) => self.apply_files(o),
             Outcome::Connectors(v) => self.connectors.update(|x| *x = v),
             Outcome::Devices(v) => self.devices.update(|x| *x = v),
             Outcome::Pairing(p) => {
@@ -1199,6 +1210,7 @@ impl AppState {
         self.follow_team(&snap);
         self.follow_ade(&snap);
         self.follow_ops(&snap);
+        self.follow_files(&snap);
         self.notify_new_inbox(&snap, notify);
         self.notify_finished(&snap, notify);
         // 수집함·카드 상태가 바뀌었으면 수집함을 다시 읽는다.
@@ -1300,6 +1312,7 @@ impl AppState {
     fn features_arrived(&self, f: FeatureSet) {
         self.ade_flags_changed(&f);
         self.ops_flags_changed(&f);
+        self.files_flags_changed(&f);
         let fan_before = self.features.with_untracked(|x| x.on(ids::FAN_OUT));
         let fan_now = f.on(ids::FAN_OUT);
         let meta_before = self

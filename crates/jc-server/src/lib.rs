@@ -14,6 +14,7 @@ pub mod cardmeta;
 pub mod connectors;
 pub mod diff;
 pub mod features;
+pub mod files;
 pub mod gitwork;
 pub mod hello;
 pub mod inbox;
@@ -29,6 +30,7 @@ pub mod slim;
 pub mod state;
 pub mod tailnet;
 pub mod worktree;
+pub mod wtclean;
 
 pub use features::Features;
 pub use instances::{InstanceInfo, InstanceManager, InstanceSpec, Role};

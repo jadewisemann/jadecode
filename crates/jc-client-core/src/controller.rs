@@ -26,6 +26,10 @@ pub trait Host: Send + Sync + 'static {
     ) -> Outcome {
         Outcome::Error("이 기기에서는 폴더를 열 수 없습니다".into())
     }
+    /// 카드 워크트리를 편집기로 연다(`template`의 `{path}`가 경로로 바뀐다, `open_in_editor`).
+    fn open_editor(&self, _ws: Option<&std::path::Path>, _card: &str, _template: &str) -> Outcome {
+        Outcome::Error("이 기기에서는 편집기를 열 수 없습니다(서버 컴퓨터의 앱에서 여세요)".into())
+    }
     /// 최신 릴리스 태그.
     fn latest_release_tag(&self) -> anyhow::Result<String> {
         anyhow::bail!("이 기기에서는 업데이트를 확인하지 않습니다")
@@ -385,6 +389,48 @@ pub enum Action {
         card: String,
         after: u64,
     },
+    /// 카드 워크트리를 이 컴퓨터의 편집기로 연다(`open_in_editor`). `template`은 명령 틀(`code {path}`).
+    OpenEditor {
+        card: String,
+        template: String,
+    },
+    /// 카드 폴더의 한 폴더(`file_browser`). 결과는 [`Outcome::FileDir`].
+    LoadDir {
+        card: String,
+        dir: String,
+    },
+    /// 파일 하나를 미리 본다. 결과는 [`Outcome::FileBody`].
+    ReadFile {
+        card: String,
+        path: String,
+    },
+    /// 첨부를 올린다(`attachments`). `key`는 컴포저(입력 글 보관 키). 결과는 [`Outcome::Attached`].
+    Attach {
+        key: String,
+        card: Option<String>,
+        project: String,
+        name: String,
+        data: Vec<u8>,
+    },
+    /// 정리할 수 있는 워크트리(`worktree_cleanup`). 결과는 [`Outcome::Worktrees`].
+    LoadWorktrees,
+    CleanWorktrees {
+        paths: Vec<String>,
+        force: bool,
+    },
+    /// 자동 정리 날수(`None`이면 끈다). 관리자.
+    SetWorktreeAuto(Option<u32>),
+    /// 봇 기억 폴더(`bot_memory`). 결과는 [`Outcome::Memory`].
+    LoadMemory,
+    ReadMemory {
+        bot: String,
+        file: String,
+    },
+    SaveMemory {
+        bot: String,
+        file: String,
+        text: String,
+    },
     /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
     CheckUpdate(bool),
     /// 함께 설치된 `jadecode update`로 갈아 끼운다.
@@ -524,6 +570,41 @@ pub enum Outcome {
         next: u64,
         first: u64,
         running: bool,
+    },
+    /// 카드 폴더의 한 폴더.
+    FileDir {
+        card: String,
+        dir: String,
+        entries: Vec<crate::filetools::FileEntry>,
+        truncated: bool,
+    },
+    /// 미리 볼 파일.
+    FileBody {
+        card: String,
+        body: Box<crate::filetools::FileBody>,
+    },
+    /// 첨부를 올린 결과(실패면 이유).
+    Attached {
+        key: String,
+        name: String,
+        result: Result<crate::filetools::AttachedFile, String>,
+    },
+    /// 정리할 수 있는 워크트리.
+    Worktrees {
+        report: crate::filetools::WorktreeReport,
+        note: Option<String>,
+    },
+    /// 봇 기억 폴더들.
+    Memory {
+        bots: Vec<crate::filetools::BotMemory>,
+        note: Option<String>,
+    },
+    /// 기억 파일 하나의 글.
+    MemoryFile {
+        bot: String,
+        file: String,
+        text: String,
+        note: Option<String>,
     },
     /// 새 판(태그). 없으면 None.
     Update {
@@ -710,7 +791,8 @@ fn admin_only(scope: &str, a: &Action) -> Option<Outcome> {
         Action::SaveProfile(_)
         | Action::RemoveProfile(_)
         | Action::SaveScripts { .. }
-        | Action::SetDenyList(_) => Some(Outcome::Error(
+        | Action::SetDenyList(_)
+        | Action::SetWorktreeAuto(_) => Some(Outcome::Error(
             "이 연결로는 바꿀 수 없습니다(서버 머신의 앱에서 하세요)".into(),
         )),
         Action::SetFeature { .. } => Some(Outcome::Error(format!(
@@ -1147,6 +1229,15 @@ fn run_action(
         | Action::StartRun(_)
         | Action::StopRun(_)
         | Action::LoadRunLog { .. }) => crate::agentops::run(rt, b, a),
+        a @ (Action::LoadDir { .. }
+        | Action::ReadFile { .. }
+        | Action::Attach { .. }
+        | Action::LoadWorktrees
+        | Action::CleanWorktrees { .. }
+        | Action::SetWorktreeAuto(_)
+        | Action::LoadMemory
+        | Action::ReadMemory { .. }
+        | Action::SaveMemory { .. }) => crate::filetools::run(rt, b, a),
         Action::CheckUpdate(manual) => match host.latest_release_tag() {
             Ok(tag) => Outcome::Update {
                 latest: jc_proto::version::is_newer(&tag, jc_proto::version::VERSION)
@@ -1329,6 +1420,7 @@ fn run_action(
         }
         Action::RunUpdate => host.run_update(),
         Action::OpenFolder { card, terminal } => host.open_folder(ws, card.as_deref(), terminal),
+        Action::OpenEditor { card, template } => host.open_editor(ws, &card, &template),
     }
 }
 
@@ -1447,6 +1539,34 @@ mod tests {
                 on: Some(true),
             },
             Action::LoadProfiles,
+        ] {
+            assert!(admin_only("act", &a).is_none(), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn filetools_admin_only() {
+        // 자동 정리 날수는 관리자만. 보고·지우기·첨부·기억은 휴대폰도 한다.
+        assert!(matches!(
+            admin_only("act", &Action::SetWorktreeAuto(Some(3))),
+            Some(Outcome::Error(_))
+        ));
+        assert!(admin_only("admin", &Action::SetWorktreeAuto(None)).is_none());
+        for a in [
+            Action::LoadWorktrees,
+            Action::CleanWorktrees {
+                paths: vec![],
+                force: false,
+            },
+            Action::LoadDir {
+                card: "c".into(),
+                dir: String::new(),
+            },
+            Action::SaveMemory {
+                bot: "worker".into(),
+                file: "MEMORY.md".into(),
+                text: String::new(),
+            },
         ] {
             assert!(admin_only("act", &a).is_none(), "{a:?}");
         }

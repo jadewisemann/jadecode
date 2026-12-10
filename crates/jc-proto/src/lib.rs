@@ -3,6 +3,7 @@
 //! 서버(`jc-core`·`jc-server`)와 클라이언트(`jc-client-core`, 데스크톱·휴대폰)가 같이 쓴다.
 //! 휴대폰 빌드에 SQLite·YAML 같은 서버 의존성을 끌고 가지 않도록 여기에는 순수 함수와 상수만 둔다.
 
+pub mod b64;
 pub mod features;
 pub mod topic;
 pub mod version;
@@ -105,6 +106,10 @@ pub const MUTATING_METHODS: &[&str] = &[
     "scripts.setup",
     "run.start",
     "run.stop",
+    "worktrees.clean",
+    "worktrees.auto",
+    "attach.put",
+    "memory.put",
 ];
 
 /// 서버·클라이언트 프로토콜 판(`server.hello`). 서버는 판 N과 N-1을 받는다.

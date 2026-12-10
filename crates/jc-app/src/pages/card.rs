@@ -8,7 +8,7 @@
 //! 움직임: 탭을 바꾸면 밑줄이 새 탭으로 미끄러지고 본문은 흐려진 데서 떠오른다. 단계 막대·참여 봇
 //! 칩·상태 알약은 다시 만들지 않고 색이 넘어간다. 행동 단추가 생기고 빠지면 옆 단추가 미끄러진다.
 
-use crate::chat::{Scope, chat_view_or, composer_with, md};
+use crate::chat::{Scope, chat_view_or, md};
 use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, CardTab, project_label, st};
@@ -147,6 +147,7 @@ fn pane(s: AppState, path: String) -> View {
     let pn = make_pane(s, &path);
     // 입력 중인 글은 탭·카드·화면을 옮겨도 남는다(GPUI는 컴포저 하나를 계속 썼다).
     let draft = s.draft(format!("card:{path}"));
+    let path_c = path.clone();
 
     // 탭을 바꾸면 본문만 새로 만들어 흐려진 데서 떠오른다(처음 그릴 때는 그대로).
     let body_path = path.clone();
@@ -157,6 +158,7 @@ fn pane(s: AppState, path: String) -> View {
             CardTab::Thread => thread_body(pn, body_path.clone()).into_element(),
             CardTab::Changes => diff_body(s, body_path.clone()).into_element(),
             CardTab::Goal => goal_body(s, body_path.clone()).into_element(),
+            CardTab::Files => crate::filetools::files_body(s, body_path.clone()).into_element(),
         },
     );
 
@@ -169,7 +171,7 @@ fn pane(s: AppState, path: String) -> View {
         .child(body)
         .child(show_when(
             move || s.card_tab.get() == CardTab::Thread,
-            move || card_composer(pn, draft),
+            move || card_composer(pn, path_c.clone(), draft),
         ))
 }
 
@@ -210,7 +212,7 @@ fn session_pane(s: AppState, path: String) -> View {
                     .test_id("session")
                     .child(head(pn, path.clone()))
                     .child(thread_body(pn, path.clone()))
-                    .child(card_composer(pn, draft))
+                    .child(card_composer(pn, path.clone(), draft))
             }
         })
         .otherwise(move || empty("카드를 찾을 수 없습니다", missing.clone())),
@@ -241,6 +243,7 @@ fn review_pane(s: AppState, path: String) -> View {
     s.send(Action::LoadDiff(path.clone()));
     s.load_changes_extras(&path);
     let goal = move || s.card_tab.get() == CardTab::Goal;
+    let changes = move || !matches!(s.card_tab.get(), CardTab::Goal | CardTab::Files);
     let tabs = view()
         .flex_none()
         .flex_row()
@@ -253,7 +256,7 @@ fn review_pane(s: AppState, path: String) -> View {
         .child(
             seg()
                 .child(
-                    seg_item("변경사항", move || !goal())
+                    seg_item("변경사항", changes)
                         .test_id("review-changes")
                         .on_press(move || s.set_card_tab(CardTab::Changes)),
                 )
@@ -263,7 +266,8 @@ fn review_pane(s: AppState, path: String) -> View {
                         s.set_card_tab(CardTab::Goal);
                         s.send(Action::LoadCard(p.clone()));
                     }
-                })),
+                }))
+                .child(crate::filetools::review_tab(s)),
         );
     let body_path = path.clone();
     view()
@@ -272,13 +276,18 @@ fn review_pane(s: AppState, path: String) -> View {
         .min_h(px(0.))
         .test_id("review")
         .child(tabs)
-        .child(keyed(goal, move || {
-            if s.card_tab.get_untracked() == CardTab::Goal {
-                goal_body(s, body_path.clone()).into_element()
-            } else {
-                diff_body(s, body_path.clone()).into_element()
-            }
-        }))
+        .child(keyed(
+            move || match s.card_tab.get() {
+                CardTab::Goal => 1u8,
+                CardTab::Files => 2,
+                _ => 0,
+            },
+            move || match s.card_tab.get_untracked() {
+                CardTab::Goal => goal_body(s, body_path.clone()).into_element(),
+                CardTab::Files => crate::filetools::files_body(s, body_path.clone()).into_element(),
+                _ => diff_body(s, body_path.clone()).into_element(),
+            },
+        ))
 }
 
 /// 탭의 차례 번호([`keyed`]의 키).
@@ -287,6 +296,7 @@ fn tab_index(t: CardTab) -> u8 {
         CardTab::Thread => 0,
         CardTab::Changes => 1,
         CardTab::Goal => 2,
+        CardTab::Files => 3,
     }
 }
 
@@ -597,6 +607,7 @@ fn actions(pn: Pane, path: String) -> View {
         }
     });
 
+    let c_edit = path.clone();
     let (c_next, c_pr, c_dir, c_term, c_done) = (
         path.clone(),
         path.clone(),
@@ -667,6 +678,10 @@ fn actions(pn: Pane, path: String) -> View {
                 terminal: true,
             })
         }))
+        .child(show_when(
+            move || s.feature(jc_proto::features::ids::OPEN_IN_EDITOR),
+            move || crate::filetools::editor_button(s, c_edit.clone()),
+        ))
         .child(show_when(
             move || !done.get(),
             move || {
@@ -877,6 +892,7 @@ fn tabs(s: AppState, path: String) -> View {
         (CardTab::Thread, "대화"),
         (CardTab::Changes, "변경사항"),
         (CardTab::Goal, "목표"),
+        (CardTab::Files, "파일"),
     ];
     let refs: Rc<Vec<(CardTab, ElementRef)>> =
         Rc::new(items.iter().map(|(t, _)| (*t, element_ref())).collect());
@@ -931,28 +947,35 @@ fn tabs(s: AppState, path: String) -> View {
                 _ => view().into_element(),
             }));
         }
-        row = row.child(
-            view()
-                .flex_col()
-                .justify_center()
-                .h(px(40.))
-                .px(px(4.))
-                .group()
-                .cursor_pointer()
-                .role(AccessibilityRole::Button)
-                .label(label)
-                .accessibility_state(move || AccessibilityState {
-                    selected: on(),
-                    ..AccessibilityState::default()
-                })
-                .on_press(move || {
-                    s.set_card_tab(t);
-                    if t == CardTab::Goal {
-                        s.send(Action::LoadCard(p.clone()));
-                    }
-                })
-                .child(inner),
-        );
+        let tab = view()
+            .flex_col()
+            .justify_center()
+            .h(px(40.))
+            .px(px(4.))
+            .group()
+            .cursor_pointer()
+            .role(AccessibilityRole::Button)
+            .label(label)
+            .accessibility_state(move || AccessibilityState {
+                selected: on(),
+                ..AccessibilityState::default()
+            })
+            .on_press(move || {
+                s.set_card_tab(t);
+                if t == CardTab::Goal {
+                    s.send(Action::LoadCard(p.clone()));
+                }
+            })
+            .child(inner);
+        // 파일 탭은 file_browser 기능이 켜졌을 때만 보인다.
+        row = if t == CardTab::Files {
+            row.child(show_when(
+                move || s.feature(jc_proto::features::ids::FILE_BROWSER),
+                move || tab.clone(),
+            ))
+        } else {
+            row.child(tab)
+        };
     }
     row
 }
@@ -977,8 +1000,9 @@ fn thread_body(pn: Pane, path: String) -> View {
 }
 
 /// 대화 탭 아래 입력. 말을 받을 봇이 쉬고 있으면 깨워서 전한다.
-fn card_composer(pn: Pane, draft: Signal<String>) -> View {
+fn card_composer(pn: Pane, path: String, draft: Signal<String>) -> View {
     let s = pn.s;
+    let card = pn.card;
     let placeholder = move || {
         let (bot, live) = pn.target.get();
         let name = vm::bot_look(&bot).name;
@@ -993,12 +1017,15 @@ fn card_composer(pn: Pane, draft: Signal<String>) -> View {
         .px(sp(SP_4))
         .pt(sp(SP_2))
         .pb(sp(SP_4))
-        .child(composer_with(
+        .child(crate::filetools::composer_slot(
+            s,
+            format!("card:{path}"),
+            Some(path.clone()),
+            Rc::new(move || Some(card.with_untracked(|c| c.project.clone()))),
             draft,
-            placeholder,
-            s.focus_composer,
+            Rc::new(placeholder),
             true,
-            move |t| s.send_from_composer(t),
+            Rc::new(move |t| s.send_from_composer(t)),
         ))
 }
 

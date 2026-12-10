@@ -14,6 +14,8 @@
 //!   기능 깃발이 켜져 있을 때만 그린다.
 //! - `agentops`: 에이전트를 부리는 일(자동 승인 · 실행 프로필 · 일시정지·재개 · 에이전트 바꿔 넘기기 ·
 //!   준비·실행 스크립트). 기능 깃발이 켜져 있을 때만 그린다.
+//! - `filetools`: 파일을 다루는 일(편집기로 열기 · 워크트리 정리 · 파일 보기 · 파일 첨부 · 봇 기억 파일).
+//!   기능 깃발이 켜져 있을 때만 그린다.
 //! - `appearance`: 외형(테마·강조색·촘촘함·글자 크기·모서리)을 읽어 적용하고, 바꾸면 셸을 다시 그린다.
 
 pub mod ade;
@@ -22,6 +24,7 @@ pub mod appearance;
 pub mod bridge;
 pub mod chat;
 pub mod desktop;
+pub mod filetools;
 pub mod layouts;
 pub mod mobile;
 pub mod overlay;

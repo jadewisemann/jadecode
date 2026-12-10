@@ -1068,20 +1068,56 @@ pub fn composer_with(
     compact: bool,
     on_send: impl Fn(String) + Clone + 'static,
 ) -> View {
+    composer_full(draft, placeholder, focus_signal, compact, None, on_send)
+}
+
+/// 컴포저에 더 붙는 것(파일 첨부, `attachments`). 없으면 컴포저는 예전 모양 그대로다.
+pub struct ComposerExtra {
+    /// 입력칸 왼쪽(첨부 단추).
+    pub leading: AnyElement,
+    /// 입력 상자 위(붙인 파일 줄).
+    pub top: AnyElement,
+    /// 글이 비어도 보낼 것이 있는가(다 올린 첨부).
+    pub ready: Rc<dyn Fn() -> bool>,
+    /// 지금은 보내지 않는다(올리는 중). 참이면 글을 남긴 채 보내지 않는다.
+    pub hold: Rc<dyn Fn() -> bool>,
+    /// 파일을 끌어다 놓았다(데스크톱).
+    pub on_drop: Rc<dyn Fn(&FileDropEvent)>,
+}
+
+/// [`composer_with`]에 `extra`(첨부 단추·줄·끌어다 놓기)를 더한 것.
+pub fn composer_full(
+    draft: Signal<String>,
+    placeholder: impl IntoReactive<String>,
+    focus_signal: Signal<u64>,
+    compact: bool,
+    extra: Option<ComposerExtra>,
+    on_send: impl Fn(String) + Clone + 'static,
+) -> View {
     let field = element_ref();
     // 입력기가 조합 중인가, 조합이 끝나면 보낼 것인가.
     let composing = signal(false);
     let send_after = signal(false);
+    let ready = extra.as_ref().map(|x| x.ready.clone());
+    let hold = extra.as_ref().map(|x| x.hold.clone());
+    // 메모라서 복사된다(보내기 단추의 여러 곳이 읽는다).
+    let extra_ready = computed(move || ready.as_ref().is_some_and(|r| r()));
+    let has_extra = move || extra_ready.get();
 
-    let send = move || {
-        let t = draft.get_untracked();
-        if t.trim().is_empty() {
-            return;
+    let send = {
+        move || {
+            let t = draft.get_untracked();
+            if t.trim().is_empty() && !has_extra() {
+                return;
+            }
+            if hold.as_ref().is_some_and(|h| h()) {
+                return;
+            }
+            on_send(t.trim().to_string());
+            draft.set(String::new());
+            // 끝나지 않은 조합이 빈 값에 붙들려 다음 말에 섞이지 않게 끝낸다.
+            field.commit_composition();
         }
-        on_send(t.trim().to_string());
-        draft.set(String::new());
-        // 끝나지 않은 조합이 빈 값에 붙들려 다음 말에 섞이지 않게 끝낸다.
-        field.commit_composition();
     };
     let press_send = {
         let send = send.clone();
@@ -1138,7 +1174,7 @@ pub fn composer_with(
     } else {
         (16., 8., FS_BODY, 36., 10.)
     };
-    let empty = move || draft.with(|d| d.trim().is_empty());
+    let empty = move || draft.with(|d| d.trim().is_empty()) && !has_extra();
 
     let input = nsh_base::input()
         .element_ref(&field)
@@ -1212,7 +1248,7 @@ pub fn composer_with(
                 .child(arrow(ON_ACCENT, false)),
         );
 
-    view()
+    let row = view()
         .flex_row()
         .items_end()
         .gap(px(8.))
@@ -1228,7 +1264,17 @@ pub fn composer_with(
                 .ring(px(3.))
                 .ring_color(rgba_of(ACCENT, 0.12))
         })
-        .eased_ms(MS_STATE)
-        .child(input)
-        .child(button)
+        .eased_ms(MS_STATE);
+    match extra {
+        None => row.child(input).child(button),
+        Some(x) => {
+            let on_drop = x.on_drop.clone();
+            view()
+                .flex_col()
+                .gap(px(6.))
+                .on_file_drop(move |e: &FileDropEvent| on_drop(e))
+                .child(x.top)
+                .child(row.pl(px(6.)).child(x.leading).child(input).child(button))
+        }
+    }
 }

@@ -7,7 +7,7 @@
 //! 입력만 [`keyed`]로 갈아 끼워진다. 첫 화면↔대화도 같은 식으로 스며든다. 예시 칩이 빠지면
 //! 컴포저가 뚝 끊기지 않고 내려앉는다.
 
-use crate::chat::{Scope, chat_view, composer_with};
+use crate::chat::{Scope, chat_view};
 use crate::parts::rgb;
 use crate::parts::*;
 use crate::state::{AppState, Modal, project_label, st};
@@ -16,6 +16,7 @@ use jc_client_core::controller::Action;
 use jc_client_core::view_model as vm;
 use nsh_core::prelude::*;
 use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 /// 오케스트레이터에게 처음 말할 때 보여 줄 예시.
@@ -123,9 +124,17 @@ fn thread(s: AppState, project: String) -> View {
             s.project_label(&p)
         )
     };
-    let input_box = composer_with(draft, placeholder, s.focus_composer, false, move |t| {
-        s.send_to_orchestrator(t)
-    });
+    let proj = project.clone();
+    let input_box = crate::filetools::composer_slot(
+        s,
+        format!("orch:{project}"),
+        None,
+        Rc::new(move || Some(proj.clone())),
+        draft,
+        Rc::new(placeholder),
+        false,
+        Rc::new(move |t| s.send_to_orchestrator(t)),
+    );
     let composer = view()
         .flex_none()
         .flex_row()
