@@ -477,3 +477,71 @@ async fn slim_tail_shrinks_big_tool_use() {
         200_000
     );
 }
+
+#[tokio::test]
+async fn deltas_since_seq_if_hash_and_resync() {
+    let dir = workspace("jcdl");
+    let mut ws = start(&dir).await;
+    let c1 = card_path(&mut ws).await;
+    let r = call(
+        &mut ws,
+        1,
+        "card.add",
+        json!({"project": "p1", "title": "c2"}),
+    )
+    .await;
+    assert!(r["result"].is_object(), "{r}");
+    let head0 = call(&mut ws, 2, "cards.list", json!({})).await["result"]["head_seq"]
+        .as_u64()
+        .unwrap();
+
+    // c1에만 이벤트가 생겼다: since_seq로 물으면 c1만 오고, `paths`에는 둘 다 있다.
+    let a = call(
+        &mut ws,
+        3,
+        "card.append_event",
+        json!({"card": c1, "kind": "card.note", "body": {"text": "메모"}}),
+    )
+    .await;
+    assert!(a["result"].is_object(), "{a}");
+    let d = call(&mut ws, 4, "cards.list", json!({"since_seq": head0})).await;
+    let r = &d["result"];
+    assert_eq!(r["partial"], true, "{d}");
+    assert_eq!(r["cards"].as_array().unwrap().len(), 1, "{d}");
+    assert_eq!(r["cards"][0]["path"], json!(c1));
+    assert_eq!(r["paths"].as_array().unwrap().len(), 2, "{d}");
+    // 그 뒤로 아무 일도 없으면 빈 목록.
+    let head1 = r["head_seq"].as_u64().unwrap();
+    let e = call(&mut ws, 5, "cards.list", json!({"since_seq": head1})).await;
+    assert_eq!(e["result"]["cards"], json!([]), "{e}");
+
+    // if_hash가 같으면 본문을 다시 보내지 않는다.
+    let g = call(&mut ws, 6, "card.get", json!({"card": c1})).await;
+    let hash = g["result"]["file_hash"].as_str().unwrap().to_string();
+    assert!(g["result"]["markdown"].is_string());
+    let same = call(&mut ws, 7, "card.get", json!({"card": c1, "if_hash": hash})).await;
+    assert_eq!(same["result"]["unchanged"], true, "{same}");
+    assert!(same["result"].get("markdown").is_none());
+    let other = call(&mut ws, 8, "card.get", json!({"card": c1, "if_hash": "x"})).await;
+    assert!(other["result"]["markdown"].is_string());
+
+    // 구독: 다시 보낼 것이 max_replay보다 많으면 재생하지 않고 head부터 잇는다.
+    let s = call(
+        &mut ws,
+        9,
+        "events.subscribe",
+        json!({"from_seq": 0, "max_replay": 1}),
+    )
+    .await;
+    assert_eq!(s["result"]["resync_required"], true, "{s}");
+    assert_eq!(s["result"]["from_seq"], s["result"]["head_seq"]);
+    let s2 = call(
+        &mut ws,
+        10,
+        "events.subscribe",
+        json!({"from_seq": head1, "max_replay": 100}),
+    )
+    .await;
+    assert!(s2["result"].get("resync_required").is_none(), "{s2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -390,6 +390,7 @@ impl Connection {
             next_id: 100,
             hello: Value::Null,
             subscribed: false,
+            card_cache: Default::default(),
         };
         board.hello().await;
         Ok(board)
@@ -433,6 +434,8 @@ pub struct Board {
     /// `server.hello` 응답(옛 서버면 Null).
     hello: Value,
     subscribed: bool,
+    /// `card.get` 결과(카드 → 응답). 다음에 `if_hash`로 물어 같으면 본문을 다시 받지 않는다.
+    card_cache: std::collections::HashMap<String, Value>,
 }
 
 /// RPC 한 번의 결과: 서버가 답했거나(성공·오류), 연결이 끊겼다.
@@ -465,6 +468,7 @@ impl Board {
             next_id: 0,
             hello: Value::Null,
             subscribed: false,
+            card_cache: Default::default(),
         }
     }
 
@@ -692,10 +696,22 @@ impl Board {
 
     /// 이후 이벤트를 구독한다(현재 head부터).
     pub async fn subscribe(&mut self) -> Result<()> {
+        // 스냅숏과 구독 사이에 이벤트가 너무 많이 쌓였으면(오래 잠든 휴대폰 등) 재생 대신
+        // 스냅숏을 새로 받는다. 옛 서버는 `max_replay`를 모르고 그냥 재생한다.
+        const MAX_REPLAY: u64 = 5000;
         let head = self.snapshot.head_seq;
-        self.call("events.subscribe", json!({"from_seq": head, "topics": []}))
+        let r = self
+            .call(
+                "events.subscribe",
+                json!({"from_seq": head, "topics": [], "max_replay": MAX_REPLAY}),
+            )
             .await?;
         self.subscribed = true;
+        if r["resync_required"] == json!(true) {
+            // 구독은 서버 head부터 잇고 있다. 새 스냅숏은 그 head 뒤에 읽으므로 빠지는 것이 없고,
+            // 겹치는 이벤트는 리듀서가 seq로 걸러 낸다.
+            self.refresh().await?;
+        }
         Ok(())
     }
 
@@ -1005,7 +1021,7 @@ impl Board {
 
     /// 카드 상세(task.md 원문 + 앞머리).
     pub async fn card_detail(&mut self, card: &str) -> Result<CardDetail> {
-        let v = self.call("card.get", json!({"card": card})).await?;
+        let v = self.get_card(card).await?;
         let stages = v["front"]["path"]
             .as_array()
             .map(|a| {
@@ -1315,8 +1331,36 @@ impl Board {
     }
 
     pub async fn card_markdown(&mut self, card: &str) -> Result<String> {
-        let v = self.call("card.get", json!({"card": card})).await?;
+        let v = self.get_card(card).await?;
         Ok(v["markdown"].as_str().unwrap_or("").to_string())
+    }
+
+    /// `card.get`. 앞서 받은 판의 해시를 `if_hash`로 보내, 파일이 그대로면 본문 없이 답을 받고
+    /// 들고 있던 것을 쓴다(휴대폰에서 카드 패널을 다시 읽을 때 task.md를 매번 받지 않는다).
+    async fn get_card(&mut self, card: &str) -> Result<Value> {
+        const KEEP: usize = 64;
+        let mut params = json!({"card": card});
+        if let Some(h) = self
+            .card_cache
+            .get(card)
+            .and_then(|v| v["file_hash"].as_str())
+        {
+            params["if_hash"] = json!(h);
+        }
+        let v = self.call("card.get", params).await?;
+        if v["unchanged"] == json!(true) {
+            if let Some(c) = self.card_cache.get(card) {
+                return Ok(c.clone());
+            }
+        }
+        // 옛 서버는 해시를 주지 않는다: 들고 있지 않는다.
+        if v["file_hash"].is_string() {
+            if self.card_cache.len() >= KEEP {
+                self.card_cache.clear();
+            }
+            self.card_cache.insert(card.to_string(), v.clone());
+        }
+        Ok(v)
     }
 }
 
@@ -1410,6 +1454,7 @@ mod tests {
             next_id: 0,
             hello: Value::Null,
             subscribed: false,
+            card_cache: Default::default(),
         }
     }
 

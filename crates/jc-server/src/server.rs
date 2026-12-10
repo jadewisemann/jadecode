@@ -1016,7 +1016,7 @@ where
                         continue;
                     }
                 };
-                let from_seq = params["from_seq"].as_u64().unwrap_or(0);
+                let mut from_seq = params["from_seq"].as_u64().unwrap_or(0);
                 let slim = params["slim"].as_bool().unwrap_or(false);
                 let sid = next_sub;
                 next_sub += 1;
@@ -1030,12 +1030,22 @@ where
                         .await;
                     continue;
                 }
-                let _ = out
-                    .send(rpc::ok(
-                        &id,
-                        json!({"subscription": sid, "head_seq": head, "from_seq": from_seq}),
-                    ))
-                    .await;
+                // `max_replay`: 다시 보낼 이벤트가 이보다 많으면 재생하지 않고 head부터 잇는다.
+                // 클라이언트는 `resync_required`를 보고 스냅숏을 새로 받는다.
+                let mut resync = false;
+                if let Some(max) = params["max_replay"].as_u64() {
+                    if head > from_seq
+                        && replay_count(&sh, &filter, from_seq, head, max).await > max
+                    {
+                        resync = true;
+                        from_seq = head;
+                    }
+                }
+                let mut r = json!({"subscription": sid, "head_seq": head, "from_seq": from_seq});
+                if resync {
+                    r["resync_required"] = json!(true);
+                }
+                let _ = out.send(rpc::ok(&id, r)).await;
                 let ev = ev_tx.clone();
                 subs.insert(
                     sid,
@@ -1614,8 +1624,30 @@ fn cards_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let project = params.get("project").and_then(|v| v.as_str());
     let stage = params.get("stage").and_then(|v| v.as_str());
     let conn = index::open_index_ro(&sh.root).ok();
-    let rows: Vec<Value> = card_rows(sh)?
+    // `since_seq`: 그 뒤에 카드 주제에 이벤트가 생긴 카드만 준다. 너무 많이 뒤처졌으면 전부 준다.
+    let since = params.get("since_seq").and_then(|v| v.as_u64());
+    let changed: Option<std::collections::HashSet<String>> = match (since, conn.as_ref()) {
+        (Some(s), Some(c)) => changed_card_topics(c, s),
+        _ => None,
+    };
+    let all = card_rows(sh)?;
+    let paths: Vec<String> = all
+        .iter()
+        .filter(|r| {
+            project
+                .map(|p| r.path.starts_with(&format!("work/{p}/")))
+                .unwrap_or(true)
+        })
+        .map(|r| r.path.clone())
+        .collect();
+    let rows: Vec<Value> = all
         .into_iter()
+        .filter(|r| {
+            changed
+                .as_ref()
+                .map(|t| t.contains(&card_topic(&r.path)))
+                .unwrap_or(true)
+        })
         .filter(|r| {
             project
                 .map(|p| r.path.starts_with(&format!("work/{p}/")))
@@ -1632,7 +1664,48 @@ fn cards_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
                    "stage":r.stage,"status":r.status,"last":last})
         })
         .collect();
-    Ok(json!({"cards": rows, "head_seq": head}))
+    match (since, changed.is_some()) {
+        // 바뀐 카드만 담았다. `paths`로 사라진 카드를 알 수 있다.
+        (Some(s), true) => Ok(json!({"cards": rows, "head_seq": head, "since_seq": s,
+                                     "partial": true, "paths": paths})),
+        (Some(s), false) => Ok(json!({"cards": rows, "head_seq": head, "since_seq": s,
+                                      "partial": false})),
+        _ => Ok(json!({"cards": rows, "head_seq": head})),
+    }
+}
+
+/// `since` 뒤에 이벤트가 생긴 카드 주제들. 뒤처진 이벤트가 너무 많으면 `None`(전부 다시 받는다).
+fn changed_card_topics(
+    c: &rusqlite::Connection,
+    since: u64,
+) -> Option<std::collections::HashSet<String>> {
+    const MAX: i64 = 5000;
+    let n: i64 = c
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE seq > ?1 LIMIT {})",
+                MAX + 1
+            ),
+            [since as i64],
+            |r| r.get(0),
+        )
+        .ok()?;
+    if n > MAX {
+        return None;
+    }
+    let mut st = c
+        .prepare(
+            "SELECT DISTINCT topic FROM events WHERE seq > ?1 AND topic LIKE 'project/%/card/%'",
+        )
+        .ok()?;
+    let topics = st
+        .query_map([since as i64], |r| r.get::<_, String>(0))
+        .ok()?
+        .filter_map(|r| r.ok())
+        // 하위 주제(`…/card/<id>/…`)는 카드 주제로 줄인다.
+        .map(|t| t.split('/').take(4).collect::<Vec<_>>().join("/"))
+        .collect();
+    Some(topics)
 }
 
 fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
@@ -1642,8 +1715,18 @@ fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let content = std::fs::read_to_string(sh.root.join(&rel).join("task.md"))
         .map_err(|e| Error::internal(e.to_string()))?;
     let cs = card_state(&content).map_err(|e| Error::internal(e.to_string()))?;
+    // `if_hash`가 지금 파일 해시와 같으면 본문을 다시 보내지 않는다.
+    if params.get("if_hash").and_then(|v| v.as_str()) == Some(cs.file_hash.as_str()) {
+        return Ok(json!({
+            "path": rel,
+            "unchanged": true,
+            "file_hash": cs.file_hash,
+            "head_seq": head,
+        }));
+    }
     let row = card_rows(sh)?.into_iter().find(|r| r.path == rel);
     Ok(json!({
+        "file_hash": cs.file_hash,
         "path": rel,
         "id": cs.front.id,
         "title": cs.front.title,
@@ -1882,6 +1965,42 @@ fn projects_list(sh: &Shared) -> Result<Value, Error> {
 }
 
 /// 구독: `from_seq` 뒤 이벤트를 색인에서 읽어 보낸다. 구독자별 버퍼가 없다.
+/// `from_seq`와 `head` 사이에서 구독 조건에 맞는 이벤트 수(많아도 `max + 1`까지만 센다).
+async fn replay_count(
+    sh: &Shared,
+    (cond, args): &(String, Vec<String>),
+    from_seq: u64,
+    head: u64,
+    max: u64,
+) -> u64 {
+    let root = sh.root.clone();
+    let (cond, args) = (cond.clone(), args.clone());
+    tokio::task::spawn_blocking(move || -> Option<u64> {
+        let c = index::open_index_ro(&root).ok()?;
+        let mut p: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(from_seq as i64), Box::new(head as i64)];
+        for a in &args {
+            p.push(Box::new(a.clone()));
+        }
+        let pr: Vec<&dyn rusqlite::ToSql> = p.iter().map(|b| b.as_ref()).collect();
+        c.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE seq > ?1 AND seq <= ?2 \
+                 AND ({cond}) LIMIT {})",
+                max.saturating_add(1).min(i64::MAX as u64)
+            ),
+            pr.as_slice(),
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .map(|n| n as u64)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
 async fn subscription(
     sh: Arc<Shared>,
     sid: u64,
