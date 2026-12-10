@@ -186,9 +186,10 @@ fn head(pn: Pane, path: String) -> View {
         let stages = own.unwrap_or_else(|| s.snap.with(|x| vm::ordered_stages(x, Some(&project))));
         (stages, card.with(|c| c.stage.clone()))
     });
+    let p = path.clone();
     let stage_row = dynamic(move || {
         let (stages, cur) = stages.get();
-        stage_path(&stages, &cur)
+        stage_path(s, &p, &stages, &cur)
     });
 
     view()
@@ -265,28 +266,42 @@ fn pill_live(label: &'static str) -> View {
 }
 
 /// 단계 진행선: 지난 단계는 흐린 보라, 지금 단계는 강조색(GPUI `parts::stage_path`).
-fn stage_path(stages: &[String], current: &str) -> View {
+/// 단계 경로. 지금 단계가 아닌 칸을 누르면 카드를 그 단계로 옮긴다: 보드에서 끌어 놓기와
+/// 같은 일을 휴대폰(끌기 대신 밀어서 보드를 넘긴다)과 키보드에서도 할 수 있게 한다.
+fn stage_path(s: AppState, path: &str, stages: &[String], current: &str) -> View {
     let cur = stages.iter().position(|s| s == current);
-    let mut row = view().flex_row().gap(px(4.)).w_full();
+    let mut row = view().flex_row().gap(px(4.)).w_full().test_id("stage-path");
     for (i, st) in stages.iter().enumerate() {
         let (bar, fg, w) = match cur {
             Some(c) if i < c => (ACCENT_DIM, FAINT, W_MEDIUM),
             Some(c) if i == c => (ACCENT, TEXT, W_SEMI),
             _ => (LINE2, FAINT, W_MEDIUM),
         };
-        row = row.child(
-            view()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.))
-                .gap(px(6.))
-                .child(view().h(px(4.)).rounded(px(2.)).bg(rgb(bar)))
-                .child(
-                    txt(FS_XS, fg, format::stage_label(st))
-                        .font_weight(w)
-                        .truncate(),
-                ),
-        );
+        let label = format::stage_label(st);
+        let mut step = view()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(6.))
+            .py(px(4.))
+            .child(view().h(px(4.)).rounded(px(2.)).bg(rgb(bar)))
+            .child(txt(FS_XS, fg, label.clone()).font_weight(w).truncate());
+        if cur != Some(i) {
+            let (card, stage) = (path.to_string(), st.clone());
+            step = step
+                .rounded(px(4.))
+                .hover(|x| x.bg(rgb(HOVER)))
+                .cursor_pointer()
+                .role(AccessibilityRole::Button)
+                .label(format!("{label} 단계로 옮기기"))
+                .on_press(move || {
+                    s.send(Action::MoveStage {
+                        card: card.clone(),
+                        stage: stage.clone(),
+                    })
+                });
+        }
+        row = row.child(step);
     }
     row
 }

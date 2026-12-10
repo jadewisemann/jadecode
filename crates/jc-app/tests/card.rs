@@ -194,6 +194,25 @@ fn action_buttons_send_actions() {
 }
 
 #[test]
+fn stage_path_moves_the_card() {
+    let mut app = open(card_fixture(), "c1", "쿠폰 중복 적용 버그");
+    app.sent();
+    // 지금 단계는 누를 수 없고, 다른 단계를 누르면 그리로 옮긴다(끌기 없이: 휴대폰·키보드).
+    assert!(!app.ui.shows("label:작업 중 단계로 옮기기"));
+    app.ui
+        .press("id:stage-path >> label:구현 단계로 옮기기")
+        .unwrap();
+    app.ui.settle();
+    same(
+        &app.sent(),
+        &[Action::MoveStage {
+            card: C1.into(),
+            stage: "implement".into(),
+        }],
+    );
+}
+
+#[test]
 fn pr_button_asks_the_live_bot_and_returns_to_thread() {
     let mut app = open(card_fixture(), "c1", "쿠폰 중복 적용 버그");
     app.ui.press("label:목표").unwrap();

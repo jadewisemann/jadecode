@@ -203,7 +203,11 @@ fn draggable(
 ) -> View {
     let x = animated_value(0.);
     let y = animated_value(0.);
-    tile.pan_values(Some(&x), Some(&y))
+    // 휴대폰 폭에서는 끌지 않는다: 손가락으로 밀면 보드가 옆으로 넘어가야 하고, 놓을 열은 대개
+    // 화면 밖에 있다. 단계는 카드 패널의 단계 경로를 눌러 옮긴다.
+    let touch_board = computed(|| horizontal_size_class() == SizeClass::Compact);
+    tile.pan_enabled(move || !touch_board.get())
+        .pan_values(Some(&x), Some(&y))
         .bind_translate_x(&x)
         .bind_translate_y(&y)
         .on_pan_start(move |_: &PanEvent| {

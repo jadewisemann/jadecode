@@ -158,6 +158,29 @@ fn drag_card_to_next_stage_moves_it() {
 }
 
 #[test]
+fn phone_width_scrolls_instead_of_dragging() {
+    let mut app = open_board(board());
+    app.ui
+        .set_viewport(nsh_core::geometry::Size::new(px(390.), px(844.)))
+        .unwrap();
+    app.ui.wait_for("id:tile:work/p1/c3").unwrap();
+    app.sent();
+    app.ui
+        .drag(
+            "id:tile:work/p1/c3",
+            Point::new(px(248.), px(0.)),
+            DragOptions::default(),
+        )
+        .unwrap();
+    app.ui.settle();
+    let sent = app.sent();
+    assert!(
+        !sent.iter().any(|a| matches!(a, Action::MoveStage { .. })),
+        "{sent:?}"
+    );
+}
+
+#[test]
 fn drag_within_column_sends_nothing() {
     let mut app = open_board(board());
     app.ui.wait_for("id:tile:work/p1/c3").unwrap();
