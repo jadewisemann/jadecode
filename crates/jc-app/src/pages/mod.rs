@@ -3,6 +3,7 @@
 pub mod board;
 pub mod card;
 pub mod inbox;
+pub mod intake;
 pub mod orchestrator;
 pub mod settings;
 pub mod welcome;

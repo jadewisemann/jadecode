@@ -271,3 +271,31 @@ pub fn avatar_mood(look: &vm::BotLook, mood: vm::Mood, size: f32) -> View {
 pub fn avatar(look: &vm::BotLook, size: f32) -> View {
     avatar_mood(look, vm::Mood::Talk, size)
 }
+
+/// 화면 머리(높이 60). 제목·단추를 자식으로 단다.
+pub fn page_head() -> View {
+    view()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(12.))
+        .h(px(60.))
+        .px(px(24.))
+        .border_b_1()
+        .border_color(rgb(LINE))
+}
+
+/// 화면 제목과 작은 부제.
+pub fn head_title(title: impl Into<SharedString>, sub: Option<String>) -> View {
+    let v = view().flex_col().min_w(px(0.)).child(
+        text(title.into())
+            .text_size(px(FS_TITLE))
+            .font_weight(W_BOLD)
+            .text_color(rgb(TEXT))
+            .truncate(),
+    );
+    match sub {
+        Some(s) => v.child(txt(FS_SUB, FAINT, s).truncate()),
+        None => v,
+    }
+}
