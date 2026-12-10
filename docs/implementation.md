@@ -12,6 +12,8 @@
 | `jc-driver` | A2 드라이버: `claude -p` stream-json 상주, 격리 플래그, 화이트리스트 환경, interrupt, SIGTERM→SIGKILL(프로세스 그룹), 봇 spec·권한 정책 |
 | `jc-mcp` | 인스턴스용 MCP 서버(stdio): `report`/`ask`/`propose`/`error`/`read_card`, 오케스트레이터용 `ack`/`send`/`reply`/`escalate`/`read_event`, `permission` RPC |
 | `jc-server` | JSON-RPC 2.0 over WebSocket(Unix 0600 / 루프백 TCP), 단일 쓰기 스레드, 구독, `task.md` 감시, 인스턴스 관리자, 권한 게이트, 오케스트레이터 깨우기 |
+| `jc-proto` | 서버·클라이언트 공용 정의(주제, 판, 대화 종류). 무거운 의존성 없음 |
+| `jc-client-core` | UI 무관 클라이언트 코어: 연결(유닉스 소켓 또는 TCP + 토큰), 스냅숏·구독, 뷰모델, 컨트롤러(`Action`·`Outcome`·`Live`·`Client`, 플랫폼 훅 `Host`). Android·iOS 타깃으로 빌드되며 `tools/check-core-deps.sh`가 지킨다 |
 | `jc-client` | **GPUI 데스크톱 클라이언트**: 보드(프로젝트별/전체 칸반), 카드 상세(경로 진행·메시지·task.md), 오케스트레이터 대화 + 권한 승인, 봇·인스턴스 화면. `--dump`로 창 없이 스냅숏 확인 |
 | `jadecode-cli` | `init` `project add` `card add/list/show/status/next` `server` `rpc` `rpc-stream` `tail` `check` `bot list/add` `agents` `instance list/start/send/stop` `permission list/allow/deny` `policy` `top` |
 

@@ -94,18 +94,26 @@ pub fn resolve_workspace(arg: Option<&Path>) -> Result<PathBuf> {
 
 /// 떠 있는 서버에 붙거나, 없으면 로컬 백엔드를 띄운다.
 pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
+    // 원격(TCP) 서버를 주면 거기에만 붙는다.
+    if let Ok(url) = std::env::var("JADECODE_URL") {
+        return Ok(Backend {
+            kind: BackendKind::External,
+            workspace: None,
+            conn: Connection::tcp(url, std::env::var("JADECODE_TOKEN").ok()),
+        });
+    }
     if let Some(p) = std::env::var_os("JADECODE_SOCKET").map(PathBuf::from) {
         if socket_alive(&p) {
             return Ok(Backend {
                 kind: BackendKind::External,
                 workspace: None,
-                conn: Connection { socket: p },
+                conn: Connection::unix(p),
             });
         }
     }
     let ws = resolve_workspace(workspace)?;
     let found = Connection::discover(Some(&ws))?;
-    if socket_alive(&found.socket) {
+    if found.socket().is_some_and(socket_alive) {
         return Ok(Backend {
             kind: BackendKind::External,
             workspace: Some(ws),
@@ -113,24 +121,24 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
         });
     }
     let fallback = jc_core::workspace::default_socket(&ws);
-    if fallback != found.socket && socket_alive(&fallback) {
+    if found.socket() != Some(fallback.as_path()) && socket_alive(&fallback) {
         return Ok(Backend {
             kind: BackendKind::External,
             workspace: Some(ws),
-            conn: Connection { socket: fallback },
+            conn: Connection::unix(fallback),
         });
     }
     if std::env::var("JADECODE_NO_EMBED").ok().as_deref() == Some("1") {
         anyhow::bail!(
             "서버에 붙을 수 없다: {} (JADECODE_NO_EMBED=1 이라 로컬 백엔드를 띄우지 않았다)",
-            found.socket.display()
+            found.describe()
         );
     }
     let socket = start_embedded(&ws, fallback)?;
     Ok(Backend {
         kind: BackendKind::Embedded,
         workspace: Some(ws),
-        conn: Connection { socket },
+        conn: Connection::unix(socket),
     })
 }
 

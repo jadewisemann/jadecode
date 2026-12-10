@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/jc-core", "crates/jc-driver", "crates/jc-mcp", "crates/jc-server", "crates/jc-client", "crates/jc-bench", "crates/jadecode-cli"]
+members = ["crates/jc-proto", "crates/jc-core", "crates/jc-driver", "crates/jc-mcp", "crates/jc-server", "crates/jc-client-core", "crates/jc-client", "crates/jc-bench", "crates/jadecode-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,10 +21,12 @@ notify = "8"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
+jc-proto = { path = "crates/jc-proto" }
 jc-core = { path = "crates/jc-core" }
 jc-server = { path = "crates/jc-server" }
 jc-driver = { path = "crates/jc-driver" }
 jc-mcp = { path = "crates/jc-mcp" }
+jc-client-core = { path = "crates/jc-client-core" }
 jc-client = { path = "crates/jc-client" }
 
 [profile.release]

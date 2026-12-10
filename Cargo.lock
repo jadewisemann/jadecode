@@ -2903,6 +2903,7 @@ dependencies = [
  "anyhow",
  "futures-util",
  "gpui",
+ "jc-client-core",
  "jc-core",
  "jc-server",
  "libc",
@@ -2914,10 +2915,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "jc-client-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "jc-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "jc-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "jc-proto",
  "libc",
  "rand 0.9.5",
  "rusqlite",
@@ -2953,6 +2968,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "jc-proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

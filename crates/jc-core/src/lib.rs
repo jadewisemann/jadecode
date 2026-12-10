@@ -12,10 +12,11 @@ pub mod index;
 pub mod scaffold;
 pub mod store;
 pub mod taskmd;
-pub mod topic;
 pub mod ulid;
-pub mod version;
 pub mod workspace;
+
+/// 주제·판은 클라이언트와 같이 쓰도록 `jc-proto`로 옮겼다. 예전 경로를 그대로 둔다.
+pub use jc_proto::{topic, version};
 
 pub use card::NewCard;
 pub use event::NewEvent;

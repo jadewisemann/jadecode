@@ -36,6 +36,23 @@ jobs:
       - name: test (client 제외)
         run: cargo test --workspace --exclude jc-client
 
+  # 클라이언트 코어: 휴대폰 타깃으로 빌드되고 데스크톱·서버 의존성이 없어야 한다.
+  core-mobile:
+    name: client core (android, ios)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: core-mobile
+      - name: 의존성 나무와 교차 타깃 검사
+        run: tools/check-core-deps.sh
+      - name: test (client core)
+        run: cargo test -p jc-proto -p jc-client-core
+
   # 클라이언트: GPUI가 X11/Wayland/Vulkan/fontconfig 헤더를 요구한다(리눅스).
   client:
     name: client (${{ matrix.os }})

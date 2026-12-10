@@ -9,7 +9,7 @@ fn starts_embedded_backend_when_no_server_then_reuses_it() {
 
     let b = ensure_backend(Some(&ws)).expect("로컬 백엔드");
     assert_eq!(b.kind, BackendKind::Embedded);
-    assert!(b.conn.socket.exists());
+    assert!(b.conn.socket().unwrap().exists());
 
     // 보드 스냅숏을 실제로 받아 온다(백엔드 + 프론트엔드 연결 확인).
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -23,7 +23,7 @@ fn starts_embedded_backend_when_no_server_then_reuses_it() {
     // 이미 떠 있으면 새로 띄우지 않고 그 백엔드에 붙는다.
     let again = ensure_backend(Some(&ws)).unwrap();
     assert_eq!(again.kind, BackendKind::External);
-    assert_eq!(again.conn.socket, b.conn.socket);
+    assert_eq!(again.conn.socket(), b.conn.socket());
 }
 
 #[test]

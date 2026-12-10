@@ -1,0 +1,597 @@
+//! 클라이언트 컨트롤러: 화면과 서버 사이의 동작·결과·실시간 스냅숏.
+//!
+//! 화면(GPUI 데스크톱, nsh 데스크톱·휴대폰)은 [`Action`]을 보내고 [`Outcome`]을 받으며,
+//! 구독 스레드가 갱신하는 [`Live`] 스냅숏을 그린다. 플랫폼마다 다른 일(로컬 폴더 열기,
+//! 업데이트, 로컬 git diff)은 [`Host`]가 맡는다.
+
+use crate::board::{
+    AgentInfo, Board, BoardSnapshot, BotInfo, CardDetail, Connection, ConnectorInfo, EventRow,
+    IntakeItem,
+};
+use crate::format;
+use crate::view_model as vm;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+/// 플랫폼마다 다른 동작. 기본 구현은 "이 기기에서는 못 한다"를 돌려준다.
+pub trait Host: Send + Sync + 'static {
+    /// 카드의 변경사항(diff 글).
+    fn load_diff(&self, _ws: Option<&std::path::Path>, card: &str) -> Outcome {
+        let _ = card;
+        Outcome::Error("이 기기에서는 변경사항을 읽을 수 없습니다".into())
+    }
+    /// 카드 폴더(또는 워크스페이스)를 파일 관리자나 터미널로 연다.
+    fn open_folder(
+        &self,
+        _ws: Option<&std::path::Path>,
+        _card: Option<&str>,
+        _terminal: bool,
+    ) -> Outcome {
+        Outcome::Error("이 기기에서는 폴더를 열 수 없습니다".into())
+    }
+    /// 최신 릴리스 태그.
+    fn latest_release_tag(&self) -> anyhow::Result<String> {
+        anyhow::bail!("이 기기에서는 업데이트를 확인하지 않습니다")
+    }
+    /// 새 판을 설치한다.
+    fn run_update(&self) -> Outcome {
+        Outcome::Error("이 기기에서는 업데이트할 수 없습니다".into())
+    }
+}
+
+/// 플랫폼 동작이 하나도 없는 호스트(원격·휴대폰·시험용).
+pub struct NoHost;
+impl Host for NoHost {}
+
+/// 동작 스레드·구독 스레드를 묶은 손잡이. 화면 하나가 하나를 가진다.
+pub struct Client {
+    pub live: Arc<Live>,
+    pub conn: Connection,
+    tx: mpsc::Sender<Action>,
+    results: mpsc::Receiver<Outcome>,
+}
+
+impl Client {
+    /// 서버에 붙고(스냅숏 + 구독) 두 스레드를 띄운다.
+    pub fn connect(conn: Connection, host: Arc<dyn Host>) -> anyhow::Result<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let board = rt.block_on(conn.open())?;
+        drop(rt);
+        Ok(Self::start(board, conn, host))
+    }
+
+    /// 이미 연 보드로 두 스레드를 띄운다.
+    pub fn start(board: Board, conn: Connection, host: Arc<dyn Host>) -> Self {
+        let (tx, rx) = mpsc::channel::<Action>();
+        let (res_tx, res_rx) = mpsc::channel::<Outcome>();
+        spawn_action_thread(conn.clone(), rx, res_tx, host);
+        let live = Arc::new(Live::new(board.snapshot().clone()));
+        spawn_subscription_thread(board, conn.clone(), live.clone());
+        Self {
+            live,
+            conn,
+            tx,
+            results: res_rx,
+        }
+    }
+
+    /// 동작을 보낸다(결과는 [`Client::try_recv`]로).
+    pub fn send(&self, a: Action) {
+        let _ = self.tx.send(a);
+    }
+
+    /// 도착한 결과 하나. 없으면 None.
+    pub fn try_recv(&self) -> Option<Outcome> {
+        self.results.try_recv().ok()
+    }
+
+    /// 동작 보내는 쪽(다른 스레드에 넘길 때).
+    pub fn sender(&self) -> mpsc::Sender<Action> {
+        self.tx.clone()
+    }
+
+    /// 결과 받는 쪽을 넘긴다(데스크톱 앱처럼 화면 구조체가 직접 들고 있을 때).
+    pub fn into_parts(self) -> (Arc<Live>, mpsc::Sender<Action>, mpsc::Receiver<Outcome>) {
+        (self.live, self.tx, self.results)
+    }
+}
+
+/// 백그라운드에서 실행할 쓰기·읽기 동작.
+#[derive(Debug, Clone)]
+pub enum Action {
+    Advance(String),
+    SetStatus {
+        card: String,
+        status: String,
+    },
+    StartWorker {
+        project: String,
+        card: String,
+        /// 어느 봇을 부를지(worker·reviewer·researcher…).
+        bot: String,
+        agent: Option<String>,
+        then_send: Option<String>,
+    },
+    StopInstance(String),
+    ResolvePermission {
+        seq: u64,
+        allow: bool,
+    },
+    SendOrchestrator {
+        project: String,
+        text: String,
+    },
+    SendInstance {
+        instance: String,
+        text: String,
+    },
+    LoadCard(String),
+    LoadHistory {
+        key: String,
+        topics: Vec<String>,
+        limit: u64,
+    },
+    LoadDiff(String),
+    AddProject {
+        name: String,
+        repo: String,
+    },
+    AddCard {
+        project: String,
+        title: String,
+        body: String,
+        start: bool,
+        agent: Option<String>,
+    },
+    LoadAgents,
+    OpenFolder {
+        card: Option<String>,
+        terminal: bool,
+    },
+    LoadIntake,
+    AddMemo {
+        project: String,
+        text: String,
+    },
+    TriageToCard {
+        id: String,
+        title: String,
+        brief: String,
+        start: bool,
+        project: String,
+        agent: Option<String>,
+    },
+    Archive(String),
+    CloseIntake(String),
+    Reply {
+        id: String,
+        text: String,
+    },
+    AskOrchestratorTriage {
+        project: String,
+        id: String,
+    },
+    LoadConnectors,
+    SaveConnector {
+        name: String,
+        project: String,
+        preset: String,
+        fields: serde_json::Value,
+    },
+    RemoveConnector(String),
+    SyncConnectors(Option<String>),
+    TestConnector(String),
+    /// 칸반에서 끌어 놓아 단계를 옮긴다.
+    MoveStage {
+        card: String,
+        stage: String,
+    },
+    /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
+    CheckUpdate(bool),
+    /// 함께 설치된 `jadecode update`로 갈아 끼운다.
+    RunUpdate,
+}
+
+/// 백그라운드 동작의 결과.
+#[derive(Debug)]
+pub enum Outcome {
+    Info(String),
+    Error(String),
+    Card(CardDetail),
+    History {
+        key: String,
+        rows: Vec<EventRow>,
+    },
+    Diff {
+        card: String,
+        text: String,
+    },
+    ProjectAdded(String),
+    CardAdded(String),
+    Agents(Vec<AgentInfo>, Vec<BotInfo>),
+    Intake(Vec<IntakeItem>),
+    Connectors(Vec<ConnectorInfo>),
+    /// 새 판(태그). 없으면 None.
+    Update {
+        latest: Option<String>,
+        manual: bool,
+    },
+}
+
+/// 구독 스레드와 화면이 나누는 상태.
+pub struct Live {
+    pub snap: Mutex<Arc<BoardSnapshot>>,
+    /// 스냅숏이 바뀔 때마다 오른다(화면이 다시 그릴지 정한다).
+    pub version: AtomicU64,
+    pub connected: AtomicBool,
+    /// 스냅숏이 바뀌면 부른다. 화면 쪽이 폴링 대신 깨어나는 데 쓴다(없어도 된다).
+    waker: Mutex<Option<Waker>>,
+}
+
+/// 화면을 깨우는 함수.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+impl Live {
+    pub fn new(snap: BoardSnapshot) -> Self {
+        Self {
+            snap: Mutex::new(Arc::new(snap)),
+            version: AtomicU64::new(1),
+            connected: AtomicBool::new(true),
+            waker: Mutex::new(None),
+        }
+    }
+
+    /// 지금 스냅숏.
+    pub fn snapshot(&self) -> Arc<BoardSnapshot> {
+        self.snap.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    /// 스냅숏이 바뀔 때마다 부를 함수를 건다.
+    pub fn set_waker(&self, w: Waker) {
+        if let Ok(mut g) = self.waker.lock() {
+            *g = Some(w);
+        }
+    }
+
+    fn bump(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
+        let w = self.waker.lock().ok().and_then(|g| g.clone());
+        if let Some(w) = w {
+            w();
+        }
+    }
+
+    fn publish(&self, snap: &BoardSnapshot) {
+        if let Ok(mut s) = self.snap.lock() {
+            *s = Arc::new(snap.clone());
+        }
+    }
+}
+
+/// 동작을 하나씩 받아 서버에 보내고 결과를 돌려주는 스레드를 띄운다.
+/// 연결이 끊겼으면 다음 동작 때 다시 붙는다.
+pub fn spawn_action_thread(
+    conn: Connection,
+    rx: mpsc::Receiver<Action>,
+    out: mpsc::Sender<Outcome>,
+    host: Arc<dyn Host>,
+) {
+    std::thread::Builder::new()
+        .name("jadecode-client-actions".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = out.send(Outcome::Error(format!("런타임 오류: {e}")));
+                    return;
+                }
+            };
+            let mut board: Option<Board> = None;
+            let mut ws_root: Option<std::path::PathBuf> = None;
+            while let Ok(a) = rx.recv() {
+                // 연결이 끊겼으면 다시 연다.
+                if board.as_ref().map(|b| !b.is_connected()).unwrap_or(true) {
+                    board = match rt.block_on(conn.open()) {
+                        Ok(b) => Some(b),
+                        Err(e) => {
+                            let _ = out
+                                .send(Outcome::Error(format!("백엔드에 연결하지 못했습니다: {e}")));
+                            continue;
+                        }
+                    };
+                }
+                let b = board.as_mut().unwrap();
+                if ws_root.is_none() {
+                    ws_root = rt.block_on(b.workspace()).ok();
+                }
+                // 한 동작이 패닉해도 동작 스레드는 살아남아 다음 동작을 받는다.
+                // 변종 이름만 남긴다(입력값에 토큰이 들어 있을 수 있다).
+                let what: String = format!("{a:?}")
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_action(&rt, b, ws_root.as_deref(), host.as_ref(), a)
+                })) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        eprintln!("동작 중 패닉: {what}");
+                        board = None;
+                        Outcome::Error(
+                            "내부 오류로 동작을 끝내지 못했습니다 (도움말 → 로그 폴더 열기)".into(),
+                        )
+                    }
+                };
+                // RPC가 실패했으면 다음 동작 전에 다시 붙도록 연결을 버린다.
+                if let Outcome::Error(e) = &r {
+                    if e.contains("연결") || e.contains("closed") {
+                        board = None;
+                    }
+                }
+                let _ = out.send(r);
+            }
+        })
+        .ok();
+}
+
+fn run_action(
+    rt: &tokio::runtime::Runtime,
+    b: &mut Board,
+    ws: Option<&std::path::Path>,
+    host: &dyn Host,
+    a: Action,
+) -> Outcome {
+    let fail = |what: &str, e: anyhow::Error| Outcome::Error(format!("{what}: {e:#}"));
+    match a {
+        Action::Advance(card) => match rt.block_on(b.advance(&card)) {
+            Ok(stage) => Outcome::Info(format!("다음 단계로: {}", format::stage_label(&stage))),
+            Err(e) => fail("단계 이동 실패", e),
+        },
+        Action::SetStatus { card, status } => match rt.block_on(b.set_status(&card, &status)) {
+            Ok(()) => Outcome::Info(format!("상태: {}", format::status_label(&status))),
+            Err(e) => fail("상태 바꾸기 실패", e),
+        },
+        Action::StartWorker {
+            project,
+            card,
+            bot,
+            agent,
+            then_send,
+        } => {
+            let name = vm::bot_look(&bot).name;
+            match rt.block_on(b.start_bot(&project, &card, &bot, agent.as_deref())) {
+                Ok(id) => {
+                    if let Some(text) = then_send {
+                        if let Err(e) = rt.block_on(b.send_to_instance(&id, &text)) {
+                            return fail(&format!("{name}에게 보내기 실패"), e);
+                        }
+                    }
+                    Outcome::Info(format!("{name}를 대화에 불렀습니다"))
+                }
+                Err(e) => fail(&format!("{name} 부르기 실패"), e),
+            }
+        }
+        Action::StopInstance(id) => match rt.block_on(b.stop_instance(&id)) {
+            Ok(()) => Outcome::Info("워커를 멈췄습니다".into()),
+            Err(e) => fail("멈추기 실패", e),
+        },
+        Action::ResolvePermission { seq, allow } => {
+            let m = if allow { "승인" } else { "거절" };
+            match rt.block_on(b.resolve_permission(seq, allow, m)) {
+                Ok(()) => Outcome::Info(format!("권한 #{seq} {m}")),
+                Err(e) => fail("권한 답 실패", e),
+            }
+        }
+        Action::SendOrchestrator { project, text } => {
+            match rt.block_on(b.send_to_orchestrator(&project, &text)) {
+                Ok(()) => Outcome::Info("오케스트레이터에게 보냈습니다".into()),
+                Err(e) => fail("보내기 실패", e),
+            }
+        }
+        Action::SendInstance { instance, text } => {
+            match rt.block_on(b.send_to_instance(&instance, &text)) {
+                Ok(()) => Outcome::Info("보냈습니다".into()),
+                Err(e) => fail("보내기 실패", e),
+            }
+        }
+        Action::LoadCard(card) => match rt.block_on(b.card_detail(&card)) {
+            Ok(d) => Outcome::Card(d),
+            Err(e) => fail("카드 읽기 실패", e),
+        },
+        Action::LoadHistory { key, topics, limit } => {
+            match rt.block_on(b.history(&topics, limit)) {
+                Ok(rows) => Outcome::History { key, rows },
+                Err(e) => fail("이력 읽기 실패", e),
+            }
+        }
+        Action::LoadDiff(card) => host.load_diff(ws, &card),
+        Action::AddProject { name, repo } => match rt.block_on(b.add_project(&name, Some(&repo))) {
+            Ok(slug) => Outcome::ProjectAdded(slug),
+            Err(e) => fail("프로젝트 만들기 실패", e),
+        },
+        Action::AddCard {
+            project,
+            title,
+            body,
+            start,
+            agent,
+        } => match rt.block_on(b.add_card(&project, &title, Some(&body))) {
+            Ok(path) => {
+                if start {
+                    if let Err(e) = rt.block_on(b.start_worker(&project, &path, agent.as_deref())) {
+                        return fail("카드는 만들었지만 워커 시작 실패", e);
+                    }
+                }
+                Outcome::CardAdded(path)
+            }
+            Err(e) => fail("카드 만들기 실패", e),
+        },
+        Action::LoadAgents => {
+            let agents = rt.block_on(b.agents()).unwrap_or_default();
+            let bots = rt.block_on(b.bots()).unwrap_or_default();
+            Outcome::Agents(agents, bots)
+        }
+        Action::LoadIntake => match rt.block_on(b.intake_list(None)) {
+            Ok(v) => Outcome::Intake(v),
+            Err(e) => fail("수집함 읽기 실패", e),
+        },
+        Action::AddMemo { project, text } => {
+            let (title, body) = match text.split_once(" - ") {
+                Some((t, b)) => (t.trim().to_string(), b.trim().to_string()),
+                None => (text.trim().to_string(), String::new()),
+            };
+            match rt.block_on(b.intake_add(&project, &title, &body)) {
+                Ok(_) => Outcome::Info("들어온 일에 넣었습니다".into()),
+                Err(e) => fail("메모 넣기 실패", e),
+            }
+        }
+        Action::TriageToCard {
+            id,
+            title,
+            brief,
+            start,
+            project,
+            agent,
+        } => match rt.block_on(b.intake_triage(&id, "card", Some(&title), Some(&brief))) {
+            Ok(Some(card)) => {
+                if start {
+                    if let Err(e) = rt.block_on(b.start_worker(&project, &card, agent.as_deref())) {
+                        return fail("카드는 만들었지만 워커 시작 실패", e);
+                    }
+                }
+                Outcome::CardAdded(card)
+            }
+            Ok(None) => Outcome::Error("카드를 만들지 못했습니다".into()),
+            Err(e) => fail("카드 만들기 실패", e),
+        },
+        Action::Archive(id) => match rt.block_on(b.intake_triage(&id, "archive", None, None)) {
+            Ok(_) => Outcome::Info("보관했습니다".into()),
+            Err(e) => fail("보관 실패", e),
+        },
+        Action::CloseIntake(id) => match rt.block_on(b.intake_close(&id)) {
+            Ok(()) => Outcome::Info("닫았습니다".into()),
+            Err(e) => fail("닫기 실패", e),
+        },
+        Action::Reply { id, text } => match rt.block_on(b.intake_reply(&id, &text)) {
+            Ok(()) => Outcome::Info("답장을 보냈습니다".into()),
+            Err(e) => fail("답장 보내기 실패", e),
+        },
+        Action::AskOrchestratorTriage { project, id } => {
+            let text = format!(
+                "수집 항목 {id}를 `intake_get`으로 읽고 `intake_triage`로 분류해 주세요. 코드 작업이면 원문 없이도 일할 수 있게 짧은 brief와 done_when을 써서 카드로 만들고 워커를 붙여 주세요."
+            );
+            match rt.block_on(b.send_to_orchestrator(&project, &text)) {
+                Ok(()) => Outcome::Info("오케스트레이터에게 분류를 맡겼습니다".into()),
+                Err(e) => fail("오케스트레이터에게 보내기 실패", e),
+            }
+        }
+        Action::LoadConnectors => match rt.block_on(b.connectors()) {
+            Ok(v) => Outcome::Connectors(v),
+            Err(e) => fail("커넥터 읽기 실패", e),
+        },
+        Action::SaveConnector {
+            name,
+            project,
+            preset,
+            fields,
+        } => match rt.block_on(b.connector_save(&name, &project, &preset, fields)) {
+            Ok(()) => match rt.block_on(b.connector_sync(Some(&name))) {
+                Ok((n, errs)) if errs.is_empty() => {
+                    Outcome::Info(format!("{name} 연결됨 · 새 항목 {n}개"))
+                }
+                Ok((_, errs)) => {
+                    Outcome::Error(format!("저장했지만 동기화 실패: {}", errs.join("; ")))
+                }
+                Err(e) => fail("저장했지만 동기화 실패", e),
+            },
+            Err(e) => fail("커넥터 저장 실패", e),
+        },
+        Action::RemoveConnector(name) => match rt.block_on(b.connector_remove(&name)) {
+            Ok(()) => Outcome::Info(format!("{name} 연결을 지웠습니다")),
+            Err(e) => fail("지우기 실패", e),
+        },
+        Action::SyncConnectors(name) => match rt.block_on(b.connector_sync(name.as_deref())) {
+            Ok((n, errs)) if errs.is_empty() => Outcome::Info(format!("동기화 · 새 항목 {n}개")),
+            Ok((_, errs)) => Outcome::Error(format!("동기화 실패: {}", errs.join("; "))),
+            Err(e) => fail("동기화 실패", e),
+        },
+        Action::TestConnector(name) => match rt.block_on(b.connector_test(&name)) {
+            Ok(tools) => Outcome::Info(format!("{name} 정상 · 도구 {}개", tools.len())),
+            Err(e) => fail("연결 시험 실패", e),
+        },
+        Action::MoveStage { card, stage } => match rt.block_on(b.move_to_stage(&card, &stage)) {
+            Ok(stage) => {
+                Outcome::Info(format!("{} 단계로 옮겼습니다", format::stage_label(&stage)))
+            }
+            Err(e) => fail("단계를 옮기지 못했습니다", e),
+        },
+        Action::CheckUpdate(manual) => match host.latest_release_tag() {
+            Ok(tag) => Outcome::Update {
+                latest: jc_proto::version::is_newer(&tag, jc_proto::version::VERSION)
+                    .then_some(tag),
+                manual,
+            },
+            Err(e) if manual => fail("업데이트를 확인하지 못했습니다", e),
+            Err(_) => Outcome::Update {
+                latest: None,
+                manual,
+            },
+        },
+        Action::RunUpdate => host.run_update(),
+        Action::OpenFolder { card, terminal } => host.open_folder(ws, card.as_deref(), terminal),
+    }
+}
+
+/// 이벤트를 받아 공유 스냅숏을 갱신한다. 연결이 끊기면 2초마다 다시 붙는다.
+pub fn spawn_subscription_thread(board: Board, conn: Connection, live: Arc<Live>) {
+    std::thread::Builder::new()
+        .name("jadecode-client-sub".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let mut board = board;
+                loop {
+                    if !board.is_connected() {
+                        live.connected.store(false, Ordering::Relaxed);
+                        live.bump();
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            if let Ok(b) = conn.open().await {
+                                board = b;
+                                break;
+                            }
+                        }
+                        live.connected.store(true, Ordering::Relaxed);
+                        live.publish(board.snapshot());
+                        live.bump();
+                    }
+                    if board.poll().await.is_some() {
+                        // 이벤트가 왔을 때만 새 스냅숏을 만든다(프레임마다 아님).
+                        live.publish(board.snapshot());
+                        live.bump();
+                    }
+                }
+            });
+        })
+        .ok();
+}

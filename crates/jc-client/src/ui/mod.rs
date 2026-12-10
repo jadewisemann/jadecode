@@ -17,13 +17,15 @@ pub mod input;
 mod overlay;
 mod pages;
 mod parts;
-mod prefs;
-pub mod theme;
+pub use jc_client_core::{prefs, theme};
+mod svg_fix;
 
 use crate::board::{
-    AgentInfo, Board, BoardSnapshot, BotInfo, Card as CardData, CardDetail, ConnectorInfo,
-    EventRow, IntakeItem,
+    AgentInfo, BoardSnapshot, BotInfo, Card as CardData, CardDetail, ConnectorInfo, EventRow,
+    IntakeItem,
 };
+use crate::desktop_host::tilde;
+use crate::desktop_host::DesktopHost;
 use crate::format;
 use crate::view_model::{self as vm, Attention, DiffKind, InboxItem, MdBlock};
 use gpui::prelude::*;
@@ -34,9 +36,10 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 use input::{InputEvent, TextInput};
+use jc_client_core::controller::{Action, Client, Live, Outcome};
 use parts::Btn;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::*;
@@ -129,135 +132,6 @@ enum Modal {
     QuickAsk,
     /// ⌘K: 찾기와 명령.
     Palette,
-}
-
-/// 백그라운드에서 실행할 쓰기·읽기 동작.
-#[derive(Debug, Clone)]
-enum Action {
-    Advance(String),
-    SetStatus {
-        card: String,
-        status: String,
-    },
-    StartWorker {
-        project: String,
-        card: String,
-        /// 어느 봇을 부를지(worker·reviewer·researcher…).
-        bot: String,
-        agent: Option<String>,
-        then_send: Option<String>,
-    },
-    StopInstance(String),
-    ResolvePermission {
-        seq: u64,
-        allow: bool,
-    },
-    SendOrchestrator {
-        project: String,
-        text: String,
-    },
-    SendInstance {
-        instance: String,
-        text: String,
-    },
-    LoadCard(String),
-    LoadHistory {
-        key: String,
-        topics: Vec<String>,
-        limit: u64,
-    },
-    LoadDiff(String),
-    AddProject {
-        name: String,
-        repo: String,
-    },
-    AddCard {
-        project: String,
-        title: String,
-        body: String,
-        start: bool,
-        agent: Option<String>,
-    },
-    LoadAgents,
-    OpenFolder {
-        card: Option<String>,
-        terminal: bool,
-    },
-    LoadIntake,
-    AddMemo {
-        project: String,
-        text: String,
-    },
-    TriageToCard {
-        id: String,
-        title: String,
-        brief: String,
-        start: bool,
-        project: String,
-        agent: Option<String>,
-    },
-    Archive(String),
-    CloseIntake(String),
-    Reply {
-        id: String,
-        text: String,
-    },
-    AskOrchestratorTriage {
-        project: String,
-        id: String,
-    },
-    LoadConnectors,
-    SaveConnector {
-        name: String,
-        project: String,
-        preset: String,
-        fields: serde_json::Value,
-    },
-    RemoveConnector(String),
-    SyncConnectors(Option<String>),
-    TestConnector(String),
-    /// 칸반에서 끌어 놓아 단계를 옮긴다.
-    MoveStage {
-        card: String,
-        stage: String,
-    },
-    /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
-    CheckUpdate(bool),
-    /// 함께 설치된 `jadecode update`로 갈아 끼운다.
-    RunUpdate,
-}
-
-/// 백그라운드 동작의 결과.
-enum Outcome {
-    Info(String),
-    Error(String),
-    Card(CardDetail),
-    History {
-        key: String,
-        rows: Vec<EventRow>,
-    },
-    Diff {
-        card: String,
-        text: String,
-    },
-    ProjectAdded(String),
-    CardAdded(String),
-    Agents(Vec<AgentInfo>, Vec<BotInfo>),
-    Intake(Vec<IntakeItem>),
-    Connectors(Vec<ConnectorInfo>),
-    /// 새 판(태그). 없으면 None.
-    Update {
-        latest: Option<String>,
-        manual: bool,
-    },
-}
-
-/// 구독 스레드와 화면이 나누는 상태.
-struct Live {
-    snap: Mutex<Arc<BoardSnapshot>>,
-    /// 스냅숏이 바뀔 때마다 오른다(화면이 다시 그릴지 정한다).
-    version: AtomicU64,
-    connected: AtomicBool,
 }
 
 pub struct Workspace {
@@ -356,7 +230,7 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             .workspace
             .as_ref()
             .map(|w| tilde(&w.display().to_string()))
-            .unwrap_or_else(|| backend.conn.socket.display().to_string())
+            .unwrap_or_else(|| backend.conn.describe())
     );
     let conn = backend.conn.clone();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -365,16 +239,8 @@ pub fn run(workspace: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     let board = rt.block_on(conn.open())?;
     drop(rt);
 
-    let (tx, rx) = mpsc::channel::<Action>();
-    let (res_tx, res_rx) = mpsc::channel::<Outcome>();
-    spawn_action_thread(conn.socket.clone(), rx, res_tx);
-
-    let live = Arc::new(Live {
-        snap: Mutex::new(Arc::new(board.snapshot().clone())),
-        version: AtomicU64::new(1),
-        connected: AtomicBool::new(true),
-    });
-    spawn_subscription_thread(board, conn.clone(), live.clone());
+    let client = Client::start(board, conn.clone(), Arc::new(DesktopHost));
+    let (live, tx, res_rx) = client.into_parts();
 
     Application::new().run(move |cx: &mut App| {
         input::bind_keys(cx);
@@ -572,413 +438,6 @@ fn issue_url() -> String {
     format!("https://github.com/jadewisemann/jadecode/issues/new?labels=alpha&body={enc}")
 }
 
-fn tilde(p: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && p.starts_with(&h) => format!("~{}", &p[h.len()..]),
-        _ => p.to_string(),
-    }
-}
-
-fn spawn_action_thread(
-    socket: std::path::PathBuf,
-    rx: mpsc::Receiver<Action>,
-    out: mpsc::Sender<Outcome>,
-) {
-    std::thread::Builder::new()
-        .name("jadecode-client-actions".into())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = out.send(Outcome::Error(format!("런타임 오류: {e}")));
-                    return;
-                }
-            };
-            let mut board: Option<Board> = None;
-            let mut ws_root: Option<std::path::PathBuf> = None;
-            while let Ok(a) = rx.recv() {
-                // 연결이 끊겼으면 다시 연다.
-                if board.as_ref().map(|b| !b.is_connected()).unwrap_or(true) {
-                    let c = crate::board::Connection {
-                        socket: socket.clone(),
-                    };
-                    board = match rt.block_on(c.open()) {
-                        Ok(b) => Some(b),
-                        Err(e) => {
-                            let _ = out
-                                .send(Outcome::Error(format!("백엔드에 연결하지 못했습니다: {e}")));
-                            continue;
-                        }
-                    };
-                }
-                let b = board.as_mut().unwrap();
-                if ws_root.is_none() {
-                    ws_root = rt.block_on(b.workspace()).ok();
-                }
-                // 한 동작이 패닉해도 동작 스레드는 살아남아 다음 동작을 받는다.
-                // 변종 이름만 남긴다(입력값에 토큰이 들어 있을 수 있다).
-                let what: String = format!("{a:?}")
-                    .split(|c: char| !c.is_alphanumeric())
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_action(&rt, b, ws_root.as_deref(), a)
-                })) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        eprintln!("동작 중 패닉: {what}");
-                        board = None;
-                        Outcome::Error(
-                            "내부 오류로 동작을 끝내지 못했습니다 (도움말 → 로그 폴더 열기)".into(),
-                        )
-                    }
-                };
-                // RPC가 실패했으면 다음 동작 전에 다시 붙도록 연결을 버린다.
-                if let Outcome::Error(e) = &r {
-                    if e.contains("연결") || e.contains("closed") {
-                        board = None;
-                    }
-                }
-                let _ = out.send(r);
-            }
-        })
-        .ok();
-}
-
-fn run_action(
-    rt: &tokio::runtime::Runtime,
-    b: &mut Board,
-    ws: Option<&std::path::Path>,
-    a: Action,
-) -> Outcome {
-    let fail = |what: &str, e: anyhow::Error| Outcome::Error(format!("{what}: {e:#}"));
-    match a {
-        Action::Advance(card) => match rt.block_on(b.advance(&card)) {
-            Ok(stage) => Outcome::Info(format!("다음 단계로: {}", format::stage_label(&stage))),
-            Err(e) => fail("단계 이동 실패", e),
-        },
-        Action::SetStatus { card, status } => match rt.block_on(b.set_status(&card, &status)) {
-            Ok(()) => Outcome::Info(format!("상태: {}", format::status_label(&status))),
-            Err(e) => fail("상태 바꾸기 실패", e),
-        },
-        Action::StartWorker {
-            project,
-            card,
-            bot,
-            agent,
-            then_send,
-        } => {
-            let name = vm::bot_look(&bot).name;
-            match rt.block_on(b.start_bot(&project, &card, &bot, agent.as_deref())) {
-                Ok(id) => {
-                    if let Some(text) = then_send {
-                        if let Err(e) = rt.block_on(b.send_to_instance(&id, &text)) {
-                            return fail(&format!("{name}에게 보내기 실패"), e);
-                        }
-                    }
-                    Outcome::Info(format!("{name}를 대화에 불렀습니다"))
-                }
-                Err(e) => fail(&format!("{name} 부르기 실패"), e),
-            }
-        }
-        Action::StopInstance(id) => match rt.block_on(b.stop_instance(&id)) {
-            Ok(()) => Outcome::Info("워커를 멈췄습니다".into()),
-            Err(e) => fail("멈추기 실패", e),
-        },
-        Action::ResolvePermission { seq, allow } => {
-            let m = if allow { "승인" } else { "거절" };
-            match rt.block_on(b.resolve_permission(seq, allow, m)) {
-                Ok(()) => Outcome::Info(format!("권한 #{seq} {m}")),
-                Err(e) => fail("권한 답 실패", e),
-            }
-        }
-        Action::SendOrchestrator { project, text } => {
-            match rt.block_on(b.send_to_orchestrator(&project, &text)) {
-                Ok(()) => Outcome::Info("오케스트레이터에게 보냈습니다".into()),
-                Err(e) => fail("보내기 실패", e),
-            }
-        }
-        Action::SendInstance { instance, text } => {
-            match rt.block_on(b.send_to_instance(&instance, &text)) {
-                Ok(()) => Outcome::Info("보냈습니다".into()),
-                Err(e) => fail("보내기 실패", e),
-            }
-        }
-        Action::LoadCard(card) => match rt.block_on(b.card_detail(&card)) {
-            Ok(d) => Outcome::Card(d),
-            Err(e) => fail("카드 읽기 실패", e),
-        },
-        Action::LoadHistory { key, topics, limit } => {
-            match rt.block_on(b.history(&topics, limit)) {
-                Ok(rows) => Outcome::History { key, rows },
-                Err(e) => fail("이력 읽기 실패", e),
-            }
-        }
-        Action::LoadDiff(card) => {
-            let Some(ws) = ws else {
-                return Outcome::Error(
-                    "워크스페이스 위치를 몰라 변경사항을 읽지 못했습니다".into(),
-                );
-            };
-            let text = vm::collect_diff(&ws.join(&card), 4000);
-            Outcome::Diff { card, text }
-        }
-        Action::AddProject { name, repo } => match rt.block_on(b.add_project(&name, Some(&repo))) {
-            Ok(slug) => Outcome::ProjectAdded(slug),
-            Err(e) => fail("프로젝트 만들기 실패", e),
-        },
-        Action::AddCard {
-            project,
-            title,
-            body,
-            start,
-            agent,
-        } => match rt.block_on(b.add_card(&project, &title, Some(&body))) {
-            Ok(path) => {
-                if start {
-                    if let Err(e) = rt.block_on(b.start_worker(&project, &path, agent.as_deref())) {
-                        return fail("카드는 만들었지만 워커 시작 실패", e);
-                    }
-                }
-                Outcome::CardAdded(path)
-            }
-            Err(e) => fail("카드 만들기 실패", e),
-        },
-        Action::LoadAgents => {
-            let agents = rt.block_on(b.agents()).unwrap_or_default();
-            let bots = rt.block_on(b.bots()).unwrap_or_default();
-            Outcome::Agents(agents, bots)
-        }
-        Action::LoadIntake => match rt.block_on(b.intake_list(None)) {
-            Ok(v) => Outcome::Intake(v),
-            Err(e) => fail("수집함 읽기 실패", e),
-        },
-        Action::AddMemo { project, text } => {
-            let (title, body) = match text.split_once(" - ") {
-                Some((t, b)) => (t.trim().to_string(), b.trim().to_string()),
-                None => (text.trim().to_string(), String::new()),
-            };
-            match rt.block_on(b.intake_add(&project, &title, &body)) {
-                Ok(_) => Outcome::Info("들어온 일에 넣었습니다".into()),
-                Err(e) => fail("메모 넣기 실패", e),
-            }
-        }
-        Action::TriageToCard {
-            id,
-            title,
-            brief,
-            start,
-            project,
-            agent,
-        } => match rt.block_on(b.intake_triage(&id, "card", Some(&title), Some(&brief))) {
-            Ok(Some(card)) => {
-                if start {
-                    if let Err(e) = rt.block_on(b.start_worker(&project, &card, agent.as_deref())) {
-                        return fail("카드는 만들었지만 워커 시작 실패", e);
-                    }
-                }
-                Outcome::CardAdded(card)
-            }
-            Ok(None) => Outcome::Error("카드를 만들지 못했습니다".into()),
-            Err(e) => fail("카드 만들기 실패", e),
-        },
-        Action::Archive(id) => match rt.block_on(b.intake_triage(&id, "archive", None, None)) {
-            Ok(_) => Outcome::Info("보관했습니다".into()),
-            Err(e) => fail("보관 실패", e),
-        },
-        Action::CloseIntake(id) => match rt.block_on(b.intake_close(&id)) {
-            Ok(()) => Outcome::Info("닫았습니다".into()),
-            Err(e) => fail("닫기 실패", e),
-        },
-        Action::Reply { id, text } => match rt.block_on(b.intake_reply(&id, &text)) {
-            Ok(()) => Outcome::Info("답장을 보냈습니다".into()),
-            Err(e) => fail("답장 보내기 실패", e),
-        },
-        Action::AskOrchestratorTriage { project, id } => {
-            let text = format!(
-                "수집 항목 {id}를 `intake_get`으로 읽고 `intake_triage`로 분류해 주세요. 코드 작업이면 원문 없이도 일할 수 있게 짧은 brief와 done_when을 써서 카드로 만들고 워커를 붙여 주세요."
-            );
-            match rt.block_on(b.send_to_orchestrator(&project, &text)) {
-                Ok(()) => Outcome::Info("오케스트레이터에게 분류를 맡겼습니다".into()),
-                Err(e) => fail("오케스트레이터에게 보내기 실패", e),
-            }
-        }
-        Action::LoadConnectors => match rt.block_on(b.connectors()) {
-            Ok(v) => Outcome::Connectors(v),
-            Err(e) => fail("커넥터 읽기 실패", e),
-        },
-        Action::SaveConnector {
-            name,
-            project,
-            preset,
-            fields,
-        } => match rt.block_on(b.connector_save(&name, &project, &preset, fields)) {
-            Ok(()) => match rt.block_on(b.connector_sync(Some(&name))) {
-                Ok((n, errs)) if errs.is_empty() => {
-                    Outcome::Info(format!("{name} 연결됨 · 새 항목 {n}개"))
-                }
-                Ok((_, errs)) => {
-                    Outcome::Error(format!("저장했지만 동기화 실패: {}", errs.join("; ")))
-                }
-                Err(e) => fail("저장했지만 동기화 실패", e),
-            },
-            Err(e) => fail("커넥터 저장 실패", e),
-        },
-        Action::RemoveConnector(name) => match rt.block_on(b.connector_remove(&name)) {
-            Ok(()) => Outcome::Info(format!("{name} 연결을 지웠습니다")),
-            Err(e) => fail("지우기 실패", e),
-        },
-        Action::SyncConnectors(name) => match rt.block_on(b.connector_sync(name.as_deref())) {
-            Ok((n, errs)) if errs.is_empty() => Outcome::Info(format!("동기화 · 새 항목 {n}개")),
-            Ok((_, errs)) => Outcome::Error(format!("동기화 실패: {}", errs.join("; "))),
-            Err(e) => fail("동기화 실패", e),
-        },
-        Action::TestConnector(name) => match rt.block_on(b.connector_test(&name)) {
-            Ok(tools) => Outcome::Info(format!("{name} 정상 · 도구 {}개", tools.len())),
-            Err(e) => fail("연결 시험 실패", e),
-        },
-        Action::MoveStage { card, stage } => match rt.block_on(b.move_to_stage(&card, &stage)) {
-            Ok(stage) => {
-                Outcome::Info(format!("{} 단계로 옮겼습니다", format::stage_label(&stage)))
-            }
-            Err(e) => fail("단계를 옮기지 못했습니다", e),
-        },
-        Action::CheckUpdate(manual) => match latest_release_tag() {
-            Ok(tag) => Outcome::Update {
-                latest: jc_core::version::is_newer(&tag, jc_core::version::VERSION).then_some(tag),
-                manual,
-            },
-            Err(e) if manual => fail("업데이트를 확인하지 못했습니다", e),
-            Err(_) => Outcome::Update {
-                latest: None,
-                manual,
-            },
-        },
-        Action::RunUpdate => {
-            let exe = std::env::current_exe().ok();
-            let cli = exe
-                .as_ref()
-                .and_then(|e| e.parent())
-                .map(|d| d.join("jadecode"))
-                .filter(|p| p.exists())
-                .unwrap_or_else(|| std::path::PathBuf::from("jadecode"));
-            let mut cmd = std::process::Command::new(&cli);
-            cmd.arg("update");
-            // 지금 실행 중인 앱 번들을 갈아 끼우게 한다(/Applications 밖에 둔 경우 포함).
-            if let Some(app) = exe.as_ref().and_then(|e| {
-                e.ancestors()
-                    .find(|a| a.extension().is_some_and(|x| x == "app"))
-            }) {
-                cmd.env("JADECODE_APP", app);
-            }
-            match cmd.output() {
-                Ok(o) if o.status.success() => {
-                    Outcome::Info("업데이트를 설치했습니다. 앱을 다시 시작하면 적용됩니다".into())
-                }
-                Ok(o) => Outcome::Error(format!(
-                    "업데이트 실패: {}",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                )),
-                Err(e) => Outcome::Error(format!("업데이트 실패: {e}")),
-            }
-        }
-        Action::OpenFolder { card, terminal } => {
-            let Some(ws) = ws else {
-                return Outcome::Error("워크스페이스 위치를 알 수 없습니다".into());
-            };
-            let dir = match &card {
-                Some(c) => ws.join(c),
-                None => ws.to_path_buf(),
-            };
-            let r = if cfg!(target_os = "macos") {
-                let mut c = std::process::Command::new("open");
-                if terminal {
-                    c.args(["-a", "Terminal"]);
-                }
-                c.arg(&dir).spawn()
-            } else {
-                std::process::Command::new("xdg-open").arg(&dir).spawn()
-            };
-            match r {
-                Ok(_) => {
-                    Outcome::Info(format!("열었습니다: {}", tilde(&dir.display().to_string())))
-                }
-                Err(e) => Outcome::Error(format!("열기 실패: {e}")),
-            }
-        }
-    }
-}
-
-/// GitHub에서 초안이 아닌 최신 릴리즈 태그를 읽는다(curl 사용, 10초 제한).
-fn latest_release_tag() -> anyhow::Result<String> {
-    let out = std::process::Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "10",
-            "-H",
-            "User-Agent: jadecode-app",
-            "https://api.github.com/repos/jadewisemann/jadecode/releases?per_page=5",
-        ])
-        .output()?;
-    if !out.status.success() {
-        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
-        .find_map(|r| r["tag_name"].as_str().map(String::from))
-        .ok_or_else(|| anyhow::anyhow!("릴리즈를 찾지 못했습니다"))
-}
-
-/// 이벤트를 받아 공유 스냅숏을 갱신한다. 연결이 끊기면 2초마다 다시 붙는다.
-fn spawn_subscription_thread(board: Board, conn: crate::board::Connection, live: Arc<Live>) {
-    std::thread::Builder::new()
-        .name("jadecode-client-sub".into())
-        .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            rt.block_on(async move {
-                let mut board = board;
-                loop {
-                    if !board.is_connected() {
-                        live.connected.store(false, Ordering::Relaxed);
-                        live.version.fetch_add(1, Ordering::Relaxed);
-                        loop {
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                            if let Ok(b) = conn.open().await {
-                                board = b;
-                                break;
-                            }
-                        }
-                        live.connected.store(true, Ordering::Relaxed);
-                        if let Ok(mut s) = live.snap.lock() {
-                            *s = Arc::new(board.snapshot().clone());
-                        }
-                        live.version.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if board.poll().await.is_some() {
-                        if let Ok(mut s) = live.snap.lock() {
-                            // 이벤트가 왔을 때만 새 스냅숏을 만든다(프레임마다 아님).
-                            *s = Arc::new(board.snapshot().clone());
-                        }
-                        live.version.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            });
-        })
-        .ok();
-}
 // ---------- 끌어 놓기 ----------
 
 /// 칸반에서 끄는 카드.
@@ -1033,7 +492,7 @@ fn bot_image(look: &vm::BotLook, mood: vm::Mood) -> Arc<gpui::Image> {
             let svg = vm::bot_svg(&look.key, look.color, mood);
             Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::Svg,
-                vm::swap_red_blue(svg.as_bytes()),
+                svg_fix::swap_red_blue(svg.as_bytes()),
             ))
         })
         .clone()

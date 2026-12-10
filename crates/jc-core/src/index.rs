@@ -189,19 +189,9 @@ pub fn card_rows(conn: &Connection) -> Result<Vec<CardRow>> {
     Ok(rows)
 }
 
-/// 카드 대화에서 사람에게 보일 마지막 말(목록 미리보기). 없으면 None.
-pub const CHAT_KINDS: &[&str] = &[
-    "msg.human",
-    "instance.output",
-    "msg.ask",
-    "msg.report",
-    "msg.report_done",
-    "msg.propose",
-    "msg.escalation",
-    "msg.error",
-    "permission.requested",
-];
+pub use jc_proto::CHAT_KINDS;
 
+/// 카드 대화에서 사람에게 보일 마지막 말(목록 미리보기). 없으면 None.
 pub fn last_chat_line(conn: &Connection, topic: &str) -> Result<Option<String>> {
     let kinds = CHAT_KINDS
         .iter()

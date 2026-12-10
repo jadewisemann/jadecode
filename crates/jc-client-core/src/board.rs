@@ -207,19 +207,69 @@ pub struct ConnectorInfo {
     pub status: Option<(bool, String)>,
 }
 
-/// 서버 연결 설정.
-#[derive(Debug, Clone)]
-pub struct Connection {
-    pub socket: PathBuf,
+/// 서버에 닿는 길.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// 같은 컴퓨터의 유닉스 소켓(파일 권한 0600이 곧 인증이다).
+    Unix(PathBuf),
+    /// TCP 위 WebSocket(`ws://host:port/...`). 원격(tailnet)이나 루프백 TCP 서버.
+    /// `token`이 있으면 `Authorization: Bearer`로 보낸다.
+    Tcp { url: String, token: Option<String> },
 }
 
+/// 서버 연결 설정.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub endpoint: Endpoint,
+}
+
+/// 소켓 종류와 상관없이 WebSocket을 얹을 수 있는 스트림.
+pub trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Transport for T {}
+
+type Ws = tokio_tungstenite::WebSocketStream<Box<dyn Transport>>;
+
 impl Connection {
-    /// 워크스페이스에서 소켓 경로를 찾는다(`JADECODE_SOCKET` 우선).
+    /// 같은 컴퓨터의 유닉스 소켓.
+    pub fn unix(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            endpoint: Endpoint::Unix(socket.into()),
+        }
+    }
+
+    /// TCP 위 WebSocket. `url`은 `ws://host:port` 또는 `ws://host:port/경로`.
+    pub fn tcp(url: impl Into<String>, token: Option<String>) -> Self {
+        Self {
+            endpoint: Endpoint::Tcp {
+                url: url.into(),
+                token,
+            },
+        }
+    }
+
+    /// 유닉스 소켓이면 그 경로.
+    pub fn socket(&self) -> Option<&Path> {
+        match &self.endpoint {
+            Endpoint::Unix(p) => Some(p),
+            Endpoint::Tcp { .. } => None,
+        }
+    }
+
+    /// 사람이 읽는 주소(토큰은 빼고).
+    pub fn describe(&self) -> String {
+        match &self.endpoint {
+            Endpoint::Unix(p) => p.display().to_string(),
+            Endpoint::Tcp { url, .. } => url.clone(),
+        }
+    }
+
+    /// 워크스페이스에서 소켓 경로를 찾는다(`JADECODE_SOCKET` 우선, `JADECODE_URL`이면 TCP).
     pub fn discover(workspace: Option<&Path>) -> Result<Self> {
+        if let Ok(u) = std::env::var("JADECODE_URL") {
+            return Ok(Self::tcp(u, std::env::var("JADECODE_TOKEN").ok()));
+        }
         if let Ok(p) = std::env::var("JADECODE_SOCKET") {
-            return Ok(Self {
-                socket: PathBuf::from(p),
-            });
+            return Ok(Self::unix(p));
         }
         let ws = match workspace {
             Some(w) => w.to_path_buf(),
@@ -229,23 +279,55 @@ impl Connection {
         if let Ok(t) = std::fs::read_to_string(ws.join(".jadecode/server.json")) {
             if let Ok(v) = serde_json::from_str::<Value>(&t) {
                 if let Some(p) = v["socket"].as_str().filter(|s| !s.is_empty()) {
-                    return Ok(Self {
-                        socket: PathBuf::from(p),
-                    });
+                    return Ok(Self::unix(p));
                 }
             }
         }
-        Ok(Self {
-            socket: ws.join(".jadecode/jadecode.sock"),
-        })
+        Ok(Self::unix(ws.join(".jadecode/jadecode.sock")))
+    }
+
+    async fn connect_ws(&self) -> Result<Ws> {
+        match &self.endpoint {
+            Endpoint::Unix(socket) => {
+                let stream = connect_unix(socket).await?;
+                let (ws, _) =
+                    tokio_tungstenite::client_async("ws://localhost/jadecode", stream).await?;
+                Ok(ws)
+            }
+            Endpoint::Tcp { url, token } => {
+                use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+                let mut req = url
+                    .as_str()
+                    .into_client_request()
+                    .with_context(|| format!("잘못된 서버 주소: {url}"))?;
+                if let Some(t) = token {
+                    req.headers_mut().insert(
+                        "Authorization",
+                        format!("Bearer {t}")
+                            .parse()
+                            .context("토큰에 쓸 수 없는 글자가 있다")?,
+                    );
+                }
+                let host = req.uri().host().context("서버 주소에 호스트가 없다")?;
+                let port = req.uri().port_u16().unwrap_or(80);
+                let addr = format!(
+                    "{}:{port}",
+                    host.trim_start_matches('[').trim_end_matches(']')
+                );
+                let tcp = tokio::net::TcpStream::connect(&addr)
+                    .await
+                    .with_context(|| format!("서버에 붙을 수 없다: {url}"))?;
+                let _ = tcp.set_nodelay(true);
+                let stream: Box<dyn Transport> = Box::new(tcp);
+                let (ws, _) = tokio_tungstenite::client_async(req, stream).await?;
+                Ok(ws)
+            }
+        }
     }
 
     /// 스냅숏 + 구독. 돌려주는 `Board`가 이벤트를 받아 스냅숏을 갱신한다.
     pub async fn open(&self) -> Result<Board> {
-        let stream = tokio::net::UnixStream::connect(&self.socket)
-            .await
-            .with_context(|| format!("서버에 붙을 수 없다: {}", self.socket.display()))?;
-        let (ws, _) = tokio_tungstenite::client_async("ws://localhost/jadecode", stream).await?;
+        let ws = self.connect_ws().await?;
         let mut board = Board {
             conn: self.clone(),
             snapshot: BoardSnapshot::default(),
@@ -256,6 +338,22 @@ impl Connection {
         board.subscribe().await?;
         Ok(board)
     }
+}
+
+#[cfg(unix)]
+async fn connect_unix(socket: &Path) -> Result<Box<dyn Transport>> {
+    let s = tokio::net::UnixStream::connect(socket)
+        .await
+        .with_context(|| format!("서버에 붙을 수 없다: {}", socket.display()))?;
+    Ok(Box::new(s))
+}
+
+#[cfg(not(unix))]
+async fn connect_unix(socket: &Path) -> Result<Box<dyn Transport>> {
+    anyhow::bail!(
+        "이 플랫폼에는 유닉스 소켓이 없다: {}. TCP 주소로 붙어라",
+        socket.display()
+    )
 }
 
 /// 위로 올라가며 `jadecode.toml`이 있는 폴더를 찾는다.
@@ -274,7 +372,7 @@ pub fn find_workspace(start: &Path) -> Result<PathBuf> {
 pub struct Board {
     pub conn: Connection,
     pub snapshot: BoardSnapshot,
-    ws: Option<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>>,
+    ws: Option<Ws>,
     next_id: u64,
 }
 
@@ -282,9 +380,7 @@ impl Board {
     /// 연결 없이 스냅숏만 다루는 보드(성능 측정·시험용).
     pub fn new_for_bench() -> Self {
         Self {
-            conn: Connection {
-                socket: std::path::PathBuf::new(),
-            },
+            conn: Connection::unix(std::path::PathBuf::new()),
             snapshot: BoardSnapshot::default(),
             ws: None,
             next_id: 0,
@@ -497,7 +593,7 @@ impl Board {
                 self.snapshot.recent.drain(0..cut);
             }
         }
-        if jc_core::index::CHAT_KINDS.contains(&ev.kind.as_str())
+        if jc_proto::CHAT_KINDS.contains(&ev.kind.as_str())
             && !(ev.kind == "msg.report" && ev.body["auto"].as_bool() == Some(true))
         {
             let path = card_path_from_topic(&ev.topic);
@@ -1061,9 +1157,7 @@ mod tests {
 
     fn board() -> Board {
         Board {
-            conn: Connection {
-                socket: PathBuf::from("/nonexistent"),
-            },
+            conn: Connection::unix(PathBuf::from("/nonexistent")),
             snapshot: BoardSnapshot::default(),
             ws: None,
             next_id: 0,

@@ -1,0 +1,20 @@
+//! jadecode 클라이언트 코어.
+//!
+//! 화면 도구와 무관한 클라이언트 계층이다. 데스크톱(GPUI, nsh)과 휴대폰(nsh) 화면이 같이 쓴다.
+//!
+//! - [`board`]: 서버 연결(유닉스 소켓 또는 TCP), 스냅숏, 구독, RPC 묶음
+//! - [`controller`]: 화면이 보내는 동작과 받는 결과, 실시간 스냅숏, 플랫폼 훅([`controller::Host`])
+//! - [`view_model`]: 그릴 준비가 된 데이터(카드 묶음, 대화 줄, 인박스, markdown 블록, diff 줄)
+//! - [`format`]: 사람이 읽는 이름과 문장
+//! - [`theme`]: 색·크기·시간 토큰
+//! - [`prefs`]: 화면 설정 저장
+
+pub mod board;
+pub mod controller;
+pub mod format;
+pub mod prefs;
+pub mod theme;
+pub mod view_model;
+
+pub use board::{Board, BoardSnapshot, Card, Connection, Endpoint, SnapshotHandle};
+pub use controller::{Action, Client, Host, Live, NoHost, Outcome};

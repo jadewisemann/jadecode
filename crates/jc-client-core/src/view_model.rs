@@ -3,7 +3,6 @@
 //! GPUI 없이 테스트할 수 있도록 화면(`ui`)과 나눴다. 화면은 여기서 나온 값을 그리기만 한다.
 
 use crate::board::{BoardSnapshot, Card, EventRow};
-use std::path::Path;
 
 /// 기본 단계 순서. 프로젝트가 다른 단계를 쓰면 그 뒤에 등장 순서대로 붙는다.
 pub const DEFAULT_STAGES: [&str; 5] = ["refine", "implement", "verify", "pr", "report"];
@@ -34,11 +33,11 @@ impl Attention {
 
 /// `work/<p>/<c>` → 이벤트 주제 `project/<p>/card/<c>`.
 pub fn card_topic(card_path: &str) -> String {
-    jc_core::topic::card_topic(card_path)
+    jc_proto::topic::card_topic(card_path)
 }
 
 fn topic_is_card(topic: &str, card_path: &str) -> bool {
-    jc_core::topic::topic_matches(&card_topic(card_path), topic)
+    jc_proto::topic::topic_matches(&card_topic(card_path), topic)
 }
 
 /// 카드에 걸린 미해결 권한 요청 수.
@@ -310,7 +309,7 @@ pub fn thread(
         if exact {
             e.topic == topic
         } else {
-            jc_core::topic::topic_matches(topic, &e.topic)
+            jc_proto::topic::topic_matches(topic, &e.topic)
         }
     };
     let last = history.iter().map(|e| e.seq).max().unwrap_or(0);
@@ -828,79 +827,6 @@ pub fn diff_stat(lines: &[(DiffKind, String)]) -> (usize, usize, usize) {
     (files, add, del)
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).to_string())
-}
-
-/// 카드 폴더 안의 git 저장소(워크트리)를 찾아 바뀐 내용을 모은다.
-/// 카드 폴더 자체가 저장소 안에 있으면 그 폴더 범위만 본다.
-pub fn collect_diff(card_dir: &Path, max_lines: usize) -> String {
-    let mut repos: Vec<std::path::PathBuf> = vec![];
-    if let Ok(rd) = std::fs::read_dir(card_dir) {
-        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-        entries.sort();
-        for p in entries {
-            if p.is_dir() && p.join(".git").exists() {
-                repos.push(p);
-            }
-        }
-    }
-    let mut out = String::new();
-    let mut push_repo = |label: &str, dir: &Path, scope: Option<&str>| {
-        let mut args_status = vec!["status", "--porcelain"];
-        let mut args_diff = vec!["diff", "HEAD", "--no-color"];
-        if let Some(s) = scope {
-            args_status.extend(["--", s]);
-            args_diff.extend(["--", s]);
-        }
-        let status = git(dir, &args_status).unwrap_or_default();
-        let diff = git(dir, &args_diff)
-            .or_else(|| git(dir, &["diff", "--no-color"]))
-            .unwrap_or_default();
-        if status.trim().is_empty() && diff.trim().is_empty() {
-            return;
-        }
-        out.push_str(&format!("## {label}\n"));
-        for l in status.lines().filter(|l| l.starts_with("??")) {
-            out.push_str(l);
-            out.push('\n');
-        }
-        out.push_str(&diff);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-    };
-    for r in &repos {
-        let label = r
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        push_repo(&label, r, None);
-    }
-    if repos.is_empty() && git(card_dir, &["rev-parse", "--is-inside-work-tree"]).is_some() {
-        push_repo("카드 폴더", card_dir, Some("."));
-    }
-    let lines: Vec<&str> = out.lines().collect();
-    if lines.len() > max_lines {
-        let mut t = lines[..max_lines].join("\n");
-        t.push_str(&format!(
-            "\n… {}줄 더 있음 (터미널에서 git diff로 보세요)\n",
-            lines.len() - max_lines
-        ));
-        return t;
-    }
-    out
-}
-
 // ---------- 봇과의 대화(채팅) ----------
 
 /// 봇 하나가 화면에서 어떻게 보이는가.
@@ -1287,31 +1213,6 @@ pub fn chat_preview(e: &EventRow) -> (String, String) {
     (who, short(&text, 120))
 }
 
-/// SVG 안의 `#RRGGBB` 색을 `#BBGGRR`로 바꾼다.
-///
-/// gpui 0.2.2는 SVG 그림을 RGBA 그대로 BGRA 텍스처에 올려 빨강과 파랑이 뒤바뀐다
-/// (PNG·GIF는 바꿔 주는데 SVG만 빠졌다). 미리 뒤집어 두면 제 색으로 보인다.
-pub fn swap_red_blue(svg: &[u8]) -> Vec<u8> {
-    let mut out = svg.to_vec();
-    let mut i = 0;
-    while i + 7 <= out.len() {
-        if out[i] == b'#' && out[i + 1..i + 7].iter().all(|c| c.is_ascii_hexdigit()) {
-            let end_ok = out
-                .get(i + 7)
-                .map(|c| !c.is_ascii_hexdigit())
-                .unwrap_or(true);
-            if end_ok {
-                out.swap(i + 1, i + 5);
-                out.swap(i + 2, i + 6);
-                i += 7;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
 /// 봇의 지금 상태. 따로 점이나 배지를 달지 않고 아바타의 눈으로 보여 준다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mood {
@@ -1681,42 +1582,6 @@ mod tests {
         assert_eq!(l[4].0, DiffKind::Hunk);
     }
 
-    #[test]
-    fn collect_diff_in_card_repo() {
-        let root = std::env::temp_dir().join(format!("jc-vm-diff-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let repo = root.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let g = |args: &[&str]| {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(args)
-                .output()
-                .unwrap()
-        };
-        if g(&["init", "-q"]).status.success() {
-            std::fs::write(repo.join("a.txt"), "one\n").unwrap();
-            g(&["add", "."]);
-            g(&[
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "user.name=t",
-                "commit",
-                "-qm",
-                "init",
-            ]);
-            std::fs::write(repo.join("a.txt"), "two\n").unwrap();
-            std::fs::write(repo.join("b.txt"), "new\n").unwrap();
-            let d = collect_diff(&root, 1000);
-            assert!(d.contains("## repo"), "{d}");
-            assert!(d.contains("+two"), "{d}");
-            assert!(d.contains("?? b.txt"), "{d}");
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     fn row(seq: u64, kind: &str, body: serde_json::Value) -> EventRow {
         EventRow {
             seq,
@@ -1914,15 +1779,5 @@ mod tests {
         let names: Vec<&str> = m.iter().map(|(b, _)| b.as_str()).collect();
         assert_eq!(names, vec!["researcher", "worker", "reviewer"]);
         assert!(m[0].1.is_some() && m[1].1.is_none());
-    }
-
-    #[test]
-    fn svg_colors_swap_red_and_blue() {
-        let s = br##"<a fill="#6e98ff" b="#fff" c="url(#g-x)" d="#12345678"/>"##;
-        let out = String::from_utf8(swap_red_blue(s)).unwrap();
-        assert!(out.contains("#ff986e"), "{out}");
-        assert!(out.contains("#fff\""));
-        assert!(out.contains("#g-x"));
-        assert!(out.contains("#12345678"));
     }
 }

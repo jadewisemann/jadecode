@@ -1,0 +1,9 @@
+[package]
+name = "jc-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "jadecode 프로토콜 공용 정의: 주제, 판, 대화 종류 (서버·클라이언트·휴대폰 공용, 무거운 의존성 없음)"
+
+[dependencies]
+anyhow.workspace = true
