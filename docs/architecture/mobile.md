@@ -403,6 +403,18 @@ seq는 전역·빈틈없고 재시작과 색인 재생성 뒤에도 이어진다
 | **M4 넓히기** | 다른 OS 휴대폰(코어·FFI 그대로), 파일별 diff, 접수함 분류·답장, 휴대폰에서 기기 목록, 태블릿 분할 레이아웃 | 각 M | 점진 | |
 | M5 나중 | 휴대폰 터미널(일회용 티켓 WebSocket, `questions.md:70`), Live Activity·위젯, 내장 tsnet/libtailscale, GPUI 모바일·nsh 재평가 | | | 4절 재평가 조건 |
 
+> **반영(2026-12-10, M2 첫걸음: nsh 휴대폰 앱)**: 휴대폰도 데스크톱과 같은 nsh 화면 코드(`crates/jc-app`)를 쓴다. 아래는 이 환경에서 시험으로 확인한 것과 확인하지 못한 것을 나눠 적는다.
+>
+> - 휴대폰 루트 `jc_app::mobile::root()`(`crates/jc-app/src/mobile.rs`): 앱 id `dev.jadewisemann.jadecode`, 받는 링크 스킴 `jadecode`, 어두운 모양. 단계는 짝짓기 → 붙는 중 → 셸이고, 저장한 짝으로 붙지 못하면 "다시 시도"·"짝 끊기" 화면을 보인다.
+> - 짝짓기: `jadecode pair`의 QR을 카메라로 찍으면 `jadecode://pair` 링크로 앱이 열리고(`next_url_scheme_open`) 곧장 `jc_client_core::pair::pair`를 부른다. 주소를 붙여 넣어도 된다. 결과(서버 주소·기기 토큰)는 nsh 앱 데이터 폴더의 `paired.json`(unix 0600)에 두고 다음 실행부터 곧장 붙는다. 설정의 "짝 끊기"가 파일을 지운다(서버 쪽 기기는 `jadecode devices revoke`).
+> - 좁은 화면 셸(`shell.rs`): 600pt 미만이면 사이드바 대신 위 막대(메뉴·화면 이름·프로젝트·찾기·새 일), 아래 탭(오케스트레이터·확인 요청·보드·설정, 배지), 왼쪽 서랍(사이드바 그대로)을 쓴다. 카드 패널은 보드를 통째로 덮는다. 안전 영역만큼 띄우고, 화면 키보드가 뜨면 탭을 숨기고 키보드 높이만큼 비운다(Android `adjustNothing`).
+> - 원격 연결은 `act` 범위라 관리자 전용 화면(연결 설정, 프로젝트 추가, 지금 동기화)이 숨는다(앞 반영).
+> - Android 묶음: `crates/jc-android`(cdylib `libjadecode.so`, `nsh_android::main!(jc_app::mobile::root())`), `tools/android-lib.sh`(NDK로 빌드해 `android/build/jniLibs/arm64-v8a/libnsh.so`로 두고, Cargo.lock과 같은 판의 nsh Java 소스를 복사), `android/`(Gradle, AGP 8.7.3, compileSdk 35, minSdk 26, arm64, `com.longbridge.nsh.AppActivity` + `com.longbridge.nsh.RUST` 메타데이터, `jadecode://pair` 링크, INTERNET, tailnet 위 `ws://`라 평문 허용). CI `.github/workflows/android.yml`이 디버그 APK를 아티팩트로 올린다. nsh 라이브러리 이름이 이미 `nsh`라서 우리 cdylib 이름을 `jadecode`로 두고 APK에 넣을 때 `libnsh.so`로 바꾼다.
+> - 데스크톱에서 휴대폰 흐름 보기: `jadecode-app --phone`이 390x844 창에 휴대폰 루트를 띄운다(Linux). 스크린샷 `docs/screenshots/phone/`.
+> - 시험: `crates/jc-app/tests/phone.rs`(좁은 셸·서랍·카드 패널, 확인 요청 배지, 키보드, 실제 서버와 짝짓기 → 다시 열어 곧장 붙기 → 짝 끊기, 카메라 링크로 짝짓기, 닿지 않는 서버). `mobile.rs` 단위 시험(저장 왕복, 0600).
+> - 이 환경에서 확인한 것: `aarch64-linux-android`로 `jc-app`·`jc-android` clippy 통과(C 의존성은 호스트 clang으로 대신 컴파일, 링크는 안 함). 확인하지 못한 것: NDK 링크, APK 조립, 실기기 실행. 이 환경은 Android SDK·NDK를 받을 수 없어서(dl.google.com 차단) CI 결과로 본다.
+> - 남은 일: 토큰을 Android Keystore에 두기(지금은 앱 전용 폴더 파일), 서명한 릴리스 APK와 앱 아이콘, 휴대폰에서 단축키 안내 숨기기, 보드 터치 드래그 실기기 확인, iOS 묶음.
+
 - **충돌 해결**(푸시 시점): 동반 앱 제안은 앱 전 ntfy 다리, 공유 코어·서버 우선 제안은 앱 뒤 푸시였다. 만드는 순서는 앱(M2) → 푸시(M3)로 두되, 사용자가 매일 쓰는 첫 릴리스는 둘을 묶는다. 앱 전 다리는 선택으로 둔다.
 - **충돌 해결**(M0 범위): 서버 우선 제안의 큰 P0를 정합성·보안(M0a)과 코어 분리(M0b)로 나눠 따로 내보낼 수 있게 한다.
 

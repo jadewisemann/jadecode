@@ -1,0 +1,511 @@
+//! 휴대폰 진입점: 짝짓기 → 저장한 토큰으로 서버에 붙기 → 데스크톱과 같은 셸.
+//!
+//! - 처음에는 짝짓기 화면이 뜬다. 서버 머신에서 `jadecode pair`가 보여 준 QR을 카메라로 찍으면
+//!   `jadecode://pair?…` 링크로 앱이 열리고 바로 짝짓는다. 주소를 붙여 넣어도 된다.
+//! - 짝지은 결과(서버 주소·기기 토큰)는 앱 데이터 폴더의 `paired.json`에 둔다(앱만 읽는 폴더,
+//!   unix에서는 0600). 다음 실행부터는 이 파일로 곧장 붙는다.
+//! - 붙지 못하면 다시 시도하거나 짝을 끊고 처음부터 할 수 있다. 설정 화면에서도 짝을 끊는다.
+//!
+//! 서버와 이야기하는 일은 std 스레드의 tokio 런타임이 하고, 결과는 채널로 엔진 스레드에 넘긴다.
+
+use crate::bridge::{self, Boot};
+use crate::parts::*;
+use crate::shell;
+use crate::state::BackendInfo;
+use jc_client_core::controller::{Client, NoHost};
+use jc_client_core::pair::{self, DeviceInfo, PairUri, Paired};
+use nsh_core::platform::Os;
+use nsh_core::prelude::*;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// 휴대폰 앱이 지금 어느 단계에 있는가. `global::<Gate>()`로 어디서나 읽고 바꾼다.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Gate {
+    /// 짝짓기 화면. 앞서 실패했으면 까닭을 보인다.
+    #[default]
+    Pairing,
+    PairFailed(String),
+    /// 서버에 붙는 중.
+    Connecting(String),
+    /// 저장한 짝으로 붙지 못했다(서버가 꺼졌거나 토큰이 해지됐다).
+    Offline(String),
+    /// 셸이 떠 있다.
+    Ready,
+}
+
+// ---------- 저장 ----------
+
+/// 짝 정보를 둘 파일 이름.
+pub const STORE_FILE: &str = "paired.json";
+
+static STORE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// 짝 정보를 둘 폴더를 정한다(시험·특별한 호스트). 정하지 않으면 nsh의 앱 데이터 폴더를 쓴다.
+pub fn set_store_dir(dir: impl Into<PathBuf>) {
+    if let Ok(mut g) = STORE_DIR.lock() {
+        *g = Some(dir.into());
+    }
+}
+
+/// 짝 정보 파일 경로. 엔진 스레드에서 부른다(앱 데이터 폴더는 엔진이 안다).
+fn store_path() -> Option<PathBuf> {
+    let dir = STORE_DIR
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(nsh_core::element::data_dir)?;
+    Some(dir.join(STORE_FILE))
+}
+
+/// 저장한 짝을 읽는다. 없거나 깨졌으면 `None`.
+pub fn load(path: &Path) -> Option<Paired> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let s = |k: &str| v[k].as_str().map(str::to_string);
+    Some(Paired {
+        url: s("url")?,
+        token: s("token")?,
+        device_id: s("device_id").unwrap_or_default(),
+        workspace_id: s("workspace_id").unwrap_or_default(),
+        scopes: v["scopes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+/// 짝을 저장한다. 임시 파일에 쓰고 바꿔 끼워, 쓰다 멈춰도 반쪽 파일이 남지 않는다.
+pub fn save(path: &Path, p: &Paired) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let body = json!({
+        "url": p.url, "token": p.token, "device_id": p.device_id,
+        "workspace_id": p.workspace_id, "scopes": p.scopes,
+    });
+    let tmp = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(&tmp)?;
+        f.write_all(serde_json::to_string_pretty(&body)?.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// 이 기기의 짝을 지우고 짝짓기 화면으로 돌아간다(설정의 "짝 끊기").
+/// 서버 쪽 기기 기록은 남는다. 서버에서 `jadecode devices revoke`로 지운다.
+pub fn forget() {
+    if let Some(p) = store_path() {
+        let _ = std::fs::remove_file(p);
+    }
+    global::<Gate>().set(Gate::Pairing);
+}
+
+// ---------- 연결 ----------
+
+enum Job {
+    /// QR 주소로 짝짓고 저장한 뒤 붙는다.
+    Pair {
+        uri: String,
+        device: DeviceInfo,
+        store: Option<PathBuf>,
+    },
+    /// 저장한 짝으로 붙는다.
+    Resume(Paired),
+}
+
+/// 서버 주소에서 사람이 읽을 이름("100.64.0.2:7700").
+fn host_of(url: &str) -> String {
+    url.trim_start_matches("ws://")
+        .trim_start_matches("wss://")
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .to_string()
+}
+
+/// 서버 스레드에서 돈다: 짝짓기(필요하면) → 보드 열기 → 동작·구독 스레드 시작.
+fn connect(job: Job) -> Result<Boot, (bool, String)> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| (false, format!("{e}")))?;
+    let (paired, fresh) = match job {
+        Job::Pair { uri, device, store } => {
+            let p = rt
+                .block_on(pair::pair(&uri, &device))
+                .map_err(|e| (true, format!("{e:#}")))?;
+            if let Some(path) = store
+                && let Err(e) = save(&path, &p)
+            {
+                log::warn!("짝 정보를 저장하지 못했다: {e}");
+            }
+            (p, true)
+        }
+        Job::Resume(p) => (p, false),
+    };
+    let conn = paired.connection();
+    let board = rt
+        .block_on(conn.open())
+        .map_err(|e| (fresh, format!("{e:#}")))?;
+    drop(rt);
+    let client = Client::start(board, conn, Arc::new(NoHost));
+    Ok(Boot::from_client(
+        client,
+        BackendInfo {
+            label: format!("원격 · {}", host_of(&paired.url)),
+            embedded: false,
+            paired: true,
+        },
+    ))
+}
+
+/// 이 기기를 서버에 소개하는 말.
+fn device_info(name: &str) -> DeviceInfo {
+    let platform = match nsh_core::element::try_os() {
+        Some(Os::Android) => "android",
+        Some(Os::Ios) => "ios",
+        Some(Os::MacOs) => "macos",
+        Some(Os::Windows) => "windows",
+        _ => "linux",
+    };
+    DeviceInfo {
+        name: name.trim().to_string(),
+        platform: platform.into(),
+        app_version: env!("CARGO_PKG_VERSION").into(),
+    }
+}
+
+fn default_device_name() -> String {
+    match nsh_core::element::try_os() {
+        Some(Os::Android) => "Android 휴대폰".into(),
+        Some(Os::Ios) => "iPhone".into(),
+        _ => "휴대폰".into(),
+    }
+}
+
+// ---------- 화면 ----------
+
+/// 앱 id(Android 패키지 이름과 같다).
+pub const APP_ID: &str = "dev.jadewisemann.jadecode";
+
+/// 휴대폰 앱의 루트: 앱 id, 받을 링크 스킴(`jadecode://pair`), 어두운 모양.
+/// Android 진입점(`jc-android`)이 이것을 띄운다.
+pub fn root() -> nsh_core::element::Root {
+    nsh_core::element::Root::of::<Phone>()
+        .app_id(APP_ID)
+        .url_schemes(["jadecode"])
+        .appearance(nsh_core::platform::Appearance::Dark)
+}
+
+/// 휴대폰 앱의 루트 컴포넌트.
+#[component]
+pub fn Phone() -> impl IntoElement {
+    // 데스크톱(`jadecode-app --phone`)에서는 휴대폰 크기 창 하나에, 휴대폰에서는 화면 전체에 그린다.
+    if nsh_core::element::os().is_desktop()
+        && nsh_core::element::idiom() != nsh_core::platform::Idiom::Terminal
+    {
+        nsh_core::element::desktop::window()
+            .id("main")
+            .title("jadecode (휴대폰)")
+            .default_size(size(px(390.), px(844.)))
+            .content(|| phone_body().into_element())
+            .into_element()
+    } else {
+        phone_body().into_element()
+    }
+}
+
+fn phone_body() -> impl IntoElement {
+    let gate = global::<Gate>();
+    let uri = signal(String::new());
+    let name = signal(default_device_name());
+
+    // 서버 스레드 → 엔진 스레드.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<Boot, (bool, String)>>();
+    spawn(async move {
+        while let Some(r) = rx.recv().await {
+            match r {
+                Ok(boot) => {
+                    bridge::install(boot);
+                    gate.set(Gate::Ready);
+                }
+                // 짝짓기 도중 실패: 짝짓기 화면에 까닭을 보인다.
+                Err((true, e)) => gate.set(Gate::PairFailed(e)),
+                // 저장한 짝으로 붙지 못함: 다시 시도하거나 짝을 끊는다.
+                Err((false, e)) => gate.set(Gate::Offline(e)),
+            }
+        }
+    });
+    let run = {
+        let tx = tx.clone();
+        move |job: Job| {
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("jc-phone-connect".into())
+                .spawn(move || {
+                    let _ = tx.send(connect(job));
+                });
+        }
+    };
+    let begin_pair = {
+        let run = run.clone();
+        move || {
+            let text = uri.get_untracked();
+            if let Err(e) = PairUri::parse(&text) {
+                gate.set(Gate::PairFailed(format!("{e}")));
+                return;
+            }
+            gate.set(Gate::Connecting("짝짓는 중…".into()));
+            run(Job::Pair {
+                uri: text.trim().to_string(),
+                device: device_info(&name.get_untracked()),
+                store: store_path(),
+            });
+        }
+    };
+    let resume = {
+        let run = run.clone();
+        move || match store_path().as_deref().and_then(load) {
+            Some(p) => {
+                gate.set(Gate::Connecting(format!("{}에 붙는 중…", host_of(&p.url))));
+                run(Job::Resume(p));
+            }
+            None => gate.set(Gate::Pairing),
+        }
+    };
+
+    // 처음 뜰 때: 저장한 짝이 있으면 곧장 붙는다.
+    if !matches!(gate.get_untracked(), Gate::Ready) {
+        resume();
+    }
+
+    // QR을 카메라로 찍어 들어온 `jadecode://pair` 링크.
+    {
+        let begin_pair = begin_pair.clone();
+        spawn(async move {
+            loop {
+                let link = nsh_core::element::next_url_scheme_open().await;
+                if link.is_empty() {
+                    break;
+                }
+                if link.starts_with("jadecode://pair") {
+                    uri.set(link);
+                    if matches!(gate.get_untracked(), Gate::Pairing | Gate::PairFailed(_)) {
+                        begin_pair();
+                    }
+                }
+            }
+        });
+    }
+
+    view()
+        .flex_1()
+        .flex_col()
+        .bg(rgb(BG))
+        .child(dynamic(move || match gate.get() {
+            Gate::Ready => {
+                bridge::mount();
+                shell::shell().into_element()
+            }
+            Gate::Pairing => pair_screen(uri, name, None, begin_pair.clone()).into_element(),
+            Gate::PairFailed(e) => {
+                pair_screen(uri, name, Some(e), begin_pair.clone()).into_element()
+            }
+            Gate::Connecting(what) => connecting(what).into_element(),
+            Gate::Offline(e) => offline(e, resume.clone()).into_element(),
+        }))
+}
+
+/// 가운데 맞춘 좁은 카드 모양 칸(휴대폰 폭에 맞고, 넓은 창에서도 가운데에 선다).
+fn frame() -> View {
+    let inset = safe_area();
+    view()
+        .flex_1()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .pt(px(inset.top.0 + 24.))
+        .pb(px(inset.bottom.0 + 24.))
+        .px(px(20.))
+}
+
+fn card() -> View {
+    view()
+        .w_full()
+        .max_w(px(420.))
+        .flex_col()
+        .gap(px(14.))
+        .p(px(20.))
+        .rounded(px(14.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(LINE))
+}
+
+fn brand_row() -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            view()
+                .w(px(28.))
+                .h(px(28.))
+                .rounded(px(8.))
+                .bg(rgb(ACCENT))
+                .items_center()
+                .justify_center()
+                .child(txt(FS_BODY, 0xffffff, "j").font_weight(W_BOLD)),
+        )
+        .child(txt(FS_TITLE, TEXT, "jadecode").font_weight(W_SEMI))
+}
+
+fn field(id: &'static str, value: Signal<String>, placeholder: &'static str) -> impl IntoElement {
+    nsh_base::input()
+        .test_id(id)
+        .value(value)
+        .on_change(move |t: &str| value.set(t.to_string()))
+        .placeholder(placeholder)
+        .min_w(px(0.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(10.))
+        .bg(rgb(INPUT))
+        .border_1()
+        .border_color(rgb(LINE2))
+        .focus(|x| x.border_color(rgba_of(ACCENT, 0.6)))
+        .text_size(px(FS_SM))
+        .text_color(rgb(TEXT))
+        .placeholder_color(rgb(FAINT))
+        .caret_color(rgb(ACCENT))
+}
+
+fn pair_screen(
+    uri: Signal<String>,
+    name: Signal<String>,
+    error: Option<String>,
+    go: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
+    let mut c = card()
+        .test_id("pair")
+        .child(brand_row())
+        .child(txt(FS_BODY, TEXT, "서버와 짝짓기").font_weight(W_SEMI))
+        .child(txt(
+            FS_SM,
+            MUTED,
+            "서버 머신에서 `jadecode pair`를 실행하면 QR이 나옵니다. 휴대폰 카메라로 찍으면 이 앱이 열리며 바로 짝짓습니다. 주소를 복사해 붙여 넣어도 됩니다.",
+        ))
+        .child(section("짝짓기 주소"))
+        .child(field("pair-uri", uri, "jadecode://pair?host=…#code=…"))
+        .child(
+            view().flex_row().gap(px(8.)).child(
+                btn_sm("붙여넣기", Btn::Secondary)
+                    .test_id("pair-paste")
+                    .on_press(move || {
+                        spawn(async move {
+                            let t = nsh_core::element::clipboard_text().await;
+                            if !t.trim().is_empty() {
+                                uri.set(t.trim().to_string());
+                            }
+                        });
+                    }),
+            ),
+        )
+        .child(section("이 기기 이름"))
+        .child(field("pair-device", name, "서버의 기기 목록에 보일 이름"));
+    if let Some(e) = error {
+        c = c.child(txt(FS_SM, RED, e).test_id("pair-error").selectable(true));
+    }
+    frame().child(c.child(btn("짝짓기", Btn::Primary).test_id("pair-go").on_press(go)))
+}
+
+fn connecting(what: String) -> impl IntoElement {
+    frame().child(
+        card()
+            .test_id("connecting")
+            .child(brand_row())
+            .child(txt(FS_BODY, TEXT, what))
+            .child(txt(
+                FS_SM,
+                FAINT,
+                "서버가 응답하지 않으면 잠시 뒤 다시 알려 드립니다.",
+            )),
+    )
+}
+
+fn offline(error: String, retry: impl Fn() + Clone + 'static) -> impl IntoElement {
+    frame().child(
+        card()
+            .test_id("offline")
+            .child(brand_row())
+            .child(txt(FS_BODY, TEXT, "서버에 붙지 못했습니다").font_weight(W_SEMI))
+            .child(txt(FS_SM, RED, error).selectable(true))
+            .child(txt(
+                FS_SM,
+                MUTED,
+                "서버가 꺼져 있거나 같은 네트워크(Tailscale 등)에 있지 않을 수 있습니다. 서버에서 이 기기를 해지했다면 짝을 끊고 다시 짝지으세요.",
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(
+                        btn("다시 시도", Btn::Primary)
+                            .test_id("retry")
+                            .on_press(retry),
+                    )
+                    .child(
+                        btn("짝 끊기", Btn::Secondary)
+                            .test_id("unpair")
+                            .on_press(forget),
+                    ),
+            ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_pairing_round_trips() {
+        let dir = std::env::temp_dir().join(format!("jc-phone-{}", std::process::id()));
+        let path = dir.join(STORE_FILE);
+        let p = Paired {
+            url: "ws://100.64.0.2:7700/jadecode".into(),
+            token: "jcd_secret".into(),
+            device_id: "d1".into(),
+            workspace_id: "w1".into(),
+            scopes: vec!["act".into()],
+        };
+        save(&path, &p).unwrap();
+        let back = load(&path).unwrap();
+        assert_eq!(back.url, p.url);
+        assert_eq!(back.token, p.token);
+        assert_eq!(back.scopes, p.scopes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(host_of(&p.url), "100.64.0.2:7700");
+        std::fs::write(&path, "{").unwrap();
+        assert!(load(&path).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -356,6 +356,22 @@ pub fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 휴대폰 루트(`mobile::root`)를 휴대폰 크기 창(390x844)에 띄운다(`jadecode-app --phone`).
+/// 짝짓기·좁은 화면 셸을 데스크톱에서 그대로 확인하는 개발용이다. 짝 정보는 앱 데이터 폴더에 둔다.
+#[cfg(target_os = "linux")]
+pub fn run_phone() -> anyhow::Result<()> {
+    use nsh_platform_linux::{AppOptions, AppSource, Appearance, run_app};
+    let options = AppOptions {
+        app_id: "dev.jadewisemann.jadecode.phone".into(),
+        title: "jadecode (휴대폰)".into(),
+        size: (390, 844),
+        appearance: Appearance::Dark,
+        ..AppOptions::default()
+    };
+    let _ = run_app(AppSource::Rust(crate::mobile::root()), options);
+    Ok(())
+}
+
 /// 데스크톱 창을 띄우고 끝날 때까지 돈다(`install` 뒤에 부른다).
 /// 창을 닫아도 엔진을 남긴다(`keep_alive_on_close`): Dock·메뉴 막대 아이콘으로 다시 연다.
 /// (이 환경에서 macOS는 빌드해 보지 못했다: nsh-platform-macos 0.9.0 소스에 맞춰 썼다.)

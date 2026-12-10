@@ -9,6 +9,11 @@ fn main() -> anyhow::Result<()> {
 
     jc_client::logging::init();
     jc_client::logging::install_panic_hook();
+    // 개발용: 휴대폰 루트를 휴대폰 크기 창에 띄운다(짝짓기부터).
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--phone") {
+        return jc_app::desktop::run_phone();
+    }
     let workspace = std::env::args().nth(1).map(std::path::PathBuf::from);
     let backend = jc_client::local::ensure_backend(workspace.as_deref())?;
     let embedded = matches!(backend.kind, jc_client::local::BackendKind::Embedded);
@@ -28,7 +33,14 @@ fn main() -> anyhow::Result<()> {
     let board = rt.block_on(conn.open())?;
     drop(rt);
     let client = Client::start(board, conn, Arc::new(DesktopHost));
-    jc_app::install(Boot::from_client(client, BackendInfo { label, embedded }));
+    jc_app::install(Boot::from_client(
+        client,
+        BackendInfo {
+            label,
+            embedded,
+            paired: false,
+        },
+    ));
     jc_app::desktop::run()
 }
 

@@ -44,6 +44,7 @@ impl Boot {
             backend: BackendInfo {
                 label: "오프라인".into(),
                 embedded: false,
+                paired: false,
             },
         };
         (boot, actions, out_tx)

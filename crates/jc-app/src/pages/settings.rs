@@ -460,6 +460,9 @@ fn backend_tile(s: AppState) -> View {
                 .child(rtxt(FS_SUB, FAINT, move || {
                     if s.backend.with(|b| b.embedded) {
                         "앱 안에서 띄운 로컬 백엔드입니다. 앱을 닫으면 함께 멈춥니다".to_string()
+                    } else if s.backend.with(|b| b.paired) {
+                        "짝지은 서버에 붙어 있습니다. 짝을 끊으면 이 기기의 토큰을 지웁니다"
+                            .to_string()
                     } else {
                         "따로 떠 있는 서버에 붙어 있습니다".to_string()
                     }
@@ -472,6 +475,14 @@ fn backend_tile(s: AppState) -> View {
                 pill("연결 끊김", Tone::Err).into_element()
             }
         }))
+        .child(when(
+            move || s.backend.with(|b| b.paired),
+            || {
+                btn_sm("짝 끊기", Btn::Secondary)
+                    .test_id("forget-pairing")
+                    .on_press(crate::mobile::forget)
+            },
+        ))
 }
 
 /// 로그 폴더 열기.

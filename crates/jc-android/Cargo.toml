@@ -1,0 +1,21 @@
+[package]
+name = "jc-android"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+rust-version = "1.97"
+description = "jadecode Android 앱의 libnsh.so: nsh Android 호스트가 불러 휴대폰 루트(jc_app::mobile::Phone)를 띄운다"
+publish = false
+
+# nsh의 Java 쪽(`System.loadLibrary("nsh")`)은 libnsh.so를 찾는다. 그런데 nsh-platform-android의
+# 라이브러리 이름이 이미 `nsh`라서 같은 이름을 쓸 수 없다. 빌드한 libjadecode.so를 APK의
+# `lib/arm64-v8a/libnsh.so`로 넣는다(`tools/android-lib.sh`).
+[lib]
+name = "jadecode"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+# Android가 아닌 타깃에서는 빈 라이브러리다(워크스페이스 빌드가 nsh·GTK를 끌어오지 않게).
+[target.'cfg(target_os = "android")'.dependencies]
+jc-app = { path = "../jc-app" }
+nsh-android = { package = "nsh-platform-android", version = "=0.9.0", default-features = false, features = ["svg", "term", "editor", "highlight"] }

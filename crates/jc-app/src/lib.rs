@@ -7,10 +7,12 @@
 //! - `chat`: 대화 목록과 컴포저(오케스트레이터·카드 패널이 같이 쓴다).
 //! - `overlay`: 모달(새 프로젝트·새 카드·빠른 입력), 명령 팔레트, 토스트.
 //! - `desktop`: 메뉴, 단축키, 트레이, 알림.
+//! - `mobile`: 휴대폰 루트(짝짓기 → 저장한 토큰으로 연결 → 같은 셸).
 
 pub mod bridge;
 pub mod chat;
 pub mod desktop;
+pub mod mobile;
 pub mod overlay;
 pub mod pages;
 pub mod parts;

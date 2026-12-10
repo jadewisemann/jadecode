@@ -26,47 +26,284 @@ pub fn shell() -> impl IntoElement {
             });
         }
     });
-    // 화면은 보드가 비었는지와 nav만 보고 다시 만든다. 스냅숏을 직접 읽으면 판이 바뀔 때마다
-    // 화면이 새로 만들어져 컴포저에 쓰던 글과 포커스가 날아간다.
-    let none = computed(move || s.snap.with(|x| x.projects.is_empty() && x.cards.is_empty()));
-    // 화면을 만든 횟수. 시험이 `page-<n>`으로 화면이 다시 만들어졌는지 본다.
-    let built = std::cell::Cell::new(0u64);
+    // 좁은 화면(휴대폰, 600pt 미만)은 사이드바 대신 위 막대·아래 탭·서랍을 쓴다.
+    let compact = computed(|| horizontal_size_class() == SizeClass::Compact);
+    dynamic(move || {
+        if compact.get() {
+            phone_shell().into_element()
+        } else {
+            desk_shell().into_element()
+        }
+    })
+}
+
+/// 넓은 창: 사이드바 + 화면.
+fn desk_shell() -> impl IntoElement {
     view()
         .flex_1()
         .flex_row()
         .bg(rgb(BG))
         .child(sidebar())
-        .child(
+        .child(page_area())
+        .child(overlay::modal_host())
+        .child(overlay::toast_host())
+}
+
+/// 지금 고른 화면. 보드가 비었는지와 nav만 보고 다시 만든다. 스냅숏을 직접 읽으면 판이 바뀔
+/// 때마다 화면이 새로 만들어져 컴포저에 쓰던 글과 포커스가 날아간다.
+fn page_area() -> View {
+    let s = st();
+    let none = computed(move || s.snap.with(|x| x.projects.is_empty() && x.cards.is_empty()));
+    // 화면을 만든 횟수. 시험이 `page-<n>`으로 화면이 다시 만들어졌는지 본다.
+    let built = std::cell::Cell::new(0u64);
+    view()
+        .flex_1()
+        .flex_col()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .child(dynamic(move || {
+            let empty = none.get();
+            let nav = s.nav.get();
+            let page = if empty && nav != Nav::Settings {
+                pages::welcome::page().into_element()
+            } else {
+                match nav {
+                    Nav::Orchestrator => pages::orchestrator::page().into_element(),
+                    Nav::Inbox => pages::inbox::page().into_element(),
+                    Nav::Board => pages::board::page().into_element(),
+                    Nav::Settings => pages::settings::page().into_element(),
+                }
+            };
+            let n = built.get() + 1;
+            built.set(n);
             view()
+                .test_id(&format!("page-{n}"))
                 .flex_1()
                 .flex_col()
                 .min_w(px(0.))
-                .child(dynamic(move || {
-                    let empty = none.get();
-                    let nav = s.nav.get();
-                    let page = if empty && nav != Nav::Settings {
-                        pages::welcome::page().into_element()
-                    } else {
-                        match nav {
-                            Nav::Orchestrator => pages::orchestrator::page().into_element(),
-                            Nav::Inbox => pages::inbox::page().into_element(),
-                            Nav::Board => pages::board::page().into_element(),
-                            Nav::Settings => pages::settings::page().into_element(),
-                        }
-                    };
-                    let n = built.get() + 1;
-                    built.set(n);
-                    view()
-                        .test_id(&format!("page-{n}"))
-                        .flex_1()
-                        .flex_col()
-                        .min_w(px(0.))
-                        .min_h(px(0.))
-                        .child(page)
-                })),
-        )
+                .min_h(px(0.))
+                .child(page)
+        }))
+}
+
+// ---------- 휴대폰 셸 ----------
+
+/// 위 막대 높이와 아래 탭 높이(안전 영역은 따로 더한다).
+pub const TOP_BAR_H: f32 = 48.;
+pub const TAB_BAR_H: f32 = 56.;
+
+/// 좁은 화면: 위 막대(메뉴·제목·찾기) + 화면 + 아래 탭 + 서랍(사이드바).
+/// 휴대폰 서랍이 열려 있는가(`global::<Drawer>()`). 화면이나 프로젝트를 고르면 닫힌다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Drawer(pub bool);
+
+/// 서랍을 닫는다(`AppState::go`·`pick_project`가 부른다). 엔진 밖이면 아무것도 하지 않는다.
+pub fn close_drawer() {
+    if let Some(d) = try_global::<Drawer>() {
+        d.set(Drawer(false));
+    }
+}
+
+fn phone_shell() -> impl IntoElement {
+    let g = global::<Drawer>();
+    g.set(Drawer(false));
+    let drawer = computed(move || g.get().0);
+    // 화면 키보드: 앱이 직접 비킨다(Android `adjustNothing`). 키보드가 떠 있으면 아래 탭을
+    // 숨기고 그 높이만큼 비워 컴포저가 키보드 위에 오게 한다.
+    let keyboard = computed(|| keyboard_height().0);
+    view()
+        .flex_1()
+        .flex_col()
+        .bg(rgb(BG))
+        .pb(move || px(keyboard.get()))
+        .child(top_bar(drawer))
+        .child(page_area())
+        .child(when(move || keyboard.get() <= 0., tab_bar))
+        .child(when(move || drawer.get(), drawer_view))
         .child(overlay::modal_host())
         .child(overlay::toast_host())
+}
+
+fn nav_title(nav: Nav) -> &'static str {
+    match nav {
+        Nav::Orchestrator => "오케스트레이터",
+        Nav::Inbox => "확인 요청",
+        Nav::Board => "보드",
+        Nav::Settings => "설정",
+    }
+}
+
+fn icon_button(label: &'static str, glyph: &'static str) -> View {
+    view()
+        .flex_none()
+        .w(px(40.))
+        .h(px(40.))
+        .rounded(px(10.))
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|x| x.bg(rgb(HOVER)))
+        .role(AccessibilityRole::Button)
+        .label(label)
+        .child(txt(FS_TITLE, MUTED, glyph))
+}
+
+fn top_bar(drawer: Memo<bool>) -> View {
+    let s = st();
+    let inset = safe_area();
+    view()
+        .test_id("top-bar")
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .h(px(TOP_BAR_H + inset.top.0))
+        .pt(px(inset.top.0))
+        .px(px(6.))
+        .bg(rgb(SIDEBAR))
+        .border_b_1()
+        .border_color(rgb(LINE))
+        .child(
+            icon_button("메뉴", "☰")
+                .test_id("menu")
+                .accessibility_state(move || AccessibilityState {
+                    expanded: Some(drawer.get()),
+                    ..AccessibilityState::default()
+                })
+                .on_press(move || {
+                    let g = global::<Drawer>();
+                    g.set(Drawer(!g.get_untracked().0));
+                }),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .flex_col()
+                .child(
+                    rtxt(FS_BODY, TEXT, move || nav_title(s.nav.get()).to_string())
+                        .font_weight(W_SEMI)
+                        .truncate(),
+                )
+                .child(when(
+                    move || s.project.get().is_some(),
+                    move || {
+                        rtxt(FS_XS, FAINT, move || {
+                            let p = s.project.get().unwrap_or_default();
+                            s.snap.with(|x| crate::state::project_label(x, &p))
+                        })
+                        .truncate()
+                    },
+                )),
+        )
+        .child(
+            icon_button("찾기 또는 명령", "⌕")
+                .test_id("search")
+                .accessibility_state(opens(s, Modal::Palette))
+                .on_press(move || s.open_modal(Modal::Palette)),
+        )
+        .child(
+            icon_button("+ 새 일 맡기기", "+")
+                .test_id("new-work")
+                .accessibility_state(opens(s, Modal::QuickAsk))
+                .on_press(move || s.open_modal(Modal::QuickAsk)),
+        )
+}
+
+/// 아래 탭 하나: 이름과 (있으면) 수 배지.
+fn tab(me: Nav, count: impl Fn() -> (usize, bool) + 'static) -> View {
+    let s = st();
+    let on = move || s.nav.get() == me;
+    view()
+        .flex_1()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .h_full()
+        .cursor_pointer()
+        .role(AccessibilityRole::Tab)
+        .label(nav_title(me))
+        .accessibility_state(move || AccessibilityState {
+            selected: on(),
+            ..AccessibilityState::default()
+        })
+        .on_press(move || s.go(me))
+        .child(view().w(px(24.)).h(px(3.)).rounded_full().bg(move || {
+            if on() {
+                rgb(ACCENT)
+            } else {
+                rgba_of(ACCENT, 0.)
+            }
+        }))
+        .child(
+            text(nav_title(me))
+                .text_size(px(FS_XS))
+                .font_weight(W_MEDIUM)
+                .text_color(move || if on() { rgb(TEXT) } else { rgb(FAINT) }),
+        )
+        .child(dynamic(move || {
+            let (n, loud) = count();
+            if n > 0 {
+                badge(n, loud).into_element()
+            } else {
+                view().h(px(16.)).into_element()
+            }
+        }))
+}
+
+fn tab_bar() -> View {
+    let s = st();
+    let inset = safe_area();
+    view()
+        .test_id("tabs")
+        .role(AccessibilityRole::Tablist)
+        .flex_none()
+        .flex_row()
+        .h(px(TAB_BAR_H + inset.bottom.0))
+        .pb(px(inset.bottom.0))
+        .bg(rgb(SIDEBAR))
+        .border_t_1()
+        .border_color(rgb(LINE))
+        .child(tab(Nav::Orchestrator, move || {
+            (usize::from(s.orchestrator_busy()), false)
+        }))
+        .child(tab(Nav::Inbox, move || (s.waiting_count(), true)))
+        .child(tab(Nav::Board, move || {
+            (s.snap.with(|x| x.cards.len()), false)
+        }))
+        .child(tab(Nav::Settings, || (0, false)))
+}
+
+/// 왼쪽에서 나오는 서랍: 데스크톱 사이드바를 그대로 쓴다. 막을 누르면 닫힌다.
+fn drawer_view() -> impl IntoElement {
+    let inset = safe_area();
+    overlay()
+        .absolute()
+        .inset(px(0.))
+        .on_cancel(close_drawer)
+        .child(
+            view()
+                .test_id("drawer")
+                .flex_1()
+                .flex_row()
+                .child(
+                    view()
+                        .flex_none()
+                        .flex_col()
+                        .pt(px(inset.top.0))
+                        .pb(px(inset.bottom.0))
+                        .bg(rgb(SIDEBAR))
+                        .child(sidebar()),
+                )
+                .child(
+                    view()
+                        .test_id("drawer-scrim")
+                        .flex_1()
+                        .bg(rgba_of(overlay::SCRIM, 0.6))
+                        .on_press(close_drawer),
+                ),
+        )
 }
 
 // ---------- 사이드바가 읽는 값 ----------
@@ -103,6 +340,7 @@ impl AppState {
 
     /// 사이드바의 프로젝트 줄을 눌렀다: 그 프로젝트를 보고, 오케스트레이터 화면이 아니면 보드로 간다.
     pub fn pick_project(&self, slug: Option<String>) {
+        close_drawer();
         let all = slug.is_none();
         self.set_project(slug);
         if all || self.nav.get_untracked() != Nav::Orchestrator {

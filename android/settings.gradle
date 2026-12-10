@@ -1,0 +1,17 @@
+// jadecode Android 앱(nsh 호스트 + libjadecode.so). 먼저 `tools/android-lib.sh`로
+// android/build/jniLibs와 android/build/nsh-java를 채운 뒤 `gradle assembleDebug`.
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "jadecode"
+include ":app"

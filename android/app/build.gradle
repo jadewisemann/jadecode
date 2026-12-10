@@ -1,0 +1,48 @@
+plugins {
+    id "com.android.application"
+}
+
+// tools/android-lib.sh가 만든 것: nsh-platform-android의 Java 소스(Cargo.lock과 같은 판)와 libnsh.so.
+def generated = rootProject.file("build")
+
+android {
+    namespace "dev.jadewisemann.jadecode"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "dev.jadewisemann.jadecode"
+        // nsh Android 런타임의 최소 판.
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "0.1.0"
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs = [new File(generated, "nsh-java")]
+            jniLibs.srcDirs = [new File(generated, "jniLibs")]
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    // nsh의 Java 소스는 우리가 고치지 않는다. 그 소스에 대한 lint 경고로 빌드를 멈추지 않는다.
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+
+    packaging {
+        jniLibs {
+            // 이미 strip한 라이브러리다.
+            keepDebugSymbols += ["**/libnsh.so"]
+        }
+    }
+}

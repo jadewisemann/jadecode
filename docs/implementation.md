@@ -15,6 +15,8 @@
 | `jc-proto` | 서버·클라이언트 공용 정의(주제, 판, 대화 종류). 무거운 의존성 없음 |
 | `jc-client-core` | UI 무관 클라이언트 코어: 연결(유닉스 소켓 또는 TCP + 토큰), 스냅숏·구독, 뷰모델, 컨트롤러(`Action`·`Outcome`·`Live`·`Client`, 플랫폼 훅 `Host`). Android·iOS 타깃으로 빌드되며 `tools/check-core-deps.sh`가 지킨다 |
 | `jc-client` | **GPUI 데스크톱 클라이언트**: 보드(프로젝트별/전체 칸반), 카드 상세(경로 진행·메시지·task.md), 오케스트레이터 대화 + 권한 승인, 봇·인스턴스 화면. `--dump`로 창 없이 스냅숏 확인 |
+| `jc-app` | **nsh 앱**(데스크톱·휴대폰 공용 화면): 오케스트레이터, 확인 요청, 보드, 카드 패널, 설정. 좁은 화면(600pt 미만)은 위 막대·아래 탭·서랍. `mobile`은 휴대폰 루트(짝짓기 → 저장한 토큰으로 연결), `jadecode-app --phone`으로 데스크톱에서도 띄운다 |
+| `jc-android` | Android 앱의 `libjadecode.so`(APK에는 `libnsh.so`로 들어감). `tools/android-lib.sh` + `android/` Gradle 프로젝트 |
 | `jadecode-cli` | `init` `project add` `card add/list/show/status/next` `server` `rpc` `rpc-stream` `tail` `check` `bot list/add` `agents` `instance list/start/send/stop` `permission list/allow/deny` `policy` `top` |
 
 테스트 95개(`cargo test`) + 실제 에이전트로 도는 시험 스크립트 5종.

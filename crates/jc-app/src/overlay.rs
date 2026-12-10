@@ -16,7 +16,7 @@ use std::time::Duration;
 /// 대화상자 바탕색.
 const DIALOG_BG: u32 = 0x17191e;
 /// 모달 뒤를 덮는 막.
-const SCRIM: u32 = 0x050608;
+pub const SCRIM: u32 = 0x050608;
 /// 토스트 바탕과 오류 테두리.
 const TOAST_BG: u32 = 0x22252c;
 const TOAST_ERR_LINE: u32 = 0x5a2a2c;

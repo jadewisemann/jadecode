@@ -99,6 +99,8 @@ pub struct BackendInfo {
     pub label: String,
     /// 이 프로세스 안에서 띄운 로컬 백엔드인가.
     pub embedded: bool,
+    /// 휴대폰처럼 짝지어 저장한 토큰으로 붙었는가(설정에 "짝 끊기"가 보인다).
+    pub paired: bool,
 }
 
 /// 화면 상태. 모든 필드가 시그널이라 복사해서 클로저에 담는다.
@@ -304,6 +306,7 @@ impl AppState {
 
     /// 화면을 옮긴다. 마지막 화면을 기억한다(시작 화면이 "마지막 화면"일 때 쓴다).
     pub fn go(&self, nav: Nav) {
+        crate::shell::close_drawer();
         if self.nav.get_untracked() != nav {
             prefs::set_str("last_screen", nav.key());
         }

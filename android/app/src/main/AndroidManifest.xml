@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  jadecode Android 앱. 화면은 nsh 런타임(com.longbridge.nsh.AppActivity)이 그리고,
+  Rust 루트(jc_app::mobile::root)는 libnsh.so(= libjadecode.so)에 있다.
+
+  - 서버와는 Tailscale 같은 사설망 위에서 ws://로 이야기하므로 평문 연결을 허용한다
+    (Tailscale은 WireGuard로 암호화한다). 공개망에 서버를 내놓지 않는다.
+  - QR의 jadecode://pair 링크를 이 앱이 받는다.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application
+        android:allowBackup="false"
+        android:label="jadecode"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:usesCleartextTraffic="true">
+
+        <!-- AppActivity가 번들 대신 Rust 루트(Native.runRust)를 띄우게 한다. -->
+        <meta-data
+            android:name="com.longbridge.nsh.RUST"
+            android:value="true" />
+
+        <activity
+            android:name="com.longbridge.nsh.AppActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustNothing">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="pair"
+                    android:scheme="jadecode" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

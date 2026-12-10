@@ -520,11 +520,15 @@ fn side(s: AppState) -> impl IntoElement {
             _ => return view().into_element(),
         };
         let m = slide_in();
-        view()
-            .flex_none()
-            .flex_col()
-            .w(px(SIDE_W))
-            .h(relative(1.))
+        // 휴대폰(좁은 화면)에서는 보드 위를 통째로 덮는다.
+        let narrow = horizontal_size_class() == SizeClass::Compact;
+        let panel = view().flex_none().flex_col();
+        let panel = if narrow {
+            panel.absolute().inset(px(0.))
+        } else {
+            panel.w(px(SIDE_W)).h(relative(1.))
+        };
+        panel
             .bg(rgb(PANEL))
             .border_l_1()
             .border_color(rgb(LINE))

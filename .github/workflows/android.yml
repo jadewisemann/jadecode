@@ -1,0 +1,64 @@
+name: Android
+
+# 휴대폰 앱(nsh 호스트 + libjadecode.so)을 arm64 디버그 APK로 빌드한다.
+# 우분투 러너에 Android SDK·NDK가 깔려 있다(ANDROID_HOME, ANDROID_NDK_LATEST_HOME).
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "claude/**", "feat/**"]
+    paths:
+      - "crates/jc-app/**"
+      - "crates/jc-android/**"
+      - "crates/jc-client-core/**"
+      - "crates/jc-proto/**"
+      - "android/**"
+      - "tools/android-lib.sh"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "crates/jc-app/**"
+      - "crates/jc-android/**"
+      - "android/**"
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  apk:
+    name: apk (arm64, debug)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - name: libnsh.so와 nsh Java 소스
+        run: tools/android-lib.sh
+      - name: APK
+        working-directory: android
+        run: gradle --no-daemon assembleDebug
+      - name: APK 내용
+        run: |
+          apk=$(ls android/app/build/outputs/apk/debug/*.apk)
+          ls -lh "$apk"
+          unzip -l "$apk" | grep -E "lib/|classes" | head -20
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jadecode-android-debug
+          path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
