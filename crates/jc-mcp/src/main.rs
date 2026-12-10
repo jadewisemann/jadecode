@@ -17,7 +17,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn usage() -> &'static str {
-    "jadecode-mcp --socket <path> [--role worker|orchestrator] [--instance <id>] [--card <work/p/c>] [--project <p>]"
+    "jadecode-mcp --socket <path> [--role worker|orchestrator] [--instance <id>] [--card <work/p/c>] [--project <p>] [--features a,b]"
 }
 
 fn main() -> Result<()> {
@@ -33,7 +33,16 @@ fn main() -> Result<()> {
         project: arg(&args, "--project").unwrap_or_default(),
         socket: socket.into(),
     };
-    let tools = Arc::new(Tools::new(handle));
+    // 켜진 기능 깃발(서버가 붙인다). 없으면 예전 도구 목록 그대로다.
+    let features: Vec<String> = arg(&args, "--features")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let tools = Arc::new(Tools::with_features(handle, features));
     let out = Arc::new(Mutex::new(std::io::stdout()));
 
     fn send(out: &Arc<Mutex<std::io::Stdout>>, v: Value) {

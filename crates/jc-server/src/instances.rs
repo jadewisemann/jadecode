@@ -512,6 +512,15 @@ impl Manager {
                     .map(|c| vec!["--card".into(), c])
                     .unwrap_or_default(),
             )
+            // 켜진 기능 깃발에 따라 봇 도구가 늘어난다(맥락 파일·하위 카드). 꺼져 있으면 붙이지 않는다.
+            .chain({
+                let f = crate::projects::mcp_features(&self.root);
+                if f.is_empty() {
+                    vec![]
+                } else {
+                    vec!["--features".into(), f.join(",")]
+                }
+            })
             .collect(),
             mcp_env: BTreeMap::new(),
             add_dirs: spec.add_dirs.clone(),
@@ -724,6 +733,8 @@ impl Manager {
                 continue;
             };
             let prefix = format!("project/{}", inst.project);
+            let review_on =
+                crate::features::is_on(&self.root, jc_core::features::ids::REVIEW_RETURN);
             let mut picked: Vec<(u64, String, Value)> = vec![];
             let mut max_seq = cursor;
             for (seq, topic, kind, line) in rows {
@@ -746,6 +757,11 @@ impl Manager {
                 }
                 // 자동 기록(report auto)은 깨우지 않는다(S3 규칙 1).
                 if kind == "msg.report" && v["body"]["auto"].as_bool().unwrap_or(false) {
+                    continue;
+                }
+                // 완료 후 검토 대기: 사람이 먼저 본다. 끝났다는 보고와 검토 질문으로는 깨지 않고,
+                // 사람이 받아 단계가 바뀌면(`card.stage_changed`) 깬다.
+                if crate::projects::is_review(&v) || (kind == "msg.report_done" && review_on) {
                     continue;
                 }
                 picked.push((*seq, kind.clone(), v));
@@ -852,6 +868,7 @@ fn is_wake_kind(kind: &str) -> bool {
             | "card.file_missing"
             | "card.state_change_rejected"
             | "intake.received"
+            | "card.children_done"
     )
 }
 
@@ -1197,6 +1214,7 @@ pub fn build_brief(spec: &InstanceSpec) -> String {
                     s.push_str(&format!("- `{}`\n", d.display()));
                 }
             }
+            s.push_str(&feature_brief(spec, false));
         }
         (None, Role::Orchestrator) => {
             let p = spec.cwd.join("project.toml");
@@ -1217,8 +1235,33 @@ pub fn build_brief(spec: &InstanceSpec) -> String {
             s.push_str(
                 "- 지금은 사람의 첫 지시를 기다린다. 필요하면 `read_event`로 최근 이벤트를 본다.\n",
             );
+            s.push_str(&feature_brief(spec, true));
         }
         _ => {}
+    }
+    s
+}
+
+/// 켜진 기능 깃발에 따른 브리프 덧말(맥락 파일·조정만 하기·하위 카드·검토 대기). 모두 꺼져
+/// 있으면 빈 글이다.
+fn feature_brief(spec: &InstanceSpec, orchestrator: bool) -> String {
+    use jc_core::features::ids;
+    let Some(root) = spec.bot_dir.parent().and_then(|b| b.parent()) else {
+        return String::new();
+    };
+    let f = crate::features::Features::for_root(root);
+    let mut s = String::new();
+    if f.on(ids::PROJECT_CONTEXT) {
+        s.push_str(&crate::projects::context_brief(root, &spec.project));
+    }
+    if orchestrator && f.on(ids::STRICT_COORDINATOR) {
+        s.push_str(crate::projects::coordinator_brief());
+    }
+    if orchestrator && f.on(ids::FAN_OUT) {
+        s.push_str(crate::projects::fan_out_brief());
+    }
+    if f.on(ids::REVIEW_RETURN) {
+        s.push_str(crate::projects::review_brief(orchestrator));
     }
     s
 }
@@ -1271,6 +1314,13 @@ pub fn build_spec(
         let p = root.join(d);
         if p.is_dir() {
             add_dirs.push(p);
+        }
+    }
+    // 프로젝트 맥락 파일: 워커도 맥락 폴더를 읽을 수 있게 연다(오케스트레이터는 이미 cwd 안이다).
+    if card.is_some() && crate::features::is_on(root, jc_core::features::ids::PROJECT_CONTEXT) {
+        let d = crate::projects::context_dir(root, &project);
+        if std::fs::create_dir_all(&d).is_ok() && !add_dirs.contains(&d) {
+            add_dirs.push(d);
         }
     }
     Ok(InstanceSpec {
@@ -1347,6 +1397,10 @@ async fn decide_permission_task(
         Some(c) => card_topic(c),
         None => format!("project/{}", info.project),
     };
+    // 조정만 하는 오케스트레이터: 쓰기·명령은 사람에게 묻지 않고 거절한다.
+    let coordinator_deny = info.role == "orchestrator"
+        && crate::features::is_on(&root, jc_core::features::ids::STRICT_COORDINATOR)
+        && crate::projects::coordinator_denies(&tool);
     async fn emit(store_cmd: &mpsc::Sender<crate::server::Cmd>, ev: NewEvent) -> Vec<u64> {
         let (tx, rx) = oneshot::channel();
         if store_cmd
@@ -1405,6 +1459,35 @@ async fn decide_permission_task(
         name == tool && (needle.is_empty() || blob.contains(needle))
     });
 
+    if coordinator_deny {
+        let seqs = emit(
+            &store_cmd,
+            NewEvent::new(
+                topic.clone(),
+                "permission.requested",
+                json!({"instance":instance,"tool":tool,"tool_use_id":tool_use_id,"input":input,
+                       "mode":"coordinator_deny"}),
+            ),
+        )
+        .await;
+        let seq = *seqs.first().unwrap_or(&0);
+        let _ = emit(
+            &store_cmd,
+            NewEvent::new(
+                topic,
+                "permission.resolved",
+                json!({"instance":instance,"tool":tool,"decision":"deny","source":"coordinator",
+                       "request_seq":seq,"message":crate::projects::COORDINATOR_DENY}),
+            )
+            .with_actor("system:policy"),
+        )
+        .await;
+        return PermissionDecision {
+            allow: false,
+            message: crate::projects::COORDINATOR_DENY.into(),
+            seq: Some(seq),
+        };
+    }
     let timeout = Duration::from_secs(timeout_min.max(1) * 60);
     let mut req_body = json!({"instance":instance,"tool":tool,"tool_use_id":tool_use_id,"input":input,
                               "mode": if auto {"auto_allow"} else {"ask_human"}});

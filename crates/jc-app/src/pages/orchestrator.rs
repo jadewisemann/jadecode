@@ -330,6 +330,7 @@ fn head(s: AppState, project: Memo<String>) -> View {
         .child(avatar)
         .child(title)
         .child(view().flex_1())
+        .child(crate::projects::orch_extras(s))
         .child(switch)
         .child(stop)
 }

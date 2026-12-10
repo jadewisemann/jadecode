@@ -226,6 +226,14 @@ impl AppState {
             "테마 · 글자 크기",
             PaletteRun::Settings(SettingsTab::Appearance),
         ));
+        // 프로젝트 맥락 파일(깃발이 켜져 있을 때, 찾을 때만 보인다).
+        if self.feature(jc_proto::features::ids::PROJECT_CONTEXT) && !snap.projects.is_empty() {
+            v.push(item(
+                "프로젝트 맥락 파일",
+                "명세 · 조사 · 규칙",
+                PaletteRun::Modal(Modal::Context),
+            ));
+        }
         if q.trim().is_empty() {
             v.truncate(10 + snap.projects.len().min(4));
             return v;
@@ -312,12 +320,12 @@ struct Drafts {
 
 /// 대화상자 하나의 입력기 조합 상태. 조합 중인 칸이 있으면 그 칸의 ref.
 #[derive(Clone, Copy)]
-struct Ime {
-    composing: Signal<Option<ElementRef>>,
+pub(crate) struct Ime {
+    pub(crate) composing: Signal<Option<ElementRef>>,
 }
 
 impl Ime {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             composing: signal_with(None, SignalEquals::Never),
         }
@@ -325,7 +333,7 @@ impl Ime {
 
     /// 단추로 보낼 때: 조합 중이면 조합을 먼저 확정하고 그 글이 들어온 뒤에 `run`한다.
     /// Linux·Windows에서는 조합 중인 글이 `on_change`에 아직 없어서, 그대로 보내면 마지막 글자가 빠진다.
-    fn then(self, run: impl FnOnce() + 'static) {
+    pub(crate) fn then(self, run: impl FnOnce() + 'static) {
         match self.composing.get_untracked() {
             Some(field) => {
                 field.commit_composition();
@@ -338,7 +346,7 @@ impl Ime {
 }
 
 /// 테두리 있는 한 줄 입력칸(공통 모양 [`input_box`]: 잡히면 강조색 테두리와 옅은 고리).
-fn field(id: &'static str, value: Signal<String>, el: ElementRef, ime: Ime) -> Input {
+pub(crate) fn field(id: &'static str, value: Signal<String>, el: ElementRef, ime: Ime) -> Input {
     input_box(
         nsh_base::input()
             .element_ref(&el)
@@ -352,7 +360,7 @@ fn field(id: &'static str, value: Signal<String>, el: ElementRef, ime: Ime) -> I
 }
 
 /// 칸 위의 작은 이름표.
-fn field_label(t: &'static str) -> Text {
+pub(crate) fn field_label(t: &'static str) -> Text {
     txt(FS_XS, MUTED, t).font_weight(W_MEDIUM)
 }
 
@@ -366,12 +374,12 @@ fn field_group(label: &'static str, field: impl IntoElement) -> View {
 }
 
 /// 비어서 보낼 수 없을 때 칸을 흔드는 움직임(칸을 감싼 틀에 붙인다).
-fn shake(m: Motion) {
+pub(crate) fn shake(m: Motion) {
     let _ = m.play(nudge());
 }
 
 /// 대화상자 가운데(머리와 아래 줄 사이).
-fn dialog_body() -> View {
+pub(crate) fn dialog_body() -> View {
     view()
         .flex_col()
         .gap(sp(SP_4))
@@ -465,6 +473,7 @@ fn dialog(s: AppState, d: Drafts, m: Modal) -> AnyElement {
         Modal::Palette => palette(s, d).into_element(),
         Modal::NewProject => new_project(s, d).into_element(),
         Modal::NewCard => new_card(s, d).into_element(),
+        Modal::Context => crate::projects::context_dialog(s).into_element(),
     }
 }
 
@@ -812,6 +821,7 @@ fn palette_lead(run: &PaletteRun) -> View {
         PaletteRun::Modal(Modal::NewCard) => Icon::Plus,
         PaletteRun::Modal(Modal::NewProject) => Icon::Folder,
         PaletteRun::Modal(Modal::Palette) => Icon::Search,
+        PaletteRun::Modal(Modal::Context) => Icon::Folder,
         PaletteRun::ToggleWaiting => Icon::Check,
         PaletteRun::Project(slug) => return dot(8., 3., project_color(slug)),
         PaletteRun::Card(_) => return dot(6., 3., FAINT),
@@ -938,7 +948,7 @@ fn new_project(s: AppState, d: Drafts) -> impl IntoElement {
 }
 
 /// 보낼 수 있을 때만 또렷한 주 단추(비었으면 흐리게; 눌러도 막지는 않고 빈 칸을 흔든다).
-fn primary_when(b: View, ready: impl Fn() -> bool + 'static) -> View {
+pub(crate) fn primary_when(b: View, ready: impl Fn() -> bool + 'static) -> View {
     b.opacity(move || if ready() { 1f32 } else { 0.5 })
 }
 

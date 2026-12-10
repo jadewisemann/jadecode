@@ -1083,10 +1083,18 @@ where
                     continue;
                 }
                 access::spawn_as(actor.clone(), async move {
-                    let resp = match append(sh2, vec![NewEvent::new(topic, kind, body)]).await {
-                        Ok(seqs) => rpc::ok(&id, json!({"seqs": seqs, "seq": seqs.last()})),
-                        Err(e) => rpc::err(&id, e),
-                    };
+                    let review = (kind == "msg.report_done").then(|| (topic.clone(), body.clone()));
+                    let resp =
+                        match append(sh2.clone(), vec![NewEvent::new(topic, kind, body)]).await {
+                            Ok(seqs) => {
+                                // 완료 후 검토 대기: 끝났다는 보고 뒤에 사람에게 검토 질문을 올린다.
+                                if let Some((t, b)) = review {
+                                    crate::projects::on_report_done(&sh2, &t, &b).await;
+                                }
+                                rpc::ok(&id, json!({"seqs": seqs, "seq": seqs.last()}))
+                            }
+                            Err(e) => rpc::err(&id, e),
+                        };
                     let _ = out.send(resp).await;
                 });
             }
@@ -1572,7 +1580,7 @@ async fn events_tail(sh: &Shared, params: &Value) -> Result<Value, Error> {
     Ok(json!({"events": rows.0, "head_seq": rows.1}))
 }
 
-fn require_str(params: &Value, key: &str) -> Result<String, Error> {
+pub(crate) fn require_str(params: &Value, key: &str) -> Result<String, Error> {
     params
         .get(key)
         .and_then(|v| v.as_str())
@@ -1581,7 +1589,7 @@ fn require_str(params: &Value, key: &str) -> Result<String, Error> {
 }
 
 /// 카드 폴더를 찾는다(상대 경로·폴더 이름·ULID·ULID 앞부분).
-fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
+pub(crate) fn resolve_card(sh: &Shared, needle: &str) -> Result<String, Error> {
     let needle = needle.trim_end_matches('/');
     if needle.is_empty() {
         return Err(Error::invalid_params("card required"));
@@ -1805,7 +1813,7 @@ async fn card_append(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
 }
 
 /// `task.md` 앞머리의 서버 소유 칸을 새로 쓴다.
-async fn set_front_cmd(
+pub(crate) async fn set_front_cmd(
     sh: &Shared,
     rel: &str,
     front: Front,
@@ -1868,6 +1876,7 @@ async fn card_set_status(sh: &Shared, params: &Value) -> Result<Value, Error> {
         json!({"from": from, "to": status, "source": "rpc"}),
     )
     .await?;
+    crate::projects::after_status(sh, &rel, &status).await;
     Ok(json!({"path": rel, "status": status, "seqs": seqs}))
 }
 
@@ -1901,7 +1910,7 @@ async fn earlier_resolution(sh: &Shared, request_seq: u64) -> Option<Value> {
 }
 
 /// 비교 후 바꾸기가 어긋났다: `REFUSED reason:"stale"` + 지금 상태.
-fn stale(message: String, now: Value) -> Error {
+pub(crate) fn stale(message: String, now: Value) -> Error {
     let mut e = Error::refused(message, "stale");
     if let Some(d) = e.data.as_mut() {
         d["now"] = now;
@@ -1948,6 +1957,16 @@ async fn card_advance(sh: &Shared, params: &Value) -> Result<Value, Error> {
     let from = cs.front.stage.clone();
     if from == next {
         return Ok(json!({"path": rel, "stage": next, "seqs": []}));
+    }
+    // 완료 후 검토 대기: 사람이 받기 전에는 봇이 카드를 옮기지 못한다.
+    if sh.features.on(jc_core::features::ids::REVIEW_RETURN)
+        && crate::projects::called_by_agent()
+        && crate::projects::open_review(sh, &rel).await.is_some()
+    {
+        return Err(Error::refused(
+            "사람 검토를 기다리는 카드다. 사람이 받기 전에는 옮기지 않는다.",
+            "review_pending",
+        ));
     }
     let mut front = cs.front.clone();
     front.path_index = index;
@@ -2090,7 +2109,7 @@ async fn subscription(
 // ---------- 인스턴스·권한·봇·정책 RPC ----------
 
 /// `instance.start {role, project, card?, bot, model?, id?}`
-async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
+pub(crate) async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
     let role = crate::instances::Role::parse(
         params
             .get("role")
@@ -2128,6 +2147,12 @@ async fn instance_start(sh: Arc<Shared>, params: &Value) -> Result<Value, Error>
         });
     let mut spec = crate::instances::build_spec(&sh.root, id, role, project, card, &bot, model)
         .map_err(|e| Error::invalid_params(e.to_string()))?;
+    // 조정만 하는 오케스트레이터: 파일 쓰기를 정책에서 뺀다.
+    if role == crate::instances::Role::Orchestrator
+        && sh.features.on(jc_core::features::ids::STRICT_COORDINATOR)
+    {
+        spec.policy = crate::projects::coordinator_policy(spec.policy);
+    }
     if let Some(a) = agent_override {
         spec.agent =
             jc_driver::AgentKind::parse(a).map_err(|e| Error::invalid_params(e.to_string()))?;
@@ -2353,6 +2378,14 @@ fn policy_get(sh: &Shared) -> Result<Value, Error> {
         "human_procedures": ["merge_protected_branch","deploy","external_message","budget_exceeded","project_delete"],
         "bots_max": 10,
     });
+    // 조정만 하는 오케스트레이터: 켜져 있을 때만 무엇을 막는지 알린다.
+    if sh.features.on(jc_core::features::ids::STRICT_COORDINATOR) {
+        out["coordinator"] = json!({
+            "strict": true,
+            "denied": crate::projects::EDIT_TOOLS,
+            "note": crate::projects::COORDINATOR_DENY,
+        });
+    }
     Ok(out)
 }
 
@@ -2402,10 +2435,15 @@ pub(crate) async fn card_add(sh: Arc<Shared>, params: &Value) -> Result<Value, E
                 .collect()
         })
         .unwrap_or_default();
-    let parent = params
-        .get("parent")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let parent = if sh.features.on(jc_core::features::ids::FAN_OUT) {
+        // 하위 카드: 부모를 카드 경로로 맞춘다(없는 카드면 거절).
+        crate::projects::normalize_parent(&sh, params)?
+    } else {
+        params
+            .get("parent")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    };
     let body = params
         .get("body")
         .and_then(|v| v.as_str())
@@ -2556,6 +2594,11 @@ async fn ext_call(sh: Arc<Shared>, name: &str, params: &Value) -> Result<Value, 
         "intake.close" => intake::close(sh, params).await,
         "intake.reply" => intake::reply(sh, params).await,
         "intake.sync_github" => intake::sync_github(sh, params).await,
+        "context.list" => crate::projects::context_list(&sh, params),
+        "context.get" => crate::projects::context_get(&sh, params),
+        "context.put" => crate::projects::context_put(sh, params).await,
+        "cards.links" => crate::projects::cards_links(&sh, params).await,
+        "card.split" => crate::projects::card_split(sh, params).await,
         "connectors.presets" => Ok(json!({"presets": connectors::presets()})),
         "connectors.list" => {
             let list = connectors::load(&sh.root).map_err(internal)?;
@@ -2670,7 +2713,7 @@ fn agents_list(sh: &Shared) -> Result<Value, Error> {
 
 // ---------- 받은 편지함·동기화 ----------
 
-fn blocking_err(e: impl std::fmt::Display) -> Error {
+pub(crate) fn blocking_err(e: impl std::fmt::Display) -> Error {
     Error::internal(e.to_string())
 }
 
@@ -2721,7 +2764,7 @@ async fn question_at(sh: &Shared, params: &Value, key: &str) -> Result<Value, Er
 }
 
 /// 인스턴스가 처음 떴을 때의 봇 이름(이미 내려간 인스턴스를 다시 부를 때 쓴다).
-fn bot_of_instance(root: &std::path::Path, inst: &str) -> Option<String> {
+pub(crate) fn bot_of_instance(root: &std::path::Path, inst: &str) -> Option<String> {
     let c = index::open_index_ro(root).ok()?;
     c.query_row(
         "SELECT json_extract(line, '$.body.bot') FROM events \
@@ -2746,6 +2789,10 @@ async fn inbox_answer(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
         .filter(|t| !t.is_empty())
         .ok_or_else(|| Error::invalid_params("params.text or params.option required"))?
         .to_string();
+    // 완료 후 검토 질문이면 받기·돌려보내기로 처리한다(이 질문은 그 기능이 켜졌을 때만 생긴다).
+    if crate::projects::is_review(&q) {
+        return crate::projects::answer_review(sh, &q, &text).await;
+    }
     let topic = q["topic"].as_str().unwrap_or("").to_string();
     let seg: Vec<&str> = topic.split('/').collect();
     let (project, card) = match seg.as_slice() {

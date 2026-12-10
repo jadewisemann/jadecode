@@ -219,6 +219,20 @@ pub struct IntakeItem {
     pub ts: u64,
 }
 
+/// 프로젝트 맥락 파일 하나(`project_context` 깃발, `context.list`의 줄).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextFile {
+    #[serde(default)]
+    pub name: String,
+    /// 첫 `# ` 줄(없으면 파일 이름).
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub modified_ms: u64,
+}
+
 /// 커넥터 한 줄(비밀은 서버가 가린다).
 #[derive(Debug, Clone, Default)]
 pub struct ConnectorInfo {
@@ -1204,6 +1218,74 @@ impl Board {
                 model: b["model"].as_str().unwrap_or("").to_string(),
             })
             .collect())
+    }
+
+    // ---------- Cursor Projects 풍 기능 ----------
+
+    /// 프로젝트 맥락 파일 목록(`project_context`).
+    pub async fn context_list(&mut self, project: &str) -> Result<Vec<ContextFile>> {
+        let v = self
+            .call("context.list", json!({"project": project}))
+            .await?;
+        Ok(v["files"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|x| serde_json::from_value(x).ok())
+            .collect())
+    }
+
+    /// 맥락 파일 하나의 글.
+    pub async fn context_get(&mut self, project: &str, name: &str) -> Result<String> {
+        let v = self
+            .call("context.get", json!({"project": project, "name": name}))
+            .await?;
+        Ok(v["text"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// 맥락 파일을 쓴다. 서버가 고른 파일 이름(`.md`가 붙는다)을 돌려준다.
+    pub async fn context_put(&mut self, project: &str, name: &str, text: &str) -> Result<String> {
+        let v = self
+            .call(
+                "context.put",
+                json!({"project": project, "name": name, "text": text}),
+            )
+            .await?;
+        Ok(v["name"].as_str().unwrap_or(name).to_string())
+    }
+
+    /// 하위 카드 짝 `(자식, 부모)` 전부(`fan_out`).
+    pub async fn card_links(&mut self) -> Result<Vec<(String, String)>> {
+        let v = self.call("cards.links", json!({})).await?;
+        Ok(v["links"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|l| {
+                        Some((
+                            l["card"].as_str()?.to_string(),
+                            l["parent"].as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// 카드를 하위 카드로 쪼갠다. 만든 하위 카드 경로를 돌려준다.
+    pub async fn card_split(&mut self, card: &str, titles: &[String]) -> Result<Vec<String>> {
+        let v = self
+            .call("card.split", json!({"card": card, "children": titles}))
+            .await?;
+        Ok(v["cards"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     // ---------- 외부 사이클 ----------

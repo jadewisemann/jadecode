@@ -173,6 +173,49 @@ pub fn latest_features(s: &BoardSnapshot) -> Option<(u64, jc_proto::features::Fe
         })
 }
 
+/// 완료 후 검토 질문(`review_return`)인가: 워커가 끝냈다고 보고해 사람이 받거나 돌려보낼 일.
+pub fn is_review(e: &EventRow) -> bool {
+    e.kind == "msg.ask" && e.body["review"].as_bool() == Some(true)
+}
+
+/// 이 카드에 열린 검토 질문(가장 최근 것).
+pub fn open_review(s: &BoardSnapshot, card: &str) -> Option<EventRow> {
+    let topic = card_topic(card);
+    open_questions(s)
+        .into_iter()
+        .rev()
+        .find(|e| e.topic == topic && is_review(e))
+}
+
+/// 하위 카드(`fan_out`): `links`(자식 → 부모)에서 이 카드의 자식들(보드에 있는 것만, 만든 순).
+pub fn children_of<'a>(
+    s: &'a BoardSnapshot,
+    links: &std::collections::HashMap<String, String>,
+    parent: &str,
+) -> Vec<&'a Card> {
+    let mut v: Vec<&Card> = s
+        .cards
+        .iter()
+        .filter(|c| links.get(&c.path).map(String::as_str) == Some(parent))
+        .collect();
+    v.sort_by(|a, b| a.id.cmp(&b.id));
+    v
+}
+
+/// 하위 카드 진행: (끝난 수, 전체). 하위 카드가 없으면 `None`.
+pub fn subcard_progress(
+    s: &BoardSnapshot,
+    links: &std::collections::HashMap<String, String>,
+    parent: &str,
+) -> Option<(usize, usize)> {
+    let kids = children_of(s, links, parent);
+    if kids.is_empty() {
+        return None;
+    }
+    let done = kids.iter().filter(|c| c.status == "done").count();
+    Some((done, kids.len()))
+}
+
 /// 받은편지함 한 줄.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InboxItem {
@@ -1878,5 +1921,57 @@ mod tests {
         let names: Vec<&str> = m.iter().map(|(b, _)| b.as_str()).collect();
         assert_eq!(names, vec!["researcher", "worker", "reviewer"]);
         assert!(m[0].1.is_some() && m[1].1.is_none());
+    }
+
+    #[test]
+    fn review_and_subcards() {
+        let mut s = BoardSnapshot::default();
+        let mk = |p: &str, status: &str| Card {
+            path: format!("work/a/{p}"),
+            id: p.into(),
+            title: p.into(),
+            project: "a".into(),
+            stage: "implement".into(),
+            status: status.into(),
+            last: None,
+        };
+        s.cards = vec![
+            mk("p", "idle"),
+            mk("k1", "done"),
+            mk("k2", "working"),
+            mk("x", "idle"),
+        ];
+        let links: std::collections::HashMap<String, String> = [
+            ("work/a/k1".to_string(), "work/a/p".to_string()),
+            ("work/a/k2".to_string(), "work/a/p".to_string()),
+            ("work/a/gone".to_string(), "work/a/p".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(subcard_progress(&s, &links, "work/a/p"), Some((1, 2)));
+        assert_eq!(subcard_progress(&s, &links, "work/a/x"), None);
+        assert_eq!(children_of(&s, &links, "work/a/p")[0].path, "work/a/k1");
+
+        let ev = |seq: u64, kind: &str, body: serde_json::Value| EventRow {
+            seq,
+            ts: 0,
+            topic: "project/a/card/p".into(),
+            kind: kind.into(),
+            body,
+        };
+        s.recent = vec![
+            ev(1, "msg.ask", serde_json::json!({"question": "q"})),
+            ev(
+                2,
+                "msg.ask",
+                serde_json::json!({"question": "검토", "review": true}),
+            ),
+        ];
+        let r = open_review(&s, "work/a/p").unwrap();
+        assert_eq!(r.seq, 2);
+        assert!(open_review(&s, "work/a/x").is_none());
+        s.recent
+            .push(ev(3, "msg.human", serde_json::json!({"reply_to": 2})));
+        assert!(open_review(&s, "work/a/p").is_none());
     }
 }

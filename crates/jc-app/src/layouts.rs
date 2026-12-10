@@ -1445,6 +1445,7 @@ fn task_chips(s: AppState, path: String) -> View {
         .items_center()
         .gap(px(6.))
         .child(rtxt(FS_XS, FAINT, move || stage.get()))
+        .child(crate::projects::card_chips(s, path.clone()))
         .child(when(
             move || s.feature(ids::TASK_OWNERS) || s.feature(ids::PR_LINKS),
             move || {

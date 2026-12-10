@@ -79,6 +79,14 @@ pub struct Feature {
     pub default: bool,
 }
 
+/// `review_return`(완료 후 검토 대기)의 검토 질문 답. 서버와 화면이 같은 글을 쓴다.
+pub mod review {
+    /// 받기: 다음 단계로(경로 끝이면 완료).
+    pub const ACCEPT: &str = "받기";
+    /// 돌려보내기: 메모와 함께 워커에게 다시 맡긴다(`돌려보내기: 메모`).
+    pub const RETURN: &str = "돌려보내기";
+}
+
 /// 깃발 이름 상수. 기능 코드는 문자열 대신 이것을 쓴다.
 pub mod ids {
     pub const PROJECT_CONTEXT: &str = "project_context";

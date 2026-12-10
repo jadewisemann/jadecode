@@ -101,3 +101,62 @@ jadecode에는 하나씩 켜고 끄는 선택 기능이 있다. **모든 깃발�
 | `keyboard_nav` | 키보드 탐색 | j/k로 카드·항목을 옮기고 Enter로 열고 `[` `]`로 탭을 바꾼다 | 화면 |
 | `split_view` | 나란히 보기 | 데스크톱에서 카드 둘을 나란히 연다 | 화면 |
 | `issue_import` | 이슈에서 시작 | 연결한 GitHub·Linear 이슈를 보고 골라 카드로 시작한다 | 서버 |
+
+## 어떻게 동작하는가
+
+여기 적은 것은 모두 깃발이 켜져 있을 때의 일이다. 꺼져 있으면 아래 RPC·MCP 도구는 `feature_off`로
+거절되거나 아예 보이지 않고, 화면에도 아무것도 붙지 않는다. 서버 쪽은 `jc_server::projects`,
+화면 쪽은 `jc_app::projects`에 모았다.
+
+### `project_context` — 프로젝트 맥락 파일
+
+- 파일은 `work/<프로젝트>/context/*.md`에 둔다. 카드 파일(`task.md`)이 없으므로 보드는 이 폴더를
+  카드로 보지 않는다. 이름은 영문·숫자·`-`·`_`·`.`·공백(→`-`)만 받고 `.md`를 붙인다. 한 파일은
+  256KB까지다. 쓰기는 임시 파일에 쓰고 바꿔 끼우므로 반쯤 쓴 파일이 보이지 않는다.
+- RPC: `context.list {project}` → `{files: [{name, title, bytes, modified_ms}]}` (제목은 첫 `#` 줄),
+  `context.get {project, name}` → `{name, text}`, `context.put {project, name, text, append?}`
+  (행동 범위). 쓰면 프로젝트 주제에 `context.changed {name, bytes, append}`를 남긴다.
+- 봇: MCP 서버가 `--features project_context`로 뜨면 워커·오케스트레이터 모두 `context_list`,
+  `context_read`, `context_write`(기본은 덧붙이기) 도구를 받는다. 지시문에는 "프로젝트 맥락" 묶음이
+  붙어 지금 있는 파일과 "일하기 전에 읽고, 알게 된 규칙·결정은 보태라"를 알린다. 카드 워커는
+  맥락 폴더를 읽을 수 있는 폴더(`add_dirs`)로도 받는다.
+- 앱: 오케스트레이터 머리의 "맥락" 단추(또는 ⌘K "프로젝트 맥락 파일")가 맥락 창을 연다. 왼쪽 목록에서
+  고르면 글을 읽어 오고, 고쳐서 저장하면 덮어쓴다. "새 파일"은 이름 칸을 보인다. 좁은 화면에서는
+  목록과 글이 위아래로 놓인다.
+
+### `strict_coordinator` — 조정만 하는 오케스트레이터
+
+- 오케스트레이터를 시작할 때 권한 정책에서 `Write`·`Edit`·`MultiEdit`·`NotebookEdit`와 `git add`·
+  `git commit`을 허용 목록에서 빼고 거부 목록에 넣는다. 기본 모드도 `default`로 돌린다.
+- 권한 요청 길(`permission_prompt` · ACP 훅)에서도 한 번 더 막는다: 오케스트레이터가 고치기 도구나
+  `Bash`, ACP의 edit·delete·move·execute를 부르면 사람에게 묻지 않고 거절한다. 기록에는
+  `permission.requested`(mode `coordinator_deny`)와 `permission.resolved`(source `coordinator`)가 남는다.
+- 지시문에 "조정만 한다" 묶음이 붙어 카드를 만들고 워커에게 맡기라고 알린다. `policy.get`은
+  `coordinator {strict, denied, note}`를 함께 준다.
+- 앱: 오케스트레이터 머리에 "조정만" 알약이 붙는다.
+
+### `fan_out` — 하위 카드로 쪼개기
+
+- 카드 앞머리의 `parent`(이미 있던 칸)를 부모 관계로 쓴다. `card.add`의 `parent`는 카드 경로·id·
+  id 앞부분(6자 이상)을 받아 경로로 바꾼다. 없는 카드면 거절한다(꺼져 있으면 예전처럼 그대로 둔다).
+- RPC: `card.split {card, children: ["제목" | {title, body}]}`(최대 20장, 행동 범위)는 부모와 같은
+  프로젝트·경로에 하위 카드를 만들고 부모 주제에 `card.split {children}`을 남긴다.
+  `cards.links` → `{links: [{card, parent}]}`.
+- 하위 카드가 모두 `done`이 되면 부모 주제에 `card.children_done`이 남고, 이 종류는 오케스트레이터를
+  깨운다. 오케스트레이터는 `card_split` 도구와 `card_add`의 `parent` 칸을 받는다.
+- 앱: 깃발이 켜지면 `cards.links`를 읽고, `card.split`·부모 있는 `card.created`가 오면 다시 읽는다.
+  보드 타일과 작업 줄에 "하위 n/m" 칩, 카드 머리에 상위 카드 줄과 "하위 카드 n/m" 묶음(펼치면 하위 카드
+  목록과 쪼개기 칸, 줄마다 제목 하나)이 붙는다.
+
+### `review_return` — 완료 후 검토 대기
+
+- 워커가 `report`로 끝냈다고 알리면(`msg.report_done`) 서버가 그 카드에 검토 질문을 연다:
+  `msg.ask {question: "검토해 주세요: …", options: ["받기", "돌려보내기"], review: true, summary}`.
+  확인 요청 목록에 보통 질문처럼 뜬다.
+- 이때 오케스트레이터는 `msg.report_done`으로 깨어나지 않고, 검토가 열려 있는 동안 에이전트의
+  `card.advance`는 `review_pending`으로 거절된다. 스스로 다음 단계로 넘기지 못한다.
+- 사람이 "받기"로 답하면 다음 단계로 옮기고(마지막 단계면 `done`) `card.review_accepted`를 남긴다.
+  "돌려보내기[: 메모]"로 답하면 메모를 붙여 워커에게 다시 맡기고(떠 있는 워커가 없으면 새로 띄운다)
+  카드를 `working`으로 돌리며 `card.review_returned`를 남긴다.
+- 앱: 카드 머리에 검토 막대(요약, "받기", "돌려보내기" → 메모 칸), 보드 타일·작업 줄에 "검토 대기"
+  칩이 붙는다. 답하면 "받았습니다 · 다음 단계: …" 또는 "돌려보냈습니다 · 워커가 다시 봅니다"를 띄운다.

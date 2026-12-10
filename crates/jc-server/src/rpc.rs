@@ -161,6 +161,12 @@ pub const EXT_METHODS: &[&str] = &[
     "connectors.remove",
     "connectors.sync",
     "connectors.test",
+    // Cursor Projects 풍 기능(깃발이 꺼져 있으면 `feature_off`로 거절한다).
+    "context.list",
+    "context.get",
+    "context.put",
+    "cards.links",
+    "card.split",
 ];
 
 impl Method {
@@ -260,6 +266,8 @@ impl Method {
             | Method::FeaturesSet => Scope::Admin,
             Method::Ext(name) => match *name {
                 "intake.list" | "intake.get" => Scope::Read,
+                "context.list" | "context.get" | "cards.links" => Scope::Read,
+                "context.put" | "card.split" => Scope::Act,
                 "intake.add" | "intake.triage" | "intake.close" | "intake.reply" => Scope::Act,
                 // 커넥터(`custom`은 임의 명령을 돌린다)와 GitHub 동기화.
                 _ => Scope::Admin,
@@ -344,6 +352,10 @@ mod tests {
         assert_eq!(sc("preview.list"), Scope::Read);
         assert_eq!(sc("features.get"), Scope::Read);
         assert_eq!(sc("features.set"), Scope::Admin);
+        assert_eq!(sc("context.list"), Scope::Read);
+        assert_eq!(sc("context.put"), Scope::Act);
+        assert_eq!(sc("cards.links"), Scope::Read);
+        assert_eq!(sc("card.split"), Scope::Act);
         assert!(Scope::Admin > Scope::Act && Scope::Act > Scope::Read);
     }
 }

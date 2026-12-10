@@ -5,8 +5,8 @@
 //! 업데이트)은 [`Host`]가 맡는다.
 
 use crate::board::{
-    AgentInfo, Board, BoardSnapshot, BotInfo, CardDetail, Connection, ConnectorInfo, DeviceInfo,
-    EventRow, IntakeItem, PairingOffer,
+    AgentInfo, Board, BoardSnapshot, BotInfo, CardDetail, Connection, ConnectorInfo, ContextFile,
+    DeviceInfo, EventRow, IntakeItem, PairingOffer,
 };
 use crate::format;
 use crate::view_model as vm;
@@ -213,6 +213,26 @@ pub enum Action {
         id: String,
         on: bool,
     },
+    /// 프로젝트 맥락 파일 목록(`project_context`). 결과는 [`Outcome::Context`].
+    LoadContext(String),
+    /// 맥락 파일 하나를 읽는다. 결과는 [`Outcome::ContextDoc`].
+    OpenContext {
+        project: String,
+        name: String,
+    },
+    /// 맥락 파일을 쓴다(새 파일이면 만든다). 결과는 [`Outcome::ContextSaved`].
+    SaveContext {
+        project: String,
+        name: String,
+        text: String,
+    },
+    /// 하위 카드 짝을 읽는다(`fan_out`). 결과는 [`Outcome::Links`].
+    LoadLinks,
+    /// 카드를 하위 카드로 쪼갠다. 결과는 [`Outcome::Split`].
+    SplitCard {
+        card: String,
+        titles: Vec<String>,
+    },
     /// 새 판 확인. `true`면 사람이 메뉴에서 부른 것(결과를 늘 알린다).
     CheckUpdate(bool),
     /// 함께 설치된 `jadecode update`로 갈아 끼운다.
@@ -244,6 +264,32 @@ pub enum Outcome {
     OpenUrl(String),
     /// 기능 깃발 값 전부(서버가 가진 것).
     Features(jc_proto::features::FeatureSet),
+    /// 프로젝트 맥락 파일 목록.
+    Context {
+        project: String,
+        files: Vec<ContextFile>,
+    },
+    /// 맥락 파일 하나의 글.
+    ContextDoc {
+        project: String,
+        name: String,
+        text: String,
+    },
+    /// 맥락 파일을 썼다(서버가 고른 이름과 새 목록).
+    ContextSaved {
+        project: String,
+        name: String,
+        text: String,
+        files: Vec<ContextFile>,
+    },
+    /// 하위 카드 짝 `(자식, 부모)` 전부.
+    Links(Vec<(String, String)>),
+    /// 카드를 쪼갰다: 부모, 만든 하위 카드, 새 짝 전부.
+    Split {
+        parent: String,
+        cards: Vec<String>,
+        links: Vec<(String, String)>,
+    },
     /// 새 판(태그). 없으면 None.
     Update {
         latest: Option<String>,
@@ -474,6 +520,17 @@ fn run_action(
         Action::AnswerInbox { reply_to, text } => {
             let p = serde_json::json!({"reply_to": reply_to, "text": text});
             match rt.block_on(b.call("inbox.answer", p)) {
+                // 완료 후 검토 질문(`review_return`)의 답.
+                Ok(v) if v["review"] == "accepted" && v["done"] == true => {
+                    Outcome::Info("받았습니다 · 카드를 끝냈습니다".into())
+                }
+                Ok(v) if v["review"] == "accepted" => Outcome::Info(format!(
+                    "받았습니다 · 다음 단계: {}",
+                    format::stage_label(v["stage"].as_str().unwrap_or(""))
+                )),
+                Ok(v) if v["review"] == "returned" => {
+                    Outcome::Info("돌려보냈습니다 · 워커가 다시 봅니다".into())
+                }
                 Ok(v) if v["started"] == true => Outcome::Info("봇을 깨워 답을 보냈습니다".into()),
                 Ok(_) => Outcome::Info("답을 보냈습니다".into()),
                 Err(e) => fail("답 보내기 실패", e),
@@ -669,6 +726,51 @@ fn run_action(
         Action::SetFeature { id, on } => match rt.block_on(b.set_feature(&id, on)) {
             Ok(f) => Outcome::Features(f),
             Err(e) => fail(FEATURE_SET_FAILED, e),
+        },
+        Action::LoadContext(project) => match rt.block_on(b.context_list(&project)) {
+            Ok(files) => Outcome::Context { project, files },
+            Err(e) => fail("맥락 파일 읽기 실패", e),
+        },
+        Action::OpenContext { project, name } => {
+            match rt.block_on(b.context_get(&project, &name)) {
+                Ok(text) => Outcome::ContextDoc {
+                    project,
+                    name,
+                    text,
+                },
+                Err(e) => fail("맥락 파일 읽기 실패", e),
+            }
+        }
+        Action::SaveContext {
+            project,
+            name,
+            text,
+        } => match rt.block_on(b.context_put(&project, &name, &text)) {
+            Ok(name) => {
+                let files = rt.block_on(b.context_list(&project)).unwrap_or_default();
+                Outcome::ContextSaved {
+                    project,
+                    name,
+                    text,
+                    files,
+                }
+            }
+            Err(e) => fail("맥락 파일 저장 실패", e),
+        },
+        Action::LoadLinks => match rt.block_on(b.card_links()) {
+            Ok(v) => Outcome::Links(v),
+            Err(e) => fail("하위 카드 읽기 실패", e),
+        },
+        Action::SplitCard { card, titles } => match rt.block_on(b.card_split(&card, &titles)) {
+            Ok(cards) => {
+                let links = rt.block_on(b.card_links()).unwrap_or_default();
+                Outcome::Split {
+                    parent: card,
+                    cards,
+                    links,
+                }
+            }
+            Err(e) => fail("하위 카드 만들기 실패", e),
         },
         Action::RunUpdate => host.run_update(),
         Action::OpenFolder { card, terminal } => host.open_folder(ws, card.as_deref(), terminal),

@@ -39,6 +39,8 @@ pub struct Handle {
 
 pub struct Tools {
     pub handle: Handle,
+    /// 서버가 `--features`로 알려 준 켜진 기능 깃발. 도구 목록이 이것을 따라 늘어난다.
+    pub features: Vec<String>,
     _lock: Mutex<()>,
 }
 
@@ -62,10 +64,20 @@ fn tool(name: &str, description: &str, schema: Value) -> Value {
 
 impl Tools {
     pub fn new(handle: Handle) -> Self {
+        Self::with_features(handle, vec![])
+    }
+
+    /// 켜진 기능 깃발과 함께 만든다(`--features a,b`).
+    pub fn with_features(handle: Handle, features: Vec<String>) -> Self {
         Self {
             handle,
+            features,
             _lock: Mutex::new(()),
         }
+    }
+
+    fn feature(&self, id: &str) -> bool {
+        self.features.iter().any(|f| f == id)
     }
 
     /// 역할별 도구 목록. 권한 도구는 두 역할 모두에게 준다(권한 RPC가 여기로 온다).
@@ -191,6 +203,32 @@ impl Tools {
                     "required": ["project", "title"]
                 }),
             ));
+            if self.feature(jc_core::features::ids::FAN_OUT) {
+                if let Some(props) = out
+                    .last_mut()
+                    .and_then(|t| t["inputSchema"]["properties"].as_object_mut())
+                {
+                    props.insert(
+                        "parent".into(),
+                        json!({"type": "string", "description": "부모 카드(하위 카드로 만들 때)"}),
+                    );
+                }
+                out.push(tool(
+                    "card_split",
+                    "카드 하나를 하위 카드 여럿으로 쪼갠다. 하위 카드는 부모와 같은 단계 경로로 시작하고, 모두 끝나면 card.children_done이 온다.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "card": {"type": "string", "description": "부모 카드"},
+                            "children": {"type": "array", "items": {"type": "object", "properties": {
+                                "title": {"type": "string"},
+                                "body": {"type": "string", "description": "task.md 본문(markdown)"}
+                            }, "required": ["title"]}}
+                        },
+                        "required": ["card", "children"]
+                    }),
+                ));
+            }
             out.push(tool(
                 "card_advance",
                 "카드를 경로의 다음 단계로 옮긴다. 단계 종료 조건 검사는 아직 서버가 하지 않는다.",
@@ -255,6 +293,35 @@ impl Tools {
                         "topics": {"type": "array", "items": {"type": "string"}},
                         "limit": {"type": "integer"}
                     }
+                }),
+            ));
+        }
+        if self.feature(jc_core::features::ids::PROJECT_CONTEXT) {
+            out.push(tool(
+                "context_list",
+                "이 프로젝트의 공유 맥락 파일(명세·조사·규칙) 목록을 본다.",
+                json!({"type": "object", "properties": {}}),
+            ));
+            out.push(tool(
+                "context_read",
+                "프로젝트 맥락 파일 하나를 읽는다.",
+                json!({
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "description": "파일 이름(예: conventions.md)"}},
+                    "required": ["name"]
+                }),
+            ));
+            out.push(tool(
+                "context_write",
+                "프로젝트 맥락 파일에 쓴다. 새로 알게 된 규칙·조사 결과는 append=true로 짧게 덧붙인다.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "text": {"type": "string", "description": "markdown"},
+                        "append": {"type": "boolean", "description": "true면 끝에 덧붙인다(기본 true)"}
+                    },
+                    "required": ["name", "text"]
                 }),
             ));
         }
@@ -490,7 +557,7 @@ impl Tools {
                     "project": project,
                     "title": args["title"],
                 });
-                for k in ["path", "repos", "depends_on", "body"] {
+                for k in ["path", "repos", "depends_on", "body", "parent"] {
                     if let Some(v) = args.get(k) {
                         p[k] = v.clone();
                     }
@@ -498,6 +565,20 @@ impl Tools {
                 self.rpc("card.add", p)
             }
             "card_advance" => self.rpc("card.advance", json!({"card": args["card"]})),
+            "card_split" => self.rpc(
+                "card.split",
+                json!({"card": args["card"], "children": args["children"]}),
+            ),
+            "context_list" => self.rpc("context.list", json!({"project": self.handle.project})),
+            "context_read" => self.rpc(
+                "context.get",
+                json!({"project": self.handle.project, "name": args["name"]}),
+            ),
+            "context_write" => self.rpc(
+                "context.put",
+                json!({"project": self.handle.project, "name": args["name"], "text": args["text"],
+                       "append": args.get("append").and_then(|v| v.as_bool()).unwrap_or(true)}),
+            ),
             "instance_start" => {
                 let card = args["card"].as_str().unwrap_or("");
                 let project = self.handle.project.clone();
@@ -661,5 +742,61 @@ mod tests {
         let t = worker();
         let r = t.call("nope", &json!({}));
         assert_eq!(r["isError"], true);
+    }
+
+    #[test]
+    fn feature_tools_only_when_on() {
+        let h = |role| Handle {
+            role,
+            instance_id: "o1".into(),
+            card: None,
+            project: "p1".into(),
+            socket: PathBuf::from("/nonexistent"),
+        };
+        let names = |t: &Tools| -> Vec<String> {
+            t.list()
+                .iter()
+                .map(|x| x["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let off = Tools::new(h(Role::Orchestrator));
+        let n = names(&off);
+        assert!(!n
+            .iter()
+            .any(|x| x.starts_with("context_") || x == "card_split"));
+        let add = off
+            .list()
+            .into_iter()
+            .find(|x| x["name"] == "card_add")
+            .unwrap();
+        assert!(add["inputSchema"]["properties"].get("parent").is_none());
+
+        let on = Tools::with_features(
+            h(Role::Orchestrator),
+            vec!["project_context".into(), "fan_out".into()],
+        );
+        let n = names(&on);
+        for t in [
+            "context_list",
+            "context_read",
+            "context_write",
+            "card_split",
+        ] {
+            assert!(n.contains(&t.to_string()), "{n:?}");
+        }
+        let add = on
+            .list()
+            .into_iter()
+            .find(|x| x["name"] == "card_add")
+            .unwrap();
+        assert!(add["inputSchema"]["properties"].get("parent").is_some());
+        // 워커는 맥락 도구만 받는다(쪼개기는 오케스트레이터 일).
+        let w = Tools::with_features(
+            h(Role::Worker),
+            vec!["project_context".into(), "fan_out".into()],
+        );
+        let n = names(&w);
+        assert!(n.contains(&"context_write".to_string()));
+        assert!(!n.contains(&"card_split".to_string()));
     }
 }

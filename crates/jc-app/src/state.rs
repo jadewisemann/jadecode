@@ -8,13 +8,13 @@
 //! 엔진 스레드로 넘겨 `apply_outcome`·`on_snapshot`이 시그널에 반영한다.
 
 use jc_client_core::board::{
-    AgentInfo, BoardSnapshot, BotInfo, CardDetail, ConnectorInfo, DeviceInfo, EventRow, IntakeItem,
-    PairingOffer,
+    AgentInfo, BoardSnapshot, BotInfo, CardDetail, ConnectorInfo, ContextFile, DeviceInfo,
+    EventRow, IntakeItem, PairingOffer,
 };
 use jc_client_core::controller::{Action, FEATURE_SET_FAILED, Outcome};
 use jc_client_core::prefs;
 use jc_client_core::view_model::{self as vm, InboxItem};
-use jc_proto::features::FeatureSet;
+use jc_proto::features::{FeatureSet, ids};
 use nsh_core::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -87,6 +87,8 @@ pub enum Modal {
     QuickAsk,
     /// ⌘K: 찾기와 명령.
     Palette,
+    /// 프로젝트 맥락 파일(`project_context` 깃발): 목록·보기·고치기·새 파일.
+    Context,
 }
 
 /// 잠깐 떴다 사라지는 알림.
@@ -201,6 +203,14 @@ pub struct AppState {
     pub card_filter: Signal<String>,
     /// 카드로 건너뛰기(워크트리형 ⌘J) 요청. 오를 때마다 거르기 칸이 포커스를 잡는다.
     pub jump: Signal<u64>,
+    /// 프로젝트 맥락 파일 목록(프로젝트 → 파일들). `project_context` 깃발이 켜져 있을 때만 채운다.
+    pub contexts: Signal<HashMap<String, Vec<ContextFile>>>,
+    /// 읽어 온 맥락 파일 글(키: `<프로젝트>/<파일>`).
+    pub context_docs: Signal<HashMap<String, String>>,
+    /// 맥락 창에서 고른 파일(None이면 새 파일 쓰기).
+    pub context_sel: Signal<Option<String>>,
+    /// 하위 카드 짝(자식 → 부모). `fan_out` 깃발이 켜져 있을 때만 채운다.
+    pub links: Signal<HashMap<String, String>>,
 
     // 화면에 보이지 않는 장부(untracked로만 읽는다).
     seen_version: Signal<u64>,
@@ -211,6 +221,8 @@ pub struct AppState {
     toast_seq: Signal<u64>,
     /// 마지막으로 반영한 `features.changed`의 seq.
     features_seq: Signal<u64>,
+    /// 하위 카드 짝을 마지막으로 다시 읽게 한 이벤트의 seq.
+    links_seq: Signal<u64>,
 }
 
 fn never<T: 'static>(v: T) -> Signal<T> {
@@ -246,6 +258,7 @@ impl AppState {
             .filter(|p| snap0.projects.iter().any(|x| &x.slug == p))
             .or_else(|| snap0.projects.first().map(|p| p.slug.clone()));
         let last_done_seq = snap0.head_seq;
+        let snap0_head = snap0.head_seq;
         let (features_seq, features0) = vm::latest_features(&snap0).unwrap_or_default();
 
         let s = Self {
@@ -297,12 +310,17 @@ impl AppState {
             pinned: signal(prefs::load_pins()),
             card_filter: signal(String::new()),
             jump: signal(0),
+            contexts: never(HashMap::new()),
+            context_docs: never(HashMap::new()),
+            context_sel: signal(None),
+            links: never(HashMap::new()),
             seen_version: signal(0),
             last_intake_seq: signal(0),
             notified: signal(None),
             last_done_seq: signal(last_done_seq),
             toast_seq: signal(0),
             features_seq: signal(features_seq),
+            links_seq: signal(snap0_head),
         };
         s.send(Action::LoadAgents);
         s.send(Action::LoadIntake);
@@ -561,6 +579,12 @@ impl AppState {
         } else {
             m
         };
+        if m == Modal::Context {
+            match self.current_or_first_project() {
+                Some(p) => self.send(Action::LoadContext(p)),
+                None => return,
+            }
+        }
         batch(|| {
             if m == Modal::Palette {
                 self.palette_sel.set(0);
@@ -946,7 +970,43 @@ impl AppState {
                 self.bots.set(b);
             }),
             Outcome::Intake(v) => self.intake.set(v),
-            Outcome::Features(f) => self.features.set(f),
+            Outcome::Features(f) => self.features_arrived(f),
+            Outcome::Context { project, files } => self.contexts.update(|m| {
+                m.insert(project, files);
+            }),
+            Outcome::ContextDoc {
+                project,
+                name,
+                text,
+            } => self.context_docs.update(|m| {
+                m.insert(format!("{project}/{name}"), text);
+            }),
+            Outcome::ContextSaved {
+                project,
+                name,
+                text,
+                files,
+            } => {
+                batch(|| {
+                    self.context_docs.update(|m| {
+                        m.insert(format!("{project}/{name}"), text);
+                    });
+                    self.contexts.update(|m| {
+                        m.insert(project, files);
+                    });
+                    self.context_sel.set(Some(name.clone()));
+                });
+                self.toast(format!("{name}를 저장했습니다"), false);
+            }
+            Outcome::Links(v) => self.links.set(v.into_iter().collect()),
+            Outcome::Split {
+                parent: _,
+                cards,
+                links,
+            } => {
+                self.links.set(links.into_iter().collect());
+                self.toast(format!("하위 카드 {}장을 만들었습니다", cards.len()), false);
+            }
             Outcome::Connectors(v) => self.connectors.update(|x| *x = v),
             Outcome::Devices(v) => self.devices.update(|x| *x = v),
             Outcome::Pairing(p) => {
@@ -994,7 +1054,26 @@ impl AppState {
             && seq > self.features_seq.get_untracked()
         {
             self.features_seq.set(seq);
-            self.features.set(f);
+            self.features_arrived(f);
+        }
+        // 하위 카드: 부모가 있는 카드가 생기거나 쪼개졌으면 짝을 다시 읽는다.
+        if self.features.with_untracked(|f| f.on(ids::FAN_OUT)) {
+            let last = self.links_seq.get_untracked();
+            let newest = snap
+                .recent
+                .iter()
+                .filter(|e| e.seq > last)
+                .filter(|e| {
+                    e.kind == "card.split"
+                        || (e.kind == "card.created"
+                            && e.body["parent"].as_str().is_some_and(|p| !p.is_empty()))
+                })
+                .map(|e| e.seq)
+                .max();
+            if let Some(n) = newest {
+                self.links_seq.set(n);
+                self.send(Action::LoadLinks);
+            }
         }
         self.notify_new_inbox(&snap, notify);
         self.notify_finished(&snap, notify);
@@ -1024,6 +1103,18 @@ impl AppState {
         let n = vm::inbox(&snap).len();
         if self.inbox_sel.get_untracked() >= n && n > 0 {
             self.inbox_sel.set(n - 1);
+        }
+    }
+
+    /// 서버가 준 깃발 값을 반영한다. 하위 카드가 새로 켜지면 짝을 읽고, 꺼지면 지운다.
+    fn features_arrived(&self, f: FeatureSet) {
+        let fan_before = self.features.with_untracked(|x| x.on(ids::FAN_OUT));
+        let fan_now = f.on(ids::FAN_OUT);
+        self.features.set(f);
+        if fan_now && (!fan_before || self.links.with_untracked(|l| l.is_empty())) {
+            self.send(Action::LoadLinks);
+        } else if !fan_now && self.links.with_untracked(|l| !l.is_empty()) {
+            self.links.set(HashMap::new());
         }
     }
 

@@ -20,6 +20,7 @@ pub mod mobile;
 pub mod overlay;
 pub mod pages;
 pub mod parts;
+pub mod projects;
 pub mod qr;
 pub mod shell;
 pub mod state;

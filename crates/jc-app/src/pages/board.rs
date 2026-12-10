@@ -1253,6 +1253,7 @@ fn card_tile(b: Board, card: ReadSignal<Card>) -> View {
                 };
                 p.bind_motion(&m).into_element()
             }))
+            .child(crate::projects::card_chips(s, path.clone()))
             .child(view().flex_1())
             .child(rtxt(FS_MICRO, FAINT, move || {
                 let now = b.now.get();

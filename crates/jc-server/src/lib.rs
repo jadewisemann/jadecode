@@ -16,6 +16,7 @@ pub mod instances;
 pub mod intake;
 pub mod ops;
 pub mod preview;
+pub mod projects;
 pub mod rpc;
 pub mod server;
 pub mod slim;

@@ -120,7 +120,7 @@ pub fn item_of(ev: &Value) -> Option<Value> {
                 .collect()
         })
         .unwrap_or_default();
-    Some(json!({
+    let mut item = json!({
         "seq": ev["seq"],
         "class": class,
         "kind": kind,
@@ -136,7 +136,12 @@ pub fn item_of(ev: &Value) -> Option<Value> {
         "tool": tool,
         "input_preview": preview,
         "truncated": truncated,
-    }))
+    });
+    // 완료 후 검토 질문(`review_return`)이면 표시를 단다(다른 항목에는 칸을 더하지 않는다).
+    if body["review"].as_bool() == Some(true) {
+        item["review"] = json!(true);
+    }
+    Some(item)
 }
 
 /// 이벤트들(오래된 것부터)을 거쳐 열린 항목을 돌려준다(오래된 것부터).
