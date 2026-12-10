@@ -9,6 +9,7 @@ pub mod access;
 pub mod connectors;
 pub mod diff;
 pub mod hello;
+pub mod inbox;
 pub mod instances;
 pub mod intake;
 pub mod ops;

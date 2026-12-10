@@ -344,3 +344,98 @@ async fn tail_filters_by_kind_profile_and_exact_topic() {
         }
     }
 }
+
+#[tokio::test]
+async fn inbox_and_sync() {
+    let dir = workspace("jpi");
+    let mut ws = start(&dir).await;
+    let card = card_path(&mut ws).await;
+    let ct = jc_core::topic::card_topic(&card);
+    let a = call(
+        &mut ws,
+        1,
+        "events.append",
+        json!({"topic": "project/p1", "kind": "msg.ask",
+               "body": {"question": "배포할까요?", "options": ["예", "아니오"]}}),
+    )
+    .await;
+    let ask_seq = a["result"]["seq"].as_u64().unwrap();
+    let b = call(
+        &mut ws,
+        2,
+        "events.append",
+        json!({"topic": ct, "kind": "msg.error", "body": {"message": "빌드 실패"}}),
+    )
+    .await;
+    let err_seq = b["result"]["seq"].as_u64().unwrap();
+
+    let l = call(&mut ws, 3, "inbox.list", json!({})).await;
+    let items = l["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{l}");
+    assert_eq!(items[0]["summary"], "배포할까요?");
+    assert_eq!(items[0]["options"], json!(["예", "아니오"]));
+    assert_eq!(items[1]["card"], json!(card));
+
+    // 받은 편지함을 닫는 것은 질문만 된다.
+    let note = call(
+        &mut ws,
+        40,
+        "events.append",
+        json!({"topic": "project/p1", "kind": "msg.note", "body": {}}),
+    )
+    .await;
+    let bad = call(
+        &mut ws,
+        4,
+        "inbox.dismiss",
+        json!({"seq": note["result"]["seq"]}),
+    )
+    .await;
+    assert!(bad["error"].is_object(), "{bad}");
+    let d = call(&mut ws, 5, "inbox.dismiss", json!({"seq": err_seq})).await;
+    assert_eq!(d["result"]["reply_to"], err_seq, "{d}");
+    let l = call(&mut ws, 6, "inbox.list", json!({"project": "p1"})).await;
+    let left: Vec<u64> = l["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(left, vec![ask_seq]);
+
+    let g = call(&mut ws, 7, "events.get", json!({"seq": ask_seq})).await;
+    assert_eq!(g["result"]["event"]["kind"], "msg.ask");
+
+    let s = call(&mut ws, 8, "sync.state", json!({})).await;
+    let r = &s["result"];
+    assert_eq!(r["attention_count"], 1, "{s}");
+    assert_eq!(r["cards"][0]["path"], json!(card));
+    assert!(r["cards"][0].get("last").is_none());
+    assert!(r["workspace_id"].is_string());
+    assert!(r["head_seq"].as_u64().unwrap() >= d["result"]["seq"].as_u64().unwrap());
+
+    // 당겨 받기: 한 개씩 페이지를 넘긴다.
+    let mut since = 0;
+    let mut seen = vec![];
+    for i in 0..50 {
+        let c = call(
+            &mut ws,
+            100 + i,
+            "sync.changes",
+            json!({"since_seq": since, "limit": 1, "kinds": ["msg.*"]}),
+        )
+        .await;
+        let r = &c["result"];
+        for e in r["events"].as_array().unwrap() {
+            seen.push(e["kind"].as_str().unwrap().to_string());
+        }
+        since = r["next_seq"].as_u64().unwrap();
+        if r["more"] == false {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        vec!["msg.ask", "msg.error", "msg.note", "msg.dismissed"]
+    );
+}

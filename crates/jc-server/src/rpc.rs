@@ -121,6 +121,12 @@ pub enum Method {
     BotsList,
     AgentsList,
     PolicyGet,
+    EventsGet,
+    InboxList,
+    InboxAnswer,
+    InboxDismiss,
+    SyncState,
+    SyncChanges,
     /// 수집함·커넥터(외부 사이클) 메서드. 이름을 그대로 들고 있다.
     Ext(&'static str),
 }
@@ -171,6 +177,12 @@ impl Method {
             "bots.list" => Method::BotsList,
             "agents.list" => Method::AgentsList,
             "policy.get" => Method::PolicyGet,
+            "events.get" => Method::EventsGet,
+            "inbox.list" => Method::InboxList,
+            "inbox.answer" => Method::InboxAnswer,
+            "inbox.dismiss" => Method::InboxDismiss,
+            "sync.state" => Method::SyncState,
+            "sync.changes" => Method::SyncChanges,
             other => Method::Ext(EXT_METHODS.iter().find(|m| **m == other)?),
         })
     }
@@ -190,14 +202,20 @@ impl Method {
             | Method::ProjectsList
             | Method::InstancesList
             | Method::BotsList
-            | Method::AgentsList => Scope::Read,
+            | Method::AgentsList
+            | Method::EventsGet
+            | Method::InboxList
+            | Method::SyncState
+            | Method::SyncChanges => Scope::Read,
             Method::CardSetStatus
             | Method::CardAdvance
             | Method::CardAdd
             | Method::InstanceStart
             | Method::InstanceSend
             | Method::InstanceStop
-            | Method::PermissionResolve => Scope::Act,
+            | Method::PermissionResolve
+            | Method::InboxAnswer
+            | Method::InboxDismiss => Scope::Act,
             Method::ServerStats
             | Method::EventsAppend
             | Method::CardAppendEvent
@@ -241,6 +259,12 @@ impl Method {
             "bots.list",
             "agents.list",
             "policy.get",
+            "events.get",
+            "inbox.list",
+            "inbox.answer",
+            "inbox.dismiss",
+            "sync.state",
+            "sync.changes",
         ];
         v.extend_from_slice(EXT_METHODS);
         v

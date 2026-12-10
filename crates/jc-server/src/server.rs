@@ -1168,6 +1168,29 @@ where
                     let _ = out.send(resp).await;
                 });
             }
+            Method::EventsGet
+            | Method::InboxList
+            | Method::InboxAnswer
+            | Method::InboxDismiss
+            | Method::SyncState
+            | Method::SyncChanges => {
+                let sh2 = sh.clone();
+                access::spawn_as(actor.clone(), async move {
+                    let r = match method {
+                        Method::EventsGet => events_get(&sh2, &params).await,
+                        Method::InboxList => inbox_list(&sh2, &params).await,
+                        Method::InboxAnswer => inbox_answer(sh2.clone(), &params).await,
+                        Method::InboxDismiss => inbox_dismiss(&sh2, &params).await,
+                        Method::SyncState => sync_state(sh2.clone(), &params).await,
+                        _ => sync_changes(&sh2, &params).await,
+                    };
+                    let resp = match r {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
+            }
             Method::CardAdvance => {
                 let sh2 = sh.clone();
                 access::spawn_as(actor.clone(), async move {
@@ -2209,4 +2232,304 @@ fn agents_list(sh: &Shared) -> Result<Value, Error> {
         })
         .collect();
     Ok(json!({"agents": rows, "default": "claude"}))
+}
+
+// ---------- 받은 편지함·동기화 ----------
+
+fn blocking_err(e: impl std::fmt::Display) -> Error {
+    Error::internal(e.to_string())
+}
+
+/// `events.get {seq}` → 일지 줄 원본(줄인 투영의 "전체 보기").
+async fn events_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let seq = params["seq"]
+        .as_u64()
+        .ok_or_else(|| Error::invalid_params("params.seq required"))?;
+    let root = sh.root.clone();
+    tokio::task::spawn_blocking(move || crate::inbox::event_at(&root, seq))
+        .await
+        .map_err(blocking_err)?
+        .map_err(blocking_err)?
+        .map(|e| json!({"event": e}))
+        .ok_or_else(|| Error::invalid_params(format!("no event {seq}")))
+}
+
+/// `inbox.list {project?}` → `{items[], head_seq}`.
+async fn inbox_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let root = sh.root.clone();
+    let project = params["project"].as_str().map(String::from);
+    let (items, head) =
+        tokio::task::spawn_blocking(move || crate::inbox::list(&root, project.as_deref()))
+            .await
+            .map_err(blocking_err)?
+            .map_err(blocking_err)?;
+    Ok(json!({"items": items, "head_seq": head}))
+}
+
+/// 질문 이벤트를 읽는다(질문이 아니면 거절).
+async fn question_at(sh: &Shared, params: &Value, key: &str) -> Result<Value, Error> {
+    let seq = params[key]
+        .as_u64()
+        .ok_or_else(|| Error::invalid_params(format!("params.{key} required")))?;
+    let root = sh.root.clone();
+    let ev = tokio::task::spawn_blocking(move || crate::inbox::event_at(&root, seq))
+        .await
+        .map_err(blocking_err)?
+        .map_err(blocking_err)?
+        .ok_or_else(|| Error::invalid_params(format!("no event {seq}")))?;
+    if !crate::inbox::is_question(ev["kind"].as_str().unwrap_or("")) {
+        return Err(Error::invalid_params(format!(
+            "event {seq} is {}, not a question (permissions use permission.resolve)",
+            ev["kind"]
+        )));
+    }
+    Ok(ev)
+}
+
+/// 인스턴스가 처음 떴을 때의 봇 이름(이미 내려간 인스턴스를 다시 부를 때 쓴다).
+fn bot_of_instance(root: &std::path::Path, inst: &str) -> Option<String> {
+    let c = index::open_index_ro(root).ok()?;
+    c.query_row(
+        "SELECT json_extract(line, '$.body.bot') FROM events \
+         WHERE kind = 'instance.started' AND json_extract(line, '$.body.instance') = ?1 \
+         ORDER BY seq DESC LIMIT 1",
+        [inst],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+}
+
+/// `inbox.answer {reply_to, text?, option?}`: 질문을 한 쪽(카드의 봇이나 프로젝트 오케스트레이터)에
+/// 답을 보내고 `msg.human{reply_to}`를 남긴다. 그 봇이 내려가 있으면 다시 띄운다.
+async fn inbox_answer(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
+    let q = question_at(&sh, params, "reply_to").await?;
+    let reply_to = q["seq"].as_u64().unwrap_or(0);
+    let text = params["text"]
+        .as_str()
+        .or_else(|| params["option"].as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| Error::invalid_params("params.text or params.option required"))?
+        .to_string();
+    let topic = q["topic"].as_str().unwrap_or("").to_string();
+    let seg: Vec<&str> = topic.split('/').collect();
+    let (project, card) = match seg.as_slice() {
+        ["project", p, "card", c, ..] => (p.to_string(), Some(format!("work/{p}/{c}"))),
+        ["project", p, ..] => (p.to_string(), None),
+        _ => return Err(Error::refused("question has no project", "no_target")),
+    };
+    let speaker = q["body"]["actor"]["instance"]
+        .as_str()
+        .or_else(|| q["body"]["instance"].as_str())
+        .map(String::from);
+    let live = sh.instances.list().await;
+    let found = match &card {
+        Some(c) => live
+            .iter()
+            .find(|i| Some(&i.id) == speaker.as_ref())
+            .or_else(|| live.iter().find(|i| i.card.as_ref() == Some(c)))
+            .map(|i| i.id.clone()),
+        None => live
+            .iter()
+            .find(|i| i.role == "orchestrator" && i.project == project)
+            .map(|i| i.id.clone()),
+    };
+    let (inst, started) = match found {
+        Some(i) => (i, false),
+        None => {
+            let p = match &card {
+                Some(c) => {
+                    let root = sh.root.clone();
+                    let sp = speaker.clone();
+                    let bot = tokio::task::spawn_blocking(move || {
+                        sp.and_then(|s| bot_of_instance(&root, &s))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|b| b != "orchestrator")
+                    .unwrap_or_else(|| "worker".to_string());
+                    json!({"role": "worker", "project": project, "card": c, "bot": bot})
+                }
+                None => json!({"role": "orchestrator", "project": project, "bot": "orchestrator"}),
+            };
+            let v = instance_start(sh.clone(), &p).await?;
+            let id = v["instance"]["id"]
+                .as_str()
+                .ok_or_else(|| Error::internal("instance.start gave no id"))?
+                .to_string();
+            (id, true)
+        }
+    };
+    sh.instances
+        .send(&inst, &text)
+        .await
+        .map_err(|e| Error::refused(e.to_string(), "instance"))?;
+    let seqs = sh
+        .append(vec![NewEvent::new(
+            topic,
+            "msg.human",
+            json!({"instance": inst, "text": text, "from": "human", "reply_to": reply_to}),
+        )])
+        .await?;
+    Ok(json!({"reply_to": reply_to, "instance": inst, "started": started, "seq": seqs.last()}))
+}
+
+/// `inbox.dismiss {seq}`: 답하지 않고 질문을 닫는다(`msg.dismissed{reply_to}`).
+async fn inbox_dismiss(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let q = question_at(sh, params, "seq").await?;
+    let seq = q["seq"].as_u64().unwrap_or(0);
+    let topic = q["topic"].as_str().unwrap_or("").to_string();
+    let seqs = sh
+        .append(vec![NewEvent::new(
+            topic,
+            "msg.dismissed",
+            json!({"reply_to": seq}),
+        )])
+        .await?;
+    Ok(json!({"reply_to": seq, "seq": seqs.last()}))
+}
+
+/// `sync.state` → 휴대폰이 첫 화면을 그릴 만큼의 압축된 상태와 그 head.
+async fn sync_state(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
+    // head를 먼저 읽는다(그 뒤 이벤트는 구독이 다시 준다).
+    let head = *sh.head.borrow();
+    let project = params["project"].as_str().map(String::from);
+    let instances: Vec<Value> = sh
+        .instances
+        .list()
+        .await
+        .into_iter()
+        .filter(|i| project.as_ref().map(|p| &i.project == p).unwrap_or(true))
+        .map(|i| {
+            let last = i
+                .last_report
+                .as_deref()
+                .map(|r| r.chars().take(200).collect::<String>());
+            json!({"id": i.id, "role": i.role, "project": i.project, "card": i.card,
+                   "bot": i.bot, "agent": i.agent, "state": i.state, "turns": i.turns,
+                   "last_report": last})
+        })
+        .collect();
+    let sh2 = sh.clone();
+    let p2 = params.clone();
+    let (projects, cards, inbox, intake_new) = tokio::task::spawn_blocking(
+        move || -> Result<(Value, Vec<Value>, Vec<Value>, usize), Error> {
+            let projects = projects_list(&sh2)?;
+            let cards = cards_list(&sh2, &p2)?;
+            let cards: Vec<Value> = cards["cards"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|mut c| {
+                    let last = c["last"].take();
+                    let preview = (!last.is_null()).then(|| {
+                        let b = &last["body"];
+                        let text = b["text"]
+                            .as_str()
+                            .or_else(|| b["question"].as_str())
+                            .or_else(|| b["summary"].as_str())
+                            .or_else(|| b["message"].as_str())
+                            .unwrap_or("");
+                        json!({"seq": last["seq"], "kind": last["kind"],
+                               "text": text.chars().take(200).collect::<String>()})
+                    });
+                    if let Some(o) = c.as_object_mut() {
+                        o.remove("last");
+                        o.insert("last_preview".into(), preview.unwrap_or(Value::Null));
+                    }
+                    c
+                })
+                .collect();
+            let (inbox, _) =
+                crate::inbox::list(&sh2.root, p2["project"].as_str()).map_err(blocking_err)?;
+            let intake =
+                crate::intake::list(&sh2, &json!({"project": p2["project"], "state": "new"}))?;
+            let n = intake["items"].as_array().map(|a| a.len()).unwrap_or(0);
+            Ok((projects, cards, inbox, n))
+        },
+    )
+    .await
+    .map_err(blocking_err)??;
+    let ident = crate::hello::workspace_identity(&sh.root);
+    let attention = inbox.len();
+    Ok(json!({
+        "workspace_id": ident.0,
+        "epoch": ident.1,
+        "head_seq": head,
+        "projects": projects["projects"],
+        "cards": cards,
+        "instances": instances,
+        "inbox": inbox,
+        "intake": {"new": intake_new},
+        "attention_count": attention,
+    }))
+}
+
+/// `sync.changes {since_seq, topics?, kinds?, profile?, limit≤500}` →
+/// `{events[], next_seq, more, head_seq, resync_required?}`. 클라이언트가 당겨 받는 따라잡기.
+async fn sync_changes(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    const RESYNC_AFTER: i64 = 5000;
+    let since = params["since_seq"]
+        .as_u64()
+        .ok_or_else(|| Error::invalid_params("params.since_seq required"))?;
+    let limit = params["limit"].as_u64().unwrap_or(200).clamp(1, 500);
+    let (cond, args) = event_filter(params, 3)?;
+    let root = sh.root.clone();
+    tokio::task::spawn_blocking(move || -> Result<Value, Error> {
+        let conn = index::open_index_ro(&root).map_err(blocking_err)?;
+        let head = crate::inbox::indexed_head(&conn);
+        if since > head {
+            return Err(Error::invalid_params(format!(
+                "since_seq {since} > head {head}"
+            )));
+        }
+        let mut p: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(since as i64), Box::new(head as i64)];
+        for a in &args {
+            p.push(Box::new(a.clone()));
+        }
+        let pr: Vec<&dyn rusqlite::ToSql> = p.iter().map(|b| b.as_ref()).collect();
+        let pending: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE seq > ?1 AND seq <= ?2 \
+                     AND ({cond}) LIMIT {})",
+                    RESYNC_AFTER + 1
+                ),
+                pr.as_slice(),
+                |r| r.get(0),
+            )
+            .map_err(blocking_err)?;
+        if pending > RESYNC_AFTER {
+            return Ok(json!({"events": [], "next_seq": head, "more": false,
+                             "head_seq": head, "resync_required": true}));
+        }
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT seq, line FROM events WHERE seq > ?1 AND seq <= ?2 AND ({cond}) \
+                 ORDER BY seq LIMIT {limit}"
+            ))
+            .map_err(blocking_err)?;
+        let rows: Vec<(u64, Value)> = st
+            .query_map(pr.as_slice(), |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+            })
+            .map_err(blocking_err)?
+            .filter_map(|r| r.ok())
+            .filter_map(|(s, l)| serde_json::from_str(&l).ok().map(|v| (s, v)))
+            .collect();
+        let more = rows.len() as u64 == limit;
+        let next = if more {
+            rows.last().map(|r| r.0).unwrap_or(head)
+        } else {
+            head
+        };
+        let events: Vec<Value> = rows.into_iter().map(|r| r.1).collect();
+        Ok(json!({"events": events, "next_seq": next, "more": more, "head_seq": head}))
+    })
+    .await
+    .map_err(blocking_err)?
 }
