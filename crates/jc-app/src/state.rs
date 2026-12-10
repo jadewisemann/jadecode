@@ -104,6 +104,8 @@ pub struct BackendInfo {
     pub embedded: bool,
     /// 휴대폰처럼 짝지어 저장한 토큰으로 붙었는가(설정에 "짝 끊기"가 보인다).
     pub paired: bool,
+    /// 로컬 백엔드가 휴대폰을 받으려고 함께 연 TCP 주소(설정 › 기기).
+    pub listening: Option<String>,
 }
 
 /// 화면 상태. 모든 필드가 시그널이라 복사해서 클로저에 담는다.

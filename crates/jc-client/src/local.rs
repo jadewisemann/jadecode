@@ -37,6 +37,8 @@ pub struct Backend {
     pub kind: BackendKind,
     pub workspace: Option<PathBuf>,
     pub conn: Connection,
+    /// 로컬 백엔드가 휴대폰을 받으려고 함께 연 TCP 주소(따로 떠 있는 서버면 모른다: `None`).
+    pub listening: Option<std::net::SocketAddr>,
 }
 
 impl Backend {
@@ -104,6 +106,7 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
             kind: BackendKind::External,
             workspace: None,
             conn: Connection::tcp(url, std::env::var("JADECODE_TOKEN").ok()),
+            listening: None,
         });
     }
     if let Some(p) = std::env::var_os("JADECODE_SOCKET").map(PathBuf::from) {
@@ -112,6 +115,7 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
                 kind: BackendKind::External,
                 workspace: None,
                 conn: Connection::unix(p),
+                listening: None,
             });
         }
     }
@@ -122,6 +126,7 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
             kind: BackendKind::External,
             workspace: Some(ws),
             conn: found,
+            listening: None,
         });
     }
     let fallback = jc_core::workspace::default_socket(&ws);
@@ -130,6 +135,7 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
             kind: BackendKind::External,
             workspace: Some(ws),
             conn: Connection::unix(fallback),
+            listening: None,
         });
     }
     if std::env::var("JADECODE_NO_EMBED").ok().as_deref() == Some("1") {
@@ -138,11 +144,12 @@ pub fn ensure_backend(workspace: Option<&Path>) -> Result<Backend> {
             found.describe()
         );
     }
-    let socket = start_embedded(&ws, fallback)?;
+    let (socket, listening) = start_embedded(&ws, fallback)?;
     Ok(Backend {
         kind: BackendKind::Embedded,
         workspace: Some(ws),
         conn: Connection::unix(socket),
+        listening,
     })
 }
 
@@ -185,10 +192,15 @@ fn embedded_bind(sock: PathBuf) -> (jc_server::server::Bind, jc_server::ServerCo
 }
 
 /// 로컬 백엔드를 백그라운드 스레드에서 띄우고, 소켓이 준비될 때까지 기다린다.
+/// 붙을 Unix 소켓과, 휴대폰 접속으로 함께 연 TCP 주소를 돌려준다.
 /// 백엔드는 프로세스가 끝날 때 함께 끝난다.
-pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
+pub fn start_embedded(
+    ws: &Path,
+    socket: PathBuf,
+) -> Result<(PathBuf, Option<std::net::SocketAddr>)> {
     augment_path();
-    let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
+    type Ready = Result<(PathBuf, Option<std::net::SocketAddr>), String>;
+    let (tx, rx) = std::sync::mpsc::channel::<Ready>();
     let root = ws.to_path_buf();
     let sock = socket.clone();
     std::thread::Builder::new()
@@ -209,11 +221,11 @@ pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
             let (bind, config) = embedded_bind(sock);
             let r = rt.block_on(jc_server::serve(root, bind, config, move |b| {
                 // TCP로 열었으면 함께 연 Unix 소켓(`socket`)에 붙는다.
-                let p = match b {
-                    jc_server::server::Bound::Unix { path, .. } => path.clone(),
-                    _ => PathBuf::new(),
+                let ready_at = match b {
+                    jc_server::server::Bound::Unix { path, .. } => (path.clone(), None),
+                    jc_server::server::Bound::Tcp { addr, .. } => (PathBuf::new(), Some(*addr)),
                 };
-                let _ = ready.send(Ok(p));
+                let _ = ready.send(Ok(ready_at));
             }));
             // 준비 전에 끝났으면 오류를 알린다(준비 뒤라면 받는 쪽이 이미 없다).
             let msg = match r {
@@ -224,10 +236,13 @@ pub fn start_embedded(ws: &Path, socket: PathBuf) -> Result<PathBuf> {
             let _ = tx.send(Err(msg));
         })?;
     match rx.recv_timeout(Duration::from_secs(30)) {
-        Ok(Ok(p)) => {
+        Ok(Ok((p, tcp))) => {
             let p = if p.as_os_str().is_empty() { socket } else { p };
-            eprintln!("jadecode 로컬 백엔드 시작: {}", p.display());
-            Ok(p)
+            match tcp {
+                Some(a) => eprintln!("jadecode 로컬 백엔드 시작: {} + tcp {a}", p.display()),
+                None => eprintln!("jadecode 로컬 백엔드 시작: {}", p.display()),
+            }
+            Ok((p, tcp))
         }
         Ok(Err(e)) => Err(anyhow!("로컬 백엔드를 띄우지 못했다: {e}")),
         Err(_) => Err(anyhow!("로컬 백엔드가 30초 안에 준비되지 않았다")),
@@ -318,9 +333,10 @@ mod tests {
         // 이 시험만 환경 변수를 쓴다.
         unsafe { std::env::set_var("JADECODE_LISTEN", format!("127.0.0.1:{port}")) };
         let sock = ws.join(".jadecode/jadecode.sock");
-        let got = start_embedded(&ws, sock.clone()).unwrap();
+        let (got, tcp) = start_embedded(&ws, sock.clone()).unwrap();
         unsafe { std::env::remove_var("JADECODE_LISTEN") };
         assert_eq!(got, sock);
+        assert_eq!(tcp.map(|a| a.port()), Some(port));
         assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
         let json = std::fs::read_to_string(ws.join(".jadecode/server.json")).unwrap();

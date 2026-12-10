@@ -280,6 +280,7 @@ fn connect(job: Job) -> Result<Boot, (bool, String)> {
             label: format!("원격 · {}", host_of(&paired.url)),
             embedded: false,
             paired: true,
+            listening: None,
         },
     ))
 }

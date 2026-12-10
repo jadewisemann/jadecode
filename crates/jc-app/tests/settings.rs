@@ -722,6 +722,39 @@ fn embedded_backend_can_take_phones() {
 }
 
 #[test]
+fn phone_access_note_shows_the_open_address() {
+    let _g = lock();
+    let mut app = start_with(fixture(), |b| {
+        b.backend.embedded = true;
+        b.backend.listening = Some("0.0.0.0:7812".into());
+    });
+    app.ui.press("label:설정").unwrap();
+    app.ui.wait_for("앱을 열면 먼저 볼 화면").unwrap();
+    tab(&mut app, "기기");
+    app.ui
+        .wait_for("text:/^지금은 0.0.0.0:7812에서 받고 있습니다/")
+        .unwrap();
+    app.ui.press("id:phone-listen").unwrap();
+    app.ui
+        .wait_for("text:/^지금 0.0.0.0:7812에서 휴대폰을 받고 있습니다/")
+        .unwrap();
+}
+
+#[test]
+fn shortcuts_use_ctrl_off_macos() {
+    let _g = lock();
+    let app = open(fixture());
+    let s = app.ui.screen();
+    assert!(s.shows("Ctrl+1"), "{:?}", s.texts());
+    assert!(s.shows("Ctrl+J"));
+    assert!(
+        !s.texts().iter().any(|t| t.contains('⌘')),
+        "{:?}",
+        s.texts()
+    );
+}
+
+#[test]
 fn paired_phone_has_no_devices_tab() {
     let _l = lock();
     let mut snap = fixture();

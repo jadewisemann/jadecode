@@ -300,7 +300,7 @@ fn empty_thread_shows_hero_and_examples_fill_the_composer() {
             .unwrap(),
         Some("")
     );
-    assert!(screen.shows("Enter 보내기 · ⇧Enter 줄바꿈 · ⌘J 어디서든 부르기"));
+    assert!(screen.shows("Enter 보내기 · ⇧Enter 줄바꿈 · Ctrl+J 어디서든 부르기"));
     app.ui.press("label:오늘 들어온 일 분류해줘").unwrap();
     app.ui.settle();
     assert_eq!(

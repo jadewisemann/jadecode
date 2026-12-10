@@ -45,6 +45,7 @@ impl Boot {
                 label: "오프라인".into(),
                 embedded: false,
                 paired: false,
+                listening: None,
             },
         };
         (boot, actions, out_tx)

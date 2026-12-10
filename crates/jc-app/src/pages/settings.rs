@@ -262,9 +262,9 @@ fn general_page(s: AppState) -> impl IntoElement {
         .min_w(px(0.))
         .gap(px(10.))
         .child(heading("앱을 열면 먼저 볼 화면"))
-        .child(note(
+        .child(note(keys(
             "자주 하는 일에 맞춰 고르세요. 어느 화면에서든 사이드바와 ⌘1~3으로 바로 옮겨 갑니다.",
-        ));
+        )));
     for (screen, title, sub, key) in [
         (
             S::Orchestrator,
@@ -1019,7 +1019,11 @@ fn phone_listen_tile(s: AppState) -> View {
         .role(AccessibilityRole::Switch)
         .label("휴대폰 접속 허용")
         .accessibility_state(move || AccessibilityState {
-            checked: Some(if on.get() { Checked::True } else { Checked::False }),
+            checked: Some(if on.get() {
+                Checked::True
+            } else {
+                Checked::False
+            }),
             ..Default::default()
         })
         .on_press(move || {
@@ -1042,18 +1046,31 @@ fn phone_listen_tile(s: AppState) -> View {
                 .min_w(px(0.))
                 .gap(px(2.))
                 .child(txt(FS_BODY, TEXT, "휴대폰 접속 허용").font_weight(W_MEDIUM))
-                .child(rtxt(FS_SUB, FAINT, move || {
-                    if on.get() {
-                        format!(
-                            "로컬 백엔드를 {}에서도 엽니다. 짝짓지 않은 연결은 짝짓기만 할 수 있습니다. 앱을 다시 열면 적용됩니다",
-                            prefs::phone_listen().unwrap_or_else(|| prefs::PHONE_LISTEN_DEFAULT.into())
-                        )
-                    } else {
-                        "꺼져 있으면 로컬 백엔드는 이 컴퓨터 안에서만 열립니다".to_string()
-                    }
-                })),
+                .child(
+                    rtxt(FS_SUB, FAINT, move || {
+                        phone_listen_note(on.get(), s.backend.with(|b| b.listening.clone()))
+                    })
+                    .test_id("phone-listen-note"),
+                ),
         )
         .child(switch(move || on.get()))
+}
+
+/// 휴대폰 접속 스위치 아래 설명: 저장한 설정(`on`)과 지금 실제로 연 주소(`listening`)를 함께 본다.
+fn phone_listen_note(on: bool, listening: Option<String>) -> String {
+    match (on, listening) {
+        (true, Some(a)) => format!(
+            "지금 {a}에서 휴대폰을 받고 있습니다. 짝짓지 않은 연결은 짝짓기만 할 수 있습니다"
+        ),
+        (true, None) => format!(
+            "앱을 다시 열면 로컬 백엔드를 {}에서도 엽니다. 짝짓지 않은 연결은 짝짓기만 할 수 있습니다",
+            prefs::phone_listen().unwrap_or_else(|| prefs::PHONE_LISTEN_DEFAULT.into())
+        ),
+        (false, Some(a)) => {
+            format!("지금은 {a}에서 받고 있습니다. 앱을 다시 열면 이 컴퓨터 안에서만 엽니다")
+        }
+        (false, None) => "꺼져 있으면 로컬 백엔드는 이 컴퓨터 안에서만 열립니다".to_string(),
+    }
 }
 
 /// 짝짓기 코드를 만들고 QR로 보인다.

@@ -106,11 +106,21 @@ pub fn shows_shortcuts() -> bool {
     is_desktop()
 }
 
-/// 단축키 표시(⌘K 등). 휴대폰에서는 빈 자리다.
+/// macOS 기호로 적은 단축키(`⌘J`, `⇧⌘N`)를 이 플랫폼의 표기로 바꾼다: macOS는 그대로,
+/// 그 밖은 nsh `key_label`처럼 `Ctrl+J`, `Ctrl+Shift+N`. 문장 안의 단축키에도 쓴다.
+pub fn keys(s: &str) -> String {
+    if !s.contains('⌘') || key_label("mod+a").starts_with('⌘') {
+        return s.to_string();
+    }
+    s.replace("⇧⌘", "Ctrl+Shift+").replace('⌘', "Ctrl+")
+}
+
+/// 단축키 표시(⌘K 등, [`keys`]로 이 플랫폼의 표기로 바꾼다). 휴대폰에서는 빈 자리다.
 pub fn kbd(label: impl Into<SharedString>) -> View {
     if !shows_shortcuts() {
         return view().flex_none();
     }
+    let label: SharedString = keys(&label.into()).into();
     view()
         .flex_none()
         .px(px(5.))
@@ -119,11 +129,7 @@ pub fn kbd(label: impl Into<SharedString>) -> View {
         .border_1()
         .border_color(rgb(LINE2))
         .bg(rgb(RAISED))
-        .child(
-            text(label.into())
-                .text_size(px(FS_XS))
-                .text_color(rgb(MUTED)),
-        )
+        .child(text(label).text_size(px(FS_XS)).text_color(rgb(MUTED)))
 }
 
 /// 상태 알약.

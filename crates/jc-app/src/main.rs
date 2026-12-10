@@ -17,6 +17,7 @@ fn main() -> anyhow::Result<()> {
     let workspace = std::env::args().nth(1).map(std::path::PathBuf::from);
     let backend = jc_client::local::ensure_backend(workspace.as_deref())?;
     let embedded = matches!(backend.kind, jc_client::local::BackendKind::Embedded);
+    let listening = backend.listening.map(|a| a.to_string());
     let label = format!(
         "{} · {}",
         backend.label(),
@@ -39,6 +40,7 @@ fn main() -> anyhow::Result<()> {
             label,
             embedded,
             paired: false,
+            listening,
         },
     ));
     jc_app::desktop::run()

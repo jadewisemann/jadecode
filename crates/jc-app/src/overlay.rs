@@ -553,7 +553,7 @@ fn palette(s: AppState, d: Drafts) -> impl IntoElement {
                                 .text_size(px(FS_UI))
                                 .text_color(move || if on() { rgb(TEXT) } else { rgb(MUTED) }),
                         )
-                        .child(txt(12., FAINT, it.hint).flex_none()),
+                        .child(txt(12., FAINT, keys(&it.hint)).flex_none()),
                 );
             }
             col.into_element()
@@ -808,7 +808,7 @@ fn new_card(s: AppState, d: Drafts) -> impl IntoElement {
             .child(txt(
                 FS_SUB,
                 FAINT,
-                "무엇을 할지 알고 있을 때 카드를 직접 만듭니다. 판단을 맡기려면 ⌘J로 오케스트레이터에게 말하세요.",
+                keys("무엇을 할지 알고 있을 때 카드를 직접 만듭니다. 판단을 맡기려면 ⌘J로 오케스트레이터에게 말하세요."),
             ))
             .child(title)
             .child(body)

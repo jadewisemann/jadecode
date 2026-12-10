@@ -133,7 +133,7 @@ fn orchestrator(s: AppState, project: String) -> View {
                     txt(
                         11.5,
                         FAINT,
-                        "Enter 보내기 · ⇧Enter 줄바꿈 · ⌘J 어디서든 부르기",
+                        keys("Enter 보내기 · ⇧Enter 줄바꿈 · ⌘J 어디서든 부르기"),
                     )
                     .text_center()
                 })),
@@ -217,7 +217,7 @@ fn head(s: AppState, project: String) -> View {
 
 /// 아직 대화가 없을 때: 무엇을 맡길 수 있는지 보여 준다.
 fn hero(s: AppState, project: String) -> View {
-    let step = |n: &'static str, color: u32, title: &'static str, sub: &'static str| {
+    let step = |n: &'static str, color: u32, title: &'static str, sub: String| {
         view()
             .flex_row()
             .items_center()
@@ -286,13 +286,13 @@ fn hero(s: AppState, project: String) -> View {
                         .flex_col()
                         .gap(px(12.))
                         .pt(px(4.))
-                        .child(step("1", ACCENT, "말한다", "아래 칸 또는 ⌘J 어디서든"))
-                        .child(step("2", TEAL, "봇이 일한다", "카드 · 워크트리 · 워커"))
+                        .child(step("1", ACCENT, "말한다", keys("아래 칸 또는 ⌘J 어디서든")))
+                        .child(step("2", TEAL, "봇이 일한다", "카드 · 워크트리 · 워커".into()))
                         .child(step(
                             "3",
                             AMBER,
                             "막히면 묻는다",
-                            "확인 요청 · 데스크톱 알림",
+                            "확인 요청 · 데스크톱 알림".into(),
                         )),
                 )
                 .child(rtxt(FS_SUB, FAINT, counts)),
