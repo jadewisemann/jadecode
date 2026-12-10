@@ -7,6 +7,7 @@
 
 pub mod access;
 pub mod connectors;
+pub mod diff;
 pub mod instances;
 pub mod intake;
 pub mod rpc;

@@ -6,7 +6,6 @@
 
 pub mod desktop_host;
 pub mod local;
-pub mod local_diff;
 pub mod logging;
 #[cfg(feature = "ui")]
 pub mod ui;

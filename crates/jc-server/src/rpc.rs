@@ -107,6 +107,7 @@ pub enum Method {
     CardAdvance,
     CardAppendEvent,
     CardAdd,
+    CardDiff,
     ProjectAdd,
     ProjectsList,
     InstancesList,
@@ -154,6 +155,7 @@ impl Method {
             "card.advance" => Method::CardAdvance,
             "card.append_event" => Method::CardAppendEvent,
             "card.add" => Method::CardAdd,
+            "card.diff" => Method::CardDiff,
             "project.add" => Method::ProjectAdd,
             "projects.list" => Method::ProjectsList,
             "instances.list" => Method::InstancesList,
@@ -178,6 +180,7 @@ impl Method {
             | Method::EventsTail
             | Method::CardsList
             | Method::CardGet
+            | Method::CardDiff
             | Method::ProjectsList
             | Method::InstancesList
             | Method::BotsList
@@ -218,6 +221,7 @@ impl Method {
             "card.advance",
             "card.append_event",
             "card.add",
+            "card.diff",
             "project.add",
             "projects.list",
             "instances.list",

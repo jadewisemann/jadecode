@@ -2,7 +2,7 @@
 //!
 //! 화면(GPUI 데스크톱, nsh 데스크톱·휴대폰)은 [`Action`]을 보내고 [`Outcome`]을 받으며,
 //! 구독 스레드가 갱신하는 [`Live`] 스냅숏을 그린다. 플랫폼마다 다른 일(로컬 폴더 열기,
-//! 업데이트, 로컬 git diff)은 [`Host`]가 맡는다.
+//! 업데이트)은 [`Host`]가 맡는다.
 
 use crate::board::{
     AgentInfo, Board, BoardSnapshot, BotInfo, CardDetail, Connection, ConnectorInfo, EventRow,
@@ -16,11 +16,6 @@ use std::time::Duration;
 
 /// 플랫폼마다 다른 동작. 기본 구현은 "이 기기에서는 못 한다"를 돌려준다.
 pub trait Host: Send + Sync + 'static {
-    /// 카드의 변경사항(diff 글).
-    fn load_diff(&self, _ws: Option<&std::path::Path>, card: &str) -> Outcome {
-        let _ = card;
-        Outcome::Error("이 기기에서는 변경사항을 읽을 수 없습니다".into())
-    }
     /// 카드 폴더(또는 워크스페이스)를 파일 관리자나 터미널로 연다.
     fn open_folder(
         &self,
@@ -425,7 +420,15 @@ fn run_action(
                 Err(e) => fail("이력 읽기 실패", e),
             }
         }
-        Action::LoadDiff(card) => host.load_diff(ws, &card),
+        Action::LoadDiff(card) => {
+            match rt.block_on(b.call("card.diff", serde_json::json!({"card": card}))) {
+                Ok(v) => Outcome::Diff {
+                    card,
+                    text: v["text"].as_str().unwrap_or_default().to_string(),
+                },
+                Err(e) => fail("변경사항 읽기 실패", e),
+            }
+        }
         Action::AddProject { name, repo } => match rt.block_on(b.add_project(&name, Some(&repo))) {
             Ok(slug) => Outcome::ProjectAdded(slug),
             Err(e) => fail("프로젝트 만들기 실패", e),

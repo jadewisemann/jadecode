@@ -790,6 +790,16 @@ where
                     let _ = out.send(rpc::ok(&id, v)).await;
                 });
             }
+            Method::CardDiff => {
+                let sh2 = sh.clone();
+                tokio::spawn(async move {
+                    let resp = match card_diff(sh2, &params).await {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
+            }
             Method::CardAdd => {
                 let sh2 = sh.clone();
                 tokio::spawn(async move {
@@ -1154,6 +1164,21 @@ fn card_get(sh: &Shared, params: &Value) -> Result<Value, Error> {
         "markdown": content,
         "head_seq": *sh.head.borrow(),
     }))
+}
+
+/// `card.diff {card, max_lines=4000}` → `{path, text}`. 카드 폴더의 git 변경사항.
+async fn card_diff(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {
+    let rel = resolve_card(&sh, &require_str(params, "card")?)?;
+    let max = params
+        .get("max_lines")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4000)
+        .clamp(1, 20_000) as usize;
+    let dir = sh.root.join(&rel);
+    let text = tokio::task::spawn_blocking(move || crate::diff::collect_diff(&dir, max))
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?;
+    Ok(json!({"path": rel, "text": text}))
 }
 
 async fn card_append(sh: Arc<Shared>, params: &Value) -> Result<Value, Error> {

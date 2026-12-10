@@ -187,3 +187,46 @@ async fn admin_unix_cannot_forge_server_kinds() {
     assert_eq!(v["result"]["scope"], "admin");
     assert!(v["result"]["workspace"].as_str().unwrap().starts_with('/'));
 }
+
+#[tokio::test]
+async fn card_diff_over_tcp() {
+    let (addr, dir) = start(None).await;
+    // 카드 하나(RPC로) + 그 폴더의 git 저장소에 바뀐 파일.
+    let mut ws = connect(addr, &[]).await.unwrap();
+    let r = call(
+        &mut ws,
+        "card.add",
+        json!({"project": "p1", "title": "diff"}),
+    )
+    .await;
+    let rel = r["result"]["path"].as_str().expect("card path").to_string();
+    let repo = dir.join(&rel).join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-qm",
+        "init",
+    ]);
+    std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+
+    let r = call(&mut ws, "card.diff", json!({"card": rel})).await;
+    let text = r["result"]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("-one") && text.contains("+two"), "{r}");
+    let r = call(&mut ws, "card.diff", json!({"card": "nope/x"})).await;
+    assert!(r["error"].is_object(), "{r}");
+}

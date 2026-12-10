@@ -56,7 +56,7 @@ fn core_client_works_over_tcp() {
         assert!(std::time::Instant::now() < deadline, "결과가 오지 않았다");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // 데스크톱 전용 동작은 NoHost에서 깔끔하게 거절된다.
+    // 없는 카드의 변경사항은 서버(card.diff)가 거절한다.
     client.send(Action::LoadDiff("p1/x".into()));
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {

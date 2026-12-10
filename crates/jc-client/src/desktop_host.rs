@@ -1,6 +1,6 @@
 //! 데스크톱(같은 컴퓨터에 워크스페이스가 있는 앱)의 플랫폼 동작.
 //!
-//! 폴더 열기, 로컬 git diff, 업데이트 확인·설치는 서버가 아니라 이 컴퓨터에서 한다.
+//! 폴더 열기, 업데이트 확인·설치는 서버가 아니라 이 컴퓨터에서 한다.
 //! 휴대폰·원격 클라이언트는 [`jc_client_core::NoHost`]를 쓴다.
 
 use jc_client_core::controller::{Host, Outcome};
@@ -10,17 +10,6 @@ use std::path::Path;
 pub struct DesktopHost;
 
 impl Host for DesktopHost {
-    fn load_diff(&self, ws: Option<&Path>, card: &str) -> Outcome {
-        let Some(ws) = ws else {
-            return Outcome::Error("워크스페이스 위치를 몰라 변경사항을 읽지 못했습니다".into());
-        };
-        let text = crate::local_diff::collect_diff(&ws.join(card), 4000);
-        Outcome::Diff {
-            card: card.to_string(),
-            text,
-        }
-    }
-
     fn open_folder(&self, ws: Option<&Path>, card: Option<&str>, terminal: bool) -> Outcome {
         let Some(ws) = ws else {
             return Outcome::Error("워크스페이스 위치를 알 수 없습니다".into());
