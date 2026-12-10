@@ -91,6 +91,22 @@ tap_text "보드"
 sleep 3
 shot 3-board
 
+# 5. 토큰은 Keystore 키로 봉인해서만 파일에 있다. 앱을 다시 열면 그 짝으로 곧장 셸이 뜬다.
+step "저장한 짝 확인"
+store=$(a shell run-as "$app" find files -name paired.json | tr -d '\r' | head -1)
+[ -n "$store" ] || { echo "paired.json이 없다" >&2; exit 1; }
+raw=$(a shell run-as "$app" cat "$store")
+echo "$raw" | sed -E 's/("token_sealed": *")([0-9a-f]{16})[0-9a-f]*/\1\2…/' > "$out/paired.json"
+cat "$out/paired.json"
+echo "$raw" | grep -q '"token_sealed"' || { echo "토큰이 봉인되지 않았다" >&2; exit 1; }
+if echo "$raw" | grep -q "jcd_"; then echo "토큰이 파일에 그대로 있다" >&2; exit 1; fi
+step "앱을 다시 연다"
+a shell am force-stop "$app"
+a shell am start -n "$app/com.longbridge.nsh.AppActivity"
+sleep 10
+shot 4-resumed
+tap_text "보드"
+
 a shell pidof "$app" > /dev/null || { echo "앱이 죽었다" >&2; exit 1; }
 grep -qi "android" "$out/devices.txt" || { echo "서버에 짝지은 기기가 없다" >&2; exit 1; }
 step "스모크 시험 통과"

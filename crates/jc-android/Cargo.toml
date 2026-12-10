@@ -19,3 +19,4 @@ crate-type = ["cdylib"]
 [target.'cfg(target_os = "android")'.dependencies]
 jc-app = { path = "../jc-app" }
 nsh-android = { package = "nsh-platform-android", version = "=0.9.0", default-features = false, features = ["svg", "term", "editor", "highlight"] }
+log = "0.4"

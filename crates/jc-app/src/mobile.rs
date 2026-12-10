@@ -3,7 +3,8 @@
 //! - 처음에는 짝짓기 화면이 뜬다. 서버 머신에서 `jadecode pair`가 보여 준 QR을 카메라로 찍으면
 //!   `jadecode://pair?…` 링크로 앱이 열리고 바로 짝짓는다. 주소를 붙여 넣어도 된다.
 //! - 짝지은 결과(서버 주소·기기 토큰)는 앱 데이터 폴더의 `paired.json`에 둔다(앱만 읽는 폴더,
-//!   unix에서는 0600). 다음 실행부터는 이 파일로 곧장 붙는다.
+//!   unix에서는 0600). 호스트가 [`Vault`]를 주면(Android Keystore) 토큰은 봉인해서만 쓴다.
+//!   다음 실행부터는 이 파일로 곧장 붙는다.
 //! - 붙지 못하면 다시 시도하거나 짝을 끊고 처음부터 할 수 있다. 설정 화면에서도 짝을 끊는다.
 //!
 //! 서버와 이야기하는 일은 std 스레드의 tokio 런타임이 하고, 결과는 채널로 엔진 스레드에 넘긴다.
@@ -18,7 +19,7 @@ use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// 휴대폰 앱이 지금 어느 단계에 있는가. `global::<Gate>()`로 어디서나 읽고 바꾼다.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -59,13 +60,45 @@ fn store_path() -> Option<PathBuf> {
     Some(dir.join(STORE_FILE))
 }
 
-/// 저장한 짝을 읽는다. 없거나 깨졌으면 `None`.
+/// 기기 토큰을 플랫폼의 보안 저장소 키로 봉인하고 여는 길(Android는 Keystore의 AES-GCM 키,
+/// `jc-android`가 준다). 키는 저장소 밖으로 나오지 않으므로 파일만 빼 가서는 토큰을 쓸 수 없다.
+#[derive(Clone, Copy)]
+pub struct Vault {
+    pub seal: fn(&[u8]) -> Result<Vec<u8>, String>,
+    pub open: fn(&[u8]) -> Result<Vec<u8>, String>,
+}
+
+static VAULT: OnceLock<Vault> = OnceLock::new();
+
+/// 호스트가 한 번 부른다. 부르지 않으면(데스크톱 `--phone` 등) 토큰을 파일에 그대로 둔다.
+pub fn set_vault(vault: Vault) {
+    let _ = VAULT.set(vault);
+}
+
+/// 저장한 짝을 읽는다. 없거나 깨졌거나 봉인을 열 수 없으면 `None`(다시 짝짓는다).
 pub fn load(path: &Path) -> Option<Paired> {
+    load_with(path, VAULT.get())
+}
+
+fn load_with(path: &Path, vault: Option<&Vault>) -> Option<Paired> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let s = |k: &str| v[k].as_str().map(str::to_string);
+    let token = match s("token_sealed") {
+        Some(sealed) => {
+            let open = vault?.open;
+            match open(&from_hex(&sealed)?) {
+                Ok(t) => String::from_utf8(t).ok()?,
+                Err(e) => {
+                    log::warn!("paired.json: sealed token does not open: {e}");
+                    return None;
+                }
+            }
+        }
+        None => s("token")?,
+    };
     Some(Paired {
         url: s("url")?,
-        token: s("token")?,
+        token,
         device_id: s("device_id").unwrap_or_default(),
         workspace_id: s("workspace_id").unwrap_or_default(),
         scopes: v["scopes"]
@@ -80,14 +113,28 @@ pub fn load(path: &Path) -> Option<Paired> {
 }
 
 /// 짝을 저장한다. 임시 파일에 쓰고 바꿔 끼워, 쓰다 멈춰도 반쪽 파일이 남지 않는다.
+/// 봉인할 수 있으면 토큰은 `token_sealed`로만 쓴다. 봉인이 실패하면 예전처럼 그대로 쓴다
+/// (앱만 읽는 폴더, 0600). 짝짓기가 저장소 고장으로 막히지 않게 하려는 것이다.
 pub fn save(path: &Path, p: &Paired) -> std::io::Result<()> {
+    save_with(path, p, VAULT.get())
+}
+
+fn save_with(path: &Path, p: &Paired, vault: Option<&Vault>) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let body = json!({
-        "url": p.url, "token": p.token, "device_id": p.device_id,
+    let mut body = json!({
+        "url": p.url, "device_id": p.device_id,
         "workspace_id": p.workspace_id, "scopes": p.scopes,
     });
+    match vault.map(|v| (v.seal)(p.token.as_bytes())) {
+        Some(Ok(sealed)) => body["token_sealed"] = to_hex(&sealed).into(),
+        Some(Err(e)) => {
+            log::warn!("paired.json: cannot seal the token, storing it as is: {e}");
+            body["token"] = p.token.clone().into();
+        }
+        None => body["token"] = p.token.clone().into(),
+    }
     let tmp = path.with_extension("json.tmp");
     {
         use std::io::Write;
@@ -103,6 +150,20 @@ pub fn save(path: &Path, p: &Paired) -> std::io::Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 /// 이 기기의 짝을 지우고 짝짓기 화면으로 돌아간다(설정의 "짝 끊기").
@@ -506,6 +567,66 @@ mod tests {
         assert_eq!(host_of(&p.url), "100.64.0.2:7700");
         std::fs::write(&path, "{").unwrap();
         assert!(load(&path).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // 시험용 봉인: 앞에 표지를 붙이고 바이트를 뒤집는다(열 때 표지가 없으면 실패).
+    fn fake_seal(b: &[u8]) -> Result<Vec<u8>, String> {
+        Ok([b"v1".as_slice(), &b.iter().map(|x| !x).collect::<Vec<_>>()].concat())
+    }
+    fn fake_open(b: &[u8]) -> Result<Vec<u8>, String> {
+        let body = b.strip_prefix(b"v1").ok_or("wrong key")?;
+        Ok(body.iter().map(|x| !x).collect())
+    }
+    fn broken(_: &[u8]) -> Result<Vec<u8>, String> {
+        Err("keystore unavailable".into())
+    }
+
+    #[test]
+    fn sealed_token_stays_off_disk() {
+        let dir = std::env::temp_dir().join(format!("jc-phone-seal-{}", std::process::id()));
+        let path = dir.join(STORE_FILE);
+        let p = Paired {
+            url: "ws://100.64.0.2:7700/jadecode".into(),
+            token: "jcd_secret".into(),
+            device_id: "d1".into(),
+            workspace_id: "w1".into(),
+            scopes: vec!["act".into()],
+        };
+        let vault = Vault {
+            seal: fake_seal,
+            open: fake_open,
+        };
+        save_with(&path, &p, Some(&vault)).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("jcd_secret"), "{raw}");
+        assert!(raw.contains("token_sealed"), "{raw}");
+        assert_eq!(load_with(&path, Some(&vault)).unwrap().token, "jcd_secret");
+        // 키가 없거나(호스트가 봉인을 주지 않음) 다른 키면 열지 못하고 다시 짝짓는다.
+        assert!(load_with(&path, None).is_none());
+        let other = Vault {
+            seal: fake_seal,
+            open: broken,
+        };
+        assert!(load_with(&path, Some(&other)).is_none());
+        // 봉인이 실패하면 그대로 쓰고, 그 파일은 봉인 없이도 읽힌다(예전 파일과 같다).
+        let failing = Vault {
+            seal: broken,
+            open: broken,
+        };
+        save_with(&path, &p, Some(&failing)).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("token_sealed")
+        );
+        assert_eq!(load_with(&path, None).unwrap().token, "jcd_secret");
+        assert_eq!(
+            from_hex(&to_hex(&[0, 1, 0xab, 0xff])),
+            Some(vec![0, 1, 0xab, 0xff])
+        );
+        assert_eq!(from_hex("abc"), None);
+        assert_eq!(from_hex("zz"), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

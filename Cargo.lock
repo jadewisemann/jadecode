@@ -3556,6 +3556,7 @@ name = "jc-android"
 version = "0.1.0"
 dependencies = [
  "jc-app",
+ "log",
  "nsh-platform-android",
 ]
 

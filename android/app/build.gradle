@@ -24,7 +24,8 @@ android {
 
     sourceSets {
         main {
-            java.srcDirs = [new File(generated, "nsh-java")]
+            // nsh 런타임 소스(복사본)와 이 앱의 Java(Vault 등).
+            java.srcDirs = [new File(generated, "nsh-java"), "src/main/java"]
             jniLibs.srcDirs = [new File(generated, "jniLibs")]
         }
     }
