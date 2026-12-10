@@ -320,6 +320,9 @@ impl InstanceManager {
 /// 답을 기다리는 권한 요청: (허용, 메시지, 답한 주체).
 type PendingPerms = Arc<Mutex<HashMap<u64, oneshot::Sender<(bool, String, String)>>>>;
 
+/// 대기자가 아직 자리를 잡지 않은 답을 다시 찾아보는 횟수(10ms 간격, 모두 2초).
+const PERM_LATE_TRIES: u32 = 200;
+
 struct Manager {
     root: PathBuf,
     live: HashMap<String, Live>,
@@ -456,13 +459,35 @@ impl Manager {
                 reply,
             } => {
                 let taken = self.pending_perms.lock().unwrap().remove(&request_seq);
-                let r = match taken {
-                    Some(tx) => tx
-                        .send((allow, message, actor))
-                        .map_err(|_| anyhow::anyhow!("waiter gone")),
-                    None => Err(anyhow::anyhow!("no pending permission {request_seq}")),
-                };
-                let _ = reply.send(r);
+                match taken {
+                    Some(tx) => {
+                        let r = tx
+                            .send((allow, message, actor))
+                            .map_err(|_| anyhow::anyhow!("waiter gone"));
+                        let _ = reply.send(r);
+                    }
+                    None => {
+                        // `permission.requested`가 기록된 뒤 대기자가 자리를 잡기 전에 답이 올 수
+                        // 있다(클라이언트가 이벤트를 보자마자 답할 때). 관리자 루프를 막지 않고
+                        // 잠깐 더 기다렸다가 넘긴다. 끝내 없으면 예전처럼 오류다.
+                        let pending = self.pending_perms.clone();
+                        tokio::spawn(async move {
+                            for _ in 0..PERM_LATE_TRIES {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                                let taken = pending.lock().unwrap().remove(&request_seq);
+                                if let Some(tx) = taken {
+                                    let r = tx
+                                        .send((allow, message, actor))
+                                        .map_err(|_| anyhow::anyhow!("waiter gone"));
+                                    let _ = reply.send(r);
+                                    return;
+                                }
+                            }
+                            let _ = reply
+                                .send(Err(anyhow::anyhow!("no pending permission {request_seq}")));
+                        });
+                    }
+                }
             }
             ManagerMsg::Stats { reply } => {
                 let (tx, rx) = oneshot::channel();
@@ -1696,6 +1721,9 @@ async fn decide_permission_task(
             seq: Some(seq),
         };
     }
+    // 답을 받을 자리를 먼저 잡는다(요청이 기록되자마자 사람이 답할 수 있다).
+    let (tx, rx) = oneshot::channel();
+    pending.lock().unwrap().insert(seq, tx);
     // 사람에게 올린다: 카드를 "사람 대기"로 두고 이벤트를 남긴다(오케스트레이터도 깨어난다).
     if let Some(card) = &info.card {
         set_status(
@@ -1707,8 +1735,6 @@ async fn decide_permission_task(
         )
         .await;
     }
-    let (tx, rx) = oneshot::channel();
-    pending.lock().unwrap().insert(seq, tx);
     let answered = tokio::time::timeout(timeout, rx).await;
     pending.lock().unwrap().remove(&seq);
     // 아무도 답하지 않아 닫힌 것은 `source:"timeout"`으로 남긴다(사람이 거부한 것과 구별).

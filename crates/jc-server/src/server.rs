@@ -209,11 +209,13 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
             }
         }
         let mut pend: Vec<NewEvent> = vec![];
-        let mut pend_reply: Vec<oneshot::Sender<Result<Vec<u64>, String>>> = vec![];
+        // 답할 곳과 그 요청이 넣은 이벤트 수(묶음 안에서 제 몫의 seq만 돌려준다).
+        type AppendReply = (oneshot::Sender<Result<Vec<u64>, String>>, usize);
+        let mut pend_reply: Vec<AppendReply> = vec![];
         fn flush(
             st: &mut Store,
             ev: &mut Vec<NewEvent>,
-            rp: &mut Vec<oneshot::Sender<Result<Vec<u64>, String>>>,
+            rp: &mut Vec<AppendReply>,
             batches: &mut u64,
             appended: &mut u64,
         ) {
@@ -224,13 +226,17 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
             let n = ev.len();
             match st.append(std::mem::take(ev)) {
                 Ok(seqs) => {
-                    for r in rp.drain(..) {
-                        // 묶음 안에서 한 요청이 여러 이벤트를 넣을 수 있다. 마지막 seq를 알려 준다.
-                        let _ = r.send(Ok(seqs.clone()));
+                    // 여러 요청이 한 묶음으로 쓰인다. 요청마다 제가 넣은 이벤트의 seq만 넘긴다
+                    // (예전에는 묶음 전체를 넘겨 `first()`가 남의 이벤트를 가리킬 수 있었다).
+                    let mut at = 0;
+                    for (r, k) in rp.drain(..) {
+                        let end = (at + k).min(seqs.len());
+                        let _ = r.send(Ok(seqs[at.min(end)..end].to_vec()));
+                        at = end;
                     }
                 }
                 Err(e) => {
-                    for r in rp.drain(..) {
+                    for (r, _) in rp.drain(..) {
                         let _ = r.send(Err(e.to_string()));
                     }
                 }
@@ -241,8 +247,9 @@ fn writer_thread(mut st: Store, mut rx: mpsc::Receiver<Cmd>, head: watch::Sender
         for c in cmds {
             match c {
                 Cmd::Append { events, reply } => {
+                    let k = events.len();
                     pend.extend(events.into_iter().map(access::default_actor));
-                    pend_reply.push(reply);
+                    pend_reply.push((reply, k));
                 }
                 Cmd::SetFront {
                     card,
