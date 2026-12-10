@@ -53,12 +53,13 @@ jobs:
         run: tools/android-lib.sh
       - name: APK
         working-directory: android
-        run: gradle --no-daemon assembleDebug
+        # 릴리스 빌드도 조립해 본다(서명 키가 없으면 디버그 키로 서명한다).
+        run: gradle --no-daemon assembleDebug assembleRelease
       - name: APK 내용
         run: |
           apk=$(ls android/app/build/outputs/apk/debug/*.apk)
-          ls -lh "$apk"
-          unzip -l "$apk" | grep -E "lib/|classes" | head -20
+          ls -lh "$apk" android/app/build/outputs/apk/release/*.apk
+          unzip -l "$apk" | grep -E "lib/|classes|res/mipmap" | head -20
       - uses: actions/upload-artifact@v4
         with:
           name: jadecode-android-debug

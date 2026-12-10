@@ -167,6 +167,66 @@ jobs:
             jadecode-*.dmg
             jadecode-*.dmg.sha256
 
+  # ---------- Android ----------
+  # 휴대폰 앱 APK(arm64). 비밀 ANDROID_KEYSTORE_BASE64·ANDROID_KEYSTORE_PASSWORD·ANDROID_KEY_ALIAS·
+  # ANDROID_KEY_PASSWORD가 있으면 그 키로 서명하고, 없으면 디버그 키로 서명한다(이름에 -debugkey).
+  android-arm64:
+    name: android-arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - name: libnsh.so
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          export JADECODE_VERSION="${TAG#v}"
+          tools/android-lib.sh
+      - name: APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          JADECODE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          JADECODE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          JADECODE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          # versionCode: 1.2.3-rc → 10203 (판 앞부분 셋만 쓴다).
+          IFS=. read -r MA MI PA <<< "$(echo "${VERSION%%-*}" | tr -cd '0-9.')"
+          CODE=$(( ${MA:-0} * 10000 + ${MI:-0} * 100 + ${PA:-0} ))
+          [ "$CODE" -gt 0 ] || CODE=1
+          SUFFIX=""
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export JADECODE_KEYSTORE="$RUNNER_TEMP/release.jks"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64가 없어 디버그 키로 서명한다"
+            SUFFIX="-debugkey"
+          fi
+          (cd android && gradle --no-daemon assembleRelease -PversionCode="$CODE" -PversionName="$VERSION")
+          OUT="jadecode-${TAG}-android-arm64${SUFFIX}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$OUT"
+          sha256sum "$OUT" > "$OUT.sha256"
+          rm -f "$RUNNER_TEMP/release.jks"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64
+          path: |
+            jadecode-*.apk
+            jadecode-*.apk.sha256
+
   # ---------- Release ----------
   # 릴리즈 뒤: Homebrew cask 파일을 갱신해 tap 저장소에 커밋한다.
   # Homebrew 로 설치하면 macOS 가 quarantine 을 붙이지 않아 "손상됨"을 매번 겪지 않는다.
@@ -213,7 +273,7 @@ jobs:
 
   publish:
     name: publish release
-    needs: [linux-x86_64, macos-aarch64]
+    needs: [linux-x86_64, macos-aarch64, android-arm64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -240,6 +300,8 @@ jobs:
             dist/*.tar.gz.sha256
             dist/*.dmg
             dist/*.dmg.sha256
+            dist/*.apk
+            dist/*.apk.sha256
           body: |
             ## macOS (Apple Silicon) — DMG로 설치
 
@@ -272,6 +334,14 @@ jobs:
               systemd 사용자 유닛. `./install.sh` 뒤 `systemctl --user enable --now jadecode`.
               휴대폰에서 붙으려면 `~/.config/jadecode/server.env` 에 `JADECODE_ARGS`(`--port`·`--host`)와
               `JADECODE_TOKEN` 을 채운다.
+
+            ## Android (휴대폰)
+
+            1. `jadecode-*-android-arm64*.apk` 를 휴대폰에서 내려받아 설치합니다(출처를 알 수 없는 앱 허용).
+            2. 서버 머신에서 `jadecode pair --host <tailnet 주소>` 를 실행하고 휴대폰 카메라로 QR을 찍습니다.
+            3. 앱이 열리며 짝짓습니다. 기기 토큰은 Android Keystore 키로 봉인해 둡니다.
+
+            이름에 `-debugkey` 가 붙은 APK는 디버그 키로 서명한 것입니다. 나중에 정식 키로 서명한 판으로 바꿀 때는 지우고 다시 설치해야 합니다.
 
             ## 그 밖의 플랫폼
 

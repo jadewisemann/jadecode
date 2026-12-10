@@ -5,6 +5,10 @@ plugins {
 // tools/android-lib.sh가 만든 것: nsh-platform-android의 Java 소스(Cargo.lock과 같은 판)와 libnsh.so.
 def generated = rootProject.file("build")
 
+// 릴리스 서명 키. 환경 변수로 받는다(CI는 비밀에서 꺼내 둔다). 없으면 릴리스도 디버그 키로 서명한다:
+// 설치는 되지만, 나중에 진짜 키로 서명한 판으로는 지우지 않고 올릴 수 없다.
+def releaseKeystore = System.getenv("JADECODE_KEYSTORE")
+
 android {
     namespace "dev.jadewisemann.jadecode"
     compileSdk 35
@@ -14,8 +18,9 @@ android {
         // nsh Android 런타임의 최소 판.
         minSdk 26
         targetSdk 35
-        versionCode 1
-        versionName "0.1.0"
+        // 릴리스 워크플로가 태그에서 정한다(-PversionCode=… -PversionName=…).
+        versionCode((project.findProperty("versionCode") ?: "1").toString().toInteger())
+        versionName((project.findProperty("versionName") ?: "0.1.0").toString())
         ndk {
             // tools/android-lib.sh의 ABIS와 맞춘다(-Pabis=arm64-v8a,x86_64).
             abiFilters.addAll((project.findProperty("abis") ?: "arm64-v8a").toString().split(",").toList())
@@ -30,8 +35,20 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            if (releaseKeystore) {
+                storeFile file(releaseKeystore)
+                storePassword System.getenv("JADECODE_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("JADECODE_KEY_ALIAS")
+                keyPassword System.getenv("JADECODE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig releaseKeystore ? signingConfigs.release : signingConfigs.debug
             // 축소를 켜면 proguard-rules.pro가 JNI로 찾는 클래스를 남긴다.
             minifyEnabled false
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
