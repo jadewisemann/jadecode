@@ -21,6 +21,9 @@ notify = "8"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 jc-proto = { path = "crates/jc-proto" }
 jc-core = { path = "crates/jc-core" }
 jc-server = { path = "crates/jc-server" }

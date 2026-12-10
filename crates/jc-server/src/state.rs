@@ -37,6 +37,15 @@ CREATE TABLE IF NOT EXISTS pairings(
   consumed_ms INTEGER,
   device_id   TEXT
 );
+CREATE TABLE IF NOT EXISTS previews(
+  name        TEXT PRIMARY KEY,
+  target_port INTEGER NOT NULL,
+  listen_port INTEGER NOT NULL,
+  project     TEXT NOT NULL DEFAULT '',
+  card        TEXT NOT NULL DEFAULT '',
+  actor       TEXT NOT NULL DEFAULT '',
+  created_ms  INTEGER NOT NULL
+);
 ";
 
 /// 짝지은 기기(토큰 해시로 찾은 것).
@@ -244,5 +253,54 @@ impl StateDb {
             "UPDATE devices SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL",
             params![id, now_ms as i64],
         )? == 1)
+    }
+
+    // --- 개발 서버 미리보기 ---
+
+    pub fn preview_put(&self, p: &crate::preview::PreviewInfo) -> Result<()> {
+        self.lock().execute(
+            "INSERT OR REPLACE INTO previews(name, target_port, listen_port, project, card, actor, created_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                p.name,
+                p.target_port,
+                p.listen_port,
+                p.project,
+                p.card,
+                p.actor,
+                p.created_ms as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn preview_delete(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .lock()
+            .execute("DELETE FROM previews WHERE name = ?1", params![name])?
+            == 1)
+    }
+
+    pub fn previews(&self) -> Result<Vec<crate::preview::PreviewInfo>> {
+        let c = self.lock();
+        let mut st = c.prepare(
+            "SELECT name, target_port, listen_port, project, card, actor, created_ms \
+             FROM previews ORDER BY created_ms",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(crate::preview::PreviewInfo {
+                    name: r.get(0)?,
+                    target_port: r.get(1)?,
+                    listen_port: r.get(2)?,
+                    project: r.get(3)?,
+                    card: r.get(4)?,
+                    actor: r.get(5)?,
+                    created_ms: r.get::<_, i64>(6)? as u64,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
     }
 }

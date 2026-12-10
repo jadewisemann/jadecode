@@ -9,6 +9,7 @@
 //! jadecode card status <card> <status>
 //! jadecode card next <card>
 //! jadecode server [--socket <path>] [--port <p> [--host <h>] [--token <t>]] [--fsync batch] [--no-watch]
+//!                 [--preview-base <port>] [--preview-host <ip>]
 //! jadecode tail [--topics a,b] [--limit 20]
 //! jadecode check
 //! ```
@@ -39,6 +40,8 @@ fn usage() -> &'static str {
                                         토큰(JADECODE_TOKEN)이나 짝지은 기기 토큰이 없으면 짝짓기만 된다
   pair [--label <l>] [--host <h>]        휴대폰 짝짓기: 일회용 코드와 QR(5분)
   devices [revoke|rename <id> [name]]    짝지은 기기 목록·해지·이름 바꾸기
+  preview [add <name> <port> [--card <c>]|rm <name>|open <name> [--host <h>]]
+                                         개발 서버 미리보기(포트 --preview-base부터, 기본 4800)
   tail [--topics a,b] [--limit n]        최근 이벤트
   check                                  일지·색인 전수 검사
   rpc <method> [json]                    서버에 JSON-RPC 한 번
@@ -471,6 +474,15 @@ fn main() -> Result<()> {
             let config = jc_server::ServerConfig {
                 fsync,
                 watch: !has_flag(&args, "--no-watch"),
+                preview_host: flag_value(&args, "--preview-host")
+                    .map(|h| h.parse())
+                    .transpose()
+                    .context("--preview-host <ip>")?,
+                preview_base: flag_value(&args, "--preview-base")
+                    .map(|p| p.parse())
+                    .transpose()
+                    .context("--preview-base <port>")?
+                    .unwrap_or(4800),
                 ..Default::default()
             };
             if let Some(port) = flag_value(&args, "--port") {
@@ -591,6 +603,64 @@ fn main() -> Result<()> {
                                     .join(","))
                                 .unwrap_or_default(),
                             state,
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some("preview") => {
+            let ws = open_ws()?;
+            let sock = socket_path(&ws, &args);
+            match args.get(1).map(|s| s.as_str()) {
+                Some("add") => {
+                    let usage = "preview add <name> <port> [--card <card>]";
+                    let name = args.get(2).context(usage)?;
+                    let port: u16 = args.get(3).context(usage)?.parse().context(usage)?;
+                    let mut p = json!({"name": name, "port": port});
+                    if let Some(c) = flag_value(&args, "--card") {
+                        p["card"] = json!(c);
+                    }
+                    let out = rt().block_on(rpc_call(&sock, "preview.register", p))?;
+                    println!(
+                        "{name}: 127.0.0.1:{port} → 포트 {}",
+                        out["listen_port"].as_u64().unwrap_or(0)
+                    );
+                }
+                Some("rm") | Some("remove") => {
+                    let name = args.get(2).context("preview rm <name>")?;
+                    rt().block_on(rpc_call(&sock, "preview.remove", json!({"name": name})))?;
+                    println!("내림: {name}");
+                }
+                Some("open") => {
+                    let name = args.get(2).context("preview open <name> [--host <h>]")?;
+                    let out =
+                        rt().block_on(rpc_call(&sock, "preview.open", json!({"name": name})))?;
+                    let url = match flag_value(&args, "--host") {
+                        Some(h) => format!(
+                            "http://{}:{}{}",
+                            if h.contains(':') { format!("[{h}]") } else { h },
+                            out["port"].as_u64().unwrap_or(0),
+                            out["target"].as_str().unwrap_or("")
+                        ),
+                        None => out["url"].as_str().unwrap_or("").to_string(),
+                    };
+                    println!("{}", qr_text(&url));
+                    println!("{url}");
+                    println!(
+                        "(한 번만 열리고 {}초 뒤 만료된다)",
+                        out["expires_in_s"].as_u64().unwrap_or(0)
+                    );
+                }
+                _ => {
+                    let out = rt().block_on(rpc_call(&sock, "preview.list", json!({})))?;
+                    for p in out["previews"].as_array().cloned().unwrap_or_default() {
+                        println!(
+                            "{}\t:{} → 127.0.0.1:{}\t{}",
+                            p["name"].as_str().unwrap_or(""),
+                            p["listen_port"].as_u64().unwrap_or(0),
+                            p["target_port"].as_u64().unwrap_or(0),
+                            p["card"].as_str().unwrap_or(""),
                         );
                     }
                 }

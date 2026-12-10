@@ -135,6 +135,10 @@ pub enum Method {
     DevicesList,
     DevicesRename,
     DevicesRevoke,
+    PreviewList,
+    PreviewRegister,
+    PreviewRemove,
+    PreviewOpen,
     /// 수집함·커넥터(외부 사이클) 메서드. 이름을 그대로 들고 있다.
     Ext(&'static str),
 }
@@ -196,6 +200,10 @@ impl Method {
             "devices.list" => Method::DevicesList,
             "devices.rename" => Method::DevicesRename,
             "devices.revoke" => Method::DevicesRevoke,
+            "preview.list" => Method::PreviewList,
+            "preview.register" => Method::PreviewRegister,
+            "preview.remove" => Method::PreviewRemove,
+            "preview.open" => Method::PreviewOpen,
             other => Method::Ext(EXT_METHODS.iter().find(|m| **m == other)?),
         })
     }
@@ -219,7 +227,8 @@ impl Method {
             | Method::EventsGet
             | Method::InboxList
             | Method::SyncState
-            | Method::SyncChanges => Scope::Read,
+            | Method::SyncChanges
+            | Method::PreviewList => Scope::Read,
             Method::CardSetStatus
             | Method::CardAdvance
             | Method::CardAdd
@@ -228,7 +237,10 @@ impl Method {
             | Method::InstanceStop
             | Method::PermissionResolve
             | Method::InboxAnswer
-            | Method::InboxDismiss => Scope::Act,
+            | Method::InboxDismiss
+            | Method::PreviewRegister
+            | Method::PreviewRemove
+            | Method::PreviewOpen => Scope::Act,
             Method::ServerStats
             | Method::EventsAppend
             | Method::CardAppendEvent
@@ -287,6 +299,10 @@ impl Method {
             "devices.list",
             "devices.rename",
             "devices.revoke",
+            "preview.list",
+            "preview.register",
+            "preview.remove",
+            "preview.open",
         ];
         v.extend_from_slice(EXT_METHODS);
         v
@@ -315,6 +331,8 @@ mod tests {
         assert_eq!(sc("events.append"), Scope::Admin);
         assert_eq!(sc("project.add"), Scope::Admin);
         assert_eq!(sc("intake.reply"), Scope::Act);
+        assert_eq!(sc("preview.open"), Scope::Act);
+        assert_eq!(sc("preview.list"), Scope::Read);
         assert!(Scope::Admin > Scope::Act && Scope::Act > Scope::Read);
     }
 }

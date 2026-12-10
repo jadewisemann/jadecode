@@ -447,6 +447,12 @@ seq는 전역·빈틈없고 재시작과 색인 재생성 뒤에도 이어진다
 - 참고: Vercel `portless`(`portless run next dev` → `http://myapp.localhost:1355`, 워크트리마다 하위 도메인). 단 `.localhost`는 그 머신 안에서만 풀리므로 휴대폰에는 그대로 쓸 수 없다.
 - 후보: (가) jc-server가 tailnet 주소의 포트 하나에 역프록시를 열고 이름을 경로나 포트로 나눈다 (나) `tailscale serve`나 Tailscale의 이름 붙은 서비스로 노출 [확인 필요] (다) 머신에서는 portless를 그대로 쓰고 jc-server는 그 프록시만 tailnet에 내놓는다.
 - 필요: 개발 서버 등록(`preview.*` RPC 또는 MCP 도구로 에이전트가 신고), 카드 상세의 "미리보기 열기", 범위는 `act`. 스파이크는 S10에 붙인다.
+- **반영(후보 가)**: `crates/jc-server/src/preview.rs`.
+  - 미리보기마다 서버 주소의 포트를 하나씩 연다(`--preview-base`, 기본 4800부터 64개, `--preview-host`로 주소를 바꾼다). 경로로 나누면 절대 경로 자산과 HMR 웹소켓이 깨지므로 포트로 나눈다. 같은 이름은 다시 등록해도, 서버를 다시 띄워도 같은 포트다(`state.sqlite`의 `previews`).
+  - RPC: `preview.list`(read), `preview.register {name, port, card?, project?}`·`preview.remove {name}`·`preview.open {name}`(act). 등록·삭제는 카드 주제에 `preview.registered`·`preview.removed`를 남긴다. `hello.capabilities`에 `preview`.
+  - 브라우저 인증: `preview.open`이 2분짜리 1회용 입장권 주소(`/__jc/enter?t=…`)를 준다. 입장하면 미리보기마다 다른 비밀을 `HttpOnly; SameSite=Lax` 쿠키(`jc_pv_<포트>`)로 심고 원래 경로로 보낸다. 쿠키가 없거나 틀리면 401이다. 개발 서버로 넘길 때 `jc_pv_` 쿠키는 모두 빼고 `Host`를 `localhost:<port>`로 바꾼다(Vite `allowedHosts` 통과). 웹소켓 업그레이드도 그대로 잇는다. 기기를 해지하면 모든 비밀을 바꾼다.
+  - 에이전트: MCP 도구 `preview {port, name?, card?, remove?}`(이름 기본 `<카드>-web`). 사람: `jadecode preview [add|rm|open]`, `open`은 QR도 찍는다. 클라이언트: `Board::preview_open(name)`이 자기가 붙은 호스트로 주소를 만든다.
+  - 남은 일: 앱 카드 상세의 "미리보기 열기" 버튼, Tailscale `serve`로 HTTPS를 얹는 선택지.
 
 `questions.md` 라운드 B 형식을 따른다. 추천안을 맨 앞에 둔다.
 

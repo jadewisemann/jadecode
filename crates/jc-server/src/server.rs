@@ -75,6 +75,8 @@ pub struct Shared {
     pub revoked: tokio::sync::broadcast::Sender<String>,
     /// TCP로 열었으면 그 주소(짝짓기 URI에 쓴다).
     pub tcp_addr: Mutex<Option<std::net::SocketAddr>>,
+    /// 개발 서버 미리보기.
+    pub previews: crate::preview::Previews,
 }
 
 /// 연결 하나의 신원.
@@ -131,6 +133,10 @@ pub struct ServerConfig {
     pub tcp_token: Option<String>,
     /// TCP로 열 때 함께 여는 Unix 소켓(관리자·MCP용). 지정이 없으면 MCP 소켓을 따로 줘야 한다.
     pub also_unix: Option<PathBuf>,
+    /// 개발 서버 미리보기 포트를 열 주소. 없으면 TCP로 열었을 때 그 주소, 아니면 127.0.0.1.
+    pub preview_host: Option<std::net::IpAddr>,
+    /// 미리보기 포트 범위의 시작(`base..base+64`).
+    pub preview_base: u16,
 }
 
 impl Default for ServerConfig {
@@ -146,6 +152,8 @@ impl Default for ServerConfig {
             bins: Default::default(),
             tcp_token: None,
             also_unix: None,
+            preview_host: None,
+            preview_base: 4800,
         }
     }
 }
@@ -499,6 +507,18 @@ where
             None
         }
     };
+    let preview_host = config.preview_host.unwrap_or(match &bound {
+        Bound::Tcp { addr, .. } => addr.ip(),
+        _ => std::net::IpAddr::from([127, 0, 0, 1]),
+    });
+    let previews = crate::preview::Previews::new(
+        crate::preview::PreviewConfig {
+            host: preview_host,
+            base: config.preview_base,
+            count: 64,
+        },
+        state.clone(),
+    );
     let shared = Arc::new(Shared {
         root: root.clone(),
         head: head_rx,
@@ -518,7 +538,9 @@ where
             Bound::Tcp { addr, .. } => Some(*addr),
             _ => None,
         }),
+        previews,
     });
+    shared.previews.restore().await;
 
     if std::env::var("JADECODE_NO_CONNECTORS").is_err() {
         spawn_connector_loop(shared.clone());
@@ -1289,6 +1311,25 @@ where
                         Method::DevicesList => devices_list(&sh2),
                         Method::DevicesRename => devices_rename(&sh2, &params),
                         _ => devices_revoke(&sh2, &params).await,
+                    };
+                    let resp = match r {
+                        Ok(v) => rpc::ok(&id, v),
+                        Err(e) => rpc::err(&id, e),
+                    };
+                    let _ = out.send(resp).await;
+                });
+            }
+            Method::PreviewList
+            | Method::PreviewRegister
+            | Method::PreviewRemove
+            | Method::PreviewOpen => {
+                let sh2 = sh.clone();
+                access::spawn_as(actor.clone(), async move {
+                    let r = match method {
+                        Method::PreviewList => preview_list(&sh2, &params),
+                        Method::PreviewRegister => preview_register(&sh2, &params).await,
+                        Method::PreviewRemove => preview_remove(&sh2, &params).await,
+                        _ => preview_open(&sh2, &params),
                     };
                     let resp = match r {
                         Ok(v) => rpc::ok(&id, v),
@@ -2852,6 +2893,7 @@ async fn devices_revoke(sh: &Shared, params: &Value) -> Result<Value, Error> {
         return Err(Error::invalid_params(format!("no active device {id}")));
     }
     let _ = sh.revoked.send(id.clone());
+    sh.previews.rotate_secrets();
     let _ = sh
         .append(vec![NewEvent::new(
             "global",
@@ -2860,4 +2902,92 @@ async fn devices_revoke(sh: &Shared, params: &Value) -> Result<Value, Error> {
         )])
         .await;
     Ok(json!({"id": id, "revoked": true}))
+}
+
+// --- 개발 서버 미리보기 ---
+
+/// 카드 경로(`work/<p>/<c>`)에서 프로젝트 이름.
+fn project_of_card(card: &str) -> Option<&str> {
+    let mut it = card.split('/');
+    (it.next() == Some("work")).then(|| it.next()).flatten()
+}
+
+fn preview_topic(card: &str) -> String {
+    if card.is_empty() {
+        "global".to_string()
+    } else {
+        jc_proto::topic::card_topic(card)
+    }
+}
+
+/// `preview.list {project?, card?}` → `{previews:[...], host, base}`.
+fn preview_list(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let project = params["project"].as_str().unwrap_or("");
+    let card = params["card"].as_str().unwrap_or("");
+    let list: Vec<_> = sh
+        .previews
+        .list()
+        .into_iter()
+        .filter(|p| project.is_empty() || p.project == project)
+        .filter(|p| card.is_empty() || p.card == card)
+        .collect();
+    Ok(json!({"previews": list}))
+}
+
+/// `preview.register {name, port, card?, project?}` → 미리보기 정보.
+/// 같은 이름을 다시 등록하면 대상 포트만 바뀌고 바깥 포트는 그대로다.
+async fn preview_register(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let name = require_str(params, "name")?;
+    let port = params["port"]
+        .as_u64()
+        .filter(|p| (1..=65535).contains(p))
+        .ok_or_else(|| Error::invalid_params("params.port must be 1-65535"))? as u16;
+    let card = params["card"].as_str().unwrap_or("").to_string();
+    let project = params["project"]
+        .as_str()
+        .map(String::from)
+        .or_else(|| project_of_card(&card).map(String::from))
+        .unwrap_or_default();
+    let actor = access::current_actor().unwrap_or_default();
+    let info = sh
+        .previews
+        .register(&name, port, &project, &card, &actor)
+        .await
+        .map_err(|e| Error::invalid_params(e.to_string()))?;
+    let _ = sh
+        .append(vec![NewEvent::new(
+            preview_topic(&info.card),
+            "preview.registered",
+            json!({"name": info.name, "port": info.target_port, "listen_port": info.listen_port,
+                   "project": info.project, "card": info.card}),
+        )])
+        .await;
+    Ok(serde_json::to_value(info).unwrap_or(Value::Null))
+}
+
+/// `preview.remove {name}`.
+async fn preview_remove(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let name = require_str(params, "name")?;
+    let Some(info) = sh.previews.remove(&name) else {
+        return Err(Error::invalid_params(format!("no preview {name}")));
+    };
+    let _ = sh
+        .append(vec![NewEvent::new(
+            preview_topic(&info.card),
+            "preview.removed",
+            json!({"name": info.name, "project": info.project, "card": info.card}),
+        )])
+        .await;
+    Ok(json!({"name": name, "removed": true}))
+}
+
+/// `preview.open {name}` → `{port, target, url, expires_in_s}`. 주소의 입장권은 한 번만 쓴다.
+/// 클라이언트는 자기가 붙은 호스트에 `port`와 `target`을 붙여 시스템 브라우저로 연다.
+fn preview_open(sh: &Shared, params: &Value) -> Result<Value, Error> {
+    let name = require_str(params, "name")?;
+    let opened = sh
+        .previews
+        .open(&name)
+        .ok_or_else(|| Error::invalid_params(format!("no preview {name}")))?;
+    Ok(serde_json::to_value(opened).unwrap_or(Value::Null))
 }

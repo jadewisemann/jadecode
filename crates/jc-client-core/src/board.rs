@@ -230,6 +230,29 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Transport f
 type Ws = tokio_tungstenite::WebSocketStream<Box<dyn Transport>>;
 
 impl Connection {
+    /// `preview.open`의 답을 브라우저로 열 주소로 바꾼다. 원격(TCP)이면 자기가 붙은 호스트에
+    /// 미리보기 포트를 붙인다(서버가 아는 바인드 주소는 휴대폰에서 닿지 않을 수 있다).
+    pub fn preview_url(&self, opened: &Value) -> Option<String> {
+        let port = opened["port"].as_u64()?;
+        let target = opened["target"].as_str()?;
+        match &self.endpoint {
+            Endpoint::Tcp { url, .. } => {
+                let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+                let authority = rest.split('/').next().unwrap_or(rest);
+                let host = match authority.strip_prefix('[') {
+                    Some(v6) => format!("[{}]", v6.split(']').next().unwrap_or(v6)),
+                    None => authority
+                        .rsplit_once(':')
+                        .map(|(h, _)| h)
+                        .unwrap_or(authority)
+                        .to_string(),
+                };
+                (!host.is_empty()).then(|| format!("http://{host}:{port}{target}"))
+            }
+            Endpoint::Unix(_) => opened["url"].as_str().map(String::from),
+        }
+    }
+
     /// 같은 컴퓨터의 유닉스 소켓.
     pub fn unix(socket: impl Into<PathBuf>) -> Self {
         Self {
@@ -434,6 +457,14 @@ impl Board {
     }
 
     /// `server.hello` 응답(옛 서버면 Null).
+    /// 개발 서버 미리보기를 연다: 1회용 입장권이 붙은 브라우저 주소를 돌려준다.
+    pub async fn preview_open(&mut self, name: &str) -> Result<String> {
+        let v = self.call("preview.open", json!({"name": name})).await?;
+        self.conn
+            .preview_url(&v)
+            .ok_or_else(|| anyhow::anyhow!("preview.open: unexpected answer {v}"))
+    }
+
     pub fn hello_info(&self) -> &Value {
         &self.hello
     }
@@ -1251,6 +1282,40 @@ pub fn card_path_from_topic(topic: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_url_uses_connected_host() {
+        let opened = json!({"port": 4801, "target": "/__jc/enter?t=ab", "url": "http://127.0.0.1:4801/__jc/enter?t=ab"});
+        let tcp = |u: &str| Connection {
+            endpoint: Endpoint::Tcp {
+                url: u.into(),
+                token: None,
+            },
+        };
+        assert_eq!(
+            tcp("ws://100.64.0.7:7777/jadecode")
+                .preview_url(&opened)
+                .as_deref(),
+            Some("http://100.64.0.7:4801/__jc/enter?t=ab")
+        );
+        assert_eq!(
+            tcp("ws://[fd7a::1]:7777/jadecode")
+                .preview_url(&opened)
+                .as_deref(),
+            Some("http://[fd7a::1]:4801/__jc/enter?t=ab")
+        );
+        assert_eq!(
+            tcp("ws://box.tail.ts.net:7777")
+                .preview_url(&opened)
+                .as_deref(),
+            Some("http://box.tail.ts.net:4801/__jc/enter?t=ab")
+        );
+        assert_eq!(
+            Connection::unix("/x.sock").preview_url(&opened).as_deref(),
+            Some("http://127.0.0.1:4801/__jc/enter?t=ab")
+        );
+        assert_eq!(Connection::unix("/x.sock").preview_url(&json!({})), None);
+    }
 
     fn ev(seq: u64, topic: &str, kind: &str, body: Value) -> EventRow {
         EventRow {

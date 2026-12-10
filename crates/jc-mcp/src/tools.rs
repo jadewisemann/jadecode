@@ -42,6 +42,20 @@ pub struct Tools {
     _lock: Mutex<()>,
 }
 
+/// 카드 경로 `work/<p>/<c>`에서 미리보기 기본 이름 `<c>-web`(소문자·숫자·`-`만).
+pub fn default_preview_name(card: &str) -> Option<String> {
+    let leaf = card.rsplit('/').next().filter(|s| !s.is_empty())?;
+    let mut n: String = leaf
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    n = n.trim_matches('-').to_string();
+    n.truncate(40);
+    let n = n.trim_end_matches('-');
+    (!n.is_empty()).then(|| format!("{n}-web"))
+}
+
 fn tool(name: &str, description: &str, schema: Value) -> Value {
     json!({"name": name, "description": description, "inputSchema": schema})
 }
@@ -245,6 +259,19 @@ impl Tools {
             ));
         }
         out.push(tool(
+            "preview",
+            "이 머신에서 띄운 개발 서버(127.0.0.1:<port>)를 이름 붙여 사람이 휴대폰·브라우저로 열 수 있게 신고한다. 서버를 띄운 뒤 한 번 부른다. 같은 이름을 다시 부르면 포트만 바뀐다. remove=true면 내린다.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "port": {"type": "integer", "description": "개발 서버 포트(127.0.0.1)"},
+                    "name": {"type": "string", "description": "소문자·숫자·'-'. 없으면 <카드>-web"},
+                    "card": {"type": "string", "description": "카드 경로(없으면 이 인스턴스의 카드)"},
+                    "remove": {"type": "boolean"}
+                }
+            }),
+        ));
+        out.push(tool(
             "permission",
             "권한 요청 처리기(Claude Code가 부른다). jadecode 서버가 정책으로 답한다.",
             json!({
@@ -367,6 +394,29 @@ impl Tools {
                     "events.append",
                     json!({"topic": self.topic(), "kind": "msg.error", "body": {"message": m, "actor": actor}}),
                 )
+            }
+            "preview" => {
+                let card = args["card"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| self.handle.card.clone())
+                    .unwrap_or_default();
+                let name = match args["name"].as_str() {
+                    Some(n) => n.to_string(),
+                    None => default_preview_name(&card)
+                        .ok_or_else(|| anyhow::anyhow!("name required (no card bound)"))?,
+                };
+                if args["remove"].as_bool() == Some(true) {
+                    return self.rpc("preview.remove", json!({"name": name}));
+                }
+                let Some(port) = args["port"].as_u64() else {
+                    anyhow::bail!("port required");
+                };
+                let mut p = json!({"name": name, "port": port});
+                if !card.is_empty() {
+                    p["card"] = json!(card);
+                }
+                self.rpc("preview.register", p)
             }
             "read_card" => {
                 let Some(card) = &self.handle.card else {
@@ -565,6 +615,7 @@ mod tests {
             "intake_get",
             "intake_triage",
             "permission",
+            "preview",
         ] {
             assert!(names.contains(&n.to_string()), "{names:?}");
         }
@@ -587,6 +638,22 @@ mod tests {
         let t = worker();
         let r = t.call("report", &json!({"status": "nope", "summary": "x"}));
         assert_eq!(r["isError"], true);
+    }
+
+    #[test]
+    fn preview_names() {
+        assert_eq!(
+            default_preview_name("work/p1/c12").as_deref(),
+            Some("c12-web")
+        );
+        assert_eq!(
+            default_preview_name("work/p1/Fix_Login!").as_deref(),
+            Some("fix-login-web")
+        );
+        assert_eq!(default_preview_name(""), None);
+        let t = worker();
+        // 서버가 없으면 도구 오류로 끝난다(포트가 없으면 서버까지 가지 않는다).
+        assert_eq!(t.call("preview", &json!({}))["isError"], true);
     }
 
     #[test]

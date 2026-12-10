@@ -3116,6 +3116,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -3666,6 +3667,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jc-core",
  "jc-driver",
  "jc-proto",
