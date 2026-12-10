@@ -226,7 +226,7 @@ JSON-RPC 2.0 over WebSocket은 그대로다(`questions.md:69-70`). 항목 끝의
 - **살아 있음 확인** [지금]: 원격 리스너에서 20초마다 WS Ping, 60초 조용하면 닫는다. 지금은 없다.
 - **`events.unsubscribe {subscription}`** [지금]: 지금은 연결이 끊길 때만 구독을 멈춘다(`server.rs:872-874`). 휴대폰은 화면을 자주 바꾼다.
 - **두 줄 보내기 큐** [지금]: 연결당 큐 하나(`mpsc::channel::<String>(64)`, `server.rs:555`)를 응답과 이벤트가 같이 쓴다. 응답 줄과 이벤트 줄로 나누고 응답을 먼저 뺀다(biased `select!`). 300ms RTT에서 "허용"이 재생 이벤트 500개 뒤에 줄 서면 안 된다.
-- **서버 수명**: 원격 리스너와 푸시 발송기는 상시 서버(Mac LaunchAgent, Linux systemd 사용자 유닛, 또는 `jadecode run`, `main.rs:403-434`)에서만 돈다. Mac 앱의 "휴대폰 접속 허용" 스위치가 LaunchAgent를 설치하고 내장 → 상시로 옮긴다 [결정 MD4, 라운드 C3].
+- **서버 수명** [결정 MD4, 라운드 C3 2차 답으로 바꿈]: 따로 도는 워커(LaunchAgent)를 두지 않고 **앱 하나**로 간다. 앱 안에 서버와 화면이 함께 들어 있는 지금 구조(`crates/jc-client/src/local.rs:137-139`)를 그대로 쓰고, 수명만 바꾼다. 창을 닫아도 앱은 메뉴 막대(Linux는 트레이)에 남아 서버가 계속 돌고, 종료 메뉴를 고를 때만 끝난다. "로그인할 때 열기"는 앱 자신을 로그인 항목으로 등록하는 선택 설정이다. 화면 없는 Linux 서버는 서버용 패키지의 `jadecode server`(`main.rs:403-434`)를 쓰고, 그 패키지에 systemd 사용자 유닛 파일을 함께 넣는다.
 
 ### 6.2 인증·짝짓기·기기·범위
 
@@ -425,10 +425,10 @@ seq는 전역·빈틈없고 재시작과 색인 재생성 뒤에도 이어진다
 | 질문 | 답 | 반영 |
 |---|---|---|
 | C1·U3 첫 OS | **Android** | 첫 휴대폰 앱은 Android. iPhone은 그 뒤. UI 맞대결(S7 갱신·S13)도 Android 실기기에서 먼저 한다 |
-| C2·U1 휴대폰 UI 경로 | 모름(설계자에게 맡김) | 기본값 D3(Compose)와 도전자 nsh를 Android에서 가린다. 아래 C7 답 때문에 터미널·diff가 판정 항목에 들어간다 |
+| C2·U1 휴대폰 UI 경로 | 1차: 모름. **2차: nsh** | 휴대폰 UI는 nsh(`ui-framework.md`의 D안)로 정한다. S7 갱신은 맞대결이 아니라 Android 실기기 검증으로 바꾸고, S13(네이티브 기준선)은 S7이 한국어 조합·내비게이션 기준에서 실패할 때만 돌린다 |
 | C7·U2 휴대폰 범위 | **전부**(칸반 드래그, diff 전체, 터미널 포함). 더해서 서버 머신에서 띄운 개발 서버(브라우저로 보는 화면)를 휴대폰에서 열 수 있으면 좋다. Vercel `portless`처럼 이름 붙은 주소 | 3절 "하지 않는 일"의 칸반·diff·터미널 제외를 거둔다. 개발 서버 미리보기를 새 항목으로 둔다(아래) |
-| C3 상시 서버 | **예** | MD4 그대로. 사용자는 Mac이 이미 백그라운드 서비스로 돈다고 알고 있으나 지금 코드는 앱 안 내장이라 앱을 닫으면 끝난다(`crates/jc-client/src/local.rs:137-139`, `README.md:109-113`). Mac LaunchAgent와 Linux systemd 사용자 유닛을 같은 명령(`jadecode service install`)으로 깐다 |
-| C4~C6 푸시 | 되면 좋다. 제공자(FCM 등)를 물음 | Android는 FCM(Firebase 프로젝트 + 서비스 계정 키를 서버에)과 UnifiedPush(ntfy 앱) 중 고르는 질문을 다시 묻는다 |
+| C3 상시 서버 | 1차: 예. **2차: 워커 없이 앱 하나**(orca, herdr, T3 Code처럼). Linux는 화면 있는 PC용 앱(서버 포함)과 서버용(서버 + CLI)으로 나눈다 | MD4를 바꾼다(6.1 「서버 수명」). LaunchAgent를 쓰지 않는다. 앱이 메뉴 막대·트레이에 남아 서버를 계속 돌린다. 배포물은 Mac 앱, Linux 데스크톱 묶음(`jadecode-client` + `jadecode` + `jadecode-mcp`), Linux 서버 묶음(`jadecode` + `jadecode-mcp` + systemd 유닛, GPU·X11 의존 없음)의 셋이다. 지금 Linux tarball은 이 넷을 한 묶음에 넣는다(`.github/workflows/release.yml:51-52`) |
+| C4~C6 푸시 | 1차: 되면 좋다. **2차: 우선 하지 않는다** | M3(푸시)과 S16을 첫 모바일 릴리스에서 뺀다. 첫 모바일 릴리스는 M2만이다. 휴대폰은 앞 화면일 때만 실시간으로 받는다. 나중에 넣을 때 Android 후보는 FCM과 UnifiedPush(ntfy)다 |
 | C11 berth·S10 | 질문 뜻을 물음 | 다시 설명하고 묻는다. 개발 서버 미리보기는 berth의 `berth run`(이름 붙여 노출)과 같은 기능이라, berth는 "참고만"이 아니라 그 기능을 jadecode로 옮기는 쪽으로 다시 추천한다 |
 
 **개발 서버 미리보기** [새, 라운드 C 답에서]
