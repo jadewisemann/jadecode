@@ -54,9 +54,10 @@ pub fn shell() -> impl IntoElement {
                             Nav::Settings => pages::settings::page().into_element(),
                         }
                     };
-                    built.set(built.get() + 1);
+                    let n = built.get() + 1;
+                    built.set(n);
                     view()
-                        .test_id(&format!("page-{}", built.get()))
+                        .test_id(&format!("page-{n}"))
                         .flex_1()
                         .flex_col()
                         .min_w(px(0.))
@@ -108,7 +109,6 @@ impl AppState {
             self.go(Nav::Board);
         }
     }
-
 }
 
 // ---------- 작은 부품 ----------

@@ -251,7 +251,9 @@ fn update_error_lets_you_retry() {
         &mut app,
         Outcome::Error("업데이트 실패: 내려받지 못했습니다".into()),
     );
-    app.ui.wait_for("id:version >> label:업데이트 설치").unwrap();
+    app.ui
+        .wait_for("id:version >> label:업데이트 설치")
+        .unwrap();
     let _ = app.sent();
     app.ui.press("id:version >> label:업데이트 설치").unwrap();
     let sent = app.sent();

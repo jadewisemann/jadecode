@@ -997,8 +997,9 @@ fn main() -> Result<()> {
     }
 }
 
+/// 서버(`card.add`)·앱과 같은 영문 단계 키. 화면은 한국어 라벨로 보인다.
 fn default_path() -> Vec<String> {
-    ["구체화", "구현", "검증", "PR", "보고"]
+    ["refine", "implement", "verify", "pr", "report"]
         .iter()
         .map(|s| s.to_string())
         .collect()

@@ -508,53 +508,56 @@ fn palette(s: AppState, d: Drafts) -> impl IntoElement {
                 .caret_color(rgb(ACCENT)),
         )
         .child(kbd("Esc"));
-    let list = scroll().max_h(px(380.)).child(dynamic(move || {
-        let items = s.palette_items(&q.get());
-        let n = items.len();
-        let mut col = view().flex_col().gap(px(2.)).p(px(6.));
-        if items.is_empty() {
-            col = col.child(view().px(px(12.)).py(px(14.)).child(txt(
-                FS_SM,
-                FAINT,
-                "맞는 항목이 없습니다",
-            )));
-        }
-        for (i, it) in items.into_iter().enumerate() {
-            let on = move || s.palette_sel.get().min(n.saturating_sub(1)) == i;
-            col = col.child(
-                view()
-                    .test_id(&format!("pal:{i}"))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(38.))
-                    .px(px(12.))
-                    .rounded(px(9.))
-                    .bg(move || if on() { rgb(HOVER) } else { rgb(DIALOG_BG) })
-                    .role(AccessibilityRole::Button)
-                    .label(it.label.clone())
-                    .on_mouse_move(move |_: &MouseEvent| {
-                        if s.palette_sel.get_untracked() != i {
+    let list = scroll()
+        .test_id("palette-list")
+        .max_h(px(380.))
+        .child(dynamic(move || {
+            let items = s.palette_items(&q.get());
+            let n = items.len();
+            let mut col = view().flex_col().gap(px(2.)).p(px(6.));
+            if items.is_empty() {
+                col = col.child(view().px(px(12.)).py(px(14.)).child(txt(
+                    FS_SM,
+                    FAINT,
+                    "맞는 항목이 없습니다",
+                )));
+            }
+            for (i, it) in items.into_iter().enumerate() {
+                let on = move || s.palette_sel.get().min(n.saturating_sub(1)) == i;
+                col = col.child(
+                    view()
+                        .test_id(&format!("pal:{i}"))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(38.))
+                        .px(px(12.))
+                        .rounded(px(9.))
+                        .bg(move || if on() { rgb(HOVER) } else { rgb(DIALOG_BG) })
+                        .role(AccessibilityRole::Button)
+                        .label(it.label.clone())
+                        .on_mouse_move(move |_: &MouseEvent| {
+                            if s.palette_sel.get_untracked() != i {
+                                s.palette_sel.set(i);
+                            }
+                        })
+                        .on_press(move || {
                             s.palette_sel.set(i);
-                        }
-                    })
-                    .on_press(move || {
-                        s.palette_sel.set(i);
-                        s.palette_run(&q.get_untracked());
-                    })
-                    .child(
-                        text(it.label)
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(FS_UI))
-                            .text_color(move || if on() { rgb(TEXT) } else { rgb(MUTED) }),
-                    )
-                    .child(txt(12., FAINT, it.hint).flex_none()),
-            );
-        }
-        col.into_element()
-    }));
+                            s.palette_run(&q.get_untracked());
+                        })
+                        .child(
+                            text(it.label)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(FS_UI))
+                                .text_color(move || if on() { rgb(TEXT) } else { rgb(MUTED) }),
+                        )
+                        .child(txt(12., FAINT, it.hint).flex_none()),
+                );
+            }
+            col.into_element()
+        }));
     let foot = view()
         .flex_row()
         .gap(px(14.))

@@ -339,13 +339,15 @@ fn inbox_keys_only_on_inbox() {
     let mut app = start(two_projects());
     assert!(selected(&app, "확인 요청"));
     app.sent();
-    // 오래 기다린 순: 질문(seq 4), 권한 요청(seq 5). 첫 줄은 질문이라 A는 아무것도 보내지 않는다.
+    // 오래 기다린 순: 질문(seq 4), 권한 요청(seq 5). 첫 줄은 질문이라 A는 아무것도 보내지 않고
+    // (GPUI처럼) 답 칸에 초점을 준다. Esc로 목록에 돌아온다.
     key(&mut app, "a");
     assert!(
         !app.sent()
             .iter()
             .any(|a| matches!(a, Action::ResolvePermission { .. }))
     );
+    key(&mut app, "escape");
     key(&mut app, "j");
     key(&mut app, "a");
     let sent = app.sent();

@@ -151,7 +151,13 @@ fn palette_lists_commands_projects_and_filters() {
         assert!(t.ui.shows(s), "{s} 없음: {:?}", t.ui.screen().texts());
     }
     // 검색어 없을 때는 카드를 보이지 않는다(10 + 프로젝트).
-    assert!(!t.ui.shows("쿠폰 중복 적용 버그"));
+    // (뒤의 오케스트레이터 대화에는 그 카드가 보일 수 있으므로 팔레트 목록 안만 본다.)
+    assert!(
+        !t.ui
+            .screen()
+            .matches("id:palette-list >> text:쿠폰 중복 적용 버그")
+            .unwrap()
+    );
 
     t.ui.type_text("id:palette-input", "쿠폰").unwrap();
     t.ui.wait_for("쿠폰 중복 적용 버그").unwrap();

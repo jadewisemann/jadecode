@@ -20,7 +20,8 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 jc-client-core.workspace = true
 jc-proto.workspace = true
 log = "0.4"
-nsh-core = "=0.9.0"
+# `svg`: 봇 얼굴 같은 인라인 SVG를 캔버스로 그린다(없으면 실제 창에서 비어 보인다. 시험은 nsh-testing이 켜서 가려졌다).
+nsh-core = { version = "=0.9.0", features = ["svg"] }
 nsh-base = { version = "=0.9.0", default-features = false, features = ["term", "editor", "highlight"] }
 nsh-engine = { version = "=0.9.0", default-features = false }
 

@@ -108,8 +108,9 @@ impl BoardSnapshot {
                     continue;
                 }
             }
-            if !out.contains(&c.stage) {
-                out.push(c.stage.clone());
+            let key = crate::format::stage_key(&c.stage);
+            if !out.iter().any(|x| x == key) {
+                out.push(key.to_string());
             }
         }
         out
@@ -120,7 +121,10 @@ impl BoardSnapshot {
         let mut v: Vec<&Card> = self
             .cards
             .iter()
-            .filter(|c| c.stage == stage && project.map(|p| c.project == p).unwrap_or(true))
+            .filter(|c| {
+                crate::format::stage_key(&c.stage) == crate::format::stage_key(stage)
+                    && project.map(|p| c.project == p).unwrap_or(true)
+            })
             .collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
         v
@@ -1282,6 +1286,31 @@ pub fn card_path_from_topic(topic: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn korean_stage_names_share_the_english_columns() {
+        let card = |id: &str, stage: &str| Card {
+            path: format!("work/p/{id}"),
+            id: id.into(),
+            title: id.into(),
+            project: "p".into(),
+            stage: stage.into(),
+            status: "idle".into(),
+            last: None,
+        };
+        let s = BoardSnapshot {
+            cards: vec![
+                card("a", "구체화"),
+                card("b", "refine"),
+                card("c", "디자인"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(s.stages(None), vec!["refine", "디자인"]);
+        assert_eq!(s.stage_cards(None, "refine").len(), 2);
+        assert_eq!(s.stage_cards(Some("p"), "구체화").len(), 2);
+        assert_eq!(s.stage_cards(None, "디자인").len(), 1);
+    }
 
     #[test]
     fn preview_url_uses_connected_host() {

@@ -15,6 +15,19 @@ pub fn stage_label(s: &str) -> String {
     }
 }
 
+/// 단계의 기준 키. 예전 CLI가 만든 카드는 경로에 한국어 이름(`구체화` 등)을 적었으므로
+/// 같은 열에 놓이도록 영문 키로 맞춘다. 모르는 이름은 그대로.
+pub fn stage_key(s: &str) -> &str {
+    match s {
+        "구체화" => "refine",
+        "구현" => "implement",
+        "검증" => "verify",
+        "PR" => "pr",
+        "보고" => "report",
+        other => other,
+    }
+}
+
 /// 상태 배지(아이콘 + 색 키). 색은 UI가 정한다.
 pub fn status_badge(s: &str) -> (&'static str, &'static str) {
     match s {

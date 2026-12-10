@@ -103,7 +103,12 @@ fn pressing_tile_opens_card_panel() {
         "{sent:?}"
     );
     // 카드 패널(pages::card)이 오른쪽 칸에 열린다.
-    assert!(app.ui.screen().matches("id:side >> text:카드").unwrap());
+    assert!(
+        app.ui
+            .screen()
+            .matches("id:side >> label:카드 닫기")
+            .unwrap()
+    );
 }
 
 #[test]
