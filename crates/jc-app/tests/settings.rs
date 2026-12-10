@@ -1,0 +1,535 @@
+//! 설정 화면: 탭, 시작 화면, 스위치(설정 파일에 남는다), 업데이트, 로그, 에이전트·봇, 연결.
+mod common;
+use common::*;
+use jc_client_core::board::{AgentInfo, BotInfo, ConnectorInfo, Project};
+use jc_client_core::controller::{Action, Outcome};
+use jc_client_core::prefs;
+use nsh_core::{Checked, Command};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+/// 설정 파일 위치를 환경 변수로 정하므로, 이 파일의 시험은 하나씩 돈다.
+static ONE: Mutex<()> = Mutex::new(());
+
+fn lock() -> MutexGuard<'static, ()> {
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 설정 화면을 연다. 처음 뜰 때 보낸 동작은 비운다.
+fn open(snap: jc_client_core::board::BoardSnapshot) -> App {
+    let mut app = start(snap);
+    app.ui.press("label:설정").unwrap();
+    app.ui.wait_for("앱을 열면 먼저 볼 화면").unwrap();
+    let _ = app.sent();
+    app
+}
+
+fn tab(app: &mut App, label: &str) {
+    app.ui.press(&format!("label:{label}")).unwrap();
+    app.ui.settle();
+}
+
+fn checked(app: &App, sel: &str) -> bool {
+    app.ui.screen().accessibility_state(sel).unwrap().checked == Some(Checked::True)
+}
+
+fn feed(app: &mut App, o: Outcome) {
+    app.outcomes.send(o).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    app.ui.settle();
+}
+
+/// 프로젝트가 둘인 보드.
+fn two_projects() -> jc_client_core::board::BoardSnapshot {
+    let mut s = fixture();
+    s.projects.push(Project {
+        slug: "p2".into(),
+        name: "검색".into(),
+        cards: 0,
+    });
+    s
+}
+
+fn agents() -> Outcome {
+    let a = |name: &str, installed: bool| AgentInfo {
+        name: name.into(),
+        installed,
+        version: if installed {
+            "1.2.3".into()
+        } else {
+            String::new()
+        },
+        detail: if installed {
+            "(로그인됨)".into()
+        } else {
+            String::new()
+        },
+    };
+    Outcome::Agents(
+        vec![a("claude", true), a("opencode", true), a("codex", false)],
+        vec![
+            BotInfo {
+                name: "worker".into(),
+                agent: "claude".into(),
+                model: "opus".into(),
+            },
+            BotInfo {
+                name: "reviewer".into(),
+                agent: "opencode".into(),
+                model: String::new(),
+            },
+        ],
+    )
+}
+
+fn connectors() -> Outcome {
+    Outcome::Connectors(vec![
+        ConnectorInfo {
+            name: "slack-c1".into(),
+            project: "p1".into(),
+            preset: "slack".into(),
+            enabled: true,
+            can_reply: true,
+            status: Some((true, "메시지 3건을 가져왔습니다".into())),
+        },
+        ConnectorInfo {
+            name: "mail".into(),
+            project: "p1".into(),
+            preset: "custom".into(),
+            enabled: true,
+            can_reply: false,
+            status: Some((false, "npx를 찾지 못했습니다".into())),
+        },
+    ])
+}
+
+#[test]
+fn tabs_switch_and_reload_lists() {
+    let _g = lock();
+    let mut app = open(fixture());
+    assert!(app.ui.screen().selected("label:일반").unwrap());
+    assert!(app.ui.screen().shows("진입점과 알림"));
+
+    tab(&mut app, "연결");
+    app.ui.wait_for("연결된 출처").unwrap();
+    assert!(app.ui.screen().selected("label:연결").unwrap());
+    assert!(!app.ui.screen().selected("label:일반").unwrap());
+    assert!(
+        app.ui
+            .screen()
+            .shows("아직 연결이 없습니다. 아래에서 Slack 채널을 연결하세요.")
+    );
+    let sent = app.sent();
+    assert!(
+        sent.iter().any(|a| matches!(a, Action::LoadConnectors)),
+        "{sent:?}"
+    );
+
+    tab(&mut app, "에이전트·봇");
+    app.ui.wait_for("확인하는 중…").unwrap();
+    let sent = app.sent();
+    assert!(
+        sent.iter().any(|a| matches!(a, Action::LoadAgents)),
+        "{sent:?}"
+    );
+
+    tab(&mut app, "일반");
+    app.ui.wait_for("앱을 열면 먼저 볼 화면").unwrap();
+    assert!(app.sent().is_empty());
+}
+
+#[test]
+fn start_screen_choice_is_saved() {
+    let _g = lock();
+    let mut app = open(fixture());
+    assert!(checked(&app, "id:start-orchestrator"));
+    app.ui.press("id:start-board").unwrap();
+    app.ui
+        .wait_for("시작 화면을 보드(으)로 정했습니다")
+        .unwrap();
+    assert!(checked(&app, "id:start-board"));
+    assert!(!checked(&app, "id:start-orchestrator"));
+    assert_eq!(prefs::load_start_screen(), prefs::StartScreen::Board);
+
+    app.ui.press("id:start-last").unwrap();
+    app.ui
+        .wait_for("시작 화면을 마지막으로 본 화면(으)로 정했습니다")
+        .unwrap();
+    assert_eq!(prefs::load_start_screen(), prefs::StartScreen::Last);
+}
+
+#[test]
+fn switches_toggle_and_persist() {
+    let _g = lock();
+    let mut app = open(fixture());
+    // 기본값: 확인 요청부터 켬, 확인 요청 알림 켬, 완료 알림 끔, 추가 봇 끔.
+    assert!(checked(&app, "label:기다리는 일이 있으면 확인 요청부터"));
+    assert!(checked(&app, "label:확인 요청 알림"));
+    assert!(!checked(&app, "label:완료 알림"));
+    assert!(!checked(&app, "label:리뷰어와 리서처 쓰기"));
+
+    app.ui.press("label:완료 알림").unwrap();
+    app.ui.settle();
+    assert!(checked(&app, "label:완료 알림"));
+    assert!(prefs::get_bool("notify_done", false));
+
+    app.ui.press("label:확인 요청 알림").unwrap();
+    app.ui.settle();
+    assert!(!checked(&app, "label:확인 요청 알림"));
+    assert!(!prefs::get_bool("notify_inbox", true));
+
+    app.ui
+        .press("label:기다리는 일이 있으면 확인 요청부터")
+        .unwrap();
+    app.ui.settle();
+    assert!(!prefs::get_bool("inbox_first", true));
+
+    app.ui.press("label:리뷰어와 리서처 쓰기").unwrap();
+    app.ui.settle();
+    assert!(checked(&app, "label:리뷰어와 리서처 쓰기"));
+    assert!(prefs::load_extra_bots());
+
+    app.ui.press("label:완료 알림").unwrap();
+    app.ui.settle();
+    assert!(!checked(&app, "label:완료 알림"));
+    assert!(!prefs::get_bool("notify_done", true));
+}
+
+#[test]
+fn update_check_and_install() {
+    let _g = lock();
+    let mut app = open(fixture());
+    app.ui.press("label:업데이트 확인").unwrap();
+    app.ui.wait_for("업데이트를 확인하는 중…").unwrap();
+    let sent = app.sent();
+    assert!(
+        sent.iter().any(|a| matches!(a, Action::CheckUpdate(true))),
+        "{sent:?}"
+    );
+
+    feed(
+        &mut app,
+        Outcome::Update {
+            latest: Some("v9.9.9".into()),
+            manual: true,
+        },
+    );
+    app.ui.wait_for("새 판 v9.9.9").unwrap();
+    app.ui.press("label:업데이트 설치").unwrap();
+    app.ui.wait_for("label:설치하는 중…").unwrap();
+    // 설치하는 동안 다시 눌러도 한 번만 보낸다.
+    app.ui.press("label:설치하는 중…").unwrap();
+    let sent = app.sent();
+    assert_eq!(
+        sent.iter()
+            .filter(|a| matches!(a, Action::RunUpdate))
+            .count(),
+        1,
+        "{sent:?}"
+    );
+
+    // 설치가 끝나면 확인 단추로 돌아간다.
+    feed(&mut app, Outcome::Info("업데이트를 설치했습니다".into()));
+    app.ui.wait_for("label:업데이트 확인").unwrap();
+    assert!(!app.ui.screen().shows("새 판 v9.9.9"));
+}
+
+#[test]
+fn update_error_lets_you_retry() {
+    let _g = lock();
+    let mut app = open(fixture());
+    feed(
+        &mut app,
+        Outcome::Update {
+            latest: Some("v2.0.0".into()),
+            manual: false,
+        },
+    );
+    app.ui.press("label:업데이트 설치").unwrap();
+    app.ui.wait_for("label:설치하는 중…").unwrap();
+    feed(
+        &mut app,
+        Outcome::Error("업데이트 실패: 내려받지 못했습니다".into()),
+    );
+    app.ui.wait_for("label:업데이트 설치").unwrap();
+    let _ = app.sent();
+    app.ui.press("label:업데이트 설치").unwrap();
+    let sent = app.sent();
+    assert!(
+        sent.iter().any(|a| matches!(a, Action::RunUpdate)),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn backend_about_and_logs() {
+    let _g = lock();
+    let mut app = open(fixture());
+    let s = app.ui.screen();
+    assert!(s.shows(&format!("jadecode {}", jc_proto::version::VERSION)));
+    assert!(s.shows("따로 떠 있는 서버에 붙어 있습니다"));
+    assert!(s.shows("연결됨"));
+
+    app.ui.press("label:정보").unwrap();
+    app.ui
+        .wait_for(&format!(
+            "jadecode {} · 오프라인",
+            jc_proto::version::VERSION
+        ))
+        .unwrap();
+
+    // 파일을 열 수 없는 플랫폼이면 알린다.
+    app.ui.press("label:로그 폴더 열기").unwrap();
+    app.ui
+        .wait_for("text:/^로그 폴더를 열지 못했습니다/")
+        .unwrap();
+    assert!(app.ui.screen().file_requests().is_empty());
+
+    app.ui
+        .set_environment("파일 요청", |e| e.file_requests = true)
+        .unwrap();
+    app.ui.press("label:로그 폴더 열기").unwrap();
+    app.ui.settle();
+    let opened: Vec<_> = app
+        .ui
+        .screen()
+        .file_requests()
+        .iter()
+        .filter_map(|r| match r {
+            nsh_core::file_dialog::FileRequest::OpenPath(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert!(opened[0].ends_with("jadecode"), "{opened:?}");
+    assert!(opened[0].is_dir(), "로그 폴더를 만들고 연다");
+}
+
+#[test]
+fn agents_bots_and_choice() {
+    let _g = lock();
+    let mut app = open(fixture());
+    tab(&mut app, "에이전트·봇");
+    feed(&mut app, agents());
+    app.ui.wait_for("1.2.3 (로그인됨)").unwrap();
+    let s = app.ui.screen();
+    assert!(s.shows("설치되지 않았습니다"));
+    assert_eq!(s.count("text:설치됨").unwrap(), 2);
+    assert_eq!(s.count("text:설치되지 않음").unwrap(), 1);
+    assert!(s.matches("id:bot:worker").unwrap());
+    assert!(s.matches("id:bot:reviewer").unwrap());
+    assert!(s.shows(" · opus") || s.texts().iter().any(|t| t.ends_with(" · opus")));
+
+    // 새 일에 쓸 에이전트: 설치된 것만, 기본이 먼저 골라져 있다.
+    assert!(s.selected("id:agent-choice:").unwrap());
+    assert!(!s.matches("id:agent-choice:codex").unwrap());
+    app.ui.press("id:agent-choice:opencode").unwrap();
+    app.ui.settle();
+    assert!(
+        app.ui
+            .screen()
+            .selected("id:agent-choice:opencode")
+            .unwrap()
+    );
+    assert!(!app.ui.screen().selected("id:agent-choice:").unwrap());
+}
+
+#[test]
+fn running_bots_open_and_stop() {
+    let _g = lock();
+    let mut app = open(fixture());
+    tab(&mut app, "에이전트·봇");
+    app.ui.wait_for("실행 중인 봇 1").unwrap();
+    assert!(app.ui.screen().matches("id:inst:w-1").unwrap());
+    let _ = app.sent();
+
+    app.ui.press("id:inst:w-1 >> label:멈추기").unwrap();
+    let sent = app.sent();
+    assert!(
+        sent.iter()
+            .any(|a| matches!(a, Action::StopInstance(i) if i == "w-1")),
+        "{sent:?}"
+    );
+
+    app.ui.press("id:inst:w-1 >> label:열기").unwrap();
+    let sent = app.sent();
+    assert!(
+        sent.iter()
+            .any(|a| matches!(a, Action::LoadCard(p) if p == "work/p1/c1")),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn connector_actions() {
+    let _g = lock();
+    let mut app = open(fixture());
+    tab(&mut app, "연결");
+    feed(&mut app, connectors());
+    app.ui.wait_for("id:conn:slack-c1").unwrap();
+    let s = app.ui.screen();
+    assert!(s.shows("메시지 3건을 가져왔습니다"));
+    assert!(s.shows("정상"));
+    assert!(s.shows("오류"));
+    assert!(s.shows("slack · p1 · 회신 가능"));
+    assert!(s.shows("custom · p1"));
+    let _ = app.sent();
+
+    app.ui.press("id:conn:slack-c1 >> label:동기화").unwrap();
+    let sent = app.sent();
+    assert!(
+        matches!(&sent[..], [Action::SyncConnectors(Some(n)), Action::LoadConnectors] if n == "slack-c1"),
+        "{sent:?}"
+    );
+
+    app.ui.press("id:conn:mail >> label:시험").unwrap();
+    let sent = app.sent();
+    assert!(
+        matches!(&sent[..], [Action::TestConnector(n), Action::LoadConnectors] if n == "mail"),
+        "{sent:?}"
+    );
+
+    app.ui.press("id:conn:mail >> label:지우기").unwrap();
+    let sent = app.sent();
+    assert!(
+        matches!(&sent[..], [Action::RemoveConnector(n), Action::LoadConnectors] if n == "mail"),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn slack_form_enter_moves_then_saves() {
+    let _g = lock();
+    let mut app = open(two_projects());
+    tab(&mut app, "연결");
+    app.ui.wait_for("id:conn-token").unwrap();
+    let _ = app.sent();
+    // 보던 프로젝트(p1)가 먼저 골라져 있다. p2로 바꾼다.
+    assert!(app.ui.screen().selected("id:conn-proj:p1").unwrap());
+    app.ui.press("id:conn-proj:p2").unwrap();
+    app.ui.settle();
+    assert!(app.ui.screen().selected("id:conn-proj:p2").unwrap());
+    assert!(!app.ui.screen().selected("id:conn-proj:p1").unwrap());
+
+    app.ui.clear_commands();
+    app.ui.type_text("id:conn-token", "xoxb-1").unwrap();
+    app.ui.submit("id:conn-token").unwrap();
+    let team = app.ui.screen().id("id:conn-team").unwrap();
+    assert!(
+        app.ui
+            .screen()
+            .commands()
+            .iter()
+            .any(|(id, c)| *id == team && *c == Command::Focus),
+        "Enter가 워크스페이스 칸으로 옮기지 않았다"
+    );
+    app.ui.type_text("id:conn-team", "T1").unwrap();
+    app.ui.submit("id:conn-team").unwrap();
+    let channel = app.ui.screen().id("id:conn-channel").unwrap();
+    assert!(
+        app.ui
+            .screen()
+            .commands()
+            .iter()
+            .any(|(id, c)| *id == channel && *c == Command::Focus)
+    );
+    let sent = app.sent();
+    assert!(
+        sent.is_empty(),
+        "마지막 칸 전에는 저장하지 않는다: {sent:?}"
+    );
+
+    app.ui.type_text("id:conn-channel", " C77 ").unwrap();
+    app.ui.submit("id:conn-channel").unwrap();
+    app.ui
+        .wait_for(
+            "연결을 저장하고 처음 동기화하는 중입니다 (npx가 처음 받는 데 시간이 걸릴 수 있습니다)",
+        )
+        .unwrap();
+    let sent = app.sent();
+    let save = sent
+        .iter()
+        .find_map(|a| match a {
+            Action::SaveConnector {
+                name,
+                project,
+                preset,
+                fields,
+            } => Some((
+                name.clone(),
+                project.clone(),
+                preset.clone(),
+                fields.clone(),
+            )),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("저장하지 않았다: {sent:?}"));
+    assert_eq!(save.0, "slack-c77");
+    assert_eq!(save.1, "p2");
+    assert_eq!(save.2, "slack");
+    assert_eq!(
+        save.3,
+        serde_json::json!({"token": "xoxb-1", "team_id": "T1", "channel_id": "C77"})
+    );
+    assert!(sent.iter().any(|a| matches!(a, Action::LoadConnectors)));
+    // 토큰 칸만 비운다.
+    assert_eq!(
+        app.ui.screen().input_text("id:conn-token").unwrap(),
+        Some("")
+    );
+    assert_eq!(
+        app.ui.screen().input_text("id:conn-team").unwrap(),
+        Some("T1")
+    );
+    assert_eq!(
+        app.ui.screen().input_text("id:conn-channel").unwrap(),
+        Some(" C77 ")
+    );
+}
+
+#[test]
+fn slack_form_needs_token_and_channel() {
+    let _g = lock();
+    let mut app = open(fixture());
+    tab(&mut app, "연결");
+    app.ui.wait_for("id:conn-channel").unwrap();
+    app.ui.type_text("id:conn-channel", "C1").unwrap();
+    app.ui.press("label:저장하고 연결").unwrap();
+    app.ui.wait_for("봇 토큰과 채널 ID를 넣으세요").unwrap();
+    let sent = app.sent();
+    assert!(
+        !sent
+            .iter()
+            .any(|a| matches!(a, Action::SaveConnector { .. })),
+        "{sent:?}"
+    );
+    assert_eq!(
+        app.ui.screen().input_text("id:conn-channel").unwrap(),
+        Some("C1")
+    );
+}
+
+#[test]
+fn save_button_keeps_composing_text() {
+    let _g = lock();
+    let mut app = open(fixture());
+    tab(&mut app, "연결");
+    app.ui.wait_for("id:conn-token").unwrap();
+    app.ui.type_text("id:conn-token", "xoxb-2").unwrap();
+    app.ui.type_text("id:conn-channel", "채널").unwrap();
+    // 조합 중인 음절이 남은 채로 저장 단추를 누른다.
+    app.ui.compose("id:conn-channel", "하").unwrap();
+    app.ui.press("label:저장하고 연결").unwrap();
+    let sent = app.sent();
+    let fields = sent
+        .iter()
+        .find_map(|a| match a {
+            Action::SaveConnector {
+                fields, project, ..
+            } => Some((fields.clone(), project.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("저장하지 않았다: {sent:?}"));
+    assert_eq!(fields.0["channel_id"], "채널하");
+    assert_eq!(fields.1, "p1");
+}
