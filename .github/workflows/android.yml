@@ -98,6 +98,7 @@ jobs:
       - name: jadecode CLI
         run: cargo build -p jadecode-cli
       - name: 스모크 시험
+        timeout-minutes: 20
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34

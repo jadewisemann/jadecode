@@ -13,10 +13,20 @@ mkdir -p "$out"
 app=dev.jadewisemann.jadecode
 port=7799
 
+# 단계마다 시각을 찍고, adb 한 번이 멈춰도 시험 전체가 걸리지 않게 시간을 둔다.
+step() { echo "[$(date +%T)] $*"; }
+a() { timeout 120 adb "$@"; }
+
 shot() {
-  adb exec-out screencap -p > "$out/$1.png"
-  echo "스크린샷: $1"
+  a exec-out screencap -p > "$out/$1.png"
+  step "스크린샷: $1"
 }
+
+finish() {
+  a logcat -d > "$out/logcat.txt" 2>/dev/null || true
+  [ -n "${server_pid:-}" ] && kill "$server_pid" 2>/dev/null || true
+}
+trap finish EXIT
 
 # 1. 서버: 프로젝트 하나와 카드 둘.
 work=$(mktemp -d)
@@ -25,32 +35,39 @@ ws="$work/ws"
 (cd "$ws" && "$jc" project add shop >/dev/null &&
   "$jc" card add "로그인 버그 고치기" --project shop >/dev/null &&
   "$jc" card add "결제 화면 정리" --project shop >/dev/null)
-(cd "$ws" && "$jc" server --port "$port" --host 0.0.0.0 --no-tailscale > "$out/server.log" 2>&1 &)
+step "서버를 띄운다"
+(cd "$ws" && exec "$jc" server --port "$port" --host 0.0.0.0 --no-tailscale) \
+  < /dev/null > "$out/server.log" 2>&1 &
+server_pid=$!
 for _ in $(seq 1 50); do
   grep -q "listening" "$out/server.log" && break
   sleep 0.2
 done
 
 # 2. 앱을 깔고 연다: 짝짓기 화면.
-adb install -r "$apk"
-adb logcat -c
-adb shell am start -W -n "$app/com.longbridge.nsh.AppActivity"
-sleep 8
+step "APK 설치"
+a wait-for-device
+a install -r "$apk"
+a logcat -c
+step "앱 열기"
+a shell am start -n "$app/com.longbridge.nsh.AppActivity"
+sleep 10
 shot 1-launch
-adb shell pidof "$app" > /dev/null || { echo "앱이 떠 있지 않다" >&2; adb logcat -d > "$out/logcat.txt"; exit 1; }
+a shell pidof "$app" > /dev/null || { echo "앱이 떠 있지 않다" >&2; exit 1; }
 
 # 3. 카메라가 QR을 읽은 것처럼 링크로 연다.
-uri=$(cd "$ws" && "$jc" pair --host 10.0.2.2 2>&1 | grep -o "jadecode://pair[^ ]*" | head -1)
-echo "짝짓기 주소: ${uri%%#*}#code=…"
-adb shell "am start -W -a android.intent.action.VIEW -d '$uri' $app"
-sleep 8
+step "짝짓기 코드"
+uri=$(cd "$ws" && timeout 30 "$jc" pair --host 10.0.2.2 < /dev/null 2>&1 | grep -o "jadecode://pair[^ ]*" | head -1)
+step "짝짓기 주소: ${uri%%#*}#code=…"
+a shell "am start -a android.intent.action.VIEW -d '$uri' $app"
+sleep 10
 shot 2-paired
-(cd "$ws" && "$jc" devices) | tee "$out/devices.txt"
+(cd "$ws" && timeout 30 "$jc" devices < /dev/null) | tee "$out/devices.txt"
 
 # 4. 보드 탭을 누른다. nsh는 Android 뷰로 그리므로 접근성 트리에서 "보드" 글자의 자리를 찾는다.
 tap_text() {
-  adb shell uiautomator dump /sdcard/ui.xml > /dev/null
-  adb pull /sdcard/ui.xml "$out/ui.xml" > /dev/null
+  a shell uiautomator dump /sdcard/ui.xml > /dev/null
+  a pull /sdcard/ui.xml "$out/ui.xml" > /dev/null
   xy=$(python3 - "$out/ui.xml" "$1" <<'PY'
 import re, sys, xml.etree.ElementTree as ET
 want = sys.argv[2]
@@ -63,13 +80,12 @@ x1, y1, x2, y2 = map(int, re.findall(r"\d+", max(hits, key=lambda n: int(re.find
 print((x1 + x2) // 2, (y1 + y2) // 2)
 PY
   ) || { echo "\"$1\"를 화면에서 찾지 못했다" >&2; return 1; }
-  adb shell input tap $xy
+  a shell input tap $xy
 }
 tap_text "보드"
 sleep 3
 shot 3-board
 
-adb logcat -d > "$out/logcat.txt"
-adb shell pidof "$app" > /dev/null || { echo "앱이 죽었다" >&2; exit 1; }
+a shell pidof "$app" > /dev/null || { echo "앱이 죽었다" >&2; exit 1; }
 grep -qi "android" "$out/devices.txt" || { echo "서버에 짝지은 기기가 없다" >&2; exit 1; }
-echo "스모크 시험 통과"
+step "스모크 시험 통과"
