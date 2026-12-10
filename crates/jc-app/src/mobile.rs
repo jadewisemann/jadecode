@@ -60,12 +60,17 @@ fn store_path() -> Option<PathBuf> {
     Some(dir.join(STORE_FILE))
 }
 
+/// [`Vault::open`]의 답: `Ok(Some)` 열었다, `Ok(None)` 다시는 열 수 없다, `Err` 지금은 답이 없다.
+pub type Opened = Result<Option<Vec<u8>>, String>;
+
 /// 기기 토큰을 플랫폼의 보안 저장소 키로 봉인하고 여는 길(Android는 Keystore의 AES-GCM 키,
 /// `jc-android`가 준다). 키는 저장소 밖으로 나오지 않으므로 파일만 빼 가서는 토큰을 쓸 수 없다.
 #[derive(Clone, Copy)]
 pub struct Vault {
     pub seal: fn(&[u8]) -> Result<Vec<u8>, String>,
-    pub open: fn(&[u8]) -> Result<Vec<u8>, String>,
+    /// `Ok(None)`: 이 값은 다시는 열리지 않는다(키가 바뀌었거나 사라짐, 값이 깨짐).
+    /// `Err`: 저장소가 지금 답하지 않는다(나중에 다시 해 볼 만하다).
+    pub open: fn(&[u8]) -> Opened,
 }
 
 static VAULT: OnceLock<Vault> = OnceLock::new();
@@ -75,29 +80,64 @@ pub fn set_vault(vault: Vault) {
     let _ = VAULT.set(vault);
 }
 
-/// 저장한 짝을 읽는다. 없거나 깨졌거나 봉인을 열 수 없으면 `None`(다시 짝짓는다).
-pub fn load(path: &Path) -> Option<Paired> {
+/// 저장한 짝을 읽은 결과.
+#[derive(Debug)]
+pub enum Loaded {
+    /// 읽었다. `plain`이면 토큰이 봉인되지 않은 채 파일에 있다(봉인 전에 쓴 파일, 봉인 실패).
+    Ok { paired: Paired, plain: bool },
+    /// 없거나 깨졌거나 봉인이 다시는 열리지 않는다: 다시 짝짓는다.
+    NeedsPairing,
+    /// 보안 저장소가 지금 답하지 않는다: 파일은 그대로 두고 다시 시도하게 한다.
+    /// 여기서 짝짓기로 보내면 사람이 다시 짝지어 서버에 쓰지 않는 기기 기록이 남는다.
+    Unavailable(String),
+}
+
+/// 저장한 짝을 읽는다.
+pub fn load(path: &Path) -> Loaded {
     load_with(path, VAULT.get())
 }
 
-fn load_with(path: &Path, vault: Option<&Vault>) -> Option<Paired> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+fn load_with(path: &Path, vault: Option<&Vault>) -> Loaded {
+    let Some(v) = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return Loaded::NeedsPairing;
+    };
     let s = |k: &str| v[k].as_str().map(str::to_string);
-    let token = match s("token_sealed") {
+    let (token, plain) = match s("token_sealed") {
         Some(sealed) => {
-            let open = vault?.open;
-            match open(&from_hex(&sealed)?) {
-                Ok(t) => String::from_utf8(t).ok()?,
+            let Some(sealed) = from_hex(&sealed) else {
+                return Loaded::NeedsPairing;
+            };
+            let Some(vault) = vault else {
+                return Loaded::Unavailable("이 기기에는 보안 저장소가 없습니다".into());
+            };
+            match (vault.open)(&sealed) {
+                Ok(Some(t)) => match String::from_utf8(t) {
+                    Ok(t) => (t, false),
+                    Err(_) => return Loaded::NeedsPairing,
+                },
+                Ok(None) => {
+                    log::warn!("paired.json: the sealed token no longer opens");
+                    return Loaded::NeedsPairing;
+                }
                 Err(e) => {
-                    log::warn!("paired.json: sealed token does not open: {e}");
-                    return None;
+                    log::warn!("paired.json: keystore unavailable: {e}");
+                    return Loaded::Unavailable(e);
                 }
             }
         }
-        None => s("token")?,
+        None => match s("token") {
+            Some(t) => (t, true),
+            None => return Loaded::NeedsPairing,
+        },
     };
-    Some(Paired {
-        url: s("url")?,
+    let Some(url) = s("url") else {
+        return Loaded::NeedsPairing;
+    };
+    let paired = Paired {
+        url,
         token,
         device_id: s("device_id").unwrap_or_default(),
         workspace_id: s("workspace_id").unwrap_or_default(),
@@ -109,7 +149,8 @@ fn load_with(path: &Path, vault: Option<&Vault>) -> Option<Paired> {
                     .collect()
             })
             .unwrap_or_default(),
-    })
+    };
+    Loaded::Ok { paired, plain }
 }
 
 /// 짝을 저장한다. 임시 파일에 쓰고 바꿔 끼워, 쓰다 멈춰도 반쪽 파일이 남지 않는다.
@@ -184,8 +225,11 @@ enum Job {
         device: DeviceInfo,
         store: Option<PathBuf>,
     },
-    /// 저장한 짝으로 붙는다.
-    Resume(Paired),
+    /// 저장한 짝으로 붙는다. `reseal`이면 붙은 뒤 그 파일을 봉인해 다시 쓴다(봉인 전에 쓴 파일).
+    Resume {
+        paired: Paired,
+        reseal: Option<PathBuf>,
+    },
 }
 
 /// 서버 주소에서 사람이 읽을 이름("100.64.0.2:7700").
@@ -204,7 +248,7 @@ fn connect(job: Job) -> Result<Boot, (bool, String)> {
         .enable_all()
         .build()
         .map_err(|e| (false, format!("{e}")))?;
-    let (paired, fresh) = match job {
+    let (paired, fresh, reseal) = match job {
         Job::Pair { uri, device, store } => {
             let p = rt
                 .block_on(pair::pair(&uri, &device))
@@ -214,14 +258,20 @@ fn connect(job: Job) -> Result<Boot, (bool, String)> {
             {
                 log::warn!("짝 정보를 저장하지 못했다: {e}");
             }
-            (p, true)
+            (p, true, None)
         }
-        Job::Resume(p) => (p, false),
+        Job::Resume { paired, reseal } => (paired, false, reseal),
     };
     let conn = paired.connection();
     let board = rt
         .block_on(conn.open())
         .map_err(|e| (fresh, format!("{e:#}")))?;
+    // 토큰이 서버에서 통한 뒤에 봉인해 다시 쓴다. 이 스레드에서 하면 Keystore 호출이 화면을 막지 않는다.
+    if let Some(path) = reseal
+        && let Err(e) = save(&path, &paired)
+    {
+        log::warn!("paired.json: could not reseal the token: {e}");
+    }
     drop(rt);
     let client = Client::start(board, conn, Arc::new(NoHost));
     Ok(Boot::from_client(
@@ -340,12 +390,25 @@ fn phone_body() -> impl IntoElement {
     };
     let resume = {
         let run = run.clone();
-        move || match store_path().as_deref().and_then(load) {
-            Some(p) => {
-                gate.set(Gate::Connecting(format!("{}에 붙는 중…", host_of(&p.url))));
-                run(Job::Resume(p));
+        move || {
+            let Some(path) = store_path() else {
+                gate.set(Gate::Pairing);
+                return;
+            };
+            match load(&path) {
+                Loaded::Ok { paired, plain } => {
+                    gate.set(Gate::Connecting(format!(
+                        "{}에 붙는 중…",
+                        host_of(&paired.url)
+                    )));
+                    let reseal = (plain && VAULT.get().is_some()).then_some(path);
+                    run(Job::Resume { paired, reseal });
+                }
+                Loaded::NeedsPairing => gate.set(Gate::Pairing),
+                Loaded::Unavailable(e) => {
+                    gate.set(Gate::Offline(format!("보안 저장소를 열지 못했습니다: {e}")))
+                }
             }
-            None => gate.set(Gate::Pairing),
         }
     };
 
@@ -554,7 +617,7 @@ mod tests {
             scopes: vec!["act".into()],
         };
         save(&path, &p).unwrap();
-        let back = load(&path).unwrap();
+        let back = loaded(load_with(&path, None));
         assert_eq!(back.url, p.url);
         assert_eq!(back.token, p.token);
         assert_eq!(back.scopes, p.scopes);
@@ -566,17 +629,34 @@ mod tests {
         }
         assert_eq!(host_of(&p.url), "100.64.0.2:7700");
         std::fs::write(&path, "{").unwrap();
-        assert!(load(&path).is_none());
+        assert!(matches!(load_with(&path, None), Loaded::NeedsPairing));
+        assert!(matches!(
+            load_with(&dir.join("none.json"), None),
+            Loaded::NeedsPairing
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // 시험용 봉인: 앞에 표지를 붙이고 바이트를 뒤집는다(열 때 표지가 없으면 실패).
+    fn loaded(l: Loaded) -> Paired {
+        match l {
+            Loaded::Ok { paired, .. } => paired,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // 시험용 봉인: 앞에 표지를 붙이고 바이트를 뒤집는다(표지가 다르면 다른 키로 본다).
     fn fake_seal(b: &[u8]) -> Result<Vec<u8>, String> {
         Ok([b"v1".as_slice(), &b.iter().map(|x| !x).collect::<Vec<_>>()].concat())
     }
-    fn fake_open(b: &[u8]) -> Result<Vec<u8>, String> {
-        let body = b.strip_prefix(b"v1").ok_or("wrong key")?;
-        Ok(body.iter().map(|x| !x).collect())
+    fn fake_open(b: &[u8]) -> Opened {
+        Ok(b.strip_prefix(b"v1")
+            .map(|body| body.iter().map(|x| !x).collect()))
+    }
+    fn wrong_key(_: &[u8]) -> Opened {
+        Ok(None)
+    }
+    fn busy(_: &[u8]) -> Opened {
+        Err("keystore busy".into())
     }
     fn broken(_: &[u8]) -> Result<Vec<u8>, String> {
         Err("keystore unavailable".into())
@@ -601,18 +681,36 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("jcd_secret"), "{raw}");
         assert!(raw.contains("token_sealed"), "{raw}");
-        assert_eq!(load_with(&path, Some(&vault)).unwrap().token, "jcd_secret");
-        // 키가 없거나(호스트가 봉인을 주지 않음) 다른 키면 열지 못하고 다시 짝짓는다.
-        assert!(load_with(&path, None).is_none());
+        match load_with(&path, Some(&vault)) {
+            Loaded::Ok { paired, plain } => {
+                assert_eq!(paired.token, "jcd_secret");
+                assert!(!plain);
+            }
+            other => panic!("{other:?}"),
+        }
+        // 다른 키(앱을 다시 깔아 키가 사라짐)면 다시 짝짓는다.
         let other = Vault {
             seal: fake_seal,
-            open: broken,
+            open: wrong_key,
         };
-        assert!(load_with(&path, Some(&other)).is_none());
+        assert!(matches!(
+            load_with(&path, Some(&other)),
+            Loaded::NeedsPairing
+        ));
+        // 저장소가 잠깐 답하지 않거나 없으면 파일을 두고 다시 시도하게 한다.
+        let flaky = Vault {
+            seal: fake_seal,
+            open: busy,
+        };
+        assert!(matches!(
+            load_with(&path, Some(&flaky)),
+            Loaded::Unavailable(_)
+        ));
+        assert!(matches!(load_with(&path, None), Loaded::Unavailable(_)));
         // 봉인이 실패하면 그대로 쓰고, 그 파일은 봉인 없이도 읽힌다(예전 파일과 같다).
         let failing = Vault {
             seal: broken,
-            open: broken,
+            open: busy,
         };
         save_with(&path, &p, Some(&failing)).unwrap();
         assert!(
@@ -620,7 +718,20 @@ mod tests {
                 .unwrap()
                 .contains("token_sealed")
         );
-        assert_eq!(load_with(&path, None).unwrap().token, "jcd_secret");
+        match load_with(&path, None) {
+            Loaded::Ok { paired, plain } => {
+                assert_eq!(paired.token, "jcd_secret");
+                assert!(plain, "봉인되지 않은 파일은 다시 봉인할 대상이다");
+            }
+            other => panic!("{other:?}"),
+        }
+        // 다시 봉인하면(붙은 뒤 connect가 하는 일) 토큰이 파일에서 사라진다.
+        save_with(&path, &p, Some(&vault)).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("jcd_secret")
+        );
         assert_eq!(
             from_hex(&to_hex(&[0, 1, 0xab, 0xff])),
             Some(vec![0, 1, 0xab, 0xff])

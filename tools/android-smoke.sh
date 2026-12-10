@@ -96,10 +96,12 @@ step "저장한 짝 확인"
 store=$(a shell run-as "$app" find files -name paired.json | tr -d '\r' | head -1)
 [ -n "$store" ] || { echo "paired.json이 없다" >&2; exit 1; }
 raw=$(a shell run-as "$app" cat "$store")
-echo "$raw" | sed -E 's/("token_sealed": *")([0-9a-f]{16})[0-9a-f]*/\1\2…/' > "$out/paired.json"
+# 남기는 사본에서는 봉인한 값도, 혹시 있을 날 토큰도 가린다.
+echo "$raw" | sed -E -e 's/("token_sealed": *")([0-9a-f]{16})[0-9a-f]*/\1\2…/' \
+  -e 's/jcd_[A-Za-z0-9_-]+/jcd_…/g' > "$out/paired.json"
 cat "$out/paired.json"
-echo "$raw" | grep -q '"token_sealed"' || { echo "토큰이 봉인되지 않았다" >&2; exit 1; }
-if echo "$raw" | grep -q "jcd_"; then echo "토큰이 파일에 그대로 있다" >&2; exit 1; fi
+case "$raw" in *jcd_*) echo "토큰이 파일에 그대로 있다" >&2; exit 1 ;; esac
+case "$raw" in *'"token_sealed"'*) ;; *) echo "토큰이 봉인되지 않았다" >&2; exit 1 ;; esac
 step "앱을 다시 연다"
 a shell am force-stop "$app"
 a shell am start -n "$app/com.longbridge.nsh.AppActivity"

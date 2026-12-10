@@ -4,8 +4,10 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 
 import java.nio.ByteBuffer;
+import java.security.InvalidKeyException;
 import java.security.KeyStore;
 
+import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -17,6 +19,9 @@ import javax.crypto.spec.GCMParameterSpec;
  * <p>키는 Keystore 밖으로 나오지 않는다(하드웨어가 있으면 그 안에 있다). 봉인한 값은
  * {@code IV(12바이트) || 암호문+태그}이고, Rust 쪽(jc-android)이 JNI로 부른다.
  * 앱을 지우면 키도 사라지므로 남은 파일은 열리지 않는다(그러면 다시 짝짓는다).
+ *
+ * <p>{@link #open}은 다시는 열 수 없는 값(키가 없거나 바뀜, 값이 깨짐)에 null을 주고, 저장소가
+ * 잠깐 답하지 않는 고장은 예외로 알린다. Rust 쪽은 null이면 다시 짝짓고, 예외면 다시 시도하게 한다.
  */
 public final class Vault {
     private static final String KEYSTORE = "AndroidKeyStore";
@@ -27,12 +32,22 @@ public final class Vault {
 
     private Vault() {}
 
-    private static synchronized SecretKey key() throws Exception {
+    /** 있는 키, 없으면 null. 여는 쪽은 새 키를 만들지 않는다. */
+    private static SecretKey existingKey() throws Exception {
         KeyStore ks = KeyStore.getInstance(KEYSTORE);
         ks.load(null);
         KeyStore.Entry entry = ks.getEntry(ALIAS, null);
         if (entry instanceof KeyStore.SecretKeyEntry) {
             return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+        }
+        return null;
+    }
+
+    /** 봉인할 키: 없으면 만든다. */
+    private static synchronized SecretKey key() throws Exception {
+        SecretKey existing = existingKey();
+        if (existing != null) {
+            return existing;
         }
         KeyGenerator gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
         gen.init(new KeyGenParameterSpec.Builder(
@@ -53,13 +68,25 @@ public final class Vault {
         return ByteBuffer.allocate(iv.length + body.length).put(iv).put(body).array();
     }
 
-    /** {@link #seal}이 만든 값을 연다. 키가 다르거나 값이 바뀌었으면 예외. */
+    /**
+     * {@link #seal}이 만든 값을 연다. 다시는 열 수 없으면(키가 없거나 바뀜, 값이 깨짐) null,
+     * 저장소의 일시적인 고장(KeyStoreException, ProviderException 등)은 예외.
+     */
     public static byte[] open(byte[] sealed) throws Exception {
         if (sealed.length <= IV_LEN) {
-            throw new IllegalArgumentException("sealed value too short");
+            return null;
         }
-        Cipher c = Cipher.getInstance(CIPHER);
-        c.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(TAG_BITS, sealed, 0, IV_LEN));
-        return c.doFinal(sealed, IV_LEN, sealed.length - IV_LEN);
+        SecretKey key = existingKey();
+        if (key == null) {
+            return null;
+        }
+        try {
+            Cipher c = Cipher.getInstance(CIPHER);
+            c.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, sealed, 0, IV_LEN));
+            return c.doFinal(sealed, IV_LEN, sealed.length - IV_LEN);
+        } catch (AEADBadTagException | InvalidKeyException e) {
+            // 다른 키로 봉인했거나 값이 바뀌었다. KeyPermanentlyInvalidatedException도 여기로 온다.
+            return null;
+        }
     }
 }

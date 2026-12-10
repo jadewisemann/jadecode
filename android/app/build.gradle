@@ -30,6 +30,14 @@ android {
         }
     }
 
+    buildTypes {
+        release {
+            // 축소를 켜면 proguard-rules.pro가 JNI로 찾는 클래스를 남긴다.
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

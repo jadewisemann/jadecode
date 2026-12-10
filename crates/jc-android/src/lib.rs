@@ -42,15 +42,16 @@ mod android {
     }
 
     fn seal(plain: &[u8]) -> Result<Vec<u8>, String> {
-        call("seal", plain)
+        call("seal", plain)?.ok_or_else(|| "Vault.seal returned null".into())
     }
 
-    fn open(sealed: &[u8]) -> Result<Vec<u8>, String> {
+    /// `Vault.open`은 다시는 열 수 없는 값에 null을 준다(`Ok(None)`). 예외는 일시적인 고장이다.
+    fn open(sealed: &[u8]) -> jc_app::mobile::Opened {
         call("open", sealed)
     }
 
-    /// `Vault.<name>(byte[]) -> byte[]`. Java 예외는 `with_env`가 로그에 적고 지운다.
-    fn call(name: &str, input: &[u8]) -> Result<Vec<u8>, String> {
+    /// `Vault.<name>(byte[]) -> byte[]`(null이면 `None`). Java 예외는 `with_env`가 로그에 적고 지운다.
+    fn call(name: &str, input: &[u8]) -> jc_app::mobile::Opened {
         let class = VAULT.get().ok_or("vault not set")?;
         nsh_android::with_env(|env| {
             let arg = env.byte_array_from_slice(input)?;
@@ -62,7 +63,10 @@ mod android {
                     &[JValue::Object(&arg)],
                 )?
                 .l()?;
-            env.convert_byte_array(JByteArray::from(out))
+            if out.is_null() {
+                return Ok(None);
+            }
+            env.convert_byte_array(JByteArray::from(out)).map(Some)
         })
         .map_err(|e| format!("Vault.{name}: {e}"))
     }
