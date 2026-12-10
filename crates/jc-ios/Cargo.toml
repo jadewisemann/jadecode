@@ -1,0 +1,19 @@
+[package]
+name = "jc-ios"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+rust-version = "1.97"
+description = "jadecode iOS 앱의 실행 파일: 휴대폰 루트(jc_app::mobile::Phone)를 띄우고 기기 토큰을 Keychain에 둔다"
+publish = false
+
+[[bin]]
+name = "jadecode-ios"
+path = "src/main.rs"
+
+# iOS가 아닌 타깃에서는 빈 실행 파일이다(워크스페이스 빌드가 nsh·UIKit을 끌어오지 않게).
+[target.'cfg(target_os = "ios")'.dependencies]
+jc-app = { path = "../jc-app" }
+nsh-ios = { package = "nsh-platform-ios", version = "=0.9.0", default-features = false, features = ["svg", "term", "editor", "highlight"] }
+security-framework = "3"
+log = "0.4"

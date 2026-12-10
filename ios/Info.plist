@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- jadecode iOS 앱. tools/ios-app.sh가 __VERSION__·__BUILD__·__PLATFORM__을 채워 .app에 넣는다. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>dev.jadewisemann.jadecode</string>
+	<key>CFBundleExecutable</key>
+	<string>jadecode</string>
+	<key>CFBundleName</key>
+	<string>jadecode</string>
+	<key>CFBundleDisplayName</key>
+	<string>jadecode</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ko</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__BUILD__</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>__PLATFORM__</string>
+	</array>
+	<key>MinimumOSVersion</key>
+	<string>15.0</string>
+	<key>UIDeviceFamily</key>
+	<array>
+		<integer>1</integer>
+		<integer>2</integer>
+	</array>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<!-- 장면 생명 주기를 쓴다. 장면 설정은 nsh의 앱 대리자가 코드로 준다. -->
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<!-- 빈 실행 화면: 있어야 화면 전체를 쓴다. -->
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<!-- 카메라로 찍은 짝짓기 QR(jadecode://pair)이 이 앱을 연다. -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.jadewisemann.jadecode.pair</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>jadecode</string>
+			</array>
+		</dict>
+	</array>
+	<!-- 같은 LAN의 서버에 붙을 때 iOS가 묻는 말(tailnet 주소는 묻지 않는다). -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>같은 네트워크에서 도는 jadecode 서버에 붙습니다.</string>
+</dict>
+</plist>

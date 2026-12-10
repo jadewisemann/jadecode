@@ -1,0 +1,93 @@
+name: iOS
+
+# 휴대폰 앱(nsh UIKit 호스트 + jc-ios)을 시뮬레이터용 .app으로 묶고,
+# 시뮬레이터에 깔아 러너에 띄운 서버와 QR 링크로 짝지어 본다.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "claude/**", "feat/**"]
+    paths:
+      - "crates/jc-app/**"
+      - "crates/jc-ios/**"
+      - "crates/jc-client-core/**"
+      - "crates/jc-proto/**"
+      - "crates/jc-server/**"
+      - "ios/**"
+      - "tools/ios-app.sh"
+      - "tools/ios-smoke.sh"
+      - "Cargo.lock"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "crates/jc-app/**"
+      - "crates/jc-ios/**"
+      - "ios/**"
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  simulator:
+    name: simulator smoke (arm64)
+    runs-on: macos-15
+    timeout-minutes: 60
+    # 스크린샷을 같은 브랜치에 커밋한다(아티팩트를 못 받는 곳에서도 사람이 픽셀을 보려고).
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim, aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: 실기기 타깃 검사
+        run: cargo check -p jc-ios --target aarch64-apple-ios
+      - name: .app(시뮬레이터)
+        run: tools/ios-app.sh sim build/ios
+      - name: 묶음 내용
+        run: |
+          ls -la build/ios/jadecode.app
+          plutil -p build/ios/jadecode.app/Info.plist | head -40
+          codesign -dv build/ios/jadecode.app 2>&1 | head -5
+          du -sh build/ios/jadecode.app
+      - name: jadecode CLI
+        run: cargo build -p jadecode-cli
+      - name: 스모크 시험
+        timeout-minutes: 20
+        run: tools/ios-smoke.sh build/ios/jadecode.app target/debug/jadecode smoke-out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jadecode-ios-smoke
+          path: smoke-out
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jadecode-ios-simulator-app
+          path: build/ios/jadecode.app
+          retention-days: 14
+      - name: 스크린샷 커밋
+        if: success() && github.event_name == 'push' && startsWith(github.ref_name, 'claude/')
+        run: |
+          set -euo pipefail
+          mkdir -p docs/screenshots/ios
+          cp smoke-out/*.png docs/screenshots/ios/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/screenshots/ios
+          if git diff --cached --quiet; then echo "변화 없음"; exit 0; fi
+          git commit -m "chore: ios smoke screenshots for ${GITHUB_SHA::7}"
+          # 다른 스크린샷 워크플로도 같은 브랜치에 올리므로 받아서 다시 얹는다.
+          for i in 1 2 3; do
+            git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && exit 0
+            sleep 10
+          done
+          exit 1

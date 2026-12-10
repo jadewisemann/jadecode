@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/jc-proto", "crates/jc-core", "crates/jc-driver", "crates/jc-mcp", "crates/jc-server", "crates/jc-client-core", "crates/jc-client", "crates/jc-app", "crates/jc-android", "crates/jc-bench", "crates/jadecode-cli"]
+members = ["crates/jc-proto", "crates/jc-core", "crates/jc-driver", "crates/jc-mcp", "crates/jc-server", "crates/jc-client-core", "crates/jc-client", "crates/jc-app", "crates/jc-android", "crates/jc-ios", "crates/jc-bench", "crates/jadecode-cli"]
 
 [workspace.package]
 version = "0.1.0"
