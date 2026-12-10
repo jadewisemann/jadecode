@@ -420,6 +420,24 @@ seq는 전역·빈틈없고 재시작과 색인 재생성 뒤에도 이어진다
 
 ## 10. 사용자가 정할 질문 (라운드 C)
 
+### 라운드 C 답 (2026-12-10, 사용자)
+
+| 질문 | 답 | 반영 |
+|---|---|---|
+| C1·U3 첫 OS | **Android** | 첫 휴대폰 앱은 Android. iPhone은 그 뒤. UI 맞대결(S7 갱신·S13)도 Android 실기기에서 먼저 한다 |
+| C2·U1 휴대폰 UI 경로 | 모름(설계자에게 맡김) | 기본값 D3(Compose)와 도전자 nsh를 Android에서 가린다. 아래 C7 답 때문에 터미널·diff가 판정 항목에 들어간다 |
+| C7·U2 휴대폰 범위 | **전부**(칸반 드래그, diff 전체, 터미널 포함). 더해서 서버 머신에서 띄운 개발 서버(브라우저로 보는 화면)를 휴대폰에서 열 수 있으면 좋다. Vercel `portless`처럼 이름 붙은 주소 | 3절 "하지 않는 일"의 칸반·diff·터미널 제외를 거둔다. 개발 서버 미리보기를 새 항목으로 둔다(아래) |
+| C3 상시 서버 | **예** | MD4 그대로. 사용자는 Mac이 이미 백그라운드 서비스로 돈다고 알고 있으나 지금 코드는 앱 안 내장이라 앱을 닫으면 끝난다(`crates/jc-client/src/local.rs:137-139`, `README.md:109-113`). Mac LaunchAgent와 Linux systemd 사용자 유닛을 같은 명령(`jadecode service install`)으로 깐다 |
+| C4~C6 푸시 | 되면 좋다. 제공자(FCM 등)를 물음 | Android는 FCM(Firebase 프로젝트 + 서비스 계정 키를 서버에)과 UnifiedPush(ntfy 앱) 중 고르는 질문을 다시 묻는다 |
+| C11 berth·S10 | 질문 뜻을 물음 | 다시 설명하고 묻는다. 개발 서버 미리보기는 berth의 `berth run`(이름 붙여 노출)과 같은 기능이라, berth는 "참고만"이 아니라 그 기능을 jadecode로 옮기는 쪽으로 다시 추천한다 |
+
+**개발 서버 미리보기** [새, 라운드 C 답에서]
+
+- 목표: 카드의 워크트리에서 에이전트가 띄운 개발 서버를 휴대폰 브라우저에서 이름으로 연다(예: `<카드>-web`). 앱 안이 아니라 시스템 브라우저(Android Chrome)로 열기 때문에 "웹뷰 금지"와 부딪히지 않는다.
+- 참고: Vercel `portless`(`portless run next dev` → `http://myapp.localhost:1355`, 워크트리마다 하위 도메인). 단 `.localhost`는 그 머신 안에서만 풀리므로 휴대폰에는 그대로 쓸 수 없다.
+- 후보: (가) jc-server가 tailnet 주소의 포트 하나에 역프록시를 열고 이름을 경로나 포트로 나눈다 (나) `tailscale serve`나 Tailscale의 이름 붙은 서비스로 노출 [확인 필요] (다) 머신에서는 portless를 그대로 쓰고 jc-server는 그 프록시만 tailnet에 내놓는다.
+- 필요: 개발 서버 등록(`preview.*` RPC 또는 MCP 도구로 에이전트가 신고), 카드 상세의 "미리보기 열기", 범위는 `act`. 스파이크는 S10에 붙인다.
+
 `questions.md` 라운드 B 형식을 따른다. 추천안을 맨 앞에 둔다.
 
 ### C1. 모바일 순서: 휴대폰 먼저, 어느 OS부터
