@@ -596,7 +596,7 @@ fn git_bar(s: AppState, path: String) -> View {
             }
         })
     })
-    .code(FS_MICRO)
+    .code_inline(FS_MICRO)
     .truncate()
     .flex_1()
     .min_w(px(0.));
@@ -816,7 +816,7 @@ fn checkpoint_row(s: AppState, card: String, c: ReadSignal<CheckpointInfo>) -> V
         .gap(sp(SP_2))
         .min_h(px(30.))
         .pl(px(44.))
-        .child(txt(FS_MICRO, FAINT, format!("#{n}")).code(FS_MICRO))
+        .child(txt(FS_MICRO, FAINT, format!("#{n}")).code_inline(FS_MICRO))
         .child(
             rtxt(FS_SUB, TEXT, move || c.with(|c| c.label.clone()))
                 .truncate()
@@ -1053,7 +1053,7 @@ fn note_row(s: AppState, card: String, n: ReadSignal<DiffNote>) -> View {
             rtxt(FS_XS, FAINT, move || {
                 n.with(|n| format!("{}:{}", n.file, n.line))
             })
-            .code(FS_XS)
+            .code_inline(FS_XS)
             .flex_none()
             .max_w(px(180.))
             .truncate(),
@@ -1409,7 +1409,7 @@ fn attempt_col(s: AppState, card: String, a: ReadSignal<BestOfAttempt>) -> View 
                 .flex_row()
                 .items_center()
                 .gap(sp(SP_2))
-                .child(txt(FS_MICRO, FAINT, format!("#{k}")).code(FS_MICRO))
+                .child(txt(FS_MICRO, FAINT, format!("#{k}")).code_inline(FS_MICRO))
                 .child(
                     rtxt(FS_SUB, TEXT, move || {
                         a.with(|a| {
@@ -1471,8 +1471,9 @@ fn attempt_col(s: AppState, card: String, a: ReadSignal<BestOfAttempt>) -> View 
                     .layout(DiffLayout::Unified)
                     .indicators(DiffIndicators::Classic)
                     .soft_wrap(true)
-                    .font_size(px(12.))
-                    .line_height(lh(18.))
+                    .font_family(crate::pages::card::diff_font())
+                    .font_size(cfs(12.))
+                    .line_height(clh(18.))
                     .classes(crate::pages::card::diff_classes())
                     .size_full(),
             )

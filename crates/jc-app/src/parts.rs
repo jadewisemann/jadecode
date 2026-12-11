@@ -127,9 +127,16 @@ pub trait Code: Styled + Sized {
         self.font_family(mono_family())
     }
 
-    /// 코드 글꼴과 코드 글자 크기(`size`는 글자 크기 토큰이나 px. `txt`의 크기를 덮는다).
+    /// 코드 글꼴과 코드 글자 크기(`size`는 글자 크기 토큰이나 px. `txt`의 크기를 덮는다). 코드 덩어리
+    /// (diff 줄, 로그 본문, 도구 출력, 명령)에 쓴다.
     fn code(self, size: f32) -> Self {
         self.font_family(mono_family()).text_size(cfs(size))
+    }
+
+    /// 코드 글꼴에 화면 글자 크기(코드 글자 크기는 따르지 않는다). 화면 글 옆에 붙는 짧은 이름표(경로,
+    /// 브랜치, 슬러그, `#n`)에 쓴다: 코드 글자 크기를 키워도 옆 제목보다 커지지 않는다.
+    fn code_inline(self, size: f32) -> Self {
+        self.font_family(mono_family()).text_size(fs(size))
     }
 }
 
@@ -277,6 +284,17 @@ pub fn fade_in() -> MotionSpec {
         &[
             (MotionChannel::Opacity, &[0., 1.]),
             (MotionChannel::TranslateY, &[4., 0.]),
+        ],
+    )
+}
+
+/// 위에서 4px 내려앉으며 보인다(머리 아래로 펼쳐지는 메뉴·상자). 160ms.
+pub fn drop_in() -> MotionSpec {
+    shape(
+        timing(MS_STATE, EASE_OUT),
+        &[
+            (MotionChannel::Opacity, &[0., 1.]),
+            (MotionChannel::TranslateY, &[-4., 0.]),
         ],
     )
 }

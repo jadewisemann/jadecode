@@ -301,6 +301,11 @@ mod tests {
         assert_eq!((l.text_pct, l.code_pct), (TEXT_MAX, CODE_MIN));
         assert_eq!((l.font, l.mono), (UiFont::System, MonoFont::Default));
         assert_eq!((l.motion, l.leading), (MotionPref::System, Leading::Normal));
+        // 아주 큰 값·작은 값도 넘치지 않고 끝에 붙는다.
+        let huge = look_from_json(&json!({"text_pct": 1e10, "code_pct": -1e10}));
+        assert_eq!((huge.text_pct, huge.code_pct), (TEXT_MAX, CODE_MIN));
+        let tiny = look_from_json(&json!({"text_pct": -1e10, "code_pct": 1e10}));
+        assert_eq!((tiny.text_pct, tiny.code_pct), (TEXT_MIN, CODE_MAX));
         // 새 값이 있으면 옛 이름보다 앞선다. 5% 단위로 맞춘다.
         assert_eq!(
             look_from_json(&json!({"text_size": "large", "text_pct": 97})).text_pct,

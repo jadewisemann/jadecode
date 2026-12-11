@@ -339,7 +339,7 @@ fn pr_row(s: AppState, path: String) -> View {
                             })
                         })
                         .font_weight(W_SEMI)
-                        .code(FS_SUB),
+                        .code_inline(FS_SUB),
                     )
                     .child(pill_dyn(
                         move || {

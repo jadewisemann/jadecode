@@ -13,6 +13,9 @@
 - 미리보기(`appear-preview`)는 지금 외형 그대로 그린 카드, 사람 말풍선과 봇 답, 코드 두 줄(diff), 단추 둘이다. 아래에서
   무엇을 고르든 셸과 함께 다시 그려져 곧장 바뀐다. 오른쪽 위의 "외형 되돌리기"(`appear-reset`)는 외형을 모두 기본으로
   되돌린다(레이아웃은 그대로).
+- 고를 때마다 셸이 다시 그려져 스크롤도 새로 생기지만, 바뀐 외형·배치로 다시 그려진 것이면 보던 자리에서 시작한다
+  (`pages::appearance::keep_scroll`). 설정 탭을 바꾸거나 외형이 그대로인 채 탭을 새로 열면 맨 위에서 시작한다.
+- 타일 격자는 칸마다 여백 없는 틀에 담아, 빈자리가 있는 마지막 줄의 타일도 윗줄과 폭이 같다.
 - 크기와 간격·모서리·움직임은 같은 모양의 줄(왼쪽 이름과 설명, 오른쪽 고르는 것)로 한 판에 모은다.
 - 휴대폰(좁은 화면)에서는 줄마다 이름 아래에 고르는 것을 두고, 타일은 두 칸(프리셋은 한 칸)씩 쌓는다. 레이아웃 구역은
   없다(휴대폰 셸은 늘 같다).
@@ -29,7 +32,7 @@
 | 글자 크기 | 85%~130%(5%씩) · 이름 붙은 단계 작게(90%) · 보통(100%) · 크게(110%) | 모든 글 |
 | 코드 글자 크기 | 80%~130%(5%씩) | 고정폭 글만. 글자 크기에 한 번 더 곱한다. |
 | 줄 간격 | 좁게 · 보통 · 넓게 | 줄 높이를 정한 글(`lh`)은 0.9배 / 1배 / 1.15배, 정하지 않은 글은 글자 크기의 1.2배 / 글꼴 그대로 / 1.55배 |
-| 촘촘함 | 촘촘 · 편안 · 넓게 | 간격 토큰(`SP_*`)을 0.75배 / 1배 / 1.25배, 단추 높이(`H_*`)를 0.88배 / 1배 / 1.12배 |
+| 촘촘함 | 촘촘 · 편안 · 넉넉 | 간격 토큰(`SP_*`)을 0.75배 / 1배 / 1.25배, 단추 높이(`H_*`)를 0.88배 / 1배 / 1.12배 |
 | 모서리 | 둥글게 · 보통 · 각지게 | 모서리 토큰(`R_*`)을 1.4배 / 1배 / 0.3배 |
 | 움직임 | 시스템 따름 · 줄이기 · 끄기 | 표 아래 |
 
@@ -39,8 +42,8 @@
 |---|---|---|
 | 기본 | `default` | 모두 기본 |
 | Orca 풍 | `orca` | 미드나이트 · 촘촘 · 각지게 · 코드 글꼴 JetBrains Mono |
-| Cursor 풍 | `cursor` | 그래파이트 · 편안 · 화면 글꼴 Pretendard · 코드 글꼴 JetBrains Mono |
-| 읽기 편하게 | `reading` | 글자 115% · 줄 간격 넓게 · 촘촘함 넓게 · 둥글게 · Pretendard |
+| Cursor 풍 | `cursor` | 그래파이트 · 화면 글꼴 Pretendard · 코드 글꼴 JetBrains Mono |
+| 읽기 편하게 | `reading` | Pretendard · 글자 115% · 줄 간격 넓게 · 촘촘함 넉넉 · 둥글게 |
 | 또렷하고 차분하게 | `calm` | 고대비 · 글자 110% · 움직임 줄이기 |
 
 - 테마는 명령 팔레트(⌘K)의 "테마 바꾸기"로 차례로 돌릴 수도 있다. "설정 · 외형"은 외형 탭을 바로 연다.
@@ -54,22 +57,36 @@
   `crates/jc-app/assets/fonts`에 둔다. 둘 다 SIL Open Font License 1.1이고 라이선스 글을 옆에 둔다
   (`Pretendard-OFL.txt`, `JetBrainsMono-OFL.txt`). Pretendard는 배포본(v1.3.9)의 `PretendardVariable.woff2`를
   고치지 않고 그대로 넣었다(예약 글꼴 이름 "Pretendard"). JetBrains Mono는 v2.304의 `JetBrainsMono[wght].ttf`를 WOFF2로
-  감싸기만 했다(예약 글꼴 이름 없음). 앱에 묶여 들어가지만(`include_bytes!`) 그 글꼴을 고를 때 엔진에 한 번만
-  등록한다(`appearance::register_bundled`, nsh `register_font`). 등록이 끝나면 그 이름을 쓰는 글이 다시 놓인다.
+  감싸기만 했다(예약 글꼴 이름 없음). 앱에 묶여 들어가지만(`include_bytes!`) 그 글꼴을 고를 때나 외형 탭을 열 때
+  (견본을 그 글꼴로 보이려고) 엔진에 한 번만 등록한다(`appearance::register_bundled`·`register`, nsh `register_font`).
+  등록이 끝나면 그 이름을 쓰는 글이 다시 놓인다.
+- **바이너리 크기**: 두 글꼴로 모든 `jc-app` 빌드(데스크톱·Android·iOS, 시험 바이너리도)가 약 2.17MB 커진다(대부분
+  Pretendard). 줄이지 않은 까닭: Pretendard는 예약 글꼴 이름이 있어 글자를 덜어 낸(subset) 파일은 OFL상 "Pretendard"라는
+  이름을 쓸 수 없고, 배포본의 subset은 웹용으로 잘게 나눈 파일(`unicode-range`)이라 한 글꼴로 등록할 수 없다. 휴대폰에서
+  빼는 cargo 기능은 고를 수 있는 글꼴이 기기마다 달라지므로 두지 않았다. 줄여야 하면 이름을 바꾼 한글·라틴 subset을
+  따로 만들어 넣는다.
 - **화면 글꼴**은 셸 바깥 틀에 `font_family`로 건다(`appearance::dress`). nsh에서 글 모양은 CSS처럼 바깥 뷰에서
   물려받으므로 사이드바·보드·대화·모달·토스트까지 모두 바뀐다. 시스템 기본이면 아무것도 걸지 않는다(예전 그대로).
   목록은 CSS처럼 앞에서부터 찾고 끝은 `system-ui`다(예: `"Noto Sans KR", "Noto Sans CJK KR", system-ui`).
-- **코드 글꼴**은 고정폭 글마다 건다. 화면 코드는 `.font_family(MONO_FAMILY)` 대신 `.code(크기)`(글꼴과 코드 글자 크기)나
-  `.mono()`(글꼴만, 입력칸처럼 크기를 따로 정한 것)를 쓴다(`parts::Code`). 기본이면 예전과 같은 `MONO_FAMILY`
-  (`Menlo, ui-monospace`)다. 그 밖은 고른 이름 뒤에 `MONO_FAMILY`를 붙인다. diff 보기는 코드 글꼴을 골랐을 때만
-  글꼴을 넘기고(기본이면 nsh의 고정폭 글꼴 그대로), markdown의 코드는 `font-[family-name:..]` 클래스를 단다.
+- **코드 글꼴**은 고정폭 글마다 건다. 화면 코드는 `.font_family(MONO_FAMILY)` 대신 `parts::Code`의 셋 중 하나를 쓴다.
+  `.code(크기)`는 글꼴과 코드 글자 크기로, 코드 덩어리(diff 줄, 로그 본문, 도구 출력, 명령)에 쓴다. `.code_inline(크기)`는
+  글꼴과 화면 글자 크기(코드 글자 크기는 따르지 않는다)로, 화면 글 옆의 짧은 이름표(경로, 브랜치, 슬러그, `#n`)에
+  쓴다: 코드 글자 크기를 키워도 옆 제목보다 커지지 않는다. `.mono()`는 글꼴만(입력칸처럼 크기를 따로 정한 것)이다.
+  기본이면 예전과 같은 `MONO_FAMILY`(`Menlo, ui-monospace`)다. 그 밖은 고른 이름 뒤에 `MONO_FAMILY`를 붙인다. SF Mono는
+  macOS가 이름으로 내놓지 않는 일이 많아 `"SF Mono", SFMono-Regular, ui-monospace, Menlo`로 `ui-monospace`를 앞에 둔다.
+  diff 보기(카드 diff, 여러 갈래 diff)는 코드 글꼴을 골랐을 때만 글꼴을 넘기고(기본이면 nsh의 고정폭 글꼴 그대로,
+  `pages::card::diff_font`), 크기·줄 높이는 `cfs(12.)`·`clh(18.)`이다. markdown의 코드는 `font-[family-name:..]` 클래스를
+  단다.
 - **직접 입력**: 타일 "직접 입력"을 누르면 이름 칸(`appear-font-input`·`appear-mono-input`)이 열린다. Enter나
   "적용"으로 고른다. 쉼표로 여러 이름을 적을 수 있고, 뒤에 시스템 글꼴(코드는 `MONO_FAMILY`)을 붙인다. `[]{}<>;\`와
   제어 문자는 버리고 120자까지 둔다. 설정 파일에는 `custom:<이름>`으로 둔다.
 - **없는 글꼴**: 설치되지 않은 이름은 목록의 다음 글꼴로 그려진다(끝은 시스템 글꼴). nsh는 설치된 글꼴 목록을 주지
   않으므로, 그 이름으로 잰 글 폭이 없는 이름으로 잰 폭과 같으면 타일에 "설치되지 않았을 수 있음"을 단다
-  (`appearance::maybe_missing`, `appear-<font|mono>-<key>-missing`). 앱에 든 글꼴과 기본값에는 달지 않는다. 대신
-  쓴 글꼴과 폭이 꼭 같은 글꼴이면 있어도 달릴 수 있어 "~일 수 있음"으로 적는다.
+  (`appearance::maybe_missing`, `appear-<font|mono>-<key>-missing`). 앱에 든 글꼴과 기본값, macOS·iOS의 SF Mono에는
+  달지 않는다. 첫 이름이 `monospace`·`system-ui` 같은 일반 이름(`look::is_generic_family`)이거나 따옴표가 섞여 잴 수
+  없으면 달지 않는다. 대신 쓴 글꼴과 폭이 꼭 같은 글꼴이면 있어도 달릴 수 있어 "~일 수 있음"으로 적는다.
+- **견본**: 타일마다 그 글꼴로 견본을 그린다. 시스템 기본 타일은 셸에 건 다른 화면 글꼴을 물려받지 않게
+  `system-ui`로, 아직 이름을 적지 않은 직접 입력 타일은 그 칸의 기본(`system-ui`, 코드는 `MONO_FAMILY`)으로 그린다.
 
 ### 크기와 줄 간격
 
@@ -86,7 +103,8 @@
   색이 바뀌는 짧은 전환만 남긴다.
 - 끄기: 모든 움직임과 전환을 끈다(시간 0으로 곧장 끝 모습).
 - 화면 코드는 nsh의 `reduce_motion` 대신 `parts::reduce_motion`(외형이 앞선다)을 쓰고, 움직임 모양(`MotionSpec`)은
-  `parts`의 함수(`rise_in`, `fade_in`, `pop_in`… 직접 만들 때는 `shape`)로만 만든다. 스타일 전환 시간은 `motion_ms`다.
+  `parts`의 함수(`rise_in`, `fade_in`, `drop_in`, `pop_in`… 직접 만들 때는 `shape`, 토스트도 `shape`)로만 만든다
+  (`MotionSpec::new`를 직접 부르는 곳은 아무것도 움직이지 않는 `overlay::still`뿐이다). 스타일 전환 시간은 `motion_ms`다.
   외형 탭의 움직임 줄에 기기 설정과 지금 상태("지금: 움직임 있음/줄임/없음")를 보인다. nsh-base 부품 안의 움직임은
   기기 설정만 따른다.
 
@@ -95,7 +113,7 @@
 예전 파일은 글자 크기를 `text_size`(`small`·`normal`·`large`)로만 두었다. `text_pct`가 없으면 그 이름을 백분율로 읽는다
 (작게는 예전 0.92배에서 가장 가까운 90%로 옮겼다). 새 앱은 글자 크기가 이름 붙은 단계와 같으면 `text_size`도 적어
 예전 앱도 읽게 하고, 아니면 지운다(예전 앱은 보통으로 읽는다). 모르는 값, 범위를 벗어난 백분율은 기본값이나 범위 안
-5% 단위로 읽는다(`prefs::look_from_json`).
+5% 단위로 읽는다(`prefs::look_from_json`). 아주 큰 값(예: `1e10`)도 넘치지 않고 범위 끝으로 읽는다.
 
 ## 레이아웃(데스크톱 배치)
 
@@ -141,7 +159,7 @@
    모르는 색은 그대로 둔다. 투명도를 붙인 값은 색 부분만 바꾼다. 화면 파일은 nsh의 같은 이름 함수 대신 이것을 쓰도록
    `use crate::parts::rgb;`로 따로 가져온다(둘 다 glob이면 컴파일러가 모호하다며 막는다).
 3. 크기 토큰은 `px(..)` 대신 `fs(FS_*)`·`sp(SP_*)`·`ht(H_*)`·`rad(R_*)`로 감싼다. `txt`·`rtxt`는 글자 크기를 스스로
-   맞춘다. 고정폭 글은 `.code(크기)`, 정해 둔 줄 높이는 `lh(..)`·`clh(..)`. 비율이 1이면 값이 그대로다.
+   맞춘다. 고정폭 글은 `.code(크기)`(짧은 이름표는 `.code_inline(크기)`), 정해 둔 줄 높이는 `lh(..)`·`clh(..)`. 비율이 1이면 값이 그대로다.
 4. `appearance::set`이 외형을 바꾸면 적용하고 저장한 뒤 전역 시그널을 올린다. 셸(`shell::shell`)은 그 시그널을
    구독하는 `dynamic` 안에 있어 통째로 다시 그려진다. 보던 화면, 설정 탭, 쓰던 글은 `AppState` 시그널에 있으므로 남는다.
    다시 그린 셸의 바깥 틀에는 `shell-<테마>` 시험 id가 붙고, 화면 글꼴·줄 간격(`appearance::dress`)도 여기에 건다.
@@ -168,14 +186,14 @@
 - `jc_client_core::look`: `Look { theme, accent, density, text_pct, corners, font, mono, code_pct, leading, motion }`
   (`Look::DEFAULT`), `Theme`, `Accent`, `Density`, `TextSize`(`pct`, `from_pct`), `Corners`, `Leading`, `MotionPref`,
   `UiFont`, `MonoFont`, `FontName`, `Bundled`, `PRESETS`, `Palette`, `TEXT_MIN`·`TEXT_MAX`·`CODE_MIN`·`CODE_MAX`·`PCT_STEP`,
-  `snap_pct`, `first_family`, `apply`, `current`, `map`, `map_rgba`, `text_px`, `code_px`, `space_px`, `height_px`,
+  `snap_pct`, `first_family`, `is_generic_family`, `UI_FALLBACK`, `apply`, `current`, `map`, `map_rgba`, `text_px`, `code_px`, `space_px`, `height_px`,
   `radius_px`, `line_px`, `code_line_px`, `mix`, `contrast`, `readable_on`.
 - `jc_client_core::prefs::{load_look, save_look, look_from_json, look_to_json}`.
 - `jc_app::appearance`: `init`(루트 컴포넌트가 부른다), `get`(구독), `get_untracked`, `set`, `update`, `reset`,
-  `cycle_theme`, `dress`, `register_bundled`, `is_registered`, `maybe_missing`, `layout`(구독), `layout_untracked`,
+  `cycle_theme`, `dress`, `register_bundled`, `register`, `is_registered`, `maybe_missing`, `layout`(구독), `layout_untracked`,
   `set_layout`, `cycle_layout`.
-- `jc_app::parts`: `cfs`, `lh`, `clh`, `mono_family`, `Code`(`.mono()`, `.code(크기)`), `reduce_motion`, `motion_ms`,
-  `timing`, `shape`.
+- `jc_app::parts`: `cfs`, `lh`, `clh`, `mono_family`, `Code`(`.mono()`, `.code(크기)`, `.code_inline(크기)`),
+  `reduce_motion`, `motion_ms`, `timing`, `shape`, `drop_in`.
 - 배치: `jc_client_core::look::Layout`, `prefs::{load_layout, save_layout, load_pins, save_pins}`, 몸통은
   `jc_app::layouts::{worktree, project, focus}`. 카드 패널을 나눠 쓰는 `pages::card::{session, review}`, 시트로 여는
   `pages::board::page_sheet`.

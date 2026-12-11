@@ -5,8 +5,8 @@
 //!   색·크기는 그릴 때 정해지므로(`parts::rgb`·`fs`…) 다시 그려야 고정된 색까지 바뀐다.
 //!   화면 상태(보던 화면, 쓰던 글, 고른 카드)는 시그널에 있어 그대로 남는다.
 //! - 글꼴: 화면 글꼴과 줄 간격은 [`dress`]가 셸 바깥 틀에 걸어 안의 모든 글이 물려받는다(시스템 기본·보통이면
-//!   아무것도 걸지 않아 예전 그대로다). 앱에 든 글꼴(Pretendard, JetBrains Mono)은 고를 때 한 번만 등록한다
-//!   ([`register_bundled`]). 설치되지 않은 글꼴 이름은 목록의 다음 글꼴(끝은 시스템 글꼴)로 그려진다.
+//!   아무것도 걸지 않아 예전 그대로다). 앱에 든 글꼴(Pretendard, JetBrains Mono)은 고를 때나 외형 탭을 열 때
+//!   엔진마다 한 번만 등록한다([`register_bundled`], [`register`]). 설치되지 않은 글꼴 이름은 목록의 다음 글꼴(끝은 시스템 글꼴)로 그려진다.
 //! - 데스크톱 배치([`Layout`])는 따로 둔다. [`set_layout`]으로 바꾸면 셸 전체가 아니라 데스크톱 몸통만
 //!   새 배치로 다시 그려지고 스며들며 나타난다(모달·토스트 자리는 그대로).
 
@@ -23,7 +23,7 @@ struct Current(Look);
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct CurrentLayout(Layout);
 
-/// 앱에 들어 있는 글꼴 파일(SIL OFL 1.1, `crates/jc-app/assets/fonts`). 고를 때만 등록한다.
+/// 앱에 들어 있는 글꼴 파일(SIL OFL 1.1, `crates/jc-app/assets/fonts`). 고를 때나 외형 탭을 열 때만 등록한다.
 const PRETENDARD: &[u8] = include_bytes!("../assets/fonts/PretendardVariable.woff2");
 const JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Variable.woff2");
 
@@ -36,29 +36,34 @@ thread_local! {
 /// 놓인다. 실패하면 기록만 남기고 목록의 다음 글꼴로 그린다.
 pub fn register_bundled(l: &Look) {
     for b in [l.font.bundled(), l.mono.bundled()].into_iter().flatten() {
-        let fresh = REGISTERED.with(|r| {
-            let mut r = r.borrow_mut();
-            let fresh = !r.contains(&b);
-            if fresh {
-                r.push(b);
-            }
-            fresh
-        });
-        if !fresh {
-            continue;
-        }
-        let data = match b {
-            Bundled::Pretendard => PRETENDARD,
-            Bundled::JetBrainsMono => JETBRAINS_MONO,
-        };
-        let answer = register_font(data);
-        spawn(async move {
-            match answer.await {
-                Ok(family) => log::info!("글꼴 등록: {family}"),
-                Err(e) => log::warn!("글꼴 등록 실패({b:?}): {e}"),
-            }
-        });
+        register(b);
     }
+}
+
+/// 앱 글꼴 하나를 등록한다(엔진마다 한 번). 외형 탭은 고르기 전에도 견본을 그 글꼴로 보이려고 부른다.
+pub fn register(b: Bundled) {
+    let fresh = REGISTERED.with(|r| {
+        let mut r = r.borrow_mut();
+        let fresh = !r.contains(&b);
+        if fresh {
+            r.push(b);
+        }
+        fresh
+    });
+    if !fresh {
+        return;
+    }
+    let data = match b {
+        Bundled::Pretendard => PRETENDARD,
+        Bundled::JetBrainsMono => JETBRAINS_MONO,
+    };
+    let answer = register_font(data);
+    spawn(async move {
+        match answer.await {
+            Ok(family) => log::info!("글꼴 등록: {family}"),
+            Err(e) => log::warn!("글꼴 등록 실패({b:?}): {e}"),
+        }
+    });
 }
 
 /// 앱 글꼴을 등록했는가(시험용).
@@ -81,10 +86,11 @@ pub fn dress(v: View) -> View {
 
 /// 글꼴 목록의 첫 글꼴이 이 기기에 없을 수 있는가. nsh는 설치된 글꼴 목록을 주지 않으므로, 그 이름으로
 /// 잰 글 폭이 없는 이름으로 잰 폭과 같으면(같은 대신 글꼴로 그려지면) 없을 수 있다고 본다. 앱에 든 글꼴과
-/// 기본값은 묻지 않는다.
+/// 기본값은 묻지 않는다. 첫 이름이 `monospace`·`system-ui` 같은 일반 이름이거나 따옴표가 섞여 잴 수 없으면
+/// 알리지 않는다(잘못 알리지 않게).
 pub fn maybe_missing(list: &str) -> bool {
     let name = look::first_family(list);
-    if name.is_empty() {
+    if name.is_empty() || name.contains(['"', '\\']) || look::is_generic_family(name) {
         return false;
     }
     const PROBE: &str = "Hamburgefonstiv 0123 가나다라 한글 iiWW{}";

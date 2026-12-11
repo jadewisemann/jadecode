@@ -128,6 +128,8 @@ fn tab_name(t: SettingsTab) -> &'static str {
 impl AppState {
     /// 설정 탭을 고른다. 연결·에이전트 탭은 열 때 목록을 다시 읽는다.
     pub fn set_settings_tab(&self, t: SettingsTab) {
+        // 탭을 새로 열면 맨 위에서 시작한다.
+        super::appearance::forget_scroll();
         self.settings_tab.set(t);
         match t {
             SettingsTab::Connectors => self.send(Action::LoadConnectors),
@@ -337,7 +339,7 @@ fn code_chip(code: &'static str) -> View {
         .bg(rgb(RAISED))
         .border_1()
         .border_color(rgb(LINE))
-        .child(txt(FS_XS, MUTED, code).code(FS_XS))
+        .child(txt(FS_XS, MUTED, code).code_inline(FS_XS))
 }
 
 /// 누르면 `code`를 클립보드에 담고 잠깐 "복사됨"으로 바뀌는 단추.
@@ -425,7 +427,13 @@ fn info_tile(title: &'static str, sub: &'static str, key: &'static str) -> View 
 /// 마지막 구역이 창 끝에 붙지 않게 아래를 넉넉히 둔다.
 fn scroll_body(id: &str, content: View) -> impl IntoElement {
     let pad = if compact() { SP_4 } else { SP_6 };
-    scroll().test_id(id).flex_1().min_h(px(0.)).child(
+    // 외형 탭은 고를 때마다 셸이 다시 그려지므로, 보던 자리를 이어 간다.
+    let sc = if id == "appearance" {
+        super::appearance::keep_scroll(scroll())
+    } else {
+        scroll()
+    };
+    sc.test_id(id).flex_1().min_h(px(0.)).child(
         view().flex_row().child(
             content
                 .flex_1()
@@ -772,7 +780,7 @@ fn backend_tile(s: AppState) -> View {
                             None => b.label.clone(),
                         })
                     })
-                    .code(FS_XS)
+                    .code_inline(FS_XS)
                     .truncate(),
                 )
                 .child(rtxt(FS_SUB, FAINT, move || {
@@ -820,7 +828,7 @@ fn logs_tile(s: AppState) -> View {
                 .min_w(px(0.))
                 .gap(px(2.))
                 .child(txt(FS_BODY, TEXT, "로그 폴더").font_weight(W_MEDIUM))
-                .child(txt(FS_XS, FAINT, path).code(FS_XS).truncate()),
+                .child(txt(FS_XS, FAINT, path).code_inline(FS_XS).truncate()),
         )
         .child(btn_sm("로그 폴더 열기", Btn::Secondary).on_press(move || s.open_logs()))
 }
@@ -1847,7 +1855,7 @@ fn pair_panel(s: AppState) -> View {
             text(field(|p| p.display.clone()))
                 .text_size(fs(22.))
                 .text_color(rgb(TEXT))
-                .code(22.)
+                .code_inline(22.)
                 .font_weight(W_SEMI)
                 .test_id("pair-code"),
         )
@@ -1864,7 +1872,7 @@ fn pair_panel(s: AppState) -> View {
             text(field(|p| p.uri.clone()))
                 .text_size(fs(FS_XS))
                 .text_color(rgb(FAINT))
-                .code(FS_XS)
+                .code_inline(FS_XS)
                 .test_id("pair-uri"),
         )
         .child(when(

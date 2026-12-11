@@ -597,7 +597,7 @@ fn preview_of(s: AppState, card: String, path: String) -> View {
         .border_color(rgb(LINE))
         .child(
             txt(FS_XS, MUTED, path.clone())
-                .code(FS_XS)
+                .code_inline(FS_XS)
                 .truncate()
                 .flex_1()
                 .min_w(px(0.)),
@@ -1477,7 +1477,11 @@ fn memory_pickers(
         .gap(px(10.))
         .child(view().flex_row().flex_wrap().child(bot_row))
         .child(file_row)
-        .child(rtxt(FS_XS, FAINT, move || dir.get()).code(FS_XS).truncate())
+        .child(
+            rtxt(FS_XS, FAINT, move || dir.get())
+                .code_inline(FS_XS)
+                .truncate(),
+        )
 }
 
 fn memory_editor(s: AppState, bot: String, file: String) -> View {

@@ -503,7 +503,7 @@ fn bot_row(item: Memo<Option<vm::ChatRow>>, instance: &str, bot: &str, ts: u64, 
             text(instance.chars().take(6).collect::<String>())
                 .text_size(fs(11.))
                 .text_color(rgba_of(FAINT, 0.6))
-                .code(11.),
+                .code_inline(11.),
         );
     }
     let mine = untracked(|| item.with(|it| it.as_ref().map(row_key)));

@@ -249,7 +249,7 @@ pub fn context_dialog(s: AppState) -> View {
             .gap(sp(SP_2))
             .h(px(24.))
             .child(icon(Icon::Folder, 14., FAINT))
-            .child(txt(FS_SUB, MUTED, n).code(FS_SUB).truncate())
+            .child(txt(FS_SUB, MUTED, n).code_inline(FS_SUB).truncate())
             .into_element(),
     });
     let editor = input_box(
@@ -352,7 +352,7 @@ fn file_row(s: AppState, f: ReadSignal<ContextFile>, pick: Rc<dyn Fn(Option<Stri
             .text_color(rgb(TEXT))
             .truncate(),
     )
-    .child(txt(FS_MICRO, FAINT, name).code(FS_MICRO).truncate())
+    .child(txt(FS_MICRO, FAINT, name).code_inline(FS_MICRO).truncate())
 }
 
 // =====================================================================
@@ -389,12 +389,6 @@ fn review_bar(s: AppState, path: String) -> AnyElement {
         fade_out(),
         move || review_box(s, open),
     )
-}
-
-fn drop_in() -> MotionSpec {
-    MotionSpec::new(KeyframeTiming::new(MS_STATE as f32).easing(EASE_OUT))
-        .values(MotionChannel::Opacity, [0., 1.])
-        .values(MotionChannel::TranslateY, [-4., 0.])
 }
 
 fn review_box(s: AppState, open: Memo<Option<EventRow>>) -> View {

@@ -1253,16 +1253,24 @@ pub fn toast_host() -> impl IntoElement {
 
 /// 토스트가 들어올 때: 8px 위에서 내려오며 보인다. 180ms.
 fn toast_in() -> MotionSpec {
-    MotionSpec::new(KeyframeTiming::new(MS_ENTER as f32).easing(EASE_OUT))
-        .values(MotionChannel::Opacity, [0., 1.])
-        .values(MotionChannel::TranslateY, [-8., 0.])
+    shape(
+        timing(MS_ENTER, EASE_OUT),
+        &[
+            (MotionChannel::Opacity, &[0., 1.]),
+            (MotionChannel::TranslateY, &[-8., 0.]),
+        ],
+    )
 }
 
 /// 토스트가 나갈 때: 4px 올라가며 흐려진다. `MS_EXIT`.
 fn toast_out() -> MotionSpec {
-    MotionSpec::new(KeyframeTiming::new(MS_EXIT as f32).easing(EASE_IN))
-        .values(MotionChannel::Opacity, [1., 0.])
-        .values(MotionChannel::TranslateY, [0., -4.])
+    shape(
+        timing(MS_EXIT, EASE_IN),
+        &[
+            (MotionChannel::Opacity, &[1., 0.]),
+            (MotionChannel::TranslateY, &[0., -4.]),
+        ],
+    )
 }
 
 fn toast_view(s: AppState, t: Toast, compact: bool) -> View {
@@ -1304,5 +1312,42 @@ fn toast_view(s: AppState, t: Toast, compact: bool) -> View {
         v.child(icon_btn(Icon::Close, "알림 닫기").on_press(move || s.toast.set(None)))
     } else {
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{toast_in, toast_out};
+    use crate::parts::drop_in;
+    use jc_client_core::look::{self, Look, MotionPref};
+    use nsh_core::prelude::{MotionChannel, MotionSpec};
+
+    fn channels(m: &MotionSpec) -> Vec<MotionChannel> {
+        m.tracks.iter().map(|(c, _)| *c).collect()
+    }
+
+    /// 토스트와 펼침 메뉴도 외형의 "움직임"을 따른다: 줄이기면 흐려짐만, 끄기면 시간 0.
+    #[test]
+    fn toasts_and_drop_menus_follow_the_motion_setting() {
+        for m in [toast_in(), toast_out(), drop_in()] {
+            assert!(channels(&m).contains(&MotionChannel::TranslateY));
+            assert!(m.timing.duration_ms > 0.);
+        }
+        look::apply(Look {
+            motion: MotionPref::Reduce,
+            ..Look::DEFAULT
+        });
+        for m in [toast_in(), toast_out(), drop_in()] {
+            assert_eq!(channels(&m), [MotionChannel::Opacity]);
+            assert!(m.timing.duration_ms > 0.);
+        }
+        look::apply(Look {
+            motion: MotionPref::Off,
+            ..Look::DEFAULT
+        });
+        for m in [toast_in(), toast_out(), drop_in()] {
+            assert_eq!(m.timing.duration_ms, 0.);
+        }
+        look::apply(Look::DEFAULT);
     }
 }

@@ -12,14 +12,48 @@ use crate::parts::reduce_motion;
 use crate::parts::rgb;
 use crate::parts::*;
 use jc_client_core::look::{
-    Accent, CODE_MAX, CODE_MIN, Corners, Density, FontName, Layout, Leading, Look, MonoFont,
-    MotionPref, PCT_STEP, PRESETS, Palette, TEXT_MAX, TEXT_MIN, TextSize, Theme, UiFont, snap_pct,
+    Accent, Bundled, CODE_MAX, CODE_MIN, Corners, Density, FontName, Layout, Leading, Look,
+    MonoFont, MotionPref, PCT_STEP, PRESETS, Palette, TEXT_MAX, TEXT_MIN, TextSize, Theme,
+    UI_FALLBACK, UiFont, snap_pct,
 };
 use nsh_core::prelude::*;
 use nsh_core::{AccessibilityState, Checked};
 
 /// 구역 사이 간격(설정의 다른 탭과 같다).
 const SECTION_GAP: f32 = 32.;
+
+thread_local! {
+    /// 외형 탭을 내린 자리와 그때의 외형·배치. 외형을 바꾸면 셸이 통째로 다시 그려져 스크롤이 새로 생기는데,
+    /// 바뀐 외형으로 다시 그려진 것이면 보던 자리에서 시작한다(누를 때마다 맨 위로 튀지 않게).
+    static SCROLL: std::cell::Cell<(Option<(Look, Layout)>, f32)> =
+        const { std::cell::Cell::new((None, 0.)) };
+}
+
+/// 외형 탭의 스크롤에 보던 자리를 잇는다(`settings::scroll_body`). 외형·배치가 그대로인데 다시 만들어지면
+/// (탭을 새로 엶) 맨 위에서 시작한다.
+pub fn keep_scroll(sc: Scroll) -> Scroll {
+    let now = (appearance::get_untracked(), appearance::layout_untracked());
+    let (built, y) = SCROLL.get();
+    let y = if built.is_some_and(|b| b != now) {
+        y
+    } else {
+        0.
+    };
+    SCROLL.set((Some(now), y));
+    let sc = sc.on_scroll(|e: &ScrollEvent| {
+        SCROLL.set((SCROLL.get().0, e.offset.y.0));
+    });
+    if y > 0. {
+        sc.content_offset(point(px(0.), px(y)))
+    } else {
+        sc
+    }
+}
+
+/// 보던 자리를 잊는다(설정 탭을 바꿀 때).
+pub fn forget_scroll() {
+    SCROLL.set((None, 0.));
+}
 
 /// 좁은 화면(휴대폰)인가.
 fn narrow() -> bool {
@@ -133,7 +167,7 @@ pub fn content() -> View {
         ),
         opt_row(
             "촘촘함",
-            "간격과 단추 높이입니다. 촘촘하면 한 화면에 더 많이, 넓게면 누르기 편합니다.",
+            "간격과 단추 높이입니다. 촘촘하면 한 화면에 더 많이, 넉넉하면 누르기 편합니다.",
             seg_of(
                 "density",
                 Density::ALL.iter().map(|d| (d.key(), d.name())).collect(),
@@ -159,31 +193,36 @@ pub fn content() -> View {
     let motion = block(section_head("움직임", None)).child(rows(vec![opt_row(
         "화면 움직임",
         "줄이기는 밀리고 커지는 움직임을 빼고 흐려짐만 남깁니다. 끄기는 모든 전환을 끕니다.",
-        view()
-            .flex_col()
-            .items_end()
-            .gap(sp(SP_1))
-            .child(seg_of(
-                "motion",
-                MotionPref::ALL
-                    .iter()
-                    .map(|d| (d.key(), d.name()))
-                    .collect(),
-                |l| l.motion.key(),
-                |l, k| l.motion = MotionPref::from_key(k).unwrap_or_default(),
-            ))
-            .child(
-                rtxt(FS_XS, FAINT, || {
-                    let device = if nsh_core::prelude::reduce_motion() {
-                        "켜짐"
-                    } else {
-                        "꺼짐"
-                    };
-                    format!("기기 설정: 동작 줄이기 {device}")
-                })
-                .test_id("appear-motion-system-note"),
-            )
-            .child(rtxt(FS_XS, MUTED, motion_now).test_id("appear-motion-now")),
+        // 휴대폰은 고르는 단추가 이름 아래 왼쪽에 놓이므로 알림 줄도 왼쪽에 맞춘다.
+        {
+            let col = view().flex_col().gap(sp(SP_1));
+            if narrow {
+                col.items_start()
+            } else {
+                col.items_end()
+            }
+        }
+        .child(seg_of(
+            "motion",
+            MotionPref::ALL
+                .iter()
+                .map(|d| (d.key(), d.name()))
+                .collect(),
+            |l| l.motion.key(),
+            |l, k| l.motion = MotionPref::from_key(k).unwrap_or_default(),
+        ))
+        .child(
+            rtxt(FS_XS, FAINT, || {
+                let device = if nsh_core::prelude::reduce_motion() {
+                    "켜짐"
+                } else {
+                    "꺼짐"
+                };
+                format!("기기 설정: 동작 줄이기 {device}")
+            })
+            .test_id("appear-motion-system-note"),
+        )
+        .child(rtxt(FS_XS, MUTED, motion_now).test_id("appear-motion-now")),
         narrow,
     )]));
 
@@ -288,7 +327,7 @@ fn preview_block(narrow: bool) -> View {
                 .flex_row()
                 .items_center()
                 .gap(sp(SP_2))
-                .child(txt(FS_MICRO, FAINT, "jc/safari-login").code(FS_MICRO))
+                .child(txt(FS_MICRO, FAINT, "jc/safari-login").code_inline(FS_MICRO))
                 .child(view().flex_1())
                 .child(diff_counts(12, 3, FS_XS)),
         );
@@ -326,23 +365,20 @@ fn preview_block(narrow: bool) -> View {
         .border_1()
         .border_color(rgb(LINE))
         .test_id("appear-preview-code")
+        // diff 줄은 접지 않는다(진짜 diff 보기처럼). 코드 글자를 키워 넘치면 잘린다.
         .child(
-            txt(
-                12.,
-                RED_SOFT,
-                "- button.addEventListener(\"click\", login);",
-            )
-            .code(12.)
-            .line_height(clh(18.)),
+            txt(12., RED_SOFT, "- btn.on(\"click\", login);")
+                .code(12.)
+                .line_height(clh(18.))
+                .number_of_lines(1u32)
+                .truncate(),
         )
         .child(
-            txt(
-                12.,
-                GREEN_SOFT,
-                "+ button.addEventListener(\"pointerup\", login); // 한글 주석",
-            )
-            .code(12.)
-            .line_height(clh(18.)),
+            txt(12., GREEN_SOFT, "+ btn.on(\"pointerup\", login); // 한글")
+                .code(12.)
+                .line_height(clh(18.))
+                .number_of_lines(1u32)
+                .truncate(),
         );
 
     let buttons = view()
@@ -471,13 +507,14 @@ fn stepper(
             let v = get(&appearance::get());
             if sign < 0 { v <= min } else { v >= max }
         };
+        // 묶음 단추(`seg_item`)와 같은 크기: 같은 줄의 묶음과 높이·글 줄이 맞는다.
         view()
-            .w(ht(H_BTN_SM))
-            .h(ht(H_BTN_SM))
+            .px(px(10.))
+            .py(px(4.))
             .flex_row()
             .items_center()
             .justify_center()
-            .rounded(rad(R_MD))
+            .rounded(rad(R_MD - 1.))
             .cursor_pointer()
             .hover(|x| x.bg(rgb(HOVER)))
             .eased()
@@ -490,7 +527,7 @@ fn stepper(
                 let v = get(&appearance::get_untracked()) as i32;
                 appearance::update(|l| put(l, v + sign * step));
             })
-            .child(txt(FS_BODY, TEXT, glyph).font_weight(W_MEDIUM))
+            .child(txt(FS_SUB, TEXT, glyph).font_weight(W_MEDIUM))
     };
     view()
         .flex_none()
@@ -584,6 +621,10 @@ struct FontItem {
 
 /// 글꼴 목록(타일)과 "직접 입력". 고르면 곧장 바뀐다. 직접 입력은 이름을 적고 Enter나 "적용"을 누른다.
 fn font_picker(kind: FontKind, narrow: bool) -> View {
+    // 앱에 든 글꼴은 고르기 전에도 견본을 그 글꼴로 보인다(엔진마다 한 번 등록한다).
+    for b in Bundled::ALL {
+        appearance::register(b);
+    }
     let items: Vec<FontItem> = match kind {
         FontKind::Ui => UiFont::LIST
             .iter()
@@ -591,7 +632,8 @@ fn font_picker(kind: FontKind, narrow: bool) -> View {
                 key: f.key(),
                 name: f.name(),
                 note: f.note(),
-                family: f.family(),
+                // 시스템 기본의 견본은 셸에 건 다른 글꼴을 물려받지 않게 시스템 글꼴로 정한다.
+                family: f.family().or_else(|| Some(UI_FALLBACK.into())),
                 check: *f != UiFont::System && f.bundled().is_none(),
             })
             .collect(),
@@ -602,7 +644,10 @@ fn font_picker(kind: FontKind, narrow: bool) -> View {
                 name: f.name(),
                 note: f.note(),
                 family: Some(f.family().into_owned()),
-                check: *f != MonoFont::Default && f.bundled().is_none(),
+                // macOS·iOS의 SF Mono는 이름으로 잡히지 않아도 `ui-monospace`로 그려진다: 묻지 않는다.
+                check: *f != MonoFont::Default
+                    && f.bundled().is_none()
+                    && !(cfg!(target_vendor = "apple") && *f == MonoFont::SfMono),
             })
             .collect(),
     };
@@ -643,7 +688,11 @@ fn font_picker(kind: FontKind, narrow: bool) -> View {
             } else {
                 "설치한 글꼴 이름을 적습니다"
             },
-            family: custom_now.map(|n| n.to_string()),
+            // 아직 적지 않았으면 화면 글꼴 대신 이 칸의 기본 글꼴로 견본을 그린다.
+            family: custom_now.map(|n| n.to_string()).or_else(|| match kind {
+                FontKind::Ui => Some(UI_FALLBACK.into()),
+                FontKind::Mono => Some(MONO_FAMILY.into()),
+            }),
             check: custom_now.is_some(),
         },
         move || kind.current_key(&appearance::get()) == "custom",
@@ -773,15 +822,19 @@ fn custom_form(kind: FontKind) -> View {
 }
 
 /// `per`개씩 줄지어 놓는다(칸은 폭을 나눠 갖는다). 마지막 줄의 빈자리는 비워 둔다.
+///
+/// 칸마다 안쪽 여백 없는 틀에 담는다: 타일의 여백·테두리가 칸의 최소 폭이 되어 빈자리가 있는 줄의 타일이
+/// 윗줄보다 넓어지지 않게(모든 칸이 같은 폭이 되게).
 fn grid(items: Vec<View>, per: usize) -> View {
+    let cell = || view().flex_1().min_w(px(0.));
     let mut col = view().flex_col().gap(px(10.));
     let mut it = items.into_iter().peekable();
     while it.peek().is_some() {
         let mut row = view().flex_row().gap(px(10.));
         for _ in 0..per {
             row = row.child(match it.next() {
-                Some(v) => v.flex_1().min_w(px(0.)),
-                None => view().flex_1(),
+                Some(v) => cell().flex_col().child(v.flex_1()),
+                None => cell(),
             });
         }
         col = col.child(row);

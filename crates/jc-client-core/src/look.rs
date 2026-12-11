@@ -644,7 +644,7 @@ impl Accent {
     }
 }
 
-/// 간격·높이(촘촘 / 편안 / 넓게).
+/// 간격·높이(촘촘 / 편안 / 넉넉).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Density {
     Compact,
@@ -669,7 +669,7 @@ impl Density {
         match self {
             Density::Compact => "촘촘",
             Density::Comfortable => "편안",
-            Density::Spacious => "넓게",
+            Density::Spacious => "넉넉",
         }
     }
 
@@ -737,6 +737,8 @@ pub const PCT_STEP: u8 = 5;
 /// `pct`를 `min..=max` 안의 5% 단위로 맞춘다.
 pub fn snap_pct(pct: i32, min: u8, max: u8) -> u8 {
     let step = PCT_STEP as i32;
+    // 먼저 범위 안으로(손으로 고친 파일의 아주 큰 값이 곱셈에서 넘치지 않게).
+    let pct = pct.clamp(min as i32, max as i32);
     let p = ((pct as f32 / step as f32).round() as i32) * step;
     p.clamp(min as i32, max as i32) as u8
 }
@@ -914,13 +916,18 @@ impl std::fmt::Debug for FontName {
     }
 }
 
-/// 앱에 들어 있는 글꼴(어느 기기에서나 같다). 고를 때만 등록한다.
+/// 앱에 들어 있는 글꼴(어느 기기에서나 같다). 고를 때나 외형 탭을 열 때(견본) 등록한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Bundled {
     /// Pretendard(가변 굵기, SIL OFL 1.1).
     Pretendard,
     /// JetBrains Mono(가변 굵기, SIL OFL 1.1).
     JetBrainsMono,
+}
+
+impl Bundled {
+    /// 앱에 든 글꼴 모두.
+    pub const ALL: [Bundled; 2] = [Bundled::Pretendard, Bundled::JetBrainsMono];
 }
 
 /// 화면 글꼴. 시스템 기본이면 글꼴을 정하지 않는다(예전 그대로).
@@ -938,7 +945,7 @@ pub enum UiFont {
 }
 
 /// 화면 글꼴 목록의 끝(없으면 시스템 글꼴).
-const UI_FALLBACK: &str = "system-ui";
+pub const UI_FALLBACK: &str = "system-ui";
 
 impl UiFont {
     /// 고를 수 있는 글꼴(직접 입력 빼고).
@@ -979,8 +986,8 @@ impl UiFont {
     pub fn note(self) -> &'static str {
         match self {
             UiFont::System => "기기가 정한 글꼴",
-            UiFont::Pretendard => "앱에 들어 있음 · 어느 기기에서나 같다",
-            UiFont::NotoSansKr => "Linux·Android에 흔하다",
+            UiFont::Pretendard => "앱에 들어 있음",
+            UiFont::NotoSansKr => "Linux·Android에 흔함",
             UiFont::AppleSdGothic => "macOS·iOS 기본 한글 글꼴",
             UiFont::NanumGothic => "설치해서 쓰는 한글 글꼴",
             UiFont::IbmPlexSansKr => "설치해서 쓰는 한글 글꼴",
@@ -1077,22 +1084,29 @@ impl MonoFont {
     pub fn note(self) -> &'static str {
         match self {
             MonoFont::Default => "Menlo, 없으면 시스템 고정폭",
-            MonoFont::JetBrainsMono => "앱에 들어 있음 · 어느 기기에서나 같다",
+            MonoFont::JetBrainsMono => "앱에 들어 있음",
             MonoFont::D2Coding => "한글 폭이 맞는 코딩 글꼴",
-            MonoFont::SfMono => "macOS에 들어 있다",
+            MonoFont::SfMono => "macOS·iOS 시스템 고정폭",
             MonoFont::FiraCode => "설치해서 쓰는 코딩 글꼴",
-            MonoFont::NotoSansMono => "Linux·Android에 흔하다",
+            MonoFont::NotoSansMono => "Linux·Android에 흔함",
             MonoFont::Custom(_) => "직접 적은 이름",
         }
     }
 
-    /// 고정폭 글에 거는 글꼴 목록. 기본이면 [`MONO_FAMILY`] 그대로, 그 밖은 앞에 이름을 붙인다.
+    /// 고정폭 글에 거는 글꼴 목록. 기본이면 [`MONO_FAMILY`] 그대로, 그 밖은 앞에 이름을 붙인다(SF Mono는
+    /// `ui-monospace`를 Menlo 앞에 둔 목록).
     pub fn family(self) -> std::borrow::Cow<'static, str> {
         let head = match self {
             MonoFont::Default => return std::borrow::Cow::Borrowed(MONO_FAMILY),
+            // macOS는 SF Mono를 이름으로 내놓지 않는 일이 많다: `ui-monospace`(macOS·iOS에서 SF Mono)를
+            // Menlo보다 앞에 둔다.
+            MonoFont::SfMono => {
+                return std::borrow::Cow::Borrowed(
+                    "\"SF Mono\", SFMono-Regular, ui-monospace, Menlo",
+                );
+            }
             MonoFont::JetBrainsMono => "\"JetBrains Mono\"",
             MonoFont::D2Coding => "D2Coding, \"D2Coding ligature\"",
-            MonoFont::SfMono => "\"SF Mono\", SFMono-Regular",
             MonoFont::FiraCode => "\"Fira Code\"",
             MonoFont::NotoSansMono => "\"Noto Sans Mono\", \"Noto Sans Mono CJK KR\"",
             MonoFont::Custom(n) => n.as_str(),
@@ -1130,6 +1144,28 @@ pub fn first_family(list: &str) -> &str {
         .trim()
         .trim_matches(['"', '\''])
 }
+
+/// CSS의 일반 글꼴 이름인가(`monospace`, `system-ui`…). 설치 여부를 물을 수 없는 이름이다.
+pub fn is_generic_family(name: &str) -> bool {
+    const GENERIC: [&str; 14] = [
+        "serif",
+        "sans-serif",
+        "monospace",
+        "cursive",
+        "fantasy",
+        "system-ui",
+        "ui-serif",
+        "ui-sans-serif",
+        "ui-monospace",
+        "ui-rounded",
+        "math",
+        "emoji",
+        "fangsong",
+        "-apple-system",
+    ];
+    GENERIC.iter().any(|g| name.eq_ignore_ascii_case(g))
+}
+
 /// 데스크톱 화면 배치(휴대폰은 늘 같은 모양이다). 외형([`Look`])과 따로 둔다: 색·크기를 바꿔도
 /// 배치는 그대로고, 배치를 바꿔도 색은 그대로다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -1328,7 +1364,7 @@ pub const PRESETS: [Preset; 5] = [
     Preset {
         key: "cursor",
         name: "Cursor 풍",
-        desc: "그래파이트 · 편안 · Pretendard",
+        desc: "그래파이트 · Pretendard · JetBrains Mono",
         look: Look {
             theme: Theme::Graphite,
             font: UiFont::Pretendard,
@@ -1339,7 +1375,7 @@ pub const PRESETS: [Preset; 5] = [
     Preset {
         key: "reading",
         name: "읽기 편하게",
-        desc: "글자 115% · 줄 간격 넓게 · 넓게",
+        desc: "Pretendard · 글자 115% · 줄 간격 넓게 · 여백 넉넉 · 둥글게",
         look: Look {
             density: Density::Spacious,
             text_pct: 115,
@@ -1748,6 +1784,8 @@ mod tests {
         assert_eq!(snap_pct(98, TEXT_MIN, TEXT_MAX), 100);
         assert_eq!(snap_pct(10, TEXT_MIN, TEXT_MAX), TEXT_MIN);
         assert_eq!(snap_pct(999, CODE_MIN, CODE_MAX), CODE_MAX);
+        assert_eq!(snap_pct(i32::MAX, TEXT_MIN, TEXT_MAX), TEXT_MAX);
+        assert_eq!(snap_pct(i32::MIN, TEXT_MIN, TEXT_MAX), TEXT_MIN);
     }
 
     #[test]
@@ -1781,6 +1819,9 @@ mod tests {
         assert_eq!(FontName::new("  , ;"), None);
         assert_eq!(FontName::new("\"\""), None);
         assert_eq!(first_family("\"JetBrains Mono\", Menlo"), "JetBrains Mono");
+        assert!(is_generic_family(first_family("monospace, Iosevka")));
+        assert!(is_generic_family("System-UI"));
+        assert!(!is_generic_family("Iosevka"));
         assert!(
             FontName::new(&"x".repeat(500))
                 .unwrap()

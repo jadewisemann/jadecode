@@ -102,13 +102,6 @@ fn show_when(cond: impl Fn() -> bool + 'static, make: impl Fn() -> View + 'stati
     .into_element()
 }
 
-/// 위에서 4px 내려앉으며 보인다(머리 아래로 펼쳐지는 메뉴). 160ms.
-fn drop_in() -> MotionSpec {
-    MotionSpec::new(KeyframeTiming::new(MS_STATE as f32).easing(EASE_OUT))
-        .values(MotionChannel::Opacity, [0., 1.])
-        .values(MotionChannel::TranslateY, [-4., 0.])
-}
-
 fn make_pane(s: AppState, path: &str) -> Pane {
     let p = path.to_string();
     let card = computed(move || {
@@ -354,7 +347,7 @@ fn head(pn: Pane, path: String) -> View {
             project_label(&s.snap.get(), &project)
         }))
         .child(txt(FS_SUB, FAINT, "·"))
-        .child(txt(FS_MICRO, FAINT, format!("jc/{slug}")).code(FS_MICRO));
+        .child(txt(FS_MICRO, FAINT, format!("jc/{slug}")).code_inline(FS_MICRO));
 
     // 머리는 두 묶음이다: 이 카드가 무엇인가(제목·상태), 무엇을 할 수 있는가(단계·단추·봇).
     let identity = view().flex_col().gap(sp(SP_2)).child(title_row).child(meta);
@@ -1329,7 +1322,11 @@ fn diff_loaded(
             extra = extra.child(txt(FS_XS, FAINT, "git에 아직 없는 새 파일"));
             // 많으면 앞의 몇 개만(diff 보기를 밀어내지 않게).
             for f in parts.untracked.iter().take(UNTRACKED_SHOWN) {
-                extra = extra.child(txt(FS_MICRO, MUTED, f.clone()).code(FS_MICRO).truncate());
+                extra = extra.child(
+                    txt(FS_MICRO, MUTED, f.clone())
+                        .code_inline(FS_MICRO)
+                        .truncate(),
+                );
             }
             if parts.untracked.len() > UNTRACKED_SHOWN {
                 let more = parts.untracked.len() - UNTRACKED_SHOWN;
@@ -1365,9 +1362,7 @@ fn diff_loaded(
                 .annotations(move || n3.annotations())
                 .render_annotation(move |a: &DiffAnnotation| n4.render(a))
                 .component_ref(&dv)
-                .font_family(
-                    (jc_client_core::look::current().mono != MonoFont::Default).then(mono_family),
-                )
+                .font_family(diff_font())
                 .font_size(cfs(12.))
                 .line_height(clh(18.))
                 .classes(diff_classes())
@@ -1452,6 +1447,12 @@ fn separator(dv: ComponentRef<DiffView>, sep: &DiffSeparator) -> View {
         None if sep.first => row,
         None => row.child(view().flex_1().h(px(1.)).bg(rgb(LINE))),
     }
+}
+
+/// diff 보기의 글꼴: 외형의 코드 글꼴(기본이면 정하지 않아 nsh의 고정폭 글꼴). 크기는 `cfs(12.)`,
+/// 줄 높이는 `clh(18.)`과 함께 쓴다(카드 diff와 여러 갈래 diff가 같게).
+pub(crate) fn diff_font() -> Option<SharedString> {
+    (jc_client_core::look::current().mono != MonoFont::Default).then(mono_family)
 }
 
 /// diff 보기의 색(GPUI diff 본문과 같은 어두운 색). 줄 번호는 읽을 수 있을 만큼만 흐리게.
