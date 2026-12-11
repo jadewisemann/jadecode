@@ -371,8 +371,23 @@ fn bot_menu_invites_a_bot() {
         ))
         .unwrap();
     app.ui.settle();
-    app.ui.press("label:+ 봇 부르기").unwrap();
-    app.ui.wait_for("id:invite-designer").unwrap();
+    // 메뉴는 열 때의 봇 목록으로 그려진다. 결과가 앱에 닿기 전에 열었으면 닫고 다시 연다.
+    let mut shown = false;
+    for _ in 0..20 {
+        app.ui.press("label:+ 봇 부르기").unwrap();
+        app.ui.settle();
+        if app
+            .ui
+            .wait_for_within("id:invite-designer", std::time::Duration::from_millis(250))
+            .is_ok()
+        {
+            shown = true;
+            break;
+        }
+        app.ui.press("label:닫기").unwrap();
+        app.ui.settle();
+    }
+    assert!(shown, "서버가 준 봇 목록이 메뉴에 오지 않았다");
     assert!(!app.ui.screen().matches("id:invite-orchestrator").unwrap());
     assert!(!app.ui.screen().matches("id:invite-worker").unwrap());
     // 닫기로 메뉴를 접는다.
