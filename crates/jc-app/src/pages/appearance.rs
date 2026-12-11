@@ -50,6 +50,12 @@ pub fn keep_scroll(sc: Scroll) -> Scroll {
     }
 }
 
+/// 다음에 외형이 바뀌어 탭이 다시 만들어질 때 `y`만큼 내려간 자리에서 보이게 한다(스크린샷 순회).
+pub fn scroll_on_next_look(y: f32) {
+    let now = (appearance::get_untracked(), appearance::layout_untracked());
+    SCROLL.set((Some(now), y));
+}
+
 /// 보던 자리를 잊는다(설정 탭을 바꿀 때).
 pub fn forget_scroll() {
     SCROLL.set((None, 0.));

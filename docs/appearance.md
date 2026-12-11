@@ -210,4 +210,5 @@
   `task-new`, `sheet-scrim`.
 - 화면 둘러보기(`JADECODE_SHOTS`)는 15장 뒤에 `16-layout-worktree`, `17-layout-project`, `18-layout-focus`,
   `19-theme-light`, `20-theme-graphite`, `21-settings-appearance`(기본 외형·기본 배치로 연 외형 탭 맨 위, 미리보기),
-  `22-settings-features`(기능 탭)를 찍고, 끝날 때 처음 외형·배치로 되돌린다.
+  `22-settings-features`(기능 탭), `23-settings-fonts`(Pretendard·JetBrains Mono를 고른 외형 탭의 글꼴 칸)를
+  찍고, 끝날 때 처음 외형·배치로 되돌린다.

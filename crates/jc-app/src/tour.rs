@@ -7,13 +7,13 @@
 use crate::appearance;
 use crate::state::{AppState, CardTab, Modal, Nav, SettingsTab};
 use jc_client_core::controller::Action;
-use jc_client_core::look::{Layout, Look, Theme};
+use jc_client_core::look::{Layout, Look, MonoFont, Theme, UiFont};
 use nsh_core::prelude::*;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// 순회하는 화면(파일 이름 순서).
-pub const STEPS: [&str; 22] = [
+pub const STEPS: [&str; 23] = [
     "01-orchestrator",
     "02-quick-ask",
     "03-inbox",
@@ -36,11 +36,16 @@ pub const STEPS: [&str; 22] = [
     "20-theme-graphite",
     "21-settings-appearance",
     "22-settings-features",
+    "23-settings-fonts",
 ];
 
 /// 배치·테마를 찍는 단계(16번부터). 찍는 동안 바꾼 외형은 끝날 때 처음 값으로 되돌린다.
 /// 21번(외형 탭)은 기본 외형·기본 배치로 찍고, 22번(기능 탭)도 그 외형 그대로 찍는다.
+/// 23번은 외형 탭의 글꼴 칸을 앱에 든 글꼴을 고른 모습으로 찍는다.
 const LOOK_STEPS: usize = 15;
+
+/// 23번에서 외형 탭을 내리는 거리(글꼴 칸이 위에 오도록).
+const FONTS_Y: f32 = 960.;
 
 /// 처음 그린 뒤 기다리는 시간, 화면을 바꾼 뒤 찍기 전까지 기다리는 시간.
 const FIRST_WAIT: Duration = Duration::from_millis(2500);
@@ -191,7 +196,18 @@ fn show(s: AppState, i: usize) {
             s.settings_tab.set(SettingsTab::Appearance);
             s.go(Nav::Settings);
         }
-        _ => s.settings_tab.set(SettingsTab::Features),
+        21 => s.settings_tab.set(SettingsTab::Features),
+        // 외형 탭의 글꼴·크기 칸. 앱에 든 글꼴(Pretendard, JetBrains Mono)을 고른 모습으로 찍는다.
+        _ => {
+            s.settings_tab.set(SettingsTab::Appearance);
+            set_timeout(Duration::from_millis(300), || {
+                crate::pages::appearance::scroll_on_next_look(FONTS_Y);
+                appearance::update(|l| {
+                    l.font = UiFont::Pretendard;
+                    l.mono = MonoFont::JetBrainsMono;
+                });
+            });
+        }
     }
 }
 
