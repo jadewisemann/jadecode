@@ -491,9 +491,18 @@ async fn deltas_since_seq_if_hash_and_resync() {
     )
     .await;
     assert!(r["result"].is_object(), "{r}");
-    let head0 = call(&mut ws, 2, "cards.list", json!({})).await["result"]["head_seq"]
+    let mut head0 = call(&mut ws, 2, "cards.list", json!({})).await["result"]["head_seq"]
         .as_u64()
         .unwrap();
+    // 파일 감시가 방금 만든 카드를 늦게 알려 올 수 있으므로(부하가 클 때) 조용해진 뒤의 head를 쓴다.
+    for _ in 0..30 {
+        let q = call(&mut ws, 2, "cards.list", json!({"since_seq": head0})).await;
+        if q["result"]["cards"] == json!([]) {
+            break;
+        }
+        head0 = q["result"]["head_seq"].as_u64().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 
     // c1에만 이벤트가 생겼다: since_seq로 물으면 c1만 오고, `paths`에는 둘 다 있다.
     let a = call(
